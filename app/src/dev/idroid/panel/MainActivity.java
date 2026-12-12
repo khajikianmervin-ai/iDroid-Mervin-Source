@@ -97,16 +97,22 @@ public final class MainActivity extends Activity {
         android.widget.FrameLayout all = new android.widget.FrameLayout(this);
         macRoot = all;
         all.addView(panel);
-        macControls = new MacControls(this, () -> link);
         macExternal = new MacExternalDisplay(this, panel,
                 (available, active, label) -> {
                     if (macControls != null) macControls.setExternalDisplay(available, active, label);
                 },
                 event -> macControls != null && macControls.handleKeyEvent(event),
                 this::scheduleKeyRelease);
-        macControls.setOnExternalToggle(macExternal::toggle);
+        macControls = newMacControls();
         all.addView(macControls);
         return all;
+    }
+
+    private MacControls newMacControls() {
+        MacControls controls = new MacControls(this, () -> link);
+        if (macExternal != null) controls.setOnExternalToggle(macExternal::toggle);
+        controls.setOnBarChange(() -> syncPerformanceOverlay(isInPictureInPictureMode()));
+        return controls;
     }
 
     private void syncMacDisplay() {
@@ -122,11 +128,11 @@ public final class MainActivity extends Activity {
     private void rebuildMacControls() {
         boolean wasKeyboard = macControls.isKeyboardOpen();
         boolean wasBar = macControls.isBarOpen();
+        macControls.setOnBarChange(null);
         if (wasBar) macControls.closeBar();
         macControls.releaseAllKeys();
         macRoot.removeView(macControls);
-        macControls = new MacControls(this, () -> link);
-        if (macExternal != null) macControls.setOnExternalToggle(macExternal::toggle);
+        macControls = newMacControls();
         macRoot.addView(macControls);
         if (wasKeyboard) macControls.setKeyboardOpen(true);
         else if (wasBar) macControls.setBarOpen(true);
@@ -621,6 +627,12 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private void syncPerformanceOverlay(boolean inPip) {
+        if (performance == null) return;
+        boolean hidden = !resumed || inPip
+                || (macControls != null && macControls.isBarOpen());
+        performance.sync(hidden);
+    }
     @Override
     public void onPictureInPictureModeChanged(boolean small, android.content.res.Configuration config) {
         super.onPictureInPictureModeChanged(small, config);
@@ -631,7 +643,7 @@ public final class MainActivity extends Activity {
         // The panel and audio stay connected until onStop. Release capture while minimized.
         if (small) {
             if (bootHelp != null) bootHelp.hide();
-            if (performance != null) performance.sync(true);
+            syncPerformanceOverlay(true);
             panel.cancelTouches();
             if (camera != null) camera.pause();
             getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -643,7 +655,7 @@ public final class MainActivity extends Activity {
                 openCameraLink();
                 applyImmersiveMode();
                 updatePip();
-                if (performance != null) performance.sync(false);
+                syncPerformanceOverlay(false);
             }
         }
     }
@@ -679,7 +691,7 @@ public final class MainActivity extends Activity {
         updatePip();
         WindowBrightness.apply(this);
         applyImmersiveMode();
-        if (performance != null) performance.sync(isInPictureInPictureMode());
+        syncPerformanceOverlay(isInPictureInPictureMode());
     }
 
     @Override
