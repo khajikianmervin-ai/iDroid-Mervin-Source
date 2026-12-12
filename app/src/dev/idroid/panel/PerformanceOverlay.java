@@ -22,8 +22,8 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * Optional on-screen overlay showing guest-delivered frame rate, display refresh rate,
- * guest-requested refresh rate, and link/panel state.
+ * Optional on-screen overlay showing guest-delivered frame rate, active display mode
+ * refresh rate, guest-requested refresh rate, and link/panel state.
  *
  * Counts frames delivered to this app via DisplayLink (hardware rendering) and PanelLink
  * (software rendering) separately: in steady state only one path delivers frames, while
@@ -53,7 +53,7 @@ final class PerformanceOverlay extends TextView {
         static Sample compute(long prevDisplay, long nowDisplay, long prevLink, long nowLink,
                 long elapsedNanos, boolean connected, String prevPath, String driver) {
             if (elapsedNanos <= 0 || nowDisplay < prevDisplay || nowLink < prevLink) {
-                return new Sample(false, false, 0, 0, connected ? "waiting" : "offline");
+                return new Sample(false, false, 0, 0, connected ? null : "offline");
             }
             long displayDelta = nowDisplay - prevDisplay;
             long linkDelta = nowLink - prevLink;
@@ -72,7 +72,7 @@ final class PerformanceOverlay extends TextView {
                 return new Sample(true, false, 0, 0, "offline");
             }
             String kept = prevPath != null && !prevPath.equals("offline") && !prevPath.equals("mixed")
-                    ? prevPath : "waiting";
+                    ? prevPath : null;
             return new Sample(true, false, 0, 0, kept);
         }
     }
@@ -81,7 +81,7 @@ final class PerformanceOverlay extends TextView {
     private boolean running;
     private boolean wasConnected;
     private long sampledAt, displayFrames, linkFrames;
-    private String path = "waiting", driver;
+    private String path, driver;
 
     private final Runnable sample = new Runnable() {
         @Override
@@ -99,7 +99,6 @@ final class PerformanceOverlay extends TextView {
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         setTypeface(Typeface.MONOSPACE);
         setGravity(Gravity.CENTER);
-        setMaxLines(2);
         setClickable(false);
         setLongClickable(false);
         setFocusable(false);
@@ -145,7 +144,7 @@ final class PerformanceOverlay extends TextView {
         driver = readDriver();
         PanelView.PerformanceSnapshot state = panel.performanceSnapshot();
         resetWindow(DisplayLink.frames(), state);
-        path = state.connected ? "waiting" : "offline";
+        path = state.connected ? null : "offline";
         renderWaiting(state);
         postDelayed(sample, SAMPLE_MS);
     }
@@ -175,7 +174,7 @@ final class PerformanceOverlay extends TextView {
         if (reconnected) {
             driver = readDriver();
             resetWindow(displays, state);
-            path = "waiting";
+            path = null;
             renderWaiting(state);
             return;
         }
@@ -194,32 +193,39 @@ final class PerformanceOverlay extends TextView {
         renderSample(s, state);
     }
 
-    private int screenHz() {
+    private int modeHz() {
         Display display = getDisplay();
-        return display != null ? Math.round(display.getRefreshRate()) : 0;
+        if (display == null) return 0;
+        Display.Mode mode = display.getMode();
+        float hz = mode != null ? mode.getRefreshRate() : display.getRefreshRate();
+        return hz > 0 ? Math.round(hz) : 0;
+    }
+
+    static String formatMode(int hz) {
+        return hz > 0 ? "Mode " + hz + " Hz" : "Mode --";
+    }
+
+    static String formatFirstLine(Sample s, int modeHz) {
+        String mode = formatMode(modeHz);
+        if (s.mixed) {
+            return String.format(Locale.US, "Mixed G:%.0f L:%.0f | %s",
+                    s.primaryFps, s.secondaryFps, mode);
+        }
+        if ("offline".equals(s.path)) {
+            return String.format(Locale.US, "Deliv -- | %s | offline", mode);
+        }
+        return String.format(Locale.US, "Deliv %.0f fps | %s | %s",
+                s.primaryFps, mode, s.path != null ? s.path : "--");
     }
 
     private void renderWaiting(PanelView.PerformanceSnapshot state) {
-        int hz = screenHz();
         String first = String.format(Locale.US, "Deliv -- | %s | %s",
-                hz > 0 ? hz + " Hz" : "--", state.connected ? "sampling" : "offline");
+                formatMode(modeHz()), state.connected ? "sampling" : "offline");
         setText(first + "\n" + secondLine(state));
     }
 
     private void renderSample(Sample s, PanelView.PerformanceSnapshot state) {
-        int hz = screenHz();
-        String screen = hz > 0 ? hz + " Hz" : "--";
-        String first;
-        if (s.mixed) {
-            first = String.format(Locale.US, "Mixed G:%.0f L:%.0f | %s",
-                    s.primaryFps, s.secondaryFps, screen);
-        } else if ("offline".equals(s.path) || "waiting".equals(s.path)) {
-            first = String.format(Locale.US, "Deliv -- | %s | %s", screen, s.path);
-        } else {
-            first = String.format(Locale.US, "Deliv %.0f fps | %s | %s",
-                    s.primaryFps, screen, s.path);
-        }
-        setText(first + "\n" + secondLine(state));
+        setText(formatFirstLine(s, modeHz()) + "\n" + secondLine(state));
     }
 
     private static String secondLine(PanelView.PerformanceSnapshot state) {
@@ -241,8 +247,11 @@ final class PerformanceOverlay extends TextView {
         if (getLayoutParams() instanceof FrameLayout.LayoutParams) {
             FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) getLayoutParams();
             top += dp(4);
-            if (params.topMargin != top) {
+            int side = dp(8);
+            if (params.topMargin != top || params.leftMargin != side || params.rightMargin != side) {
                 params.topMargin = top;
+                params.leftMargin = side;
+                params.rightMargin = side;
                 setLayoutParams(params);
             }
         }
