@@ -2,7 +2,8 @@
 
 // libidroid_vulkan.so: the Vulkan loader of a gpu-host given --driver DIR (gpu-host.cpp,
 // use_driver), where the device's own driver is below metal2vulkan's floor (Adreno 740's
-// Qualcomm driver has no shaderInt64) and DIR holds one that is not (Mesa's Turnip).
+// Qualcomm driver has no shaderInt64) and DIR holds one that is not (Mesa's Turnip, or PanVK
+// on Mali).
 //
 // Its soname is libvulkan.so.1, the first name metal2vulkan's runtime opens the loader by, so
 // once gpu-host has loaded it (and the library's compile helpers have it preloaded, LD_PRELOAD)
@@ -12,7 +13,8 @@
 // vendor's, with its hooks from IDROID_VULKAN_HOOK_DIR (the package's native library directory),
 // and hands every call to it. The system's loader stays the one that presents: Android's
 // swapchain is the loader's, over the driver's VK_ANDROID_native_buffer. Where adrenotools opens
-// nothing, the system's loader with the vendor's driver, as without --driver.
+// nothing, the system's loader with the vendor's driver, as without --driver; the check below
+// refuses that where --driver named a driver.
 //
 // Where IDROID_VULKAN_ADAPT is set (gpu-host --adapt), the loader's functions are answered
 // through vulkan_adapt.c, which shows a Vulkan 1.1 or 1.2 driver to the runtime as a 1.3 one.
@@ -32,7 +34,8 @@
 static PFN_vkGetInstanceProcAddr target;
 static PFN_vkGetPhysicalDeviceProperties2 real_get_props2;
 static PFN_vkCreateDevice real_create_device;
-static int require_panvk;
+static int require_driver;
+static VkDriverId required_driver;
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 
 #if defined(__LP64__)
@@ -85,7 +88,15 @@ static void open_loader(void) {
     const char* hooks = getenv("IDROID_VULKAN_HOOK_DIR");
     const char* name = getenv("IDROID_VULKAN_DRIVER_NAME");
     if (!name) name = "libvulkan_freedreno.so";
-    require_panvk = strcmp(name, "libvulkan_panfrost.so") == 0;
+    // Only --driver names a driver (it sets the directory): --adapt alone takes the system's,
+    // and must not be refused below for not being the one this test names.
+    if (dir && strcmp(name, "libvulkan_panfrost.so") == 0) {
+        require_driver = 1;
+        required_driver = VK_DRIVER_ID_MESA_PANVK;
+    } else if (dir && strcmp(name, "libvulkan_freedreno.so") == 0) {
+        require_driver = 1;
+        required_driver = VK_DRIVER_ID_MESA_TURNIP;
+    }
     void* loader = NULL;
     if (dir && hooks)
         loader = adrenotools_open_libvulkan(RTLD_NOW, ADRENOTOOLS_DRIVER_CUSTOM, NULL, hooks, dir,
@@ -101,9 +112,9 @@ static void open_loader(void) {
 }
 
 // libadrenotools can silently fall back to the vendor driver if the custom driver fails to load.
-// When PanVK was requested, refuse any other driver so a phone's stock driver never enters the
-// small-floor PanVK path by mistake.
-static VkResult VKAPI_CALL verify_panvk_create_device(VkPhysicalDevice phys,
+// When --driver named a driver, refuse any other one, so a phone's stock driver never enters a
+// small-floor path of Turnip's or PanVK's by mistake.
+static VkResult VKAPI_CALL verify_driver_create_device(VkPhysicalDevice phys,
                                                       const VkDeviceCreateInfo* info,
                                                       const VkAllocationCallbacks* alloc,
                                                       VkDevice* dev) {
@@ -116,10 +127,9 @@ static VkResult VKAPI_CALL verify_panvk_create_device(VkPhysicalDevice phys,
         .pNext = &drv,
     };
     real_get_props2(phys, &props);
-    if (drv.driverID != VK_DRIVER_ID_MESA_PANVK) {
-        fprintf(stderr,
-                "libidroid_vulkan: expected Mesa PanVK, got driverID %u (%s); refusing\n",
-                (unsigned)drv.driverID, props.properties.deviceName);
+    if (drv.driverID != required_driver) {
+        fprintf(stderr, "libidroid_vulkan: expected driverID %u, got %u (%s); refusing\n",
+                (unsigned)required_driver, (unsigned)drv.driverID, props.properties.deviceName);
         return VK_ERROR_INCOMPATIBLE_DRIVER;
     }
     return real_create_device(phys, info, alloc, dev);
@@ -130,11 +140,11 @@ vkGetInstanceProcAddr(VkInstance instance, const char* name) {
     pthread_once(&once, open_loader);
     if (!target) return NULL;
     PFN_vkVoidFunction fn = target(instance, name);
-    if (require_panvk && fn && name && strcmp(name, "vkCreateDevice") == 0) {
+    if (require_driver && fn && name && strcmp(name, "vkCreateDevice") == 0) {
         real_create_device = (PFN_vkCreateDevice)fn;
         real_get_props2 =
             (PFN_vkGetPhysicalDeviceProperties2)target(instance, "vkGetPhysicalDeviceProperties2");
-        return (PFN_vkVoidFunction)verify_panvk_create_device;
+        return (PFN_vkVoidFunction)verify_driver_create_device;
     }
     return fn;
 }
