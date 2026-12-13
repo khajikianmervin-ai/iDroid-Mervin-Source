@@ -26,7 +26,10 @@ app and links are structured, and where everything lives in the repository.
   cache is rebased at slide 0 with thread-pointer reads rewritten. `arm64e` code runs with
   pointer-authentication keys switched off, so signed pointers behave as plain pointers.
   CPUs with PAuth need Linux 5.13+ or a kernel with PAC key control backported, such as
-  Android 5.10 GKI. The minimum without PAuth is Linux 4.19. Where a processor lacks
+  Android 5.10 GKI. The minimum without PAuth is Linux 4.14, which has `memfd_create` and
+  `process_vm_readv`: `pidfd_getfd` (5.6) is absent there and descriptors go over a socket
+  instead, and `MAP_FIXED_NOREPLACE` (4.17) is a hint, so the guest range is reserved where
+  it is free and checked after the call. Where a processor lacks
   Armv8.3 features (RCpc, JSCVT, PAuth), authenticated branches and loads
   are rewritten to plain forms (and `LDAPR` to `LDAR` when RCpc is absent); remaining
   unsupported instructions trap and are handled in software by `ikernel` (`isa_compat.cpp`,
