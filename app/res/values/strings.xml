@@ -142,6 +142,13 @@
     <string name="ipa_pick">Install IPA</string>
     <string name="ipa_pick_detail">Choose a local .ipa or .tipa file to install in %1$s</string>
     <string name="share_install">iDroid Assistant</string>
+    <string name="folder_title">Shared Android folder</string>
+    <string name="folder_detail">Choose a folder for read-only access by iOS apps, then connect in iDroid Assistant. Downloaded copies stay in iOS.</string>
+    <string name="folder_selected">Sharing %1$s. Downloaded copies stay in iOS when sharing stops.</string>
+    <string name="folder_choose">Choose folder</string>
+    <string name="folder_stop">Stop sharing</string>
+    <string name="folder_ready">Folder approved. Connect in iDroid Assistant in iOS.</string>
+    <string name="folder_failed">Cannot retain read access to this folder</string>
     <string name="share_detail">Manage the iOS app for shared IPA and TIPA files and clipboard transfers</string>
     <string name="share_detail_pad">Manage the iPad app for installing shared IPA and TIPA files</string>
     <string name="helper_install_pad">Install iDroid Assistant to open shared IPA and TIPA files on iPad?</string>

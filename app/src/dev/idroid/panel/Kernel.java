@@ -46,6 +46,7 @@ final class Kernel {
         if (process != null && process.isAlive()) return State.RUNNING;
         ExitReport.finish();
         NetworkLink.start(c, home(c));
+        AndroidFolder.start(c, Device.current(c));
         if (panelAnswers(c)) {
             if (Device.current(c) == Device.MAC) activeMacPanelSpec = savedMacPanelSpec(c);
             return State.RUNNING;

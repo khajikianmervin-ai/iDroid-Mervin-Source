@@ -3,6 +3,10 @@
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <ImageIO/ImageIO.h>
 #include <unistd.h>
+#ifndef SHARE_EXTENSION
+#import <FileProvider/FileProvider.h>
+extern NSDictionary *folderRequest(NSString *, NSArray *, NSURL *, NSProgress *, NSError **);
+#endif
 
 extern void startClipboard(UILabel *label);
 extern NSDictionary *packagePreview(NSString *path, BOOL *ambiguous);
@@ -34,6 +38,8 @@ static NSString *text(NSString *zh, NSString *en) {
   UIButton *primary, *closeButton;
 #ifdef SHARE_EXTENSION
   BOOL dismissed;
+#else
+  UIButton *connectFolder;
 #endif
   NSString *request, *part, *filename, *job, *bundle;
   NSTimer *timer;
@@ -75,6 +81,10 @@ static NSString *text(NSString *zh, NSString *en) {
   UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[iconRow, title, detail, primary, closeButton]];
   stack.axis = UILayoutConstraintAxisVertical;
 #ifndef SHARE_EXTENSION
+  connectFolder = [UIButton buttonWithType:UIButtonTypeSystem];
+  [connectFolder setTitle:text(@"连接或刷新安卓目录", @"Connect or refresh Android folder") forState:UIControlStateNormal];
+  [connectFolder addTarget:self action:@selector(connect) forControlEvents:UIControlEventTouchUpInside];
+  [stack addArrangedSubview:connectFolder];
   if (UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPhone) {
     UILabel *clipboard = [UILabel new];
     clipboard.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
@@ -153,6 +163,7 @@ static NSString *text(NSString *zh, NSString *en) {
 #else
   icon.superview.hidden = YES;
   icon.image = nil;
+  connectFolder.hidden = NO;
   title.text = @"iDroid";
   detail.text = @"IPA / TIPA";
   closeButton.hidden = YES;
@@ -188,6 +199,36 @@ static NSString *text(NSString *zh, NSString *en) {
   }];
 }
 #else
+- (void)connect {
+  connectFolder.enabled = primary.enabled = NO;
+  detail.text = text(@"正在连接…", @"Connecting…");
+  void (^finish)(NSString *, NSError *) = ^(NSString *step, NSError *error) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+      self->connectFolder.enabled = self->primary.enabled = YES;
+      if ([error.domain isEqual:NSFileProviderErrorDomain] && error.code == NSFileProviderErrorNotAuthenticated)
+        self->detail.text = text(@"请先在安卓的 iDroid 设置中选择共享目录。", @"Choose a shared folder in iDroid settings on Android.");
+      else if (error) {
+        NSString *reason = error.localizedFailureReason ?: error.userInfo[NSDebugDescriptionErrorKey] ?: error.localizedDescription;
+        self->detail.text = [NSString stringWithFormat:@"%@ · %@ %ld\n%@", step, error.domain, (long)error.code, reason];
+      } else self->detail.text = text(@"请在“文件” → “浏览”中打开 iDroid。", @"Open iDroid in Files → Browse.");
+    });
+  };
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    NSError *error = nil;
+    if (!folderRequest(@"item", @[], nil, nil, &error)) { finish(@"Android", error); return; }
+    NSFileProviderManager *manager = NSFileProviderManager.defaultManager;
+    if (!manager.documentStorageURL) {
+      finish(text(@"共享容器", @"Shared container"),
+             [NSError errorWithDomain:NSFileProviderErrorDomain code:NSFileProviderErrorProviderNotFound userInfo:nil]);
+      return;
+    }
+    [manager signalEnumeratorForContainerItemIdentifier:NSFileProviderRootContainerItemIdentifier
+                                      completionHandler:^(NSError *failure) {
+      finish(text(@"刷新位置", @"Refresh location"), failure);
+    }];
+  });
+}
+
 - (void)pick {
   UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc]
       initForOpeningContentTypes:@[UTTypeData] asCopy:NO];
@@ -208,6 +249,9 @@ static NSString *text(NSString *zh, NSString *en) {
   });
 }
 - (void)preparing {
+#ifndef SHARE_EXTENSION
+  connectFolder.hidden = YES;
+#endif
   icon.superview.hidden = YES;
   title.text = text(@"正在读取安装包", @"Preparing file");
   detail.text = nil;

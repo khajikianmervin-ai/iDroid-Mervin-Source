@@ -39,5 +39,12 @@ build_share() {
 }
 build_share -DSHARE_EXTENSION -fapplication-extension -e _NSExtensionMain -o "$ext/Share"
 codesign -f -s - "$ext"
-build_share guest/clipboard/main.m -o "$app/Install"
-codesign -f -s - "$app"
+folder="$app/PlugIns/Folder.appex"
+mkdir -p "$folder"
+cp guest/share/Folder.plist "$folder/Info.plist"
+xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O1 -Wall -fobjc-arc \
+  -fapplication-extension -e _NSExtensionMain -framework Foundation -framework FileProvider \
+  -framework UniformTypeIdentifiers guest/share/Folder.m guest/share/FolderLink.m -o "$folder/Folder"
+codesign -f -s - --entitlements guest/share/Folder.entitlements "$folder"
+build_share guest/clipboard/main.m guest/share/FolderLink.m -framework FileProvider -o "$app/Install"
+codesign -f -s - --entitlements guest/share/Folder.entitlements "$app"

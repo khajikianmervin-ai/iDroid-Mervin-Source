@@ -140,6 +140,13 @@
     <string name="ipa_pick">安装 IPA</string>
     <string name="ipa_pick_detail">从安卓本地选择 .ipa 或 .tipa 文件并安装到 %1$s</string>
     <string name="share_install">iDroid 助手</string>
+    <string name="folder_title">安卓共享目录</string>
+    <string name="folder_detail">选择允许 iOS 应用只读访问的目录，然后在 iOS 的 iDroid 助手中连接。已下载的副本会保留在 iOS 中。</string>
+    <string name="folder_selected">当前共享：%1$s。停止共享后，已下载的副本仍会保留在 iOS 中。</string>
+    <string name="folder_choose">选择目录</string>
+    <string name="folder_stop">停止共享</string>
+    <string name="folder_ready">已授权。请在 iOS 的 iDroid 助手中连接安卓目录。</string>
+    <string name="folder_failed">无法保留目录读取权限</string>
     <string name="share_detail">管理 iOS 助手，用于分享安装 IPA、TIPA 和传递剪贴板文字</string>
     <string name="share_detail_pad">管理 iPad 助手，用于分享安装 IPA、TIPA 文件</string>
     <string name="helper_install_pad">在 iPad 中安装 iDroid 助手，以便从分享菜单安装 IPA、TIPA 文件？</string>
