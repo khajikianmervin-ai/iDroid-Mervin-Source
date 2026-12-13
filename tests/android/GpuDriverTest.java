@@ -22,7 +22,9 @@ public class GpuDriverTest {
         checkAttempt(phone.get(1), Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES);
         checkAttempt(phone.get(2), Gpu.Driver.PANVK, false, false, Gpu.Probe.EXPERIMENTAL);
         checkAttempt(phone.get(3), Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS);
-        checkAttempt(phone.get(4), Gpu.Driver.TURNIP, true, false, Gpu.Probe.SERVICES);
+        // The package's Turnip draws the whole system under the small floor; the device's own
+        // driver only its wallpaper and capture services (its compositor is not over the floor).
+        checkAttempt(phone.get(4), Gpu.Driver.TURNIP, true, false, Gpu.Probe.YES);
         checkAttempt(phone.get(5), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.SERVICES);
         checkAttempt(phone.get(6), Gpu.Driver.PANVK, true, false, Gpu.Probe.EXPERIMENTAL);
         // A package without the shim retains the wallpaper and camera path.
@@ -33,11 +35,19 @@ public class GpuDriverTest {
                 Gpu.Driver.SYSTEM, false, false, Gpu.Probe.APPS);
         // Drawing on the CPU is a developer's: no attempt that leaves iOS to it otherwise.
         List<Gpu.Attempt> gpuOnly = Gpu.attempts(Device.PHONE, bundled, true, false, false);
-        if (gpuOnly.size() != 5) throw new AssertionError("attempts without CPU drawing");
+        if (gpuOnly.size() != 6) throw new AssertionError("attempts without CPU drawing");
         for (Gpu.Attempt a : gpuOnly)
             if (a.probe.cpuRendering()) throw new AssertionError(a.name() + " draws on the CPU");
         if (Gpu.attempts(Device.PHONE, bundled, true, false, true).size() != phone.size())
             throw new AssertionError("attempts with CPU drawing allowed");
+        // The apps-only override keeps the reduced-floor Turnip pass on apps too, on a phone and
+        // on a pad: the window server stays on the CPU where it was asked to.
+        List<Gpu.Attempt> phoneApps = Gpu.attempts(Device.PHONE, bundled, true, true);
+        checkAttempt(phoneApps.get(0), Gpu.Driver.TURNIP, false, false, Gpu.Probe.APPS);
+        checkAttempt(phoneApps.get(4), Gpu.Driver.TURNIP, true, false, Gpu.Probe.APPS);
+        List<Gpu.Attempt> padApps = Gpu.attempts(Device.PAD, bundled, true, true);
+        checkAttempt(padApps.get(0), Gpu.Driver.TURNIP, false, false, Gpu.Probe.APPS);
+        checkAttempt(padApps.get(3), Gpu.Driver.TURNIP, true, false, Gpu.Probe.APPS);
         List<Gpu.Attempt> watch = Gpu.attempts(Device.WATCH, system, true, false);
         checkAttempt(watch.get(1), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.APPS);
         checkAttempt(watch.get(2), Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS);
@@ -45,6 +55,13 @@ public class GpuDriverTest {
         if (pad.size() != 2) throw new AssertionError("iPad without adapter");
         checkAttempt(pad.get(0), Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES);
         checkAttempt(pad.get(1), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.SERVICES);
+        // A pad draws its system on the package's Turnip under the small floor too; the device's
+        // own driver then only takes the wallpaper and camera services.
+        List<Gpu.Attempt> padBundled = Gpu.attempts(Device.PAD, bundled, true, false);
+        if (padBundled.size() != 7) throw new AssertionError("iPad with bundled drivers");
+        checkAttempt(padBundled.get(3), Gpu.Driver.TURNIP, true, false, Gpu.Probe.YES);
+        checkAttempt(padBundled.get(5), Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS);
+        checkAttempt(padBundled.get(6), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.SERVICES);
         // An app-capable driver still wins over wallpaper-only acceleration.
         List<Gpu.Attempt> adapted = Gpu.attempts(Device.PAD, system, true, false);
         if (adapted.size() != 3) throw new AssertionError("iPad with adapter");
