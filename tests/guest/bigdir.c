@@ -14,6 +14,7 @@
 #include <sys/attr.h>
 #include <sys/mount.h>
 #include <sys/fsgetpath.h>
+#include <sys/syscall.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -47,6 +48,43 @@ static int bookmark(const char* dir) {
     if (fsgetpath(out, sizeof out, &fs, r.ino) < 0 || stat(out, &st) || st.st_ino != r.ino) return 0;
   }
   return 1;
+}
+
+// Pick two of the 700 entries sharing a primary slot. The last one
+// listed must still open under its new name after the other evicts it.
+static int renamed_hint(const char* dir) {
+  int seen[512] = {0}, last = -1, other = -1;
+  DIR* d = opendir(dir);
+  if (!d) return 0;
+  struct dirent* de;
+  while ((de = readdir(d))) {
+    int idx;
+    if (sscanf(de->d_name, "entry-with-a-rather-long-name-%d.lproj", &idx) != 1) continue;
+    int slot = de->d_ino % 512;
+    if (seen[slot]) { last = idx; other = seen[slot] - 1; }
+    seen[slot] = idx + 1;
+  }
+  closedir(d);
+  if (last < 0) return 0;
+  char src[256], dst[256], peer[256];
+  snprintf(src, sizeof src, "%s/entry-with-a-rather-long-name-%04d.lproj", dir, last);
+  snprintf(peer, sizeof peer, "%s/entry-with-a-rather-long-name-%04d.lproj", dir, other);
+  snprintf(dst, sizeof dst, "%s/renamed", dir);
+  struct attrlist al = {.bitmapcount = ATTR_BIT_MAP_COUNT, .commonattr = ATTR_CMN_FSID | ATTR_CMN_FILEID};
+  struct __attribute__((packed)) { uint32_t len; fsid_t fsid; uint64_t ino; } r, drop;
+  if (rename(src, dst) || getattrlist(dst, &al, &r, sizeof r, 0) ||
+      getattrlist(peer, &al, &drop, sizeof drop, 0)) return 0;
+  fsid_t fs = r.fsid;
+  uint64_t ino = r.ino;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+  int fd = syscall(SYS_openbyid_np, &fs, &ino, O_RDONLY);
+#pragma clang diagnostic pop
+  if (fd < 0) return 0;
+  struct stat st;
+  int ok = !fstat(fd, &st) && st.st_ino == r.ino;
+  close(fd);
+  return ok;
 }
 
 int main(void) {
@@ -96,8 +134,11 @@ int main(void) {
   printf("fts: %d of %d\n", walked, kFiles + 1);
   int kept = bookmark(dir);
   printf("bookmark after miss: %s\n", kept ? "found" : "lost");
+  int renamed = renamed_hint(dir);
+  printf("open by id after rename: %s\n", renamed ? "found" : "lost");
   int rr = removefile(dir, NULL, REMOVEFILE_RECURSIVE);
   printf("removefile: %d, directory %s\n", rr, access(dir, F_OK) == 0 ? "still there" : "gone");
-  printf(total == kFiles && once == kFiles && !bad && walked == kFiles + 1 && kept && rr == 0 ? "done\n" : "FAILED\n");
+  printf(total == kFiles && once == kFiles && !bad && walked == kFiles + 1 && kept && renamed && rr == 0
+             ? "done\n" : "FAILED\n");
   return 0;
 }
