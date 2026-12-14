@@ -222,10 +222,31 @@ static NSString *text(NSString *zh, NSString *en) {
              [NSError errorWithDomain:NSFileProviderErrorDomain code:NSFileProviderErrorProviderNotFound userInfo:nil]);
       return;
     }
-    [manager signalEnumeratorForContainerItemIdentifier:NSFileProviderRootContainerItemIdentifier
-                                      completionHandler:^(NSError *failure) {
-      finish(text(@"刷新位置", @"Refresh location"), failure);
-    }];
+    NSURL *root = manager.documentStorageURL;
+    NSString *step = text(@"刷新位置", @"Refresh location");
+    if (![NSFileManager.defaultManager createDirectoryAtURL:root withIntermediateDirectories:YES attributes:nil error:&error] ||
+        ![NSUUID.UUID.UUIDString writeToURL:[root URLByAppendingPathComponent:@".refresh"]
+                               atomically:YES encoding:NSUTF8StringEncoding error:&error]) {
+      finish(step, error);
+      return;
+    }
+    NSMutableSet *keys = [NSMutableSet setWithObject:NSFileProviderRootContainerItemIdentifier];
+    NSURL *dir = [root URLByAppendingPathComponent:@".enumerators" isDirectory:YES];
+    for (NSURL *file in [NSFileManager.defaultManager contentsOfDirectoryAtURL:dir
+                          includingPropertiesForKeys:nil options:0 error:nil]) {
+      NSString *key = [NSString stringWithContentsOfURL:file encoding:NSUTF8StringEncoding error:nil];
+      if (key) [keys addObject:key];
+    }
+    __block NSUInteger pending = keys.count;
+    __block NSError *firstError = nil;
+    for (NSString *key in keys) {
+      [manager signalEnumeratorForContainerItemIdentifier:key completionHandler:^(NSError *failure) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+          if (!firstError) firstError = failure;
+          if (--pending == 0) finish(step, firstError);
+        });
+      }];
+    }
   });
 }
 

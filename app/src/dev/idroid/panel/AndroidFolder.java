@@ -40,7 +40,7 @@ final class AndroidFolder {
     private static final String[] COLUMNS = { Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME,
             Document.COLUMN_MIME_TYPE, Document.COLUMN_SIZE, Document.COLUMN_LAST_MODIFIED };
     private static final ExecutorService readers = Executors.newFixedThreadPool(3);
-    private static final java.util.EnumSet<Device> active = java.util.EnumSet.noneOf(Device.class);
+    private static final java.util.EnumMap<Device, LocalSocket> active = new java.util.EnumMap<>(Device.class);
 
     private static SharedPreferences prefs(Context c) {
         return c.getSharedPreferences("shared-folders", Context.MODE_PRIVATE);
@@ -88,23 +88,48 @@ final class AndroidFolder {
         }
     }
 
+    static synchronized void stop(Device device) {
+        LocalSocket socket = active.remove(device);
+        if (socket == null) return;
+        // Wake accept on the listening descriptor. The listener thread owns close.
+        try {
+            android.system.Os.shutdown(socket.getFileDescriptor(), android.system.OsConstants.SHUT_RDWR);
+        } catch (android.system.ErrnoException e) {
+            Log.w("iDroid", "Cannot shut down folder listener", e);
+        }
+    }
+
     static synchronized void start(Context context, Device device) {
-        if (!device.ios() || !active.add(device)) return;
+        if (!device.ios()) return;
         Context app = context.getApplicationContext();
+        File path = new File(device.home(app), "root/private/var/idroid/folder.sock");
+        if (active.containsKey(device) && path.exists()) return;
+        stop(device);
+        path.getParentFile().mkdirs();
+        path.delete();
+        LocalSocket socket = new LocalSocket(LocalSocket.SOCKET_STREAM);
+        LocalServerSocket server;
+        try {
+            socket.bind(new LocalSocketAddress(path.getPath(), LocalSocketAddress.Namespace.FILESYSTEM));
+            server = new LocalServerSocket(socket.getFileDescriptor());
+        } catch (IOException e) {
+            try { socket.close(); } catch (IOException close) { e.addSuppressed(close); }
+            Log.e("iDroid", "Cannot start Android folder listener", e);
+            return;
+        }
+        active.put(device, socket);
         new Thread(() -> {
-            File path = new File(device.home(app), "root/private/var/idroid/folder.sock");
-            path.getParentFile().mkdirs();
-            path.delete();
-            try (LocalSocket socket = new LocalSocket(LocalSocket.SOCKET_STREAM)) {
-                socket.bind(new LocalSocketAddress(path.getPath(), LocalSocketAddress.Namespace.FILESYSTEM));
-                LocalServerSocket server = new LocalServerSocket(socket.getFileDescriptor());
+            try {
                 for (;;) {
                     LocalSocket client = server.accept();
                     readers.execute(() -> serve(app, device, client));
                 }
             } catch (IOException e) {
-                synchronized (AndroidFolder.class) { active.remove(device); }
-                Log.e("iDroid", "Android folder listener stopped", e);
+                synchronized (AndroidFolder.class) {
+                    if (active.remove(device, socket)) Log.e("iDroid", "Android folder listener stopped", e);
+                }
+            } finally {
+                try { socket.close(); } catch (IOException e) { Log.w("iDroid", "Closing folder listener", e); }
             }
         }, "Android folder").start();
     }
@@ -149,6 +174,16 @@ final class AndroidFolder {
         String op = request.getString("op");
         JSONArray path = request.getJSONArray("path");
         String id = DocumentsContract.getTreeDocumentId(tree);
+        if (path.length() == 0 && "item".equals(op)) {
+            Uri root = DocumentsContract.buildDocumentUriUsingTree(tree, id);
+            try (Cursor c = resolver.query(root, new String[]{Document.COLUMN_MIME_TYPE}, null, null, null)) {
+                if (c == null || !c.moveToFirst() || !Document.MIME_TYPE_DIR.equals(c.getString(0)))
+                    throw new FileNotFoundException();
+            } catch (FileNotFoundException | SecurityException | IllegalArgumentException e) {
+                frame(out, "{\"error\":\"offline\"}".getBytes(StandardCharsets.UTF_8));
+                return;
+            }
+        }
         JSONObject item = new JSONObject().put("name", "Android").put("folder", true);
         for (int i = 0; i < path.length(); i++) {
             String child = path.getString(i);

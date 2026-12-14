@@ -3,6 +3,7 @@
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <sys/time.h>
+#import "FolderCache.h"
 
 extern NSDictionary *folderRequest(NSString *, NSArray *, NSURL *, NSProgress *, NSError **);
 
@@ -60,18 +61,10 @@ static NSString *persistentID(NSURL *root, NSURL *url) {
   return [[parts subarrayWithRange:NSMakeRange(0, parts.count - 1)] componentsJoinedByString:@""];
 }
 
-static BOOL cachedMatches(NSURL *url, NSDictionary *row) {
-  if (!url) return NO;
-  NSDictionary *attrs = [NSFileManager.defaultManager attributesOfItemAtPath:url.path error:nil];
-  if (!attrs || ![attrs[NSFileType] isEqual:NSFileTypeRegular]) return NO;
-  if (row[@"size"] && [attrs[NSFileSize] unsignedLongLongValue] != [row[@"size"] unsignedLongLongValue])
-    return NO;
-  if (row[@"modified"]) {
-    NSDate *mtime = attrs[NSFileModificationDate];
-    double expected = [row[@"modified"] doubleValue] / 1000.0;
-    if (!mtime || fabs(mtime.timeIntervalSince1970 - expected) > 1.0) return NO;
-  }
-  return YES;
+static NSString *refreshVersion(void) {
+  NSURL *root = NSFileProviderManager.defaultManager.documentStorageURL;
+  return [NSString stringWithContentsOfURL:[root URLByAppendingPathComponent:@".refresh"]
+                                  encoding:NSUTF8StringEncoding error:nil] ?: @"";
 }
 
 @interface AndroidItem : NSObject <NSFileProviderItem>
@@ -81,14 +74,14 @@ static BOOL cachedMatches(NSURL *url, NSDictionary *row) {
 @property(nonatomic,copy) NSDate *contentModificationDate;
 @property(nonatomic,strong) NSFileProviderItemVersion *itemVersion;
 @property(nonatomic) BOOL folder;
+@property(nonatomic, getter=isDownloaded) BOOL downloaded;
+@property(nonatomic, getter=isMostRecentVersionDownloaded) BOOL current;
 @end
 
 @implementation AndroidItem
 - (BOOL)isUploaded { return YES; }
 - (BOOL)isUploading { return NO; }
 - (BOOL)isDownloading { return NO; }
-- (BOOL)isDownloaded { return YES; }
-- (BOOL)isMostRecentVersionDownloaded { return YES; }
 - (NSFileProviderItemCapabilities)capabilities {
   return _folder ? (NSFileProviderItemCapabilitiesAllowsReading | NSFileProviderItemCapabilitiesAllowsContentEnumerating)
                  : NSFileProviderItemCapabilitiesAllowsReading;
@@ -105,7 +98,16 @@ static BOOL cachedMatches(NSURL *url, NSDictionary *row) {
   if (!item.folder) item.documentSize = row[@"size"];
   if (row[@"modified"])
     item.contentModificationDate = [NSDate dateWithTimeIntervalSince1970:[row[@"modified"] doubleValue] / 1000.0];
-  NSData *version = [[NSString stringWithFormat:@"%@:%@", row[@"modified"], row[@"size"]]
+  item.downloaded = item.current = item.folder;
+  NSString *refresh = @"";
+  if (!item.folder) {
+    NSURL *url = storageURL(NSFileProviderManager.defaultManager.documentStorageURL, item.itemIdentifier, item.filename);
+    BOOL present;
+    item.current = cachedMatches(url, row, &present);
+    item.downloaded = present;
+    if ([row[@"modified"] longLongValue] <= 0) refresh = refreshVersion();
+  }
+  NSData *version = [[NSString stringWithFormat:@"%@:%@:%@", row[@"modified"], row[@"size"], refresh]
       dataUsingEncoding:NSUTF8StringEncoding];
   item.itemVersion = [[NSFileProviderItemVersion alloc] initWithContentVersion:version metadataVersion:version];
   return item;
@@ -116,14 +118,21 @@ static NSData *emptyAnchor(void) {
   return [@"empty" dataUsingEncoding:NSUTF8StringEncoding];
 }
 
-static NSData *snapshotAnchor(NSArray *children) {
+static NSData *snapshotAnchor(NSArray *children, NSArray *path) {
   NSArray *sorted = [children sortedArrayUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
     NSString *ka = [a[@"id"] isKindOfClass:NSString.class] ? a[@"id"] : @"";
     NSString *kb = [b[@"id"] isKindOfClass:NSString.class] ? b[@"id"] : @"";
     return [ka compare:kb];
   }];
-  NSMutableString *sig = [NSMutableString string];
+  NSMutableString *sig = [refreshVersion() mutableCopy];
+  NSURL *root = NSFileProviderManager.defaultManager.documentStorageURL;
   for (NSDictionary *row in sorted) {
+    if (![row[@"folder"] boolValue]) {
+      NSString *key = identifier([path arrayByAddingObject:row[@"id"]]);
+      BOOL present;
+      BOOL current = cachedMatches(storageURL(root, key, row[@"name"]), row, &present);
+      [sig appendFormat:@"%d%d", present, current];
+    }
     [sig appendFormat:@"%@|%@|%d|%@|%@\n",
         row[@"id"] ?: @"", row[@"name"] ?: @"", [row[@"folder"] boolValue],
         row[@"size"] ?: @"", row[@"modified"] ?: @""];
@@ -137,10 +146,13 @@ static NSData *snapshotAnchor(NSArray *children) {
 @interface AndroidEnumerator : NSObject <NSFileProviderEnumerator>
 @property(nonatomic,copy) NSArray *path;
 @property(atomic,copy) NSData *lastAnchor;
+@property(nonatomic,copy) NSURL *registration;
 @end
 
 @implementation AndroidEnumerator
-- (void)invalidate {}
+- (void)invalidate {
+  if (_registration) [NSFileManager.defaultManager removeItemAtURL:_registration error:nil];
+}
 - (void)currentSyncAnchorWithCompletionHandler:(void (^)(NSFileProviderSyncAnchor))done {
   if (!_path) { done(emptyAnchor()); return; }
   NSData *cached = self.lastAnchor;
@@ -148,7 +160,7 @@ static NSData *snapshotAnchor(NSArray *children) {
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
     NSError *error = nil;
     NSDictionary *reply = folderRequest(@"list", self.path, nil, nil, &error);
-    NSData *anchor = reply ? snapshotAnchor(reply[@"children"]) : emptyAnchor();
+    NSData *anchor = reply ? snapshotAnchor(reply[@"children"], self.path) : emptyAnchor();
     if (reply) self.lastAnchor = anchor;
     done(anchor);
   });
@@ -163,7 +175,7 @@ static NSData *snapshotAnchor(NSArray *children) {
     NSError *error = nil;
     NSDictionary *reply = folderRequest(@"list", self.path, nil, nil, &error);
     if (!reply) { [observer finishEnumeratingWithError:error]; return; }
-    NSData *current = snapshotAnchor(reply[@"children"]);
+    NSData *current = snapshotAnchor(reply[@"children"], self.path);
     self.lastAnchor = current;
     if ([anchor isEqualToData:current]) {
       [observer finishEnumeratingChangesUpToSyncAnchor:current moreComing:NO];
@@ -181,7 +193,7 @@ static NSData *snapshotAnchor(NSArray *children) {
     NSDictionary *reply = folderRequest(@"list", self.path, nil, nil, &error);
     if (!reply) { [observer finishEnumeratingWithError:error]; return; }
     NSArray *children = reply[@"children"];
-    self.lastAnchor = snapshotAnchor(children);
+    self.lastAnchor = snapshotAnchor(children, self.path);
     NSMutableArray *items = [NSMutableArray array];
     for (NSDictionary *row in children)
       [items addObject:[AndroidItem item:row path:[self.path arrayByAddingObject:row[@"id"]]]];
@@ -250,7 +262,7 @@ static NSData *snapshotAnchor(NSArray *children) {
     if (!meta) { done(error ?: noSuchItemError()); return; }
     NSDictionary *row = meta[@"item"];
     NSFileManager *fm = NSFileManager.defaultManager;
-    if (cachedMatches(url, row)) {
+    if (cachedMatches(url, row, NULL)) {
       [fm removeItemAtURL:[NSFileProviderManager placeholderURLForURL:url] error:nil];
       done(nil);
       return;
@@ -271,13 +283,15 @@ static NSData *snapshotAnchor(NSArray *children) {
       tv[0].tv_usec = tv[1].tv_usec = (suseconds_t)((ms % 1000) * 1000);
       utimes(tmp.fileSystemRepresentation, tv);
     }
-    [fm removeItemAtURL:url error:nil];
-    if (![fm moveItemAtURL:tmp toURL:url error:&error]) {
+    if (rename(tmp.fileSystemRepresentation, url.fileSystemRepresentation) != 0) {
+      error = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil];
       [fm removeItemAtURL:tmp error:nil];
       done(error);
       return;
     }
     [fm removeItemAtURL:[NSFileProviderManager placeholderURLForURL:url] error:nil];
+    [NSFileProviderManager.defaultManager signalEnumeratorForContainerItemIdentifier:
+        identifier([path subarrayWithRange:NSMakeRange(0, path.count - 1)]) completionHandler:^(NSError *failure) {}];
     done(nil);
   });
 }
@@ -296,6 +310,13 @@ static NSData *snapshotAnchor(NSArray *children) {
     return nil;
   }
   enumerator.path = path;
+  if (path.count) {
+    NSURL *dir = [self.storageRoot URLByAppendingPathComponent:@".enumerators" isDirectory:YES];
+    if (![NSFileManager.defaultManager createDirectoryAtURL:dir withIntermediateDirectories:YES
+                                                attributes:nil error:error]) return nil;
+    enumerator.registration = [dir URLByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    if (![key writeToURL:enumerator.registration atomically:YES encoding:NSUTF8StringEncoding error:error]) return nil;
+  }
   return enumerator;
 }
 

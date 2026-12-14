@@ -308,6 +308,7 @@ final class Kernel {
      * between the IPA worker's tasks (Installer.between), which leave a deleted system alone.
      */
     static synchronized boolean deleteSystem(Context c, Device d) {
+        AndroidFolder.stop(d);
         if (d == Device.current(c)) switchTo(c, d);
         File home = d.home(c), trash = trash(c);
         trash.mkdirs();
