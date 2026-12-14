@@ -897,3 +897,123 @@ func TestRefreshSoftPacga(t *testing.T) {
 		t.Errorf("done again though stamped: %#08x", got)
 	}
 }
+
+// The camera inventory drives the CameraUI patches on every layout the cache is patched
+// in, and only for the iPhone's cache: the plain and Cryptex roots of a prepared system,
+// a standalone directory (with or without -camera-inventory), and refreshCachePatches'
+// version stamp resolves the same parameters the patcher applies.
+func TestCameraInventoryLayouts(t *testing.T) {
+	oldParams, oldOverride := activeCameraPatchParams, cameraInventoryOverride
+	defer func() { activeCameraPatchParams, cameraInventoryOverride = oldParams, oldOverride }()
+
+	inventory := `{"Back Ultra Wide Camera":{"DisplayZoom":0.6},"Back Telephoto Camera":{"DisplayZoom":3.2}}`
+	writeInventory := func(t *testing.T, path string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(inventory), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	phoneHeader := func(t *testing.T, dir string) {
+		t.Helper()
+		id, err := hex.DecodeString(phoneCacheUUID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := make([]byte, 0x100)
+		copy(b[0x58:], id)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "dyld_shared_cache_arm64e"), b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const cacheRel = "System/Library/Caches/com.apple.dyld"
+	for _, c := range []struct {
+		name     string
+		cacheRel string // the cache directory below the root
+	}{
+		{"plain root", cacheRel},
+		{"cryptex root", "private/preboot/Cryptexes/OS/" + cacheRel},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			base := t.TempDir()
+			root := filepath.Join(base, "root")
+			dir := filepath.Join(root, filepath.FromSlash(c.cacheRel))
+			phoneHeader(t, dir)
+			writeInventory(t, filepath.Join(base, "camera-capabilities.json"))
+			selectCodePatches(dir)
+			want := cameraPatchParams{ultra: true, ultraDisplay: 0.6, tele: true, teleDisplay: 3.2}
+			if activeCameraPatchParams != want {
+				t.Fatalf("params = %+v, want %+v", activeCameraPatchParams, want)
+			}
+			// The stamp's parameters are the ones the patcher just used.
+			if got := readCameraPatchParams(root); got != activeCameraPatchParams {
+				t.Fatalf("stamp params %+v differ from applied %+v", got, activeCameraPatchParams)
+			}
+			if !slices.ContainsFunc(activePatches, func(p codePatch) bool { return p.addr == 0x1BF3D1DA0 }) {
+				t.Error("phone cache: the telephoto capability patch is missing")
+			}
+			if !slices.ContainsFunc(activePatches, func(p codePatch) bool { return p.addr == 0x1BF326BC8 }) {
+				t.Error("phone cache: the 720p30 format-menu patch is missing")
+			}
+		})
+	}
+
+	t.Run("another cache gets none", func(t *testing.T) {
+		base := t.TempDir()
+		root := filepath.Join(base, "root")
+		dir := filepath.Join(root, filepath.FromSlash(cacheRel))
+		phoneHeader(t, dir)
+		writeInventory(t, filepath.Join(base, "camera-capabilities.json"))
+		id, err := hex.DecodeString(strings.Repeat("ab", 16))
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := make([]byte, 0x100)
+		copy(b[0x58:], id)
+		if err := os.WriteFile(filepath.Join(dir, "dyld_shared_cache_arm64e"), b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		selectCodePatches(dir)
+		if slices.ContainsFunc(activePatches, func(p codePatch) bool { return p.addr == 0x1BF3D1DA0 }) {
+			t.Error("a cache that is not the iPhone's got the CameraUI patches")
+		}
+	})
+
+	t.Run("standalone beside the cache", func(t *testing.T) {
+		base := t.TempDir()
+		dir := filepath.Join(base, "cache", "24B156")
+		phoneHeader(t, dir)
+		writeInventory(t, filepath.Join(base, "cache", "camera-capabilities.json"))
+		selectCodePatches(dir)
+		if !activeCameraPatchParams.tele {
+			t.Fatal("standalone cache: no inventory resolved")
+		}
+	})
+
+	t.Run("standalone override", func(t *testing.T) {
+		dir := t.TempDir()
+		phoneHeader(t, dir)
+		path := filepath.Join(t.TempDir(), "camera-capabilities.json")
+		writeInventory(t, path)
+		cameraInventoryOverride = path
+		defer func() { cameraInventoryOverride = "" }()
+		selectCodePatches(dir)
+		if !activeCameraPatchParams.tele {
+			t.Fatal("-camera-inventory was not used")
+		}
+	})
+
+	t.Run("no inventory, no camera patches", func(t *testing.T) {
+		dir := t.TempDir()
+		phoneHeader(t, dir)
+		selectCodePatches(dir)
+		if slices.ContainsFunc(activePatches, func(p codePatch) bool { return p.addr == 0x1BF3D1DA0 }) {
+			t.Error("CameraUI patches applied without an inventory")
+		}
+	})
+}

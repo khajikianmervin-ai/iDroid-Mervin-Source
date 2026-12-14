@@ -229,7 +229,8 @@ final class CameraLink implements Closeable {
                 // must never prevent the ordinary back stream from opening.
                 boolean preferWide = !client.front && Device.current(activity) == Device.PHONE
                         && activity.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean(PREFER_WIDE, false);
-                Float zoom = client.wide || preferWide ? widestZoom(info) : null;
+                Float zoom = client.wide || preferWide ? widestZoom(info)
+                        : client.tele ? telephotoCropZoom(manager, info) : null;
                 if (client.wide && zoom == null) continue;
                 Integer mount = info.get(CameraCharacteristics.SENSOR_ORIENTATION);
                 int degrees = mount == null ? 0 : (mount + 270) % 360;
@@ -374,6 +375,108 @@ final class CameraLink implements Closeable {
      * The lowest CONTROL_ZOOM_RATIO of a camera whose range goes below 1x (a logical camera that
      * switches to its ultrawide lens there, as the S24 Ultra's back camera does at 0.6x), or null.
      */
+    /** Diagonal of a sensor, millimetres. */
+    private static double sensorDiagonal(SizeF sensor) {
+        return Math.hypot(sensor.getWidth(), sensor.getHeight());
+    }
+
+    /** The first back camera with a focal length and sensor size: the wide reference (1x). */
+    private static CameraCharacteristics wideReference(CameraManager manager) throws CameraAccessException {
+        for (String id : manager.getCameraIdList()) {
+            CameraCharacteristics c = manager.getCameraCharacteristics(id);
+            Integer facing = c.get(CameraCharacteristics.LENS_FACING);
+            if (facing == null || facing != CameraCharacteristics.LENS_FACING_BACK) continue;
+            float[] f = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
+            SizeF s = c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE);
+            if (f != null && f.length > 0 && f[0] > 0 && s != null && s.getWidth() > 0 && s.getHeight() > 0)
+                return c;
+        }
+        return null;
+    }
+
+    /**
+     * How many times narrower the telephoto lens's field of view is than the wide camera's, as
+     * optics give it: focal length over sensor diagonal for each, or 0 where not readable.
+     */
+    private static double telephotoOpticalZoom(CameraManager manager, CameraCharacteristics tele)
+            throws CameraAccessException {
+        float[] tf = tele.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
+        SizeF ts = tele.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE);
+        if (tf == null || tf.length == 0 || tf[0] <= 0 || ts == null || ts.getWidth() <= 0 || ts.getHeight() <= 0)
+            return 0;
+        CameraCharacteristics wide = wideReference(manager);
+        if (wide == null) return 0;
+        float[] wf = wide.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
+        SizeF ws = wide.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE);
+        if (wf == null || wf.length == 0 || wf[0] <= 0 || ws == null || ws.getWidth() <= 0 || ws.getHeight() <= 0)
+            return 0;
+        return (tf[0] / sensorDiagonal(ts)) / (wf[0] / sensorDiagonal(ws));
+    }
+
+    /** The vendor's 35mm-equivalent focal length (a private tag, e.g. com.xiaomi.sensor.info.focalLength35mm). */
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private static Float focalLength35mm(CameraCharacteristics info) {
+        for (CameraCharacteristics.Key<?> key : info.getKeys()) {
+            String name;
+            try {
+                name = key.getName();
+            } catch (RuntimeException e) {
+                continue;
+            }
+            if (name == null || !name.endsWith("sensor.info.focalLength35mm")) continue;
+            try {
+                Object v = info.get((CameraCharacteristics.Key) key);
+                if (v instanceof float[] && ((float[]) v).length > 0) return ((float[]) v)[0];
+                if (v instanceof Float) return (Float) v;
+            } catch (RuntimeException e) {
+                // not readable: keep looking
+            }
+        }
+        // Vendor tags are not always listed by getKeys(); ask for the known 35mm-equivalent
+        // key by name (Xiaomi's metadata, e.g. 75mm for the 14 Pro's telephoto).
+        for (String name : new String[] {"com.xiaomi.sensor.info.focalLength35mm"}) {
+            try {
+                CameraCharacteristics.Key<float[]> key = new CameraCharacteristics.Key<>(name, float[].class);
+                float[] v = info.get(key);
+                if (v != null && v.length > 0 && v[0] > 0) return v[0];
+            } catch (RuntimeException e) {
+                // not this vendor's tag: next
+            }
+        }
+        return null;
+    }
+
+    /**
+     * The zoom step the Camera app shows for the telephoto, relative to the wide camera: the
+     * vendor's 35mm-equivalent ratio where it reports one (rounded down to 0.1, as the vendor's
+     * own camera shows it), else the optical zoom. The tele step can then be a crop of the
+     * lens's native image (see {@link #telephotoCropZoom}).
+     */
+    private static double telephotoDisplayZoom(CameraManager manager, CameraCharacteristics tele)
+            throws CameraAccessException {
+        double optical = telephotoOpticalZoom(manager, tele);
+        double base = optical;
+        Float tf35 = focalLength35mm(tele);
+        CameraCharacteristics wide = wideReference(manager);
+        Float wf35 = wide != null ? focalLength35mm(wide) : null;
+        if (tf35 != null && wf35 != null && tf35 > 0 && wf35 > 0) base = tf35.doubleValue() / wf35.doubleValue();
+        else if (optical <= 0) return 0;
+        return Math.floor(base * 10 + 1e-4) / 10;
+    }
+
+    /**
+     * The zoom ratio for the telephoto so its image covers the display step above: the ratio of
+     * that step to the lens's native optical zoom, or null where the lens already covers it.
+     */
+    private static Float telephotoCropZoom(CameraManager manager, CameraCharacteristics tele)
+            throws CameraAccessException {
+        double optical = telephotoOpticalZoom(manager, tele);
+        double display = telephotoDisplayZoom(manager, tele);
+        if (optical <= 0 || display <= 0) return null;
+        float crop = (float) (display / optical);
+        return crop > 1.001f && crop <= 10f ? crop : null;
+    }
+
     static Float widestZoom(CameraCharacteristics info) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null;
         android.util.Range<Float> range = info.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
@@ -422,6 +525,7 @@ final class CameraLink implements Closeable {
             if (apertures != null && apertures.length > 0) lens.put("LensFNumber", apertures[0]);
             Float focus = info.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE);
             if (focus != null) lens.put("hasAutoFocus", focus > 0);
+            if (facing == CameraCharacteristics.LENS_FACING_BACK) lens.put("DisplayZoom", 1.0);
             lenses.put(name, lens);
             Float zoom = facing == CameraCharacteristics.LENS_FACING_BACK && !noUltraWide ? widestZoom(info) : null;
             if (zoom != null && !lenses.has(ULTRA_WIDE)) {
@@ -432,6 +536,7 @@ final class CameraLink implements Closeable {
                 JSONObject wide = new JSONObject();
                 wide.put("width", still.getWidth()).put("height", still.getHeight());
                 if (focal != null && focal.length > 0) wide.put("FocalLength", focal[0] * zoom);
+                wide.put("DisplayZoom", zoom);
                 CameraCharacteristics ultra = widestPhysical(manager, info);
                 if (ultra != null) {
                     float[] uApertures = ultra.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES);
@@ -514,6 +619,10 @@ final class CameraLink implements Closeable {
         if (physical != null && pixels != null && pixels.getWidth() > 0)
             lens.put("PixelSize", 1000.0 * physical.getWidth() / pixels.getWidth());
         if (focus != null) lens.put("hasAutoFocus", focus > 0);
+        double display = telephotoDisplayZoom(manager, info);
+        if (display > 0) lens.put("DisplayZoom", display);
+        double optical = telephotoOpticalZoom(manager, info);
+        if (optical > 0) lens.put("OpticalZoom", optical);
         return lens;
     }
 

@@ -7,9 +7,11 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -205,6 +207,160 @@ var codePatches = []codePatch{
 	// class list (0x1E181BD08) to search the icon model locally.
 	{addr: 0x1C5B15168, phone: true, sum: "b0c79a243ffeb5d6ee97e482931b92dfe3b5e0f526decef9d8d7066d70e32da5",
 		words: []uint32{0xD00DE828, 0xF9468500}},
+}
+
+// CameraUI's lens capability getters are patched from the phone's camera inventory
+// (camera-capabilities.json beside the root, written by CameraLink.capabilities): the display
+// zoom factors follow the phone's lenses, and the telephoto/triple camera patches are made
+// only where the phone has that lens.
+type cameraPatchParams struct {
+	ultra        bool
+	ultraDisplay float64
+	tele         bool
+	teleDisplay  float64
+}
+
+// activeCameraPatchParams is the inventory the next selectCodePatches uses.
+var activeCameraPatchParams cameraPatchParams
+
+// cameraPatchSignature is the inventory's part of the cache-patch version stamp; empty where
+// there are no such lenses (an unprepared root, or one before its camera inventory exists).
+func cameraPatchSignature(p cameraPatchParams) string {
+	if !p.ultra && !p.tele {
+		return ""
+	}
+	s := ""
+	if p.ultra {
+		s += fmt.Sprintf("|u%g", p.ultraDisplay)
+	}
+	if p.tele {
+		s += fmt.Sprintf("|t%g", p.teleDisplay)
+	}
+	return s
+}
+
+// readCameraPatchParams reads the display zoom factors CameraLink put in the inventory
+// (DisplayZoom: the ultra wide's ratio and the telephoto's shown step relative to the wide
+// camera). No inventory: no camera patches.
+func readCameraPatchParams(root string) cameraPatchParams {
+	return parseCameraInventory(filepath.Join(filepath.Dir(root), "camera-capabilities.json"))
+}
+
+func parseCameraInventory(path string) cameraPatchParams {
+	var p cameraPatchParams
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return p
+	}
+	var lenses map[string]struct {
+		DisplayZoom *float64 `json:"DisplayZoom"`
+	}
+	if err := json.Unmarshal(data, &lenses); err != nil {
+		return p
+	}
+	if l, ok := lenses["Back Ultra Wide Camera"]; ok && l.DisplayZoom != nil && *l.DisplayZoom > 0 {
+		p.ultra, p.ultraDisplay = true, *l.DisplayZoom
+	}
+	if l, ok := lenses["Back Telephoto Camera"]; ok && l.DisplayZoom != nil && *l.DisplayZoom > 0 {
+		p.tele, p.teleDisplay = true, *l.DisplayZoom
+	}
+	return p
+}
+
+// cameraInventoryOverride is cacheCmd's -camera-inventory file: the inventory of a
+// standalone cache directory that belongs to no prepared root.
+var cameraInventoryOverride string
+
+// cameraPatchParamsForCacheDir resolves the inventory for every layout the cache patches
+// are applied in: a prepared root's System cache, plain or Cryptex (the inventory lives
+// beside the root), and a standalone directory (the explicit override, or the file in or
+// beside the cache directory). Every patching path uses this one resolution, so the
+// patches applied always match the inventory refreshCachePatches stamps for.
+func cameraPatchParamsForCacheDir(dir string) cameraPatchParams {
+	if cameraInventoryOverride != "" {
+		return parseCameraInventory(cameraInventoryOverride)
+	}
+	const cacheSuffix = "/System/Library/Caches/com.apple.dyld"
+	const cryptexSuffix = "/private/preboot/Cryptexes/OS"
+	if d := filepath.ToSlash(dir); strings.HasSuffix(d, cacheSuffix) {
+		root := strings.TrimSuffix(d, cacheSuffix)
+		root = strings.TrimSuffix(root, cryptexSuffix)
+		return readCameraPatchParams(root)
+	}
+	for _, p := range []string{filepath.Join(dir, "camera-capabilities.json"),
+		filepath.Join(filepath.Dir(dir), "camera-capabilities.json")} {
+		if _, err := os.Stat(p); err == nil {
+			return parseCameraInventory(p)
+		}
+	}
+	return cameraPatchParams{}
+}
+
+// cameraCapabilityPatches returns the CameraUI patches for a phone with those lenses.
+// CAMCaptureCapabilities fills the camera app's lens support and display zoom factors from
+// the model's hardware capabilities (the dual-camera iPhone14,7 profile reports no telephoto):
+//
+//	-[CAMCaptureCapabilities isBackTelephotoSupported] -> return true
+//	-[CAMCaptureCapabilities isBackTripleCameraSupported] -> return true
+//	-[CAMCaptureCapabilities superWideDisplayZoomFactor] -> branch to a stub
+//	-[CAMCaptureCapabilities telephotoDisplayZoomFactor] -> branch to a stub
+//
+// Each stub is `ldr d0, literal; ret; .quad <display zoom>`, in the first 32 bytes of
+// -[CAMApplication runSwitchCamerasTestWithTestPlan:options:] (a UI test-plan entry point,
+// never run by the Camera app): the ultra wide stub first, the telephoto's second.
+func cameraCapabilityPatches(p cameraPatchParams) []codePatch {
+	if !p.ultra && !p.tele {
+		return nil
+	}
+	const (
+		slotAddr     = 0x1BF2AA4DC // -[CAMApplication runSwitchCamerasTestWithTestPlan:options:]
+		superWidePtr = 0x1BF1E27F8 // -[CAMCaptureCapabilities superWideDisplayZoomFactor]
+		telephotoPtr = 0x1BF3D1DB0 // -[CAMCaptureCapabilities telephotoDisplayZoomFactor]
+		backTelePtr  = 0x1BF3D1DA0 // -[CAMCaptureCapabilities isBackTelephotoSupported]
+		triplePtr    = 0x1BF20D6CC // -[CAMCaptureCapabilities isBackTripleCameraSupported]
+	)
+	stub := func(v float64) []uint32 {
+		bits := math.Float64bits(v)
+		return []uint32{0x5C000040, 0xD65F03C0, uint32(bits), uint32(bits >> 32)}
+	}
+	dead := []uint32{0xD65F03C0, 0xD503201F, 0xD503201F, 0xD503201F}
+	words := make([]uint32, 0, 8)
+	if p.ultra {
+		words = append(words, stub(p.ultraDisplay)...)
+	} else {
+		words = append(words, dead...)
+	}
+	if p.tele {
+		words = append(words, stub(p.teleDisplay)...)
+	} else {
+		words = append(words, dead...)
+	}
+	patches := []codePatch{{
+		addr:   slotAddr,
+		sum:    "ac6119d9de96283e19e3dd61266b837bc7ec317212b47ed137b8ad415eb8e5bc",
+		words:  words,
+	}}
+	if p.ultra {
+		patches = append(patches, codePatch{
+			addr: superWidePtr,
+			sum:   "18d470deca55f53a9f7139b3439516c4834bce1836ef43acfa7c1374f48f1800",
+			words: []uint32{branch(superWidePtr, slotAddr)},
+		})
+	}
+	if p.tele {
+		patches = append(patches,
+			codePatch{addr: backTelePtr,
+				sum:   "8dfbefec539824f6c3360e7d4936644b988246091769912831eaf856d2117733",
+				words: []uint32{0x52800020, 0xD65F03C0}},
+			codePatch{addr: triplePtr,
+				sum:   "8781e9d17d7a7b231cdb336dd1f5dc65caaa66daa4a5445bd1b77c00fa360a5f",
+				words: []uint32{0x52800020, 0xD65F03C0}},
+			codePatch{addr: telephotoPtr,
+				sum:   "86bb84e2c986791517474e4c9d66405c59e7d57fb66b00433d2d7792dac9ce55",
+				words: []uint32{branch(telephotoPtr, slotAddr+16)}},
+		)
+	}
+	return patches
 }
 
 const posterPC = 0x222D56470
@@ -677,6 +833,7 @@ var restoreForGPUByCache = map[string]bool{
 
 // selectCodePatches chooses the patches for the cache in dir, for the calls that follow.
 func selectCodePatches(dir string) {
+	activeCameraPatchParams = cameraPatchParamsForCacheDir(dir)
 	activePatches = nil // those for the iPhone's cache alone only once it is known to be that
 	for _, p := range codePatches {
 		if !p.phone {
@@ -713,6 +870,10 @@ func selectCodePatches(dir string) {
 			replaced.words = map[uint64]uint32{}
 			replaced.Unlock()
 		}
+	}
+	// The CameraUI patches are the phone cache's alone, like the codePatches marked phone.
+	if id == phoneCacheUUID {
+		activePatches = append(activePatches, cameraCapabilityPatches(activeCameraPatchParams)...)
 	}
 }
 
@@ -1199,17 +1360,23 @@ func patchCache(dir string) error {
 // (`fwprep job`): the cache's files are patched in place, as `cache -patch-only` does, once for
 // each version of the list (a patch already made is left). The Data volume is not touched.
 const (
-	watchCachePatchVersion = "2\n"               // 1: the empty face gallery; 2: appsRestoreFile
-	phoneCachePatchVersion = "phone-7-library\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search
+	watchCachePatchVersion = "2\n"                  // 1: the empty face gallery; 2: appsRestoreFile
+	phoneCachePatchVersion = "phone-10-inventory\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search; 8: CameraUI telephoto capabilities; 9: 0.6x/3.2x display factors; 10: phone lenses' steps from the camera inventory
 )
 
 func refreshCachePatches(root string) error {
 	if isMac(root) {
 		return nil // refreshMacCachePatches
 	}
+	activeCameraPatchParams = cameraPatchParams{}
 	version := phoneCachePatchVersion
 	if isWatch(root) {
 		version = watchCachePatchVersion
+	} else {
+		activeCameraPatchParams = readCameraPatchParams(root)
+		if sig := cameraPatchSignature(activeCameraPatchParams); sig != "" {
+			version = strings.TrimSuffix(phoneCachePatchVersion, "\n") + sig + "\n"
+		}
 	}
 	dir := ""
 	for _, rel := range []string{"private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld",
@@ -1421,6 +1588,7 @@ func cacheCmd(args []string) error {
 	fl := flag.NewFlagSet("cache", flag.ExitOnError)
 	from := fl.String("from", "", "the firmware's cache directory, copied into DIR first (DIR is otherwise prepared in place)")
 	patchOnly := fl.Bool("patch-only", false, "only the code patches, in a prepared DIR")
+	inventory := fl.String("camera-inventory", "", "the phone's camera-capabilities.json, for the CameraUI patches of a standalone cache directory")
 	o := HostOptions()
 	fl.BoolVar(&o.Ldar, "ldar", o.Ldar, "rewrite LDAPR to LDAR, for a device without RCpc (the default on such a device)")
 	fl.BoolVar(&o.SoftPacga, "softpacga", o.SoftPacga, "have ikernel compute PACGA, for a device whose cores do not agree on it (the default on such a device)")
@@ -1431,6 +1599,7 @@ func cacheCmd(args []string) error {
 		usage()
 	}
 	dir := fl.Arg(0)
+	cameraInventoryOverride = *inventory
 	if *patchOnly {
 		return patchCache(dir)
 	}

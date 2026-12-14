@@ -53,7 +53,10 @@ final class GuestFiles {
         shallowFramebuffer(root);
         timeZone(root, device);
         registry(c, root);
+        // The camera inventory (camera-capabilities.json) comes before fwprep job: the job's
+        // cache patches take the display zoom factors from the phone's lenses.
         if (enableCamera) camera(c, root);
+        daemonJobs(c, root);
     }
 
     private static void camera(Context c, File root) {
