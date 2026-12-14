@@ -1139,6 +1139,127 @@ func TestRefreshMacLaunchdPrunesOnce(t *testing.T) {
 	}
 }
 
+// System Settings' Apple Intelligence pane waits for XPC replies from daemons the prune
+// would otherwise cut out of the cache: they stay on demand, everything else stays pruned.
+func TestMacSettingsServicesStayOnDemand(t *testing.T) {
+	root := t.TempDir()
+	for _, rel := range []string{
+		"System/Library/CoreServices",
+		"System/Library/xpc",
+		"System/Library/LaunchDaemons",
+		"System/Library/LaunchAgents",
+	} {
+		if err := os.MkdirAll(filepath.Join(root, rel), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sysVer, err := plist.Marshal(map[string]any{"ProductName": "macOS"}, plist.XMLFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "System/Library/CoreServices/SystemVersion.plist"), sysVer, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	const storedKey = "/System/Library/LaunchDaemons/com.apple.contextstored.plist"
+	const assistantKey = "/System/Library/LaunchAgents/com.apple.assistantd.plist"
+	const usbmuxKey = "/System/Library/LaunchDaemons/com.apple.usbmuxd.plist"
+	origCache := map[string]any{
+		"LaunchDaemons": map[string]any{
+			storedKey: map[string]any{
+				"Label": "com.apple.contextstored", "RunAtLoad": true, "KeepAlive": true,
+				"LaunchEvents": map[string]any{"com.apple.notifyd.matching": map[string]any{}},
+				"MachServices": map[string]any{"com.apple.contextstored": true},
+			},
+			usbmuxKey: map[string]any{
+				"Label": "com.apple.usbmuxd", "RunAtLoad": true,
+				"MachServices": map[string]any{"com.apple.usbmuxd": true},
+			},
+			assistantKey: map[string]any{
+				"Label": "com.apple.assistantd", "RunAtLoad": true, "KeepAlive": true,
+				"LaunchEvents": map[string]any{"com.apple.notifyd.matching": map[string]any{}},
+				"MachServices": map[string]any{"com.apple.assistant_service": true},
+			},
+		},
+	}
+	cachePath := filepath.Join(root, "System/Library/xpc/launchd.plist")
+	if err := writePlist(cachePath, origCache); err != nil {
+		t.Fatal(err)
+	}
+	agent, err := plist.Marshal(map[string]any{
+		"Label": "com.apple.assistantd", "RunAtLoad": true, "KeepAlive": true,
+		"MachServices": map[string]any{"com.apple.assistant_service": true},
+	}, plist.XMLFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "System/Library/LaunchAgents/com.apple.assistantd.plist"), agent, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := jobCmd([]string{"-root", root}); err != nil {
+		t.Fatalf("jobCmd: %v", err)
+	}
+	if b, err := os.ReadFile(filepath.Join(root, "System/Library/xpc/.launchd.pruned")); err != nil || string(b) != macLaunchdPruneVersion {
+		t.Errorf("stamp = %q (%v), want %q", b, err, macLaunchdPruneVersion)
+	}
+
+	raw, err := os.ReadFile(cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if _, err := plist.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	lds := doc["LaunchDaemons"].(map[string]any)
+	stored, ok := lds[storedKey].(map[string]any)
+	if !ok {
+		t.Fatal("com.apple.contextstored pruned out of the cache")
+	}
+	if stored["MachServices"] == nil {
+		t.Error("com.apple.contextstored lost its Mach service")
+	}
+	for _, k := range []string{"RunAtLoad", "KeepAlive", "LaunchEvents"} {
+		if _, on := stored[k]; on {
+			t.Errorf("com.apple.contextstored keeps %s", k)
+		}
+	}
+	cachedAgent, ok := lds[assistantKey].(map[string]any)
+	if !ok {
+		t.Fatal("com.apple.assistantd pruned out of the cache")
+	}
+	if cachedAgent["MachServices"] == nil {
+		t.Error("com.apple.assistantd lost its Mach service in the cache")
+	}
+	for _, k := range []string{"RunAtLoad", "KeepAlive", "LaunchEvents"} {
+		if _, on := cachedAgent[k]; on {
+			t.Errorf("com.apple.assistantd keeps %s in the cache", k)
+		}
+	}
+	if lds[usbmuxKey] != nil {
+		t.Error("com.apple.usbmuxd still in the cache")
+	}
+
+	agentDir := filepath.Join(root, "System/Library/LaunchAgents")
+	agentRaw, err := os.ReadFile(filepath.Join(agentDir, "com.apple.assistantd.plist"))
+	if err != nil {
+		t.Fatalf("com.apple.assistantd.plist missing: %v", err)
+	}
+	var agentJob map[string]any
+	if _, err := plist.Unmarshal(agentRaw, &agentJob); err != nil {
+		t.Fatal(err)
+	}
+	if agentJob["MachServices"] == nil {
+		t.Error("com.apple.assistantd lost its Mach service")
+	}
+	for _, k := range []string{"RunAtLoad", "KeepAlive"} {
+		if _, on := agentJob[k]; on {
+			t.Errorf("com.apple.assistantd keeps %s", k)
+		}
+	}
+}
+
 func TestRefreshMacLoginHint(t *testing.T) {
 	mkMacRoot := func(t *testing.T) string {
 		t.Helper()
