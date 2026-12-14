@@ -48,6 +48,7 @@
     <string name="gpu_checking">GPU を確認中…</string>
     <string name="gpu_ok">GPU で iOS を描画できます。</string>
     <string name="gpu_experimental">実験的な GPU サポート（PanVK）：GPU で iOS を描画できます。</string>
+    <string name="gpu_pad_services">iPadOS は CPU で描画します。内蔵壁紙には GPU を使用できます。</string>
     <string name="gpu_services">iOS は CPU で描画します。内蔵壁紙に加え、カメラコンポーネントがインストールされている場合はカメラのプレビューにも GPU を使用できます。</string>
     <string name="diag_service_gpu">CPU（一部の機能は GPU）</string>
     <string name="gpu_apps">文字盤とアプリは GPU で描画でき、画面合成はプロセッサで行います。</string>

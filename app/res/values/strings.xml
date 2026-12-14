@@ -47,6 +47,7 @@
     <string name="gpu_checking">Checking the GPU…</string>
     <string name="gpu_ok">The GPU can draw for iOS.</string>
     <string name="gpu_experimental">Experimental GPU support (PanVK): the GPU can draw for iOS.</string>
+    <string name="gpu_pad_services">The CPU draws iPadOS. The GPU can accelerate built-in wallpapers.</string>
     <string name="gpu_services">The CPU draws iOS. The GPU can accelerate built-in wallpapers and, when installed, the camera provider.</string>
     <string name="diag_service_gpu">CPU (limited GPU acceleration)</string>
     <string name="gpu_apps">The GPU can draw the faces and apps of the watch; the screen is put together on the processor.</string>
