@@ -75,6 +75,8 @@ static void print_device(AVCaptureDevice *d) {
 
 int main(void) {
   @autoreleasepool {
+    printf("camtele: camera authorization=%ld\n",
+           (long)[AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo]);
     NSArray *types = @[
       AVCaptureDeviceTypeBuiltInWideAngleCamera,
       AVCaptureDeviceTypeBuiltInUltraWideCamera,
@@ -88,6 +90,11 @@ int main(void) {
     AVCaptureDevice *tele = nil;
     for (AVCaptureDevice *d in discovery.devices) {
       print_device(d);
+      NSError *probeErr = nil;
+      AVCaptureDeviceInput *probe = [AVCaptureDeviceInput deviceInputWithDevice:d error:&probeErr];
+      printf("camtele:   input %s\n", probe ? "OK"
+             : [[NSString stringWithFormat:@"FAIL %@(%ld) %@",
+                 probeErr.domain, (long)probeErr.code, probeErr.localizedDescription] UTF8String]);
       if ([d.deviceType isEqualToString:AVCaptureDeviceTypeBuiltInTelephotoCamera]) {
         if (!tele) tele = d;
       }
