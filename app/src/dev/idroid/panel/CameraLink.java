@@ -207,6 +207,7 @@ final class CameraLink implements Closeable {
         handler.removeCallbacks(retry);
         final int opened = generation;
         activeClient = client;
+        Log.i("iDroidCamera", "open client front=" + client.front + " wide=" + client.wide + " tele=" + client.tele);
         CameraManager manager = activity.getSystemService(CameraManager.class);
         if (manager == null) { disconnect(client.socket); return; }
         try {
@@ -214,6 +215,7 @@ final class CameraLink implements Closeable {
             // The telephoto is opened by its physical camera id directly (the logical camera
             // that contains it is not exposed to third-party apps on Xiaomi).
             String telephotoId = client.tele ? telephotoPhysicalId(manager) : null;
+            Log.i("iDroidCamera", "tele open id=" + telephotoId + " facing=" + facing);
             if (client.tele && telephotoId == null) { disconnect(client.socket); return; }
             Iterable<String> candidates = client.tele ? java.util.Collections.singletonList(telephotoId)
                     : java.util.Arrays.asList(manager.getCameraIdList());
@@ -240,6 +242,7 @@ final class CameraLink implements Closeable {
                             device.close();
                             return;
                         }
+                        Log.i("iDroidCamera", "opened camera " + device.getId() + " current=" + (current == client));
                         camera = device;
                         cameraRotation = rotation;
                         zoomRatio = zoom;
@@ -248,6 +251,7 @@ final class CameraLink implements Closeable {
                     }
                     @Override public void onDisconnected(CameraDevice device) {
                         if (opened != generation) { device.close(); return; }
+                        Log.w("iDroidCamera", "camera disconnected " + device.getId());
                         if (camera == device) releaseCamera();
                         else device.close();
                         Log.w("iDroidCamera", "Android took the camera away");
@@ -255,7 +259,7 @@ final class CameraLink implements Closeable {
                     }
                     @Override public void onError(CameraDevice device, int error) {
                         if (opened != generation) { device.close(); return; }
-                        Log.w("iDroidCamera", "Camera error " + error);
+                        Log.w("iDroidCamera", "camera error " + device.getId() + " error=" + error);
                         if (camera == device) releaseCamera();
                         else device.close();
                         if (error == ERROR_CAMERA_DEVICE || error == ERROR_CAMERA_SERVICE) errors++;
