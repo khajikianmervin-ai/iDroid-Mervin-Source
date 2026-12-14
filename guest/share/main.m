@@ -5,6 +5,7 @@
 #include <unistd.h>
 #ifndef SHARE_EXTENSION
 #import <FileProvider/FileProvider.h>
+#import "FolderRegistration.h"
 extern NSDictionary *folderRequest(NSString *, NSArray *, NSURL *, NSProgress *, NSError **);
 #endif
 
@@ -234,7 +235,7 @@ static NSString *text(NSString *zh, NSString *en) {
     NSURL *dir = [root URLByAppendingPathComponent:@".enumerators" isDirectory:YES];
     for (NSURL *file in [NSFileManager.defaultManager contentsOfDirectoryAtURL:dir
                           includingPropertiesForKeys:nil options:0 error:nil]) {
-      NSString *key = [NSString stringWithContentsOfURL:file encoding:NSUTF8StringEncoding error:nil];
+      NSString *key = activeFolder(file);
       if (key) [keys addObject:key];
     }
     __block NSUInteger pending = keys.count;

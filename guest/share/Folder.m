@@ -4,6 +4,7 @@
 #include <CommonCrypto/CommonDigest.h>
 #include <sys/time.h>
 #import "FolderCache.h"
+#import "FolderRegistration.h"
 
 extern NSDictionary *folderRequest(NSString *, NSArray *, NSURL *, NSProgress *, NSError **);
 
@@ -147,11 +148,13 @@ static NSData *snapshotAnchor(NSArray *children, NSArray *path) {
 @property(nonatomic,copy) NSArray *path;
 @property(atomic,copy) NSData *lastAnchor;
 @property(nonatomic,copy) NSURL *registration;
+@property(nonatomic,strong) NSFileHandle *lease;
 @end
 
 @implementation AndroidEnumerator
 - (void)invalidate {
   if (_registration) [NSFileManager.defaultManager removeItemAtURL:_registration error:nil];
+  self.lease = nil;
 }
 - (void)currentSyncAnchorWithCompletionHandler:(void (^)(NSFileProviderSyncAnchor))done {
   if (!_path) { done(emptyAnchor()); return; }
@@ -315,7 +318,8 @@ static NSData *snapshotAnchor(NSArray *children, NSArray *path) {
     if (![NSFileManager.defaultManager createDirectoryAtURL:dir withIntermediateDirectories:YES
                                                 attributes:nil error:error]) return nil;
     enumerator.registration = [dir URLByAppendingPathComponent:NSUUID.UUID.UUIDString];
-    if (![key writeToURL:enumerator.registration atomically:YES encoding:NSUTF8StringEncoding error:error]) return nil;
+    enumerator.lease = registerFolder(enumerator.registration, key, error);
+    if (!enumerator.lease) return nil;
   }
   return enumerator;
 }
