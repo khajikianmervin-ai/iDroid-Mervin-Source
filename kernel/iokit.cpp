@@ -18,7 +18,9 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <map>
 #include <mutex>
+#include <set>
 #include <new>
 #include <string>
 #include <utility>
@@ -2302,9 +2304,30 @@ struct ButtonReports {
 ButtonReports* g_buttons;
 pid_t g_button_reader;
 
+// Under g_hid_lock. The ringer is a persistent switch, handled separately.
+std::map<uint32_t, std::set<int>> g_key_sources;
+
+void panel_key(uint32_t key, bool down) {
+  const uint32_t page = key >> 16, usage = key & 0xffff;
+  HidService* d = (page == kUsagePageKeyboard)
+                      ? hid_service_for(kUsagePageGenericDesktop, kUsageKeyboard)
+                      : nullptr;
+  if (!d) d = hid_service_for(kUsagePageConsumer, kUsageConsumerControl);
+  if (d) enqueue_key(*d, page, usage, down);
+}
+
 void input_from_host(const hostlink::Input& in) {
   std::lock_guard<std::mutex> hold(g_hid_lock);
   if (in.kind == hostlink::Input::kDisconnected) {
+    for (auto it = g_key_sources.begin(); it != g_key_sources.end();) {
+      it->second.erase(in.source);
+      if (it->second.empty()) {
+        panel_key(it->first, false);
+        it = g_key_sources.erase(it);
+      } else {
+        ++it;
+      }
+    }
     if ((g_stylus.in_range || g_stylus.touching) && g_stylus.source == in.source) {
       HidService* s = hid_service_for(kUsagePageDigitizer, kUsageStylus);
       if (!s) s = hid_service_for(kUsagePageDigitizer, kUsageTouchScreen);
@@ -2467,11 +2490,19 @@ void input_from_host(const hostlink::Input& in) {
     }
   } else if (in.kind == hostlink::Input::kKey) {
     const uint32_t page = in.a >> 16, usage = in.a & 0xffff;
-    HidService* d = (page == kUsagePageKeyboard)
-                        ? hid_service_for(kUsagePageGenericDesktop, kUsageKeyboard)
-                        : nullptr;
-    if (!d) d = hid_service_for(kUsagePageConsumer, kUsageConsumerControl);
-    if (d) enqueue_key(*d, page, usage, in.b != 0);
+    // Track the keyboard and consumer ranges sent by panel clients. Keep repeated
+    // downs, but don't release a key still held on another connection.
+    if ((page == kUsagePageKeyboard && usage <= 0xff) ||
+        (page == kUsagePageConsumer && usage <= 0x3ff)) {
+      if (in.b) {
+        g_key_sources[in.a].insert(in.source);
+      } else if (auto it = g_key_sources.find(in.a); it != g_key_sources.end()) {
+        it->second.erase(in.source);
+        if (!it->second.empty()) return;
+        g_key_sources.erase(it);
+      }
+    }
+    panel_key(in.a, in.b != 0);
   } else if (in.kind == hostlink::Input::kPointer) {
     if (HidService* p = hid_service_for(kUsagePageGenericDesktop, kUsagePointer)) {
       set_pointer_buttons(in.source, in.a & kPointerButtonMask);
