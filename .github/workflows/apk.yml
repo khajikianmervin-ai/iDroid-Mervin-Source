@@ -193,7 +193,7 @@ jobs:
         id: driver
         with:
           path: build/gpu/driver
-          key: driver-${{ hashFiles('gpu/sources.lock', 'gpu/patches/mesa/**', 'scripts/build-gpu.sh', 'scripts/source-terms.py', 'gpu/host/vulkan_shim.*', 'gpu/env.sh', '.github/workflows/apk.yml') }}
+          key: driver-${{ hashFiles('gpu/sources.lock', 'gpu/patches/mesa/**', 'scripts/build-gpu.sh', 'scripts/source-terms.py', 'gpu/host/vulkan_shim.*', 'gpu/host/vulkan_adapt*', 'gpu/env.sh', '.github/workflows/apk.yml') }}
 
       - name: GPU sources
         env:
@@ -302,6 +302,13 @@ jobs:
           mkdir -p out && cp build/apk/idroid.apk "out/$NAME.apk"
           (cd out && sha256sum "$NAME.apk" | tee "$NAME.apk.sha256")
           echo "NAME=$NAME" >> "$GITHUB_ENV"
+
+      - name: GPU driver selection
+        run: |
+          CP="build/apk/classes:$ANDROID_HOME/platforms/android-36/android.jar"
+          mkdir -p build/gpu-tests
+          javac --release 8 -Xlint:-options -cp "$CP" -d build/gpu-tests tests/android/GpuDriverTest.java
+          java -cp "build/gpu-tests:$CP" dev.idroid.panel.GpuDriverTest
 
       - uses: actions/upload-artifact@v7
         with:

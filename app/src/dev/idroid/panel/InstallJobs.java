@@ -179,6 +179,11 @@ final class InstallJobs {
     }
 
     static File payloadFile(File staging, String name) throws IOException {
+        // A repacked IPA can mix Payload/ and ./Payload/ entries. Strip only leading
+        // current-directory components, before the containment and duplicate checks.
+        int start = 0;
+        while (name.startsWith("./", start)) start += 2;
+        name = name.substring(start);
         if (!name.startsWith("Payload/") || name.equals("Payload/")) return null;
         File root = new File(staging.getCanonicalFile(), "Payload");
         File file = new File(staging, name).getCanonicalFile();

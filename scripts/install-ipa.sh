@@ -63,7 +63,7 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
 APP_NAME="$(python3 - "$IPA" "$TMP" <<'PY'
-import os, sys, zipfile
+import os, re, sys, zipfile
 
 ipa_path, out_dir = sys.argv[1], sys.argv[2]
 if not zipfile.is_zipfile(ipa_path):
@@ -76,7 +76,7 @@ out_real = os.path.realpath(out_dir)
 
 with zipfile.ZipFile(ipa_path) as zf:
     for info in zf.infolist():
-        name = info.filename
+        name = re.sub(r"^(?:\./)+", "", info.filename)
         if not name.startswith("Payload/"):
             continue
         found_payload = True

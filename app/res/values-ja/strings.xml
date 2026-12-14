@@ -52,6 +52,7 @@
     <string name="diag_service_gpu">CPU（一部の機能は GPU）</string>
     <string name="gpu_apps">文字盤とアプリは GPU で描画でき、画面合成はプロセッサで行います。</string>
     <string name="gpu_camera_unavailable">iPhone のカメラには GPU アクセラレーションが必要なため、使用できません。</string>
+    <string name="gpu_apps_device">アプリは GPU で描画でき、画面合成はプロセッサで行います。</string>
     <string name="gpu_no_host">このビルドには GPU サポートが含まれていないため、iOS はプロセッサで描画します。</string>
     <string name="gpu_old_android">ハードウェア描画には Android 11 以降が必要です。iOS は CPU で描画します。</string>
     <string name="gpu_refused">この GPU では iOS を描画できないため、プロセッサで描画します（低速）。</string>

@@ -24,9 +24,13 @@ final class PosterCache {
                     for (File version : children(new File(item, "versions"))) {
                         File scratch = new File(version, "scratch");
                         File cache = new File(scratch, "SnapshotCache.cachedb");
+                        if (!hasTexture(cache)) continue;
+                        // An older build can regenerate ATX after an upgrade.
+                        // Preserve any earlier backup and leave active PNGs alone.
                         Path saved = new File(scratch, "SnapshotCache.before-png").toPath();
-                        if (!Files.exists(saved, LinkOption.NOFOLLOW_LINKS) && hasTexture(cache))
-                            Files.move(cache.toPath(), saved);
+                        for (int n = 2; Files.exists(saved, LinkOption.NOFOLLOW_LINKS); n++)
+                            saved = new File(scratch, "SnapshotCache.before-png-" + n).toPath();
+                        Files.move(cache.toPath(), saved);
                     }
                 }
             }

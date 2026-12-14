@@ -34,7 +34,7 @@ same thing as adb's shell user, for development.
 | --- | --- |
 | `gpu/patches/` | this tree's changes to the upstream sources, each against one commit, a series of patches for each, one change a patch: `reims-vgpu/` (the library's Android port, its Android window, the bundle's iOS changes), `metal2vulkan/` (driver workarounds, the floor's optional features, the XR10 blends), and `mesa/` (Android gralloc modifier import for Turnip). `reims-vgpu/prepare.sh` runs `android-as-linux.py`, the mechanical first step of the port, on the pinned commit before the series: the patches hold only what was written by hand ([The patches](#the-patches)) |
 | `gpu/sources.lock` | the upstream sources and the commit of each this tree is made against |
-| `gpu/host/` | `gpu-host`, and `vulkan_shim.c`, the Vulkan loader of a host given `--driver` (Turnip through libadrenotools, [docs/gpu/adreno-740-turnip.md](../docs/gpu/adreno-740-turnip.md)) |
+| `gpu/host/` | `gpu-host`, `vulkan_shim.c` for `--driver` (Turnip through libadrenotools, [docs/gpu/adreno-740-turnip.md](../docs/gpu/adreno-740-turnip.md)) and `vulkan_adapt.c` for `--adapt` (Vulkan 1.1 and 1.2) |
 | `gpu/bundle/compat/` | what the iOS SDK lacks for the bundle's build: a few headers, and the link stub of the private IOGPU framework; `watch/`: two constants of Metal that watchOS's does not export, for the watch's bundle (the same objects linked once more and marked as watchOS's, `build/gpu/bundle-watch`, which `build-apk.sh` packs as `assets/gpu-watch`) |
 | `gpu/record/` | `record-device.c` writes what a driver reads of a device before it opens a context; `adreno840.igdv` is that record of an Adreno 840 (ikernel `--gpu-record FILE` answers the bundle from it with no host: a device object and nothing drawn) |
 | `gpu/tests/` | tests run on the device |
@@ -62,9 +62,12 @@ Besides the device and build requirements ([README.md](../README.md),
   (`M2V_SMALL_FLOOR`; floor.rs, `small`: `shaderOutputLayer` not required, compute
   workgroups of 512), and the GPU then draws for the apps alone, the window server
   compositing on the CPU (`--gpu-not backboardd`, with fwprep's `idroid-restore-apps`).
-  On ARM Mali-G78 (Google Pixel 6 / Tensor, driver `v1.r54p3`), a phone's full compositor
-  still cannot run. The app retries the small floor for the built-in wallpaper
-  extensions and the camera service. For a development boot, start the host with
+  On ARM Mali-G78 (Google Pixel 6 / Tensor, driver `v1.r54p3`, Vulkan 1.4.305),
+  apps and wallpaper extensions can use Metal under the small floor while
+  `backboardd` composites on the CPU. This driver needs no API translation.
+  For a phone without the [adapter](#vulkan-adapter), or if that attempt fails,
+  the app can still accelerate just the built-in wallpaper extensions and the
+  camera service. To try this services-only mode in a development boot, start the host with
   `M2V_SMALL_FLOOR=1` and pass `--gpu SOCKET --gpu-only MercuryPosterExtension
   --gpu-only CollectionsPoster` to ikernel. When the guest has the Camera2 provider
   (`/System/Library/MediaCapture/ISP.mediacapture`), add `--gpu-only cameracaptured`
@@ -121,6 +124,28 @@ a Mac whose Xcode has a compiler that runs takes the committed metallibs too whe
 set, and the build says so, because those are the ones it then links. The APK workflow builds the
 library on a Linux runner, which takes them anyway; only the guest's parts and the Metal bundles
 are built on a Mac there.
+
+### Vulkan adapter
+
+To include the adapter without building Mesa, use these GPU build steps before
+`scripts/build-apk.sh`. The `driver` target also includes the adapter.
+
+```sh
+scripts/gpu-sources.sh reims-vgpu metal2vulkan libadrenotools
+scripts/build-gpu.sh lib bundle host shim
+```
+
+For a phone, setup and boot try each driver at the normal floor first. If none
+qualifies, the app retries the system driver with `M2V_SMALL_FLOOR=1` and
+`gpu-host --adapt`. On success it passes `--gpu-not backboardd` to ikernel.
+The CPU compositor needs the same standard-gamut PNG snapshots in this mode
+as in services-only mode.
+
+On Vulkan 1.1 and 1.2, the adapter implements the Vulkan 1.3 operations used by
+metal2vulkan through extensions or equivalent older commands. Device creation
+still checks features such as buffer device addresses, timeline semaphores
+and descriptor indexing, and the small floor still needs 512 invocations per
+compute workgroup. A version number alone cannot establish compatibility.
 
 ## The development boot
 

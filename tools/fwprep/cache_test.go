@@ -601,7 +601,7 @@ func TestCPUOverlay(t *testing.T) {
 	defer func() { codePatches, activePatches = old, active }()
 	codePatches = []codePatch{
 		{cpuSubcache: ".36", addr: 0x10040, sum: hex.EncodeToString(sum[:]), words: []uint32{0x11110000}},
-		{cpuSubcache: ".17", addr: 0x30040, sum: hex.EncodeToString(sum[:]), words: []uint32{0x22220000}},
+		{cpuSubcache: ".17", padCPU: true, addr: 0x30040, sum: hex.EncodeToString(sum[:]), words: []uint32{0x22220000}},
 	}
 	activePatches = codePatches
 	unchanged := slices.Clone(b)
@@ -628,6 +628,15 @@ func TestCPUOverlay(t *testing.T) {
 		if err != nil || string(got) != "uuid "+phoneCacheUUID+"\n10040 11110000\n30040 22220000\nend\n" {
 			t.Fatalf("bad CPU file %q, %v", got, err)
 		}
+	}
+	id, _ = hex.DecodeString(padCacheUUID)
+	copy(header[0x58:], id)
+	write(main, header)
+	if err := saveCPUOverlay(dir); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != "uuid "+padCacheUUID+"\n30040 22220000\nend\n" {
+		t.Fatalf("pad must only get shared targets: %q, %v", got, err)
 	}
 	write(main+".17", b)
 	if saveCPUOverlay(dir) == nil {
