@@ -1485,7 +1485,8 @@ class Host {
     // and from bit 3 those the driver took.
     const uint64_t word = (features_ & 7) | (taken_ & ~uint64_t{7});
     auto gone = [&] {
-      if (peer) return peer->gone.load(std::memory_order_acquire) || c.closed.load();
+      if (peer && !peer->fallback.load(std::memory_order_acquire))
+        return peer->gone.load(std::memory_order_acquire) || c.closed.load();
       if (peer_gone(fd)) return true;
       return c.closed.load();
     };
@@ -1966,22 +1967,22 @@ class Host {
       case kRgfxAccelMethodWaitCompletions: {
         if ((n_in != 1 && n_in != 2) || n_out != 1) return kIOReturnBadArgument;
         std::unique_lock<std::mutex> hold(lock_);
-        if (peer) {
-          while (c.wakes == in[0] && !c.closed && !peer->gone.load(std::memory_order_acquire))
+        constexpr auto kPeerCheck = std::chrono::milliseconds(200);
+        auto next_check = std::chrono::steady_clock::now() + kPeerCheck;
+        while (c.wakes == in[0] && !c.closed) {
+          if (peer && !peer->fallback.load(std::memory_order_acquire)) {
+            if (peer->gone.load(std::memory_order_acquire)) break;
             c.wakes_changed.wait(hold);
-        } else {
-          constexpr auto kPeerCheck = std::chrono::milliseconds(200);
-          auto next_check = std::chrono::steady_clock::now() + kPeerCheck;
-          while (c.wakes == in[0] && !c.closed) {
-            c.wakes_changed.wait_until(hold, next_check);
-            if (c.wakes != in[0] || c.closed) break;
-            if (std::chrono::steady_clock::now() >= next_check) {
-              hold.unlock();
-              const bool is_gone = peer_gone(fd);
-              hold.lock();
-              next_check = std::chrono::steady_clock::now() + kPeerCheck;
-              if (is_gone) break;
-            }
+            continue;
+          }
+          c.wakes_changed.wait_until(hold, next_check);
+          if (c.wakes != in[0] || c.closed) break;
+          if (std::chrono::steady_clock::now() >= next_check) {
+            hold.unlock();
+            const bool is_gone = peer_gone(fd);
+            hold.lock();
+            next_check = std::chrono::steady_clock::now() + kPeerCheck;
+            if (is_gone) break;
           }
         }
         out[0] = c.wakes;
@@ -3052,11 +3053,12 @@ class Host {
     for (;;) {
       auto it = events_.find(name);
       if (it == events_.end()) return kIOReturnAborted;
-      if (peer && peer->gone.load(std::memory_order_acquire)) return kIOReturnAborted;
+      const bool use_watch = peer && !peer->fallback.load(std::memory_order_acquire);
+      if (use_watch && peer->gone.load(std::memory_order_acquire)) return kIOReturnAborted;
       *now = it->second.value;
       if (*now >= value) return kIOReturnSuccess;
       if (std::chrono::steady_clock::now() >= deadline) return kIOReturnTimeout;
-      if (peer) {
+      if (use_watch) {
         events_changed_.wait_until(hold, deadline);
       } else {
         events_changed_.wait_until(hold, std::min(deadline, next_check));

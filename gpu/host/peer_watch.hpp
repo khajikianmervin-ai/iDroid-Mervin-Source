@@ -24,6 +24,7 @@ class PeerWatcher {
   struct Watch {
     uint64_t id = 0;
     std::atomic<bool> gone{false};
+    std::atomic<bool> fallback{false};  // watcher thread failed; fall back to peer_gone(fd) polling
   };
 
   using OnGone = std::function<void(uint64_t)>;
@@ -116,14 +117,14 @@ class PeerWatcher {
       const int n = epoll_wait(epfd_, events, 16, -1);
       if (n < 0) {
         if (errno == EINTR) continue;
-        // Wake every active watcher so indefinite waits fall back rather than hang.
+        // Wake active waiters to switch to polling fallback without marking healthy peers gone.
         std::vector<uint64_t> all;
         {
           std::lock_guard<std::mutex> hold(lock_);
           failed_ = true;
           all.reserve(watches_.size());
           for (auto& [id, w] : watches_) {
-            w->gone.store(true, std::memory_order_release);
+            w->fallback.store(true, std::memory_order_release);
             all.push_back(id);
           }
         }
