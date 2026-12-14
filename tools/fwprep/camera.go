@@ -188,6 +188,10 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens) ([]byte
 				return nil, err
 			}
 			clone["uniqueName"] = telephotoCamera
+			// The ultra wide lens is attached to the back camera by this key (the capture
+			// stack builds its multi-camera virtual device from it); attach the telephoto
+			// the same way.
+			clone["baseCaptureDeviceUniqueName"] = "Back Camera"
 			devices = append(devices, clone)
 		}
 	}

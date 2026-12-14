@@ -17,6 +17,8 @@ static void print_device(AVCaptureDevice *d) {
   printf("camtele:   position=%ld activeFOV=%.1f activeFormat=%s\n",
          (long)d.position, d.activeFormat.videoFieldOfView,
          d.activeFormat.formatDescription ? "yes" : "no");
+  if (d.virtualDeviceSwitchOverVideoZoomFactors.count)
+    printf("camtele:   switchOver=%s\n", [[d.virtualDeviceSwitchOverVideoZoomFactors description] UTF8String]);
 }
 
 @interface CamTeleDelegate : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate>
@@ -83,6 +85,9 @@ int main(void) {
       AVCaptureDeviceTypeBuiltInWideAngleCamera,
       AVCaptureDeviceTypeBuiltInUltraWideCamera,
       AVCaptureDeviceTypeBuiltInTelephotoCamera,
+      AVCaptureDeviceTypeBuiltInDualCamera,
+      AVCaptureDeviceTypeBuiltInDualWideCamera,
+      AVCaptureDeviceTypeBuiltInTripleCamera,
     ];
     AVCaptureDeviceDiscoverySession *discovery =
         [AVCaptureDeviceDiscoverySession discoverySessionWithDeviceTypes:types
