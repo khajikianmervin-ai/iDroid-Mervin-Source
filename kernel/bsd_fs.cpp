@@ -278,6 +278,10 @@ int clone_tree(const char* src, const char* dst, bool own, int depth = 0) {
         break;
       }
     }
+    // APFS clones keep a regular file's access and modification times. Use the
+    // snapshot from before the fallback copy read the source and wrote the clone.
+    const timespec times[] = {st.st_atim, st.st_mtim};
+    if (!e && futimens(out, times) != 0) e = d::err(errno);
     close(in);
     close(out);
     if (e) { unlink(dst); return e; }
