@@ -1664,6 +1664,7 @@ struct NecpDescriptor {
 std::mutex g_necp_lock;
 std::vector<NecpDescriptor> g_necp;
 std::atomic<bool> g_has_necp{false};
+std::atomic<bool> g_has_necp_watch{false};
 int g_route_source = -1;
 
 NecpDescriptor* necp_descriptor(int fd) {
@@ -1677,7 +1678,11 @@ NecpDescriptor* necp_descriptor(int fd) {
 // the replaced inode. The kevent timer thread also samples the route in
 // case the panel is absent or has stopped publishing.
 void start_route_watch() {
-  if (g_route_source >= 0) return;
+  const bool was_watching = g_has_necp_watch.exchange(true, std::memory_order_acq_rel);
+  if (g_route_source >= 0) {
+    if (!was_watching) kevent::watch_network(-1);
+    return;
+  }
   std::string home = std::string(path::root()) + "/..";
   int fd = -1;
   if (access((home + "/network-v4").c_str(), F_OK) == 0) {
@@ -1699,7 +1704,9 @@ bool have_clients() {
 }
 
 void stop_unused_route_watch() {
-  if (g_route_source < 0 || have_clients()) return;
+  if (have_clients()) return;
+  g_has_necp_watch.store(false, std::memory_order_release);
+  if (g_route_source < 0) return;
   close(g_route_source);
   g_route_source = -1;
 }
@@ -2077,6 +2084,8 @@ Sys net_dgram_write(int fd, iovec* iov, int count) {
   return sent(true, r);
 }
 
+bool necp_has_route_watch() { return g_has_necp_watch.load(std::memory_order_acquire); }
+
 // A network-v4 file can outlive its publisher, e.g. a standalone guest
 // running against the app root. Check even when inotify is available.
 void necp_route_tick() {
@@ -2183,6 +2192,7 @@ void necp_reset(NecpReset how) {
   std::lock_guard<std::mutex> lock(g_necp_lock);
   if (g_route_source >= 0) close(g_route_source);
   g_route_source = -1;
+  g_has_necp_watch.store(false, std::memory_order_release);
   // Keep these numbers occupied until any surviving clients have their new
   // watch and epoll. Otherwise a just-closed fd still looks open to the child.
   std::vector<int> closing;
