@@ -637,13 +637,12 @@ void* timer_main(void*) {
   while (true) {
     uint32_t seq = g_timer_seq.load(std::memory_order_acquire);
     uint64_t next = UINT64_MAX;
-    uint64_t sleep_ns = UINT64_MAX;
+    bool has_guest_timer = false;
     bool run_necp = false;
     {
       KevHold h;
       uint64_t now = commpage::absolute_time();
       const uint64_t sec = ns_to_abs(1000000000ull);
-      bool has_guest_timer = false;
       for (int t = 0; t < g_ntimer_knotes; ++t) {
         int i = g_timer_knotes[t];
         Knote& k = g_knotes[i];
@@ -698,7 +697,6 @@ void* timer_main(void*) {
       } else {
         uint64_t wait_ns = next > now ? abs_to_ns(next - now) : 0;
         if (has_guest_timer && wait_ns > 1000000000ull) wait_ns = 1000000000ull;
-        sleep_ns = wait_ns;
         g_timer_wake_mono_ns = saturating_add(mono_now_ns(), wait_ns);
       }
     }
@@ -707,8 +705,11 @@ void* timer_main(void*) {
       continue;
     }
     struct timespec ts, *tp = nullptr;
-    if (sleep_ns != UINT64_MAX) {
-      ts = {static_cast<time_t>(sleep_ns / 1000000000), static_cast<long>(sleep_ns % 1000000000)};
+    if (next != UINT64_MAX) {
+      uint64_t now = commpage::absolute_time();
+      uint64_t ns = next > now ? abs_to_ns(next - now) : 0;
+      if (has_guest_timer && ns > 1000000000ull) ns = 1000000000ull;
+      ts = {static_cast<time_t>(ns / 1000000000), static_cast<long>(ns % 1000000000)};
       tp = &ts;
     }
     futex_call(&g_timer_seq, FUTEX_WAIT_PRIVATE, static_cast<int>(seq), tp);
@@ -816,7 +817,8 @@ void timer_set(Knote& k) {
   if (k.deadline) {
     const uint64_t now_abs = commpage::absolute_time();
     const uint64_t now_mono = mono_now_ns();
-    const uint64_t want_ns = k.deadline > now_abs ? abs_to_ns(k.deadline - now_abs) : 0;
+    uint64_t want_ns = k.deadline > now_abs ? abs_to_ns(k.deadline - now_abs) : 0;
+    if (want_ns > 1000000000ull) want_ns = 1000000000ull;
     const uint64_t want_mono = saturating_add(now_mono, want_ns);
     if (!g_threads_started || k.deadline < g_timer_next_deadline ||
         g_timer_next_deadline <= now_abs || want_mono < g_timer_wake_mono_ns ||
@@ -1774,6 +1776,8 @@ void reset_after_fork() {
   g_threads_started = false;
   g_wl_watch_armed = false;
 }
+
+void wake_timers() { kick_timers(); }
 
 bool watch_network(int fd) {
   KevHold h;
