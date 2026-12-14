@@ -39,7 +39,8 @@ final class IpaSpace {
             long bytes = 0;
             while (it.hasMoreElements()) {
                 ZipEntry e = it.nextElement();
-                // Count the same entries as InstallJobs.payloadFile.
+                // Installer skips AppleDouble files before resolving payload paths.
+                if (IpaPayload.sidecar(e.getName())) continue;
                 int start = 0;
                 while (e.getName().startsWith("./", start)) start += 2;
                 if (e.isDirectory() || !e.getName().startsWith("Payload/", start)) continue;
