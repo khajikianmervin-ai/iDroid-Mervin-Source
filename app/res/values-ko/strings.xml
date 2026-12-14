@@ -169,6 +169,7 @@
     <string name="diag_service_gpu">CPU(제한적 GPU 가속)</string>
     <string name="gpu_apps">GPU는 시계 페이스와 앱을 그릴 수 있으며, 화면 합성은 프로세서에서 합니다.</string>
     <string name="gpu_camera_unavailable">iPhone 카메라는 GPU 가속이 필요하므로 사용할 수 없습니다.</string>
+    <string name="gpu_apps_device">GPU는 앱을 그릴 수 있으며, 화면 합성은 프로세서에서 합니다.</string>
     <string name="gpu_old_android">하드웨어 렌더링은 Android 11 이상이 필요합니다. iOS는 CPU로 그립니다.</string>
     <string name="gpu_detail_missing">GPU 검사의 세부 정보가 기록되지 않았습니다.</string>
     <string name="gpu_copy">복사</string>
