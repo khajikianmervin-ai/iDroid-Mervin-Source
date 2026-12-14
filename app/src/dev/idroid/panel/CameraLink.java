@@ -80,7 +80,7 @@ final class CameraLink implements Closeable {
 
     CameraLink(Activity activity) throws IOException {
         this.activity = activity;
-        path = new File(activity.getFilesDir(), "camera.sock");
+        path = new File(Kernel.home(activity), "camera.sock");  // beside the root: where ikernel looks
         path.delete();
         bound = new LocalSocket(LocalSocket.SOCKET_STREAM);
         bound.bind(new LocalSocketAddress(path.toString(), LocalSocketAddress.Namespace.FILESYSTEM));
