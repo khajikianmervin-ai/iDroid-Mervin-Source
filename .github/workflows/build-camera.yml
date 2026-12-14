@@ -23,6 +23,12 @@ jobs:
             -fobjc-arc -framework Foundation -framework AVFoundation \
             -framework CoreMedia -framework CoreVideo \
             tests/guest/camtele.m -o build/guest/camtele
+      - name: Build camstream guest test
+        run: |
+          set -e
+          mkdir -p build/guest
+          xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=27.0 -O1 -g \
+            tests/guest/camstream.c -o build/guest/camstream
       - uses: actions/upload-artifact@v4
         with:
           name: ISP-mediacapture
@@ -31,3 +37,7 @@ jobs:
         with:
           name: camtele
           path: build/guest/camtele
+      - uses: actions/upload-artifact@v4
+        with:
+          name: camstream
+          path: build/guest/camstream
