@@ -8,6 +8,8 @@
 #include <AVFoundation/AVFoundation.h>
 #include <CoreMedia/CoreMedia.h>
 #include <CoreVideo/CoreVideo.h>
+#include <objc/runtime.h>
+#include <dlfcn.h>
 #include <stdio.h>
 
 static void print_device(AVCaptureDevice *d) {
@@ -79,6 +81,64 @@ int main(void) {
   @autoreleasepool {
     // RunAtLoad starts this beside launchd, before cameracaptured serves sessions.
     sleep(30);
+    // What the system's camera capabilities say about this device (iPhone14,7).
+    void* cui = dlopen("/System/Library/PrivateFrameworks/CameraUI.framework/CameraUI", RTLD_NOW);
+    printf("camtele: CameraUI dlopen=%p\n", cui);
+    if (cui) {
+      Class capsClass = objc_getClass("CAMCaptureCapabilities");
+      SEL capsSel = sel_registerName("capabilities");
+      if (capsClass && [capsClass respondsToSelector:capsSel]) {
+        NSInvocation* inv = [NSInvocation invocationWithMethodSignature:
+            [capsClass methodSignatureForSelector:capsSel]];
+        inv.target = (id)capsClass;
+        inv.selector = capsSel;
+        [inv invoke];
+        __unsafe_unretained id caps = nil;
+        [inv getReturnValue:&caps];
+        printf("camtele: caps=%p\n", caps);
+        const char* bools[] = {
+          "isBackTripleCameraSupported", "isBackTelephotoSupported",
+          "isBackDualSupported", "isBackWideDualSupported",
+          "isBackSuperWideSupported", "isBackQuadraWideSupported",
+          "isBackQuadraTeleSupported", NULL};
+        for (int i = 0; caps && bools[i]; i++) {
+          SEL s = sel_registerName(bools[i]);
+          if (![caps respondsToSelector:s]) {
+            printf("camtele: caps %s absent\n", bools[i]);
+            continue;
+          }
+          NSInvocation* q = [NSInvocation invocationWithMethodSignature:
+              [caps methodSignatureForSelector:s]];
+          q.target = caps;
+          q.selector = s;
+          [q invoke];
+          BOOL v = NO;
+          [q getReturnValue:&v];
+          printf("camtele: caps %s = %d\n", bools[i], v ? 1 : 0);
+        }
+        const char* dbls[] = {
+          "wideDisplayZoomFactor", "superWideDisplayZoomFactor",
+          "telephotoDisplayZoomFactor", "quadraWideDisplayZoomFactor",
+          "quadraTeleDisplayZoomFactor", NULL};
+        for (int i = 0; caps && dbls[i]; i++) {
+          SEL s = sel_registerName(dbls[i]);
+          if (![caps respondsToSelector:s]) {
+            printf("camtele: caps %s absent\n", dbls[i]);
+            continue;
+          }
+          NSInvocation* q = [NSInvocation invocationWithMethodSignature:
+              [caps methodSignatureForSelector:s]];
+          q.target = caps;
+          q.selector = s;
+          [q invoke];
+          double v = 0;
+          [q getReturnValue:&v];
+          printf("camtele: caps %s = %.4f\n", dbls[i], v);
+        }
+      } else {
+        printf("camtele: CAMCaptureCapabilities/capabilities missing\n");
+      }
+    }
     printf("camtele: camera authorization=%ld\n",
            (long)[AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo]);
     NSArray *types = @[
