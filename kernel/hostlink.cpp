@@ -44,6 +44,7 @@ namespace idroid::hostlink {
 static pid_t g_audio_owner = 0;  // the process that opened the speaker (audiomxd)
 int g_port = kDefaultPort;
 int g_refresh_hz = 60;
+const char* g_token_file = nullptr;  // --panel-token-file
 namespace {
 
 constexpr uint32_t kFrameMagic = 0x42464449;  // 'IDFB'
@@ -60,6 +61,11 @@ constexpr uint32_t kSensorMagic = 0x4e534449;      // 'IDSN'
 constexpr uint32_t kDeviceMotionMagic = 0x4d444449;  // 'IDDM'
 constexpr uint32_t kStylusAttrMagic = 0x41504449;    // 'IDPA'
 constexpr uint32_t kStylusMagic = 0x4e504449;        // 'IDPN'
+constexpr uint32_t kHelloMagic = 0x4c484449;   // 'IDHL': a client's hello, with the token
+constexpr int kHelloMs = 1000;  // a client's hello is waited for; one that sends none is ended
+
+uint8_t g_token[kTokenBytes] = {};
+bool g_have_token = false;  // a token was written to g_token_file (before any client comes)
 
 pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t g_cond = PTHREAD_COND_INITIALIZER;
@@ -181,6 +187,13 @@ void* touch_main(void* arg) {
       client->host_shown = w[0] == 0;
       pthread_mutex_unlock(&g_lock);
       continue;
+    } else if (magic == kHelloMagic) {
+      // A hello carries no input. A server without a token serves a client at once, so its
+      // hello may come after the connection was served; its bytes are not records. Its magic
+      // and its first 16 bytes of the token are the record's own bytes, so 16 are left.
+      uint8_t rest[kTokenBytes - 16];
+      if (!read_all(fd, rest, sizeof rest)) break;
+      continue;
     } else {
       break;
     }
@@ -273,11 +286,55 @@ uint64_t scan(std::vector<uint8_t>* out, uint32_t* width, uint32_t* height) {
   return hash ? hash : 1;
 }
 
+// Reads `p` whole within one span, ending at `deadline` in now_ms(). A client may send its
+// bytes in pieces or stall between them: each piece is waited for only for what the span has
+// left, so a stalled client holds the connection for that span and no longer.
+bool read_within(int fd, void* p, size_t n, uint64_t deadline) {
+  uint8_t* b = static_cast<uint8_t*>(p);
+  while (n) {
+    int64_t left = static_cast<int64_t>(deadline) - static_cast<int64_t>(now_ms());
+    if (left <= 0) return false;
+    pollfd p{fd, POLLIN, 0};
+    if (poll(&p, 1, static_cast<int>(left)) <= 0) return false;
+    ssize_t r = recv(fd, b, n, 0);
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) return false;
+    b += r;
+    n -= static_cast<size_t>(r);
+  }
+  return true;
+}
+
+// Reads a client's hello. A server with a token serves no client that does not say it; one
+// without a token serves at once, as before, so a panel that waits for the system's first
+// message works (Kernel.panelAnswers, tools/panel.py).
+bool hello_ok(int fd) {
+  if (!g_have_token) return true;
+  // The whole hello is one span: its magic and its token behind it are read within one
+  // kHelloMs of the connection being served.
+  uint64_t deadline = now_ms() + kHelloMs;
+  uint32_t magic = 0;
+  uint8_t token[kTokenBytes] = {0};
+  // A client that says nothing is not the app.
+  if (!read_within(fd, &magic, sizeof magic, deadline) || magic != kHelloMagic) return false;
+  if (!read_within(fd, token, sizeof token, deadline)) return false;
+  uint8_t differs = 0;
+  for (size_t i = 0; i < sizeof token; ++i) differs |= token[i] ^ g_token[i];
+  return differs == 0;
+}
+
 // One client, on a thread of its own: it gets the picture as it is now, then every change of
 // it. Each client's input goes to the one sink.
 void* serve_client(void* arg) {
   PanelClient client{static_cast<int>(reinterpret_cast<intptr_t>(arg))};
   const int fd = client.fd;
+  if (!hello_ok(fd)) {
+    // Any program on the phone can reach the loopback interface; one without the token is not
+    // the app that booted this system.
+    logf("ikernel: panel link: a client did not say the token; ending its connection");
+    close(fd);
+    return nullptr;
+  }
   int one = 1;
   setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
   pthread_mutex_lock(&g_lock);
@@ -361,6 +418,51 @@ in_addr_t panel_bind_addr(const char** label) {
   return htonl(INADDR_LOOPBACK);
 }
 
+// Writes a fresh random token to `path`, for the client that reads it there (the app, in its
+// own data directory: another program cannot read what it wrote). A system that was told a token
+// file ends its panel link where it cannot write one: no token means no protection, and the link
+// then serves whatever any program on the phone sends.
+bool write_token_file(const char* path) {
+  uint8_t token[kTokenBytes];
+  int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    logf("ikernel: panel link: cannot read /dev/urandom: errno %d", errno);
+    return false;
+  }
+  size_t got = 0;
+  while (got < sizeof token) {
+    ssize_t r = read(fd, token + got, sizeof token - got);
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) break;
+    got += static_cast<size_t>(r);
+  }
+  close(fd);
+  if (got != sizeof token) {
+    logf("ikernel: panel link: /dev/urandom gave %zu of %zu bytes", got, sizeof token);
+    return false;
+  }
+  FILE* f = fopen(path, "wb");
+  if (!f) {
+    logf("ikernel: panel link: cannot write %s: errno %d", path, errno);
+    return false;
+  }
+  size_t wrote = fwrite(token, 1, sizeof token, f);
+  // What was written is buffered: a failure shows when the file is closed, not when it is written.
+  int closed = fclose(f);
+  if (wrote != sizeof token || closed != 0) {
+    logf("ikernel: panel link: wrote %zu of %zu bytes to %s (errno %d)", wrote, sizeof token, path,
+         closed != 0 ? errno : 0);
+    return false;
+  }
+  if (chmod(path, 0600) != 0) {  // the app's own process reads it; nothing else can
+    logf("ikernel: panel link: cannot make %s private: errno %d", path, errno);
+    return false;
+  }
+  memcpy(g_token, token, sizeof token);
+  g_have_token = true;
+  return true;
+}
+
 void* listen_main(void*) {
   int ls = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
   int one = 1;
@@ -374,6 +476,16 @@ void* listen_main(void*) {
     // Another process has the panel (a second framebuffer client), or no network.
     logf("ikernel: panel link: cannot listen on %s:%d: errno %d", bind_label, g_port, errno);
     if (ls >= 0) close(ls);
+    return nullptr;
+  }
+  // This server starts fresh: no client has come yet, so no token can be one another server left.
+  memset(g_token, 0, sizeof g_token);
+  g_have_token = false;
+  // Told a token file, and it cannot be written: the link ends rather than serve what any
+  // program on the phone sends.
+  if (g_token_file && *g_token_file && !write_token_file(g_token_file)) {
+    logf("ikernel: panel link: no token to say; the link ends, and serves nothing");
+    close(ls);
     return nullptr;
   }
   logf("ikernel: panel link on %s:%d", bind_label, g_port);

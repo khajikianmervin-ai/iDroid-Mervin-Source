@@ -15,6 +15,9 @@
   tools/panel.py listen out.wav [seconds]  # the speaker (the audio link, port 27043), for 5 s
 
 IDROID_PANEL_PORT names another port than 27042 (a second system's panel link).
+IDROID_PANEL_TOKEN_FILE names where the system wrote the link's token, for a system the app
+booted (Kernel.panelTokenPath); without it the tool talks to one scripts/boot.sh started,
+which writes no token.
 
 Several commands can follow each other: `swipe ... shot after.png` (a shot after an
 action waits a moment for the screen to settle). `listen` stands alone: the speaker has
@@ -32,6 +35,24 @@ FRAME, POWER, TOUCH, KEY = 0x42464449, 0x57504449, 0x43544449, 0x594B4449
 WHEEL = 0x52434449
 SENSOR_RATE = 0x52534449
 AUDIO = 0x55414449
+HELLO = 0x4C484449
+TOKEN_BYTES = 32
+
+
+def hello(s):
+    """Says the token of the system (hostlink.h), when one is at IDROID_PANEL_TOKEN_FILE.
+    A system booted by scripts/boot.sh writes none and takes the connection as it comes."""
+    path = os.environ.get("IDROID_PANEL_TOKEN_FILE")
+    if not path:
+        return
+    try:
+        with open(path, "rb") as f:
+            token = f.read(TOKEN_BYTES)
+    except OSError:
+        return
+    if len(token) != TOKEN_BYTES:
+        return
+    s.sendall(struct.pack("<I", HELLO) + token)
 
 
 def recv_exact(s, n):
@@ -166,6 +187,7 @@ def main(argv):
         return
     s = socket.create_connection(("127.0.0.1", int(os.environ.get("IDROID_PANEL_PORT", "27042"))))
     s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    hello(s)
     frames = Frames(s)
     frames.start()
     acted = False

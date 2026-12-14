@@ -313,7 +313,12 @@ and malformed names. A standalone guest does not run the system daemons.
   guest process owning the framebuffer (`backboardd`). Frames (when the picture changes, at
   most 30 FPS on the CPU path), panel power state and the motion sensors' rates go out;
   touches, button events and sensor samples come in. Serves multiple clients simultaneously
-  (both the Android app and `tools/panel.py`).
+  (both the Android app and `tools/panel.py`). The link is on the loopback interface, so any
+  program on the phone can reach it; the app is told a token to say first
+  (`--panel-token-file`, written by the system that binds the port), and a server with a token
+  serves no client whose hello does not carry it, ending such a connection. Where it cannot
+  write that token its link ends instead of serving what any program sends. A system that was
+  told no token file serves as before, so a client waiting for its first message works.
 - **Audio link.** A second TCP socket on `127.0.0.1:27043`. The driver in iOS's audio server
   (`guest/audio/idroid_audio.c`: an `AudioServerPlugIn` exposing an output device named
   `Speaker`, matching the firmware's built-in speaker routing) writes each mixed cycle to

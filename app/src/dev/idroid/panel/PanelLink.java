@@ -13,7 +13,9 @@ import java.nio.ByteOrder;
 /**
  * The client end of ikernel's panel link (kernel/hostlink.h): frames, the panel's power
  * state and the motion sensors iOS wants come in, touches, button changes and the sensors'
- * samples (MotionSensors) go out. Reconnects for as long as it runs.
+ * samples (MotionSensors) go out. It says the token of the system it talks to first
+ * (Kernel.panelTokenPath), so another program on the phone cannot take the link. Reconnects
+ * for as long as it runs.
  */
 final class PanelLink {
     /** The port a system serves the link on unless another program has it (Kernel.panelPort). */
@@ -240,6 +242,26 @@ final class PanelLink {
         }
     }
 
+    /** Says the token the system wrote (hostlink.h), so the server takes this client for the app
+     * that booted it. A system whose token is not there yet, or one that wrote no token, gets
+     * no hello: the reader tries again when the server ends the connection. */
+    private void hello(Socket s) {
+        byte[] hello = PanelHello.packet(readToken());
+        if (hello == null) return;
+        try {
+            OutputStream out = s.getOutputStream();
+            out.write(hello);
+            out.flush();
+        } catch (IOException e) {
+            // The reader notices the broken connection and reconnects.
+        }
+    }
+
+    /** The token a system wrote to Kernel.panelTokenPath, or null: none there, or not its bytes. */
+    private byte[] readToken() {
+        return Kernel.panelToken(context);
+    }
+
     private void readLoop() {
         ByteBuffer pixels = null;
         byte[] header = new byte[16];
@@ -248,6 +270,7 @@ final class PanelLink {
             try (Socket s = new Socket()) {
                 s.connect(new InetSocketAddress("127.0.0.1", port), 1000);
                 s.setTcpNoDelay(true);
+                hello(s);  // before anything else: the writer may send touches once the socket is set
                 synchronized (this) {  // a new server has no time for the touches yet
                     if (!running) break;
                     synchronized (queueLock) {

@@ -98,6 +98,7 @@ Options accepted by `ikernel` (via `scripts/boot.sh [options]`, `scripts/run.sh`
 | `--probe-after N` | Delay `--probe` activation until `N` traps have elapsed |
 | `--poke ADDR=INSN` | Patch a 32-bit instruction at a guest address |
 | `--panel-port N` | TCP port for the panel link (`0` disables it) |
+| `--panel-token-file PATH` | Where the panel link writes a random token (32 bytes, mode 0600); a client that does not say it first is ended. The app passes `files/panel.token` |
 | `--scratch DIR` | Separate directory for this run's shared arena, allowing a guest run beside a booted system on the same root |
 | `--gpu SOCKET`, `--gpu-not PROG`, `--gpu-record FILE` | Hardware rendering ([gpu/README.md](../gpu/README.md)): GPU host socket; programs excluded from GPU; replay device answers from a record with no host |
 | `--refresh HZ` | Panel refresh rate (default `60`): sets Core Animation's display beat for the boot, read from the argument once at startup. The Android app also requests that rate for its window and panel layer, and it moves those requests with battery saver while the guest runs (60 Hz with saver on, back to the guest's own rate with saver off). The guest's own beat stays at the boot value until reboot, which is the capped peak whether saver was on at boot or not. While saver is on the guest may pace above the 60 Hz panel until saver turns off |
@@ -123,6 +124,17 @@ tools/panel.py swipe 0.5 0.995 0.5 0.3 shot home.png
 
 Use `scripts/panel.sh` when targeting a second device via `ANDROID_SERIAL` on a separate
 local port (`PANEL_PORT`, default `27142`).
+
+A system the app booted writes a token to `files/panel.token` (`--panel-token-file`) and serves
+no panel connection that does not say it first. For `tools/panel.py` against such a system,
+take the token to the development machine and name it:
+
+```sh
+adb shell run-as dev.idroid.panel sh -c 'cat files/panel.token' > /tmp/panel.token
+IDROID_PANEL_TOKEN_FILE=/tmp/panel.token tools/panel.py shot out.png
+```
+
+A system started by `scripts/boot.sh` writes no token, so the tool needs none of this.
 
 **Audio link (port `27043`):** streams 16-bit stereo 48 kHz PCM from `/dev/idroid-audio`
 whenever iOS plays sound (when the app relocates the panel link to `PORT`, the audio link

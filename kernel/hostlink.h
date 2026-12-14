@@ -47,6 +47,12 @@
 //   which pictures it takes: u32 'IDNP', u32 1, then zeros: none that the GPU's host shows
 //     itself (the display link, kernel/display_link.h), which the app that shows those has
 //     no use for. With u32 0, every picture again.
+// A client says a hello first when the server wrote a token for it (--panel-token-file):
+//   u32 'IDHL', then the 32 bytes of that token. The link is on the loopback interface, so
+//   any program there can reach it and send what a touch or a key is; the hello is what tells
+//   the server this client is the app that booted the system. A server that wrote a token
+//   ends a connection whose hello does not carry it, and one without a token takes a hello
+//   as it comes (a tokenless server serves tools/panel.py, which has none).
 // All little-endian. The process whose framebuffer or digitizer client comes first
 // (backboardd) serves the socket.
 //
@@ -91,6 +97,8 @@ namespace idroid::hostlink {
 inline constexpr int kDefaultPort = 27042;
 extern int g_port;        // --panel-port; 0: no socket
 extern int g_refresh_hz;  // --refresh: the panel's refresh rate
+extern const char* g_token_file;  // --panel-token-file; where the link's token goes; 0: none
+inline constexpr size_t kTokenBytes = 32;
 
 // The motion sensors, by their number in 'IDSR' and 'IDSN'.
 enum Sensor : int { kAccelerometer = 1, kGyro = 2, kMagnetometer = 3, kDeviceMotion = 4, kOrientation = 5 };

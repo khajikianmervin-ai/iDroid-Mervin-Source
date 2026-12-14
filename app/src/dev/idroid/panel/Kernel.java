@@ -8,8 +8,10 @@ import android.system.ErrnoException;
 import android.system.Os;
 import android.util.Log;
 
+import java.io.DataInputStream;
 import java.io.File;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 
@@ -43,6 +45,32 @@ final class Kernel {
         return Device.current(c).home(c);
     }
 
+    /**
+     * Where the system writes the panel link's token (kernel/hostlink.h): PanelLink reads it
+     * and says it first, so another program on the phone cannot take the link.
+     */
+    static File panelTokenPath(Context c) {
+        return new File(home(c), "panel.token");
+    }
+
+    /** The token a system wrote (panelTokenPath), or null: none there, or not its 32 bytes. */
+    static byte[] panelToken(Context c) {
+        File file = panelTokenPath(c);
+        if (!file.isFile()) return null;
+        byte[] bytes = new byte[PanelHello.TOKEN_BYTES];
+        int got = 0;
+        try (DataInputStream in = new DataInputStream(new java.io.FileInputStream(file))) {
+            while (got < bytes.length) {
+                int n = in.read(bytes, got, bytes.length - got);
+                if (n <= 0) break;
+                got += n;
+            }
+        } catch (IOException e) {
+            return null;
+        }
+        return got == bytes.length ? bytes : null;
+    }
+
     /** Is the firmware's root file system in place (scripts/demo.sh puts it there)? */
     static boolean hasFirmware(Context c) {
         return new File(home(c), "root/sbin/launchd").exists();
@@ -55,7 +83,7 @@ final class Kernel {
         ExitReport.finish();
         NetworkLink.start(c, home(c));
         panelPort = savedPort(c);  // of a system an earlier app process booted
-        if (panelAnswers()) {
+        if (panelAnswers(c)) {
             if (Device.current(c) == Device.MAC) activeMacPanelSpec = savedMacPanelSpec(c);
             return State.RUNNING;
         }
@@ -81,6 +109,8 @@ final class Kernel {
         cmd.add(BatteryLink.socketPath(c).getPath());
         cmd.add("--torch-socket");
         cmd.add(TorchLink.socketPath(c).getPath());
+        cmd.add("--panel-token-file");
+        cmd.add(panelTokenPath(c).getPath());
         if (device.ios()) {
             cmd.add("--wifi-socket");
             cmd.add(WifiLink.socketPath(c).getPath());
@@ -299,7 +329,7 @@ final class Kernel {
         // The processes are ending, not ended: until the old system's panel link is gone a
         // boot would take it for a running system of the new device and start nothing.
         long deadline = android.os.SystemClock.uptimeMillis() + PANEL_GONE_MS;
-        while (panelAnswers() && android.os.SystemClock.uptimeMillis() < deadline)
+        while (panelAnswers(c) && android.os.SystemClock.uptimeMillis() < deadline)
             android.os.SystemClock.sleep(50);
         Device.select(c, d);
     }
@@ -371,7 +401,7 @@ final class Kernel {
             return savedMacPanelSpec(c);
         }
         panelPort = savedPort(c);
-        if (!panelAnswers()) return null;
+        if (!panelAnswers(c)) return null;
         return savedMacPanelSpec(c);
     }
 
@@ -471,13 +501,21 @@ final class Kernel {
      * Does a system serve the panel link? A connection alone does not say so: another
      * program may listen on the port (a Frida server's default is 27042, #114), and taken
      * for a running system it left the screen black with nothing booted. A panel sends its
-     * power state, 'IDPW', to a client at once (kernel/hostlink.cpp, serve_client).
+     * power state, 'IDPW', to a client at once (kernel/hostlink.cpp, serve_client). A system
+     * that has a token serves no client that does not say it first, so the hello goes before
+     * the wait; one that wrote none serves the message to a client that sends nothing.
      */
-    private static boolean panelAnswers() {
+    private static boolean panelAnswers(Context c) {
         int port = panelPort;
         if (port <= 0) return false;
         try (Socket s = new Socket()) {
             s.connect(new InetSocketAddress("127.0.0.1", port), 300);
+            byte[] hello = PanelHello.packet(panelToken(c));
+            if (hello != null) {
+                OutputStream out = s.getOutputStream();
+                out.write(hello);
+                out.flush();
+            }
             s.setSoTimeout(1000);
             byte[] magic = new byte[4];
             new java.io.DataInputStream(s.getInputStream()).readFully(magic);
