@@ -78,6 +78,7 @@ struct StreamState {
   const char *device;
   CFStringRef port;
   CFStringRef unique;
+  int sensorID; /* the sensor the capture stack matches its configuration to (fwprep's) */
   int control; /* fd + 1 while active, zero-initialized by Core Media */
   int torchFd; /* /dev/idroid-torch fd + 1 while active */
   float torchLevel;
@@ -386,6 +387,7 @@ static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
             @{@"PrimaryScaler" : output, @"StillImage" : output},
         @"SensorWidth" : @(state->width),
         @"SensorHeight" : @(state->height),
+        @"SensorID" : @(state->sensorID),
         @"FormatDescription" : (id)fmt,
         @"VideoMaxFrameRate" : @(maxFrameRate),
         @"VideoMinFrameRate" : @(minFrameRate),
@@ -782,6 +784,7 @@ int ISPCaptureDeviceCreate(CFAllocatorRef alloc, CFTypeRef deviceID,
     state->lockInit = true;
     state->width = [format[@"SensorWidth"] intValue];
     state->height = [format[@"SensorHeight"] intValue];
+    state->sensorID = [format[@"SensorID"] intValue];
     state->front = front;
     state->device = path;
     state->port = CFRetain((CFStringRef)port);

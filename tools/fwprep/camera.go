@@ -48,6 +48,16 @@ var cameraLensKinds = map[string]struct {
 	telephotoCamera: {8, "PortTypeBackTelephoto"},
 }
 
+// The sensor IDs the guest's capture stack matches a stream to its sensor configuration by:
+// the firmware's own wide (0x703), ultra wide (0x772) and front (0x714), and a new one for the
+// telephoto the firmware has no configuration for (0x777).
+var cameraSensorIDs = map[string]int{
+	"Back Camera":   0x703,
+	ultraWideCamera: 0x772,
+	"Front Camera":  0x714,
+	telephotoCamera: 0x777,
+}
+
 // profileLensName is the inventory's name of the D27 profile device `unique`, or "" for none: the
 // wide lenses by their own names, and the ultra wide one by any name that says so.
 func profileLensName(unique string) string {
@@ -124,6 +134,11 @@ func cameraCmd(args []string) error {
 			return err
 		}
 		if err = writeCameraFile(provided, profile); err != nil {
+			return err
+		}
+	}
+	if _, ok := lenses[telephotoCamera]; ok {
+		if err := prepareTelephotoSensor(root); err != nil {
 			return err
 		}
 	}
@@ -246,7 +261,7 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens) ([]byte
 		}
 		device["stillImageNoiseReductionAndFusionScheme"] = 0
 		device["MultiStream"] = map[string]any{"AVCaptureSessionPresets": presets, "AVCaptureDeviceFormats": formats,
-			"FigCaptureStreamFormats": map[string]any{format: map[string]any{"SensorWidth": lens.Width, "SensorHeight": lens.Height, "MaxFrameRate": 30}}}
+			"FigCaptureStreamFormats": map[string]any{format: map[string]any{"SensorWidth": lens.Width, "SensorHeight": lens.Height, "MaxFrameRate": 30, "SensorID": cameraSensorIDs[name]}}}
 		if lens.HasAutoFocus != nil {
 			device["hasAutoFocus"] = *lens.HasAutoFocus
 			if !*lens.HasAutoFocus {
@@ -301,6 +316,65 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens) ([]byte
 		}
 	}
 	return plist.Marshal(profile, plist.BinaryFormat)
+}
+
+// prepareTelephotoSensor gives the guest's capture stack a sensor configuration for the
+// telephoto, which the dual-camera firmware does not have: its ModuleConfig cloned from the
+// wide lens's with a new sensor ID, and a CameraSetup tuning entry and default sensor ID for
+// PortTypeBackTelephoto. The tuning values are the wide lens's own; they are unused where the
+// Apple ISP is off (the Camera2 NV12 passthrough), but the lookup must succeed.
+func prepareTelephotoSensor(root string) error {
+	dir := filepath.Join(root, "System/Library/PrivateFrameworks/CMCapture.framework/D27")
+	raw, err := os.ReadFile(filepath.Join(dir, "BackWide-ModuleConfig.plist"))
+	if err != nil {
+		return err
+	}
+	var module map[string]any
+	if _, err := plist.Unmarshal(raw, &module); err != nil {
+		return err
+	}
+	sensor, _ := module["ModuleConfig"].(map[string]any)["Sensor"].(map[string]any)
+	if sensor == nil {
+		return fmt.Errorf("BackWide-ModuleConfig.plist has no Sensor")
+	}
+	sensor["SensorID"] = cameraSensorIDs[telephotoCamera]
+	sensor["SensorID_String"] = fmt.Sprintf("0x%04x", cameraSensorIDs[telephotoCamera])
+	out, err := plist.Marshal(module, plist.BinaryFormat)
+	if err != nil {
+		return err
+	}
+	if err := writeCameraFile(filepath.Join(dir, "BackTelephoto-ModuleConfig.plist"), out); err != nil {
+		return err
+	}
+
+	setupPath := filepath.Join(dir, "CameraSetup.plist")
+	raw, err = os.ReadFile(setupPath)
+	if err != nil {
+		return err
+	}
+	var setup map[string]any
+	if _, err := plist.Unmarshal(raw, &setup); err != nil {
+		return err
+	}
+	tuning, _ := setup["TuningParameters"].(map[string]any)
+	if tuning == nil {
+		return fmt.Errorf("CameraSetup.plist has no TuningParameters")
+	}
+	back, _ := tuning["PortTypeBack"].(map[string]any)
+	if back == nil {
+		return fmt.Errorf("CameraSetup.plist has no PortTypeBack tuning")
+	}
+	tuning["PortTypeBackTelephoto"] = map[string]any{
+		fmt.Sprintf("0x%04x", cameraSensorIDs[telephotoCamera]): back[fmt.Sprintf("0x%04x", cameraSensorIDs["Back Camera"])]}
+	ids, _ := tuning["DefaultSensorIDs"].(map[string]any)
+	if ids != nil {
+		ids["PortTypeBackTelephoto"] = fmt.Sprintf("0x%04x", cameraSensorIDs[telephotoCamera])
+	}
+	out, err = plist.Marshal(setup, plist.BinaryFormat)
+	if err != nil {
+		return err
+	}
+	return writeCameraFile(setupPath, out)
 }
 
 func writeCameraFile(path string, data []byte) error {
