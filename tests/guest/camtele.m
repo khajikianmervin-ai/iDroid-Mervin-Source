@@ -75,6 +75,8 @@ static void print_device(AVCaptureDevice *d) {
 
 int main(void) {
   @autoreleasepool {
+    // RunAtLoad starts this beside launchd, before cameracaptured serves sessions.
+    sleep(30);
     printf("camtele: camera authorization=%ld\n",
            (long)[AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo]);
     NSArray *types = @[
