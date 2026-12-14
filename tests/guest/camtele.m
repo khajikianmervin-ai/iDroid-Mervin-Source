@@ -113,8 +113,17 @@ int main(void) {
       return 1;
     }
     AVCaptureSession *session = [[AVCaptureSession alloc] init];
-    if ([session canSetSessionPreset:AVCaptureSessionPresetPhoto])
-      session.sessionPreset = AVCaptureSessionPresetPhoto;
+    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    [nc addObserverForName:AVCaptureSessionRuntimeErrorNotification object:session queue:nil
+                usingBlock:^(NSNotification *n) {
+                  printf("camtele: session runtime error: %s\n", [[n.userInfo description] UTF8String]);
+                }];
+    [nc addObserverForName:AVCaptureSessionWasInterruptedNotification object:session queue:nil
+                usingBlock:^(NSNotification *n) {
+                  printf("camtele: session interrupted: %s\n", [[n.userInfo description] UTF8String]);
+                }];
+    [nc addObserverForName:AVCaptureSessionDidStartRunningNotification object:session queue:nil
+                usingBlock:^(NSNotification *n) { printf("camtele: session did start running\n"); }];
     if (![session canAddInput:input]) {
       printf("camtele: RESULT FAIL cannot add input\n");
       return 1;
@@ -132,8 +141,10 @@ int main(void) {
     }
     [session addOutput:output];
     [session startRunning];
+    printf("camtele: startRunning done isRunning=%d\n", [session isRunning] ? 1 : 0);
     long waited = dispatch_semaphore_wait(delegate.done,
                                           dispatch_time(DISPATCH_TIME_NOW, 10LL * NSEC_PER_SEC));
+    printf("camtele: wait done isRunning=%d\n", [session isRunning] ? 1 : 0);
     [session stopRunning];
     int frames = delegate.frames;
     double mean = delegate.lumaSum;
