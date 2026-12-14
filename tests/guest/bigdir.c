@@ -3,6 +3,7 @@
 // A directory with more entries than one getattrlistbulk buffer holds: every record must
 // lie inside the buffer, every name must come back once, and fts (removefile) must be
 // able to walk and delete it.
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <fts.h>
@@ -32,8 +33,20 @@ static int bookmark(const char* dir) {
   fsid_t fs = r.fsid;
   if (fsgetpath(out, sizeof out, &fs, r.ino) < 0) return 0;
   if (fsgetpath(out, sizeof out, &fs, UINT64_MAX) >= 0 || errno != ENOENT) return 0;
-  struct stat st;
-  return fsgetpath(out, sizeof out, &fs, r.ino) > 0 && !stat(out, &st) && st.st_ino == r.ino;
+  if (fsgetpath(out, sizeof out, &fs, r.ino) < 0) return 0;
+  // The download service also enumerates unrelated directories between
+  // resolving the temporary file and moving it to the destination.
+  for (int i = 0; i < 8; ++i) {
+    strcat(path, "/d");
+    if (mkdir(path, 0700) || getattrlist(path, &al, &r, sizeof r, 0)) return 0;
+    DIR* d = opendir(dir);
+    if (!d) return 0;
+    while (readdir(d)) {}
+    closedir(d);
+    struct stat st;
+    if (fsgetpath(out, sizeof out, &fs, r.ino) < 0 || stat(out, &st) || st.st_ino != r.ino) return 0;
+  }
+  return 1;
 }
 
 int main(void) {

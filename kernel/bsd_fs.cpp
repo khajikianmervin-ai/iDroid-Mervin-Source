@@ -323,25 +323,32 @@ uint32_t vnode_type(mode_t m) {
 constexpr size_t kInoCacheSize = 512;
 struct InoCacheSlot {
   std::atomic<uint32_t> seq{0};  // even = stable, odd = writing
-  uint64_t key = 0;
+  std::atomic<uint64_t> key{0};
   char path[256]{};
 };
 InoCacheSlot g_ino_cache[kInoCacheSize];
+// A directory listing can fill every slot. Keep those hints apart from
+// paths learned for individual objects: resolving a bookmark can involve
+// a directory scan between two lookups of the same temporary file.
+InoCacheSlot g_listed_cache[kInoCacheSize];
 
 uint64_t ino_key(int32_t fsid, uint64_t ino) {
   return (static_cast<uint64_t>(static_cast<uint32_t>(fsid)) << 48) ^ ino;
 }
 
-void record_inode_path(int32_t fsid, uint64_t ino, const char* guest_path) {
+void record_inode_path(int32_t fsid, uint64_t ino, const char* guest_path, bool listed = false) {
   if (!guest_path || guest_path[0] != '/' || ino <= 2) return;
   size_t len = strlen(guest_path);
   if (len >= sizeof(InoCacheSlot::path)) return;
   uint64_t k = ino_key(fsid, ino);
-  InoCacheSlot& s = g_ino_cache[k % kInoCacheSize];
+  size_t i = k % kInoCacheSize;
+  // A new listing of the same object can refresh its path after a rename.
+  InoCacheSlot& s = listed && g_ino_cache[i].key.load(std::memory_order_relaxed) != k
+                        ? g_listed_cache[i] : g_ino_cache[i];
   uint32_t v = s.seq.load(std::memory_order_relaxed);
   if (v & 1) return;  // another thread is writing this slot
   if (!s.seq.compare_exchange_strong(v, v + 1, std::memory_order_acquire)) return;
-  s.key = k;
+  s.key.store(k, std::memory_order_relaxed);
   memcpy(s.path, guest_path, len + 1);
   s.seq.store(v + 2, std::memory_order_release);
 }
@@ -796,7 +803,7 @@ Sys do_setattrlist(int held, uint64_t alist, uint64_t buf, uint64_t size, uint64
 // one of them by number afterwards (Foundation replaces a file in place that way, and the
 // Files app's zip of a folder is written that way).
 void note_inode_path(int32_t fsid, uint64_t ino, const char* guest_path) {
-  record_inode_path(fsid, ino, guest_path);
+  record_inode_path(fsid, ino, guest_path, true);
 }
 
 // A last resort for fsgetpath: walk the volume's tree for the inode. The file it is asked
@@ -879,12 +886,9 @@ const char* mount_point(int32_t fsid) {
   return nullptr;
 }
 
-bool lookup_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap) {
-  if (ino <= 2) return false;
-  uint64_t k = ino_key(fsid, ino);
-  const InoCacheSlot& s = g_ino_cache[k % kInoCacheSize];
+static bool read_inode_slot(const InoCacheSlot& s, uint64_t k, char* out, size_t cap) {
   uint32_t v1 = s.seq.load(std::memory_order_acquire);
-  if ((v1 & 1) || s.key != k) return false;
+  if ((v1 & 1) || s.key.load(std::memory_order_relaxed) != k) return false;
   char tmp[sizeof(InoCacheSlot::path)];
   memcpy(tmp, s.path, sizeof tmp);
   std::atomic_thread_fence(std::memory_order_acquire);
@@ -893,6 +897,14 @@ bool lookup_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap) {
   if (len == 0 || len + 1 > cap) return false;
   memcpy(out, tmp, len + 1);
   return true;
+}
+
+bool lookup_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap) {
+  if (ino <= 2) return false;
+  uint64_t k = ino_key(fsid, ino);
+  size_t i = k % kInoCacheSize;
+  return read_inode_slot(g_ino_cache[i], k, out, cap) ||
+         read_inode_slot(g_listed_cache[i], k, out, cap);
 }
 
 int32_t volume_dev(const char* host_path) {
