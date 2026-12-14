@@ -517,9 +517,16 @@ Sys do_fcntl(const uint64_t* a) {
       constexpr char marker[] = " (deleted)";
       constexpr size_t suffix = sizeof(marker) - 1;
       size_t len = strlen(guest);
-      if (len >= suffix && !strcmp(guest + len - suffix, marker)) {
+      auto marked = [&] { return len >= suffix && !strcmp(guest + len - suffix, marker); };
+      if (marked()) {
         struct stat st;
-        if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_nlink == 0) len -= suffix;
+        if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_nlink == 0) {
+          // Unlink may have raced the first read of a literal suffix. Only
+          // remove the marker from a path sampled after seeing zero links.
+          if (!fd_guest_path(fd, guest)) return Sys::fail(d::EBADF_);
+          len = strlen(guest);
+          if (marked()) len -= suffix;
+        }
       }
       if (len > 1023) len = 1023;
       memcpy(gp<char>(arg), guest, len);
