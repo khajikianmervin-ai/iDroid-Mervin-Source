@@ -54,6 +54,17 @@
             android:theme="@style/Theme.Idroid"
             android:taskAffinity="dev.idroid.panel.settings"
             android:screenOrientation="portrait" />
+        <provider android:name=".IosFiles" android:authorities="dev.idroid.panel.files"
+            android:exported="true" android:grantUriPermissions="true"
+            android:permission="android.permission.MANAGE_DOCUMENTS">
+            <intent-filter>
+                <action android:name="android.content.action.DOCUMENTS_PROVIDER" />
+            </intent-filter>
+        </provider>
+        <activity android:name=".BackupActivity" android:exported="false"
+            android:theme="@android:style/Theme.Material.NoActionBar"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:screenOrientation="portrait" />
         <activity
             android:name=".SetupActivity"
             android:exported="false"

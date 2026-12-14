@@ -50,9 +50,24 @@ final class Kernel {
 
     /** Boots iOS unless it is running already (from this or an earlier app process). */
     static synchronized State boot(Context c) {
+        return boot(c, false);
+    }
+
+    static synchronized State safeBoot(Context c) throws IOException {
+        if (Device.current(c) != Device.PHONE || !hasFirmware(c) || BackupActivity.busy || DownloadService.running())
+            throw new IOException(c.getString(R.string.settings_device_busy));
+        offline(c);
+        return boot(c, true);
+    }
+
+    private static State boot(Context c, boolean safe) {
         if (!hasFirmware(c)) return State.NO_FIRMWARE;
         if (process != null && process.isAlive()) return State.RUNNING;
         ExitReport.finish();
+        if (Device.current(c) == Device.PHONE) {
+            try { Volumes.recover(home(c)); }
+            catch (IOException e) { Log.e(TAG, "Data volume unavailable", e); return State.FAILED; }
+        }
         NetworkLink.start(c, home(c));
         panelPort = savedPort(c);  // of a system an earlier app process booted
         if (panelAnswers()) {
@@ -66,7 +81,7 @@ final class Kernel {
         BootStats boot = new BootStats(android.os.SystemClock.elapsedRealtime(), DisplayLink.frames());
         stats = boot;
         File home = home(c);
-        java.util.List<String> extra = lines(new File(home, "ikernel.args"));
+        java.util.List<String> extra = safe ? java.util.Collections.emptyList() : lines(new File(home, "ikernel.args"));
         Integer override = overridePort(extra);
         int port = override != null ? override : freePorts();
         HomeReady.forget(c);  // the new system says again when its Home Screen is up
@@ -86,7 +101,7 @@ final class Kernel {
             cmd.add(WifiLink.socketPath(c).getPath());
         }
         // Read once so a change during startup takes effect on the next boot.
-        boolean camera = device != Device.PHONE || c.getSharedPreferences("panel", Context.MODE_PRIVATE)
+        boolean camera = device != Device.PHONE || !safe && c.getSharedPreferences("panel", Context.MODE_PRIVATE)
                 .getBoolean(CameraLink.ENABLED, true);
         GuestFiles.install(c, new File(home, "root"), camera);
         // Hardware rendering, where the GPU's host starts.
@@ -124,7 +139,7 @@ final class Kernel {
             cmd.add("--touch-rotate");
             cmd.add("0");
         }
-        java.util.List<String> gpu = Gpu.start(c, home, display, camera);
+        java.util.List<String> gpu = safe ? java.util.Collections.emptyList() : Gpu.start(c, home, display, camera);
         cmd.addAll(gpu);
         boolean cpuDisplay = gpu.isEmpty() || gpu.contains("--gpu-only");
         if (cpuDisplay) {
@@ -155,7 +170,7 @@ final class Kernel {
         cmd.addAll(extra);
         boolean requestsGpu = BootStats.requestsGpu(cmd);
         if (device.ios()) Locales.apply(c, new File(home, "root"));  // Android's languages, region, clock format
-        java.util.List<String> program = lines(new File(home, "ikernel.run"));
+        java.util.List<String> program = safe ? java.util.Collections.emptyList() : lines(new File(home, "ikernel.run"));
         if (program.isEmpty()) cmd.add("/sbin/launchd"); else cmd.addAll(program);
         File ended = new File(home, "ikernel.reboot");
         ended.delete();  // what an earlier system said as it ended
@@ -302,6 +317,28 @@ final class Kernel {
         while (panelAnswers() && android.os.SystemClock.uptimeMillis() < deadline)
             android.os.SystemClock.sleep(50);
         Device.select(c, d);
+    }
+    static synchronized void offline(Context c) throws IOException {
+        synchronized (bootLock) { ++generation; }
+        switchTo(c, Device.PHONE);
+        if (panelAnswers()) throw new IOException("iOS is still running");
+        for (int i = 0; i < 30; ++i) {
+            File[] all = new File("/proc").listFiles();
+            if (all == null) throw new IOException("Cannot check iOS processes");
+            boolean alive = false;
+            for (File f : all) {
+                try {
+                    if (Os.stat(f.getPath()).st_uid == android.os.Process.myUid()
+                            && Os.readlink(f + "/exe").endsWith("/libikernel.so")) {
+                        alive = true;
+                        break;
+                    }
+                } catch (ErrnoException ignored) { }
+            }
+            if (!alive) return;
+            android.os.SystemClock.sleep(100);
+        }
+        throw new IOException("iOS processes are still running");
     }
 
     /** Where a deleted system goes until it is all deleted (deleteSystem, finishDeleting). */

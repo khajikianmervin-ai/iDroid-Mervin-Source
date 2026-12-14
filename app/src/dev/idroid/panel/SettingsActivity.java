@@ -239,6 +239,11 @@ public final class SettingsActivity extends Activity {
             LinearLayout desktop = group(null);
             desktopDetail = row(desktop, getString(R.string.mac_desktop_title), desktopSummary(), v -> go(Page.MAC_DESKTOP));
         }
+        if (current == Device.PHONE && current.installed(this))
+            row(g, getString(R.string.safe_start), getString(R.string.safe_detail), v -> safeStart());
+        if (current == Device.PHONE)
+            row(g, getString(R.string.backup_title), getString(R.string.backup_detail), v ->
+                    startActivity(new android.content.Intent(this, BackupActivity.class)));
         boolean installed = false;
         for (Device d : Device.listed()) installed |= d.installed(this);
         if (installed)
@@ -247,6 +252,8 @@ public final class SettingsActivity extends Activity {
         if (!deleting && Kernel.trash(this).exists())
             finishDeleting(null);  // what a deletion the app was ended in left
         if (current.ios()) {
+            row(g, getString(R.string.shared_folder), getString(R.string.shared_detail),
+                    v -> IosFiles.showFolder(this));
             row(g, getString(R.string.ipa_pick), getString(R.string.ipa_pick_detail, current.system),
                     v -> InstallActivity.pick(this));
             row(g, getString(R.string.share_install), getString(current == Device.PAD ? R.string.share_detail_pad : R.string.share_detail),
@@ -394,8 +401,9 @@ public final class SettingsActivity extends Activity {
      * firmware is downloaded or installed: that is the current device's.
      */
     private void switchTo(Device d) {
-        if (DownloadService.running()) {
-            android.widget.Toast.makeText(this, R.string.settings_device_busy, android.widget.Toast.LENGTH_LONG).show();
+        if (DownloadService.running() || BackupActivity.busy) {
+            android.widget.Toast.makeText(this, BackupActivity.busy ? R.string.backup_busy
+                    : R.string.settings_device_busy, android.widget.Toast.LENGTH_LONG).show();
             return;
         }
         new android.app.AlertDialog.Builder(this)
@@ -453,7 +461,7 @@ public final class SettingsActivity extends Activity {
                         + (now ? "\n\n" + getString(R.string.settings_delete_system_running, d.name) : ""))
                 .setNegativeButton(android.R.string.cancel, null)
                 .setPositiveButton(R.string.settings_delete_system_delete, (dialog, which) -> {
-                    if (DownloadService.running() || deleting) return;
+                    if (BackupActivity.busy || DownloadService.running() || deleting) return;
                     deleting = true;
                     final android.content.Context app = getApplicationContext();
                     new Thread(() -> {
@@ -1012,6 +1020,34 @@ public final class SettingsActivity extends Activity {
                         .show();
             });
         }, "probe-mac").start();
+    }
+
+    private boolean startingSafe;
+
+    private void safeStart() {
+        if (startingSafe || deleting) return;
+        new AlertDialog.Builder(this).setTitle(R.string.safe_start).setMessage(R.string.safe_detail)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(android.R.string.ok, (dialog, which) -> {
+                    if (startingSafe || deleting) return;
+                    startingSafe = true;
+                    Volumes.transfers.execute(() -> {
+                        String failure = null;
+                        try {
+                            if (Kernel.safeBoot(getApplicationContext()) != Kernel.State.RUNNING)
+                                failure = getString(R.string.safe_failed);
+                        } catch (java.io.IOException | RuntimeException e) {
+                            failure = getString(R.string.safe_failed) + " " + e.getMessage();
+                        }
+                        String error = failure;
+                        runOnUiThread(() -> {
+                            startingSafe = false;
+                            if (isDestroyed() || isFinishing()) return;
+                            if (error == null) openMainActivity();
+                            else android.widget.Toast.makeText(this, error, android.widget.Toast.LENGTH_LONG).show();
+                        });
+                    });
+                }).show();
     }
 
     private void openMainActivity() {
