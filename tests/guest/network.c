@@ -8,6 +8,7 @@
 #include <mach/mach.h>
 #include <sys/fileport.h>
 #include <net/if.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/sysctl.h>
@@ -142,12 +143,16 @@ static int refused(void) {
   socklen_t size = sizeof addr;
   struct pollfd ready = {fd, POLLOUT, 0};
   struct ConnInfo info = {};
-  int error = 0;
-  socklen_t len = sizeof error;
+  // Queue lengths and TCP statistics are observations, not a read of SO_ERROR.
+  int error = 0, queued = 0;
+  uint8_t state;
+  socklen_t len = sizeof error, bytes = sizeof queued, n = sizeof state;
   int bad = server < 0 || fd < 0 || bind(server, (struct sockaddr*)&addr, size) ||
             getsockname(server, (struct sockaddr*)&addr, &size) || fcntl(fd, F_SETFL, O_NONBLOCK) ||
             connect(fd, (struct sockaddr*)&addr, size) != -1 || errno != EINPROGRESS ||
             poll(&ready, 1, 3000) != 1 || ioctl(fd, 0xc0407398ul, &info) != -1 ||
+            getsockopt(fd, SOL_SOCKET, SO_NREAD, &queued, &bytes) ||
+            getsockopt(fd, IPPROTO_TCP, TCP_CONNECTION_INFO, &state, &n) ||
             getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) || error != ECONNREFUSED ||
             getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) || error;
   if (server >= 0) close(server);

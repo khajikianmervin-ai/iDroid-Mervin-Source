@@ -31,7 +31,7 @@ import java.util.function.Supplier;
  */
 final class MacControls extends FrameLayout {
     // USB HID Keyboard/Keypad usage codes (page 0x07).
-    private static final int HID_RETURN = 0x28;
+    private static final int HID_RETURN = PanelLink.USAGE_RETURN;
     private static final int HID_ESCAPE = 0x29;
     private static final int HID_BACKSPACE = 0x2A;
     private static final int HID_TAB = 0x2B;

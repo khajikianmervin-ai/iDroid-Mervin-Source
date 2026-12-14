@@ -580,10 +580,96 @@ int main() {
       check(set(2, 0x10) == 0 && at[57] == 2 && at[100] == 0, "another one set later does not bring it back");
       check(take(id, 0x3fffff) == 0 && at[56] == 0 && at[57] == 0, "all of them taken away");
       check(take(id + 1, 0x4000) != 0, "there is none to take from a surface that does not exist");
+
+      // Key-value attachments (selectors 9, 10, 11) coexist with bulk attachments (method 27 / trap 9)
+      // and clean up ios-<id>-kv when the surface's last reference is dropped.
+      auto push_u32 = [](std::string& s, uint32_t w) {
+        s.append(reinterpret_cast<const char*>(&w), 4);
+      };
+      auto push_str_tok = [&](std::string& s, uint32_t type, bool end, const char* text) {
+        size_t n = strlen(text) + 1;
+        push_u32(s, (end ? 0x80000000u : 0u) | (type << 24) | static_cast<uint32_t>(n));
+        s.append(text, n);
+        while (s.size() & 3u) s.push_back('\0');
+      };
+      auto kv_hdr = [&](uint32_t surf_id) {
+        std::string s(12, '\0');
+        memcpy(s.data(), &surf_id, 4);
+        return s;
+      };
+      auto kv_get = [&](uint32_t surf_id, const char* key, std::vector<uint8_t>& reply) {
+        std::string arg = kv_hdr(surf_id);
+        arg.append(key, strlen(key) + 1);
+        reply.clear();
+        return iosurface::method(10, {}, arg, nullptr, out, reply);
+      };
+      auto kv_remove = [&](uint32_t surf_id, const char* key, std::vector<uint8_t>& reply) {
+        std::string arg = kv_hdr(surf_id);
+        arg.append(key, strlen(key) + 1);
+        reply.clear();
+        return iosurface::method(11, {}, arg, nullptr, out, reply);
+      };
+      auto st_word = [&](uint64_t off) {
+        uint32_t w = 0;
+        memcpy(&w, reinterpret_cast<const uint8_t*>(state + off), 4);
+        return w;
+      };
+
+      // Single-key set_value ([value, key]) and bulk attachment coexist cleanly.
+      check(set(3, 0x4000) == 0 && at[100] == 3, "bulk attachment still active before KV writes");
+      std::string set1 = kv_hdr(id);
+      push_u32(set1, 0x000000d3u);
+      push_u32(set1, 0x80000000u | (2u << 24) | 2u);
+      push_str_tok(set1, 9, false, "Val1");
+      push_str_tok(set1, 8, true, "Key1");
+      std::vector<uint8_t> reply;
+      check(iosurface::method(9, {}, set1, nullptr, out, reply) == 0 && reply.size() == 4,
+            "selector 9 sets single KV attachment");
+      uint32_t seed1 = 0;
+      if (reply.size() == 4) memcpy(&seed1, reply.data(), 4);
+      check(seed1 != 0 && st_word(0x20) == seed1 && st_word(0x28) > 0 && at[100] == 3,
+            "KV set updates kStAttachSeed/kStAttachSize without disturbing kStBulk");
+      check(kv_get(id, "Key1", reply) == 0 && reply.size() > 16, "selector 10 retrieves stored key");
+      uint32_t got_seed = 0, got_magic = 0;
+      if (reply.size() >= 16) {
+        memcpy(&got_seed, reply.data(), 4);
+        memcpy(&got_magic, reply.data() + 12, 4);
+      }
+      check(got_seed == seed1 && got_magic == 0x000000d3u &&
+                std::string(reinterpret_cast<const char*>(reply.data() + 12), reply.size() - 12).find("Val1") !=
+                    std::string::npos,
+            "selector 10 reply carries matching seed and OSSerializeBinary value");
+      check(kv_get(id, "Missing", reply) == 0 && reply.empty(), "selector 10 returns empty for missing key");
+
+      // Dict set_value with shared kOSSerializeObject (type 12) reference survives removing first key.
+      std::string set_dict = kv_hdr(id);
+      push_u32(set_dict, 0x000000d3u);
+      push_u32(set_dict, 0x80000000u | (1u << 24) | 2u);  // objs[0]: dict
+      push_str_tok(set_dict, 8, false, "SharedA");         // objs[1]
+      push_str_tok(set_dict, 9, false, "SharedVal");       // objs[2]
+      push_str_tok(set_dict, 8, false, "SharedB");         // objs[3]
+      push_u32(set_dict, 0x80000000u | (12u << 24) | 2u);  // ref -> objs[2]
+      reply.clear();
+      check(iosurface::method(9, {}, set_dict, nullptr, out, reply) == 0 && reply.size() == 4,
+            "selector 9 accepts dict with kOSSerializeObject ref");
+      check(kv_remove(id, "SharedA", reply) == 0 && reply.size() == 4, "selector 11 removes SharedA");
+      check(kv_get(id, "SharedA", reply) == 0 && reply.empty(), "removed SharedA is absent");
+      check(kv_get(id, "SharedB", reply) == 0 && reply.size() > 16 &&
+                std::string(reinterpret_cast<const char*>(reply.data() + 12), reply.size() - 12).find("SharedVal") !=
+                    std::string::npos,
+            "SharedB stays intact after removing SharedA");
+      check(kv_get(id, "", reply) == 0 && reply.size() > 20, "selector 10 empty key returns all attachments dict");
+      check(kv_remove(id, "", reply) == 0 && st_word(0x28) == 0, "selector 11 empty key clears all and zeros size");
+      // Leave one key present before trap(5) so rmdir(g_shm_dir) verifies drop_global unlinks ios-<id>-kv.
+      check(iosurface::method(9, {}, set1, nullptr, out, reply) == 0 && at[100] == 3,
+            "KV re-set before release leaves bulk attachment intact");
+      check(take(id, 0x4000) == 0 && at[100] == 0 && st_word(0x28) > 0,
+            "trap 9 clears bulk attachment without clearing KV store");
+
       const uint64_t a[6] = {id};
-      iosurface::trap(5, a);  // its last reference, and its file
+      iosurface::trap(5, a);  // its last reference, and its files (ios-<id> and ios-<id>-kv)
     }
-    rmdir(path::g_shm_dir);
+    check(rmdir(path::g_shm_dir) == 0, "surface release cleans up ios-<id> and ios-<id>-kv");
   }
 
   if (failures) {

@@ -49,6 +49,7 @@
     <string name="diag_service_gpu">CPU（部分功能使用 GPU）</string>
     <string name="gpu_apps">GPU 可以绘制手表的表盘和应用；屏幕由处理器合成。</string>
     <string name="gpu_camera_unavailable">iPhone 相机需要 GPU 加速，当前无法使用。</string>
+    <string name="gpu_apps_device">GPU 可以绘制应用；屏幕由处理器合成。</string>
     <string name="gpu_no_host">这个版本的 App 不带 GPU 支持：iOS 将用处理器绘制。</string>
     <string name="gpu_old_android">硬件渲染需要 Android 11 或更新版本。iOS 将使用 CPU 绘制。</string>
     <string name="gpu_refused">GPU 无法为 iOS 绘制：iOS 将用处理器绘制（较慢）。</string>

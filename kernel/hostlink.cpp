@@ -32,6 +32,7 @@
 #include <vector>
 
 #include "battery.h"
+#include "sensors.h"
 #include "log.h"
 #include "pidfd.h"
 #include "shm.h"
@@ -57,6 +58,8 @@ constexpr uint32_t kNoPicturesMagic = 0x504e4449;  // 'IDNP'
 constexpr uint32_t kSensorRateMagic = 0x52534449;  // 'IDSR'
 constexpr uint32_t kSensorMagic = 0x4e534449;      // 'IDSN'
 constexpr uint32_t kDeviceMotionMagic = 0x4d444449;  // 'IDDM'
+constexpr uint32_t kStylusAttrMagic = 0x41504449;    // 'IDPA'
+constexpr uint32_t kStylusMagic = 0x4e504449;        // 'IDPN'
 
 pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t g_cond = PTHREAD_COND_INITIALIZER;
@@ -106,6 +109,7 @@ void* touch_main(void* arg) {
   uint8_t pkt[20];
   size_t have = 0;
   uint64_t at = 0;  // when the client's touches happened, as it last said
+  float pen_pressure = 0.f, pen_altitude = 0.f, pen_azimuth = 0.f;
   while (true) {
     ssize_t r = recv(fd, pkt + have, sizeof pkt - have, 0);
     if (r < 0 && errno == EINTR) continue;
@@ -153,6 +157,21 @@ void* touch_main(void* arg) {
       in.kind = Input::kKey;
       in.a = w[0] << 16 | (w[1] & 0xffff);
       in.b = w[2];
+    } else if (magic == kStylusAttrMagic) {
+      memcpy(&pen_pressure, &w[0], 4);
+      memcpy(&pen_altitude, &w[1], 4);
+      memcpy(&pen_azimuth, &w[2], 4);
+      continue;
+    } else if (magic == kStylusMagic) {
+      in.kind = Input::kStylus;
+      in.a = w[0];
+      in.b = w[1];
+      memcpy(&in.x, &w[2], 4);
+      memcpy(&in.y, &w[3], 4);
+      in.pressure = pen_pressure;
+      in.altitude = pen_altitude;
+      in.azimuth = pen_azimuth;
+      in.time_ns = at;
     } else if (magic == kWheelMagic) {
       in.kind = Input::kWheel;
       memcpy(&in.y, &w[0], 4);
@@ -375,9 +394,10 @@ void* listen_main(void*) {
   return nullptr;
 }
 
-// ---- the battery ----
+// ---- the battery (and location reports on the same link) ----
 
-constexpr uint32_t kBatteryMagic = 0x54424449;  // 'IDBT'
+constexpr uint32_t kBatteryMagic = 0x54424449;   // 'IDBT'
+constexpr uint32_t kLocationMagic = 0x434c4449;  // 'IDLC' (kernel/sensors.h)
 std::mutex g_battery_fds_lock;
 int g_battery_listener = -1;
 int g_battery_client = -1;
@@ -417,21 +437,35 @@ void* battery_main(void*) {
     ucred peer{};
     socklen_t len = sizeof peer;
     if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) == 0 && peer.uid == uid) {
-      uint8_t record[4 + sizeof(battery::Report)];
-      size_t have = 0;
+      // Each record is its magic, then a body whose size the magic gives.
+      static_assert(sizeof(sensors::Report) >= sizeof(battery::Report));
+      uint8_t record[4 + sizeof(sensors::Report)];
+      size_t have = 0, need = 4;
       while (true) {
-        ssize_t r = recv(fd, record + have, sizeof record - have, 0);
+        ssize_t r = recv(fd, record + have, need - have, 0);
         if (r < 0 && errno == EINTR) continue;
         if (r <= 0) break;
         have += static_cast<size_t>(r);
-        if (have < sizeof record) continue;
-        have = 0;
+        if (have < need) continue;
         uint32_t magic;
         memcpy(&magic, record, 4);
-        if (magic != kBatteryMagic) break;
-        battery::Report reading;
-        memcpy(&reading, record + 4, sizeof reading);
-        if (valid_battery_report(reading)) battery::report(reading);
+        if (need == 4) {
+          if (magic == kBatteryMagic) need += sizeof(battery::Report);
+          else if (magic == kLocationMagic) need += sizeof(sensors::Report);
+          else break;
+          continue;
+        }
+        have = 0;
+        need = 4;
+        if (magic == kBatteryMagic) {
+          battery::Report reading;
+          memcpy(&reading, record + 4, sizeof reading);
+          if (valid_battery_report(reading)) battery::report(reading);
+        } else {
+          sensors::Report report;
+          memcpy(&report, record + 4, sizeof report);
+          sensors::report_location(report);
+        }
       }
     }
     std::lock_guard<std::mutex> hold(g_battery_fds_lock);
