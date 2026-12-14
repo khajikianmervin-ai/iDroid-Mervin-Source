@@ -828,8 +828,10 @@ bool find_inode_at(const char* host_dir, const char* guest_dir, int32_t fsid, ui
       continue;
     struct stat st;
     if (lstat(h, &st) != 0) continue;
-    record_inode_path(fsid, st.st_ino, g);
     if (static_cast<uint64_t>(st.st_ino) == ino) {
+      // A single miss can visit 4096 entries and evict the entire 512-slot
+      // cache, including the rest of a bookmark's path. Keep only the hit.
+      record_inode_path(fsid, st.st_ino, g);
       snprintf(out, cap, "%s", g);
       found = true;
       break;

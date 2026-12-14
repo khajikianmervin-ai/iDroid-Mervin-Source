@@ -3,6 +3,7 @@
 // A directory with more entries than one getattrlistbulk buffer holds: every record must
 // lie inside the buffer, every name must come back once, and fts (removefile) must be
 // able to walk and delete it.
+#include <errno.h>
 #include <fcntl.h>
 #include <fts.h>
 #include <removefile.h>
@@ -10,8 +11,30 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/attr.h>
+#include <sys/mount.h>
+#include <sys/fsgetpath.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+// Resolving one missing bookmark component must not forget the others.
+// Put the target beyond the fallback walk's depth, so only the path learned
+// from getattrlist can answer. The wide directory exercises cache pressure.
+static int bookmark(const char* dir) {
+  char path[256], out[1024];
+  snprintf(path, sizeof path, "%s/deep", dir);
+  for (int i = 0; i < 10; ++i) {
+    if (i) strcat(path, "/d");
+    if (mkdir(path, 0700)) return 0;
+  }
+  struct attrlist al = {.bitmapcount = ATTR_BIT_MAP_COUNT, .commonattr = ATTR_CMN_FSID | ATTR_CMN_FILEID};
+  struct __attribute__((packed)) { uint32_t len; fsid_t fsid; uint64_t ino; } r;
+  if (getattrlist(path, &al, &r, sizeof r, 0)) return 0;
+  fsid_t fs = r.fsid;
+  if (fsgetpath(out, sizeof out, &fs, r.ino) < 0) return 0;
+  if (fsgetpath(out, sizeof out, &fs, UINT64_MAX) >= 0 || errno != ENOENT) return 0;
+  struct stat st;
+  return fsgetpath(out, sizeof out, &fs, r.ino) > 0 && !stat(out, &st) && st.st_ino == r.ino;
+}
 
 int main(void) {
   const char* dir = "/tmp/bigdir";
@@ -58,8 +81,10 @@ int main(void) {
     if (e->fts_info == FTS_F || e->fts_info == FTS_D) ++walked;
   fts_close(f);
   printf("fts: %d of %d\n", walked, kFiles + 1);
+  int kept = bookmark(dir);
+  printf("bookmark after miss: %s\n", kept ? "found" : "lost");
   int rr = removefile(dir, NULL, REMOVEFILE_RECURSIVE);
   printf("removefile: %d, directory %s\n", rr, access(dir, F_OK) == 0 ? "still there" : "gone");
-  printf(total == kFiles && once == kFiles && !bad && walked == kFiles + 1 && rr == 0 ? "done\n" : "FAILED\n");
+  printf(total == kFiles && once == kFiles && !bad && walked == kFiles + 1 && kept && rr == 0 ? "done\n" : "FAILED\n");
   return 0;
 }
