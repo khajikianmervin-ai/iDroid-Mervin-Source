@@ -61,7 +61,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 final class PanelView extends SurfaceView implements SurfaceHolder.Callback, PanelLink.Listener {
     /**
      * The rate to ask for with saver off: the guest's own, as it reports it
-     * (onRefreshRate). Never raised above it (see saverObserver).
+     * (onPower). Never raised above it (see saverObserver).
      */
     private volatile int requestedHz;
     private volatile boolean saverOn;  // saver as last applied; any thread
@@ -285,8 +285,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         getContext().getContentResolver().registerContentObserver(
                 Settings.Global.getUriFor("low_power"), false, saverObserver);
-        int hz = requestedHz;
-        if (hz > 0) onRefreshRate(hz);
+        if (requestedHz > 0) applyRateNow();
     }
 
     @Override
@@ -1137,12 +1136,21 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     @Override
-    public void onPower(boolean on) {
-        panelOn = on;
+    public void onPower(PanelLink source, boolean on, int hz) {
+        // A stopped reader may finish a packet after the replacement has sent its state.
+        synchronized (lock) {
+            if (source != link) return;
+            panelOn = on;
+            // Keep the maximum reported rate until clearFailure resets it.
+            if (hz > requestedHz) requestedHz = hz;
+        }
+        if (hz > 0) applyRateNow();
         placeLayer();
         draw();
         refreshControls();
-        post(() -> keepScreenOn(on));
+        post(() -> {
+            if (source == link) keepScreenOn(panelOn);
+        });
     }
 
     /** Whether iOS's screen is on (its side button, Auto-Lock). */
@@ -1166,22 +1174,6 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
     }
 
-    /**
-     * iOS draws `hz` times a second at most: this window asks for the mode of the screen that
-     * refreshes so (the slowest that is fast enough, of those as large as the one it is in),
-     * and the layer of the GPU's pictures for that rate. What the system gives is its to say.
-     * Battery saver caps those requests at 60 Hz while it is on and lets them back to
-     * the guest's own rate when it goes off (saverObserver); the guest's own beat,
-     * set at boot to the capped peak, does not move.
-     */
-    @Override
-    public void onRefreshRate(int hz) {
-        // Heard again at each panel power change: never back below the most this
-        // guest has reported (clearFailure resets it between boots).
-        if (hz > requestedHz) requestedHz = hz;
-        applyRateNow();
-    }
-
     /** Whether battery saver is on now. */
     private boolean saverOnNow() {
         PowerManager pm = getContext().getSystemService(PowerManager.class);
@@ -1196,7 +1188,14 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         return requestedHz > 0 ? Math.min(hz, requestedHz) : hz;
     }
 
-    /** Asks for the rate the display allows now. Any thread. */
+    /**
+     * iOS draws `hz` times a second at most: this window asks for the mode of the screen that
+     * refreshes so (the slowest that is fast enough, of those as large as the one it is in),
+     * and the layer of the GPU's pictures for that rate. What the system gives is its to say.
+     * Battery saver caps those requests at 60 Hz while it is on and lets them back to
+     * the guest's own rate when it goes off (saverObserver); the guest's own beat,
+     * set at boot to the capped peak, does not move.
+     */
     private void applyRateNow() {
         boolean saver = saverOnNow();
         saverOn = saver;
