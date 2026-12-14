@@ -433,9 +433,10 @@ public final class SetupActivity extends Activity {
             next.setEnabled(false);
             return;
         }
+        int appsMsg = Device.current(this) == Device.WATCH ? R.string.gpu_apps : R.string.gpu_apps_device;
         int what = gpu == Gpu.Probe.YES ? R.string.gpu_ok
                 : gpu == Gpu.Probe.EXPERIMENTAL ? R.string.gpu_experimental
-                : gpu == Gpu.Probe.APPS ? R.string.gpu_apps
+                : gpu == Gpu.Probe.APPS ? appsMsg
                 : gpu == Gpu.Probe.SERVICES ? R.string.gpu_services
                 : gpu == Gpu.Probe.NO_HOST ? R.string.gpu_no_host : R.string.gpu_refused;
         int color = gpu == Gpu.Probe.YES || gpu == Gpu.Probe.APPS ? GREEN

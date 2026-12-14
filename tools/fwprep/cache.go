@@ -46,6 +46,7 @@ const (
 )
 
 type codePatch struct {
+	padCPU      bool   // CPU overlay target verified on the pad as well as the phone
 	cpuSubcache string // when set, validate here and apply privately on the CPU only
 	addr        uint64
 	expect      []uint32
@@ -71,6 +72,13 @@ var codePatches = []codePatch{
 	// renderer() returns. (Where the GPU's host runs, ikernel undoes this at load:
 	// kernel/loader.cpp.)
 	{addr: 0x184301BB4, expect: []uint32{0xD503237F}, words: []uint32{branch(0x184301BB4, 0x1846713D8)}},
+	// QuartzCore query_displays starts a five-second retry budget before
+	// the first synchronous CASGetDisplays. At boot that call alone took
+	// 30.6 s on a Pixel 6 and returned 0xfb294002 (server not ready).
+	// chronod aborted before its first retry (#1847). Give the existing
+	// retry loop 40 s: add x21, x19, x0, lsl #3 (start + 8 * five seconds).
+	// The retry interval, success path and permanent errors stay the same.
+	{addr: 0x1843D6800, sum: "8b3b581f56412ca9ec38b6012a149fedef4e60d9e607670a29d4c888a4babdca", words: []uint32{0x8B000E75}},
 	// CAMetalContextCreate() waits 30 s for an IOAcceleratorES service: return NULL at once.
 	{addr: 0x1846BA540, words: []uint32{0xD2800000, 0xD65F03C0}},
 	// PencilKit: +[PKMetalResourceHandler sharedResourceHandlerWithDevice:] makes a handler
@@ -118,6 +126,13 @@ var codePatches = []codePatch{
 	// str x9, [x20, #8856]; nop.
 	{addr: 0x1843DA054, sum: "8714623e3f17da9f3d6fa1091a8f07e2f3e8afef6ea551aee478ea6ac0fe2ecb",
 		words: []uint32{0xF9415909, 0xB27D0129, 0xF9114E89, 0xD503201F}},
+	// WebCore PlatformCALayer::contentsFormatForLayer: request standard
+	// contents (mov w0, #1) for the software window server. With a P3 display
+	// the web process otherwise paints b3a8 and w30r tiles that the software
+	// compositor leaves blank even though links on the page work. Keep the
+	// display gamut for UIKit assets and the GPU compositor's formats.
+	{addr: 0x1A0687AC4, cpuSubcache: ".09", padCPU: true, sum: "3d086ff82ea1aca123d2ffba7a39a3b1fc80e502cc87552cc678999a2c44e7ec",
+		words: []uint32{0x52800020}},
 	// PosterBoard _imageForView: builds CARenderer options with a Metal command
 	// queue. Without a device that queue is nil and NSDictionary raises (#1343).
 	{addr: posterPC, cpuSubcache: ".36", sum: "b0231dcf2ed0a506533eed70b809c2644cbfa6f3719e1a3270c6dd7bf5f69915",
@@ -745,10 +760,10 @@ func saveRestoreFiles(dir string) error {
 	return saveAppsRestore(dir)
 }
 
-// The phone and pad have different UIKit addresses. Only the verified phone
-// cache gets these words. As with the watch restore list, ikernel applies
-// them to private mappings, here only when there is no GPU.
+// The phone and pad have different UIKit addresses. Only include explicitly
+// verified targets on the pad. The overlay modifies private mappings only.
 const phoneCacheUUID = "2031cc2ca338374fac86d04d7e4b2b5c"
+const padCacheUUID = "a9b5c49dec3a39079f126fb734da05a1"
 const cpuFile = "idroid-cpu"
 
 // Also runs on an existing install from fwprep job. Only read the
@@ -765,15 +780,16 @@ func saveCPUOverlay(dir string) error {
 	var uuid [16]byte
 	_, err = f.ReadAt(uuid[:], 0x58)
 	f.Close()
-	if err != nil || hex.EncodeToString(uuid[:]) != phoneCacheUUID {
+	id := hex.EncodeToString(uuid[:])
+	if err != nil || (id != phoneCacheUUID && id != padCacheUUID) {
 		return nil
 	}
 
 	path := filepath.Join(dir, cpuFile)
 	var out strings.Builder
-	fmt.Fprintf(&out, "uuid %s\n", phoneCacheUUID)
+	fmt.Fprintf(&out, "uuid %s\n", id)
 	for _, p := range codePatches {
-		if p.cpuSubcache == "" {
+		if p.cpuSubcache == "" || (id == padCacheUUID && !p.padCPU) {
 			continue
 		}
 		if err := checkCPUCode(filepath.Join(dir, main+p.cpuSubcache), p); err != nil {
@@ -1106,7 +1122,7 @@ func patchCache(dir string) error {
 // each version of the list (a patch already made is left). The Data volume is not touched.
 const (
 	watchCachePatchVersion = "2\n"       // 1: the empty face gallery; 2: appsRestoreFile
-	phoneCachePatchVersion = "phone-1\n" // 1: the display's gamut (an iPad's too)
+	phoneCachePatchVersion = "phone-2\n" // 1: display gamut; 2: display query retry budget (also iPad)
 )
 
 func refreshCachePatches(root string) error {

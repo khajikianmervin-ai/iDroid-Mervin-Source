@@ -6,6 +6,7 @@ import android.content.Context;
 import android.util.Log;
 
 import java.io.ByteArrayOutputStream;
+import java.io.EOFException;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -111,9 +112,9 @@ final class FirmwareDownload {
         File part = part(c, member), list = chunks(c, member);
         long[] got = new long[(int) ((size + CHUNK - 1) / CHUNK)];
         if (!part.exists()) return got;
+        long have = part.length();
+        if (have > size) return got;  // not this member's
         if (!list.exists()) {
-            long have = part.length();
-            if (have > size) return got;  // not this member's
             for (int i = 0; i < got.length; i++) got[i] = Math.max(0, Math.min(chunkSize(size, i), have - i * CHUNK));
             return got;
         }
@@ -132,7 +133,10 @@ final class FirmwareDownload {
                 int i = Integer.parseInt(plus < 0 ? line : line.substring(0, plus));
                 if (i < 0 || i >= got.length) continue;
                 long n = plus < 0 ? chunkSize(size, i) : Long.parseLong(line.substring(plus + 1));
-                if (n >= 0 && n <= chunkSize(size, i)) got[i] = Math.max(got[i], n);
+                if (n >= 0 && n <= chunkSize(size, i)) {
+                    // A progress record cannot vouch for bytes past the end of a truncated part.
+                    got[i] = Math.max(got[i], Math.min(n, have - i * CHUNK));
+                }
             } catch (NumberFormatException e) {
                 // not a line of this format: ignored
             }
@@ -284,7 +288,7 @@ final class FirmwareDownload {
 
     // ---- the archive ----
 
-    private static final class Member {
+    static final class Member {
         String name;
         int method;       // 0 stored, 8 deflated
         long crc, size, compressedSize, header;  // header: the local header's offset
@@ -360,7 +364,9 @@ final class FirmwareDownload {
 
     // ---- the members ----
 
-    private void fetch(Member m) throws IOException {
+    void fetch(Member m) throws IOException {
+        if (m.method == 8 && m.size > (256L << 20))
+            throw new Failed("deflated member of " + m.size + " bytes", false);
         File part = part(context, m.name), whole = file(context, m.name), list = chunks(context, m.name);
         long size = m.compressedSize;
         long[] got = chunksGot(context, m.name, size);
@@ -376,7 +382,9 @@ final class FirmwareDownload {
             List<Integer> todo = new ArrayList<>();
             for (int i = 0; i < got.length; i++) if (got[i] < chunkSize(size, i)) todo.add(i);
             status.phase = Phase.DOWNLOADING;
-            if (!list.exists()) {
+            if (!list.exists() || part.length() < size) {
+                // Also replace a stale list before extending a short file: otherwise
+                // a second interruption would count the new zero-filled tail as data.
                 // A .part an earlier build wrote from its start, or none: the list says what of
                 // it is there before the .part is made whole size (which ends what an earlier
                 // build's .part says by its length). Written aside and renamed, so a list is
@@ -402,12 +410,17 @@ final class FirmwareDownload {
         if (m.method == 8) {
             File inflated = new File(part.getPath() + ".inflated");
             try {
-                if (inflateToFile(part, inflated, m.size) != m.crc) {
-                    inflated.delete();
-                    part.delete();
-                    list.delete();
+                if (inflateToFile(part, inflated, m.size) != m.crc)
                     throw new Failed(m.name + ": wrong checksum", false);
-                }
+            } catch (Failed corrupt) {
+                // The list marks the compressed bytes complete. Retrying with it would
+                // just inflate the same bad stream. Keep the other members and keep
+                // this one too on pause or an I/O failure writing the output.
+                inflated.delete();
+                part.delete();
+                list.delete();
+                status.done = have(context);
+                throw corrupt;
             } catch (IOException e) {
                 inflated.delete();
                 throw e;
@@ -573,7 +586,6 @@ final class FirmwareDownload {
     }
 
     private long inflateToFile(File src, File dst, long size) throws IOException {
-        if (size > (256L << 20)) throw new Failed("deflated member of " + size + " bytes", false);
         CRC32 crc = new CRC32();
         Inflater inf = new Inflater(true);
         long total = 0;
@@ -587,7 +599,7 @@ final class FirmwareDownload {
                 crc.update(buf, 0, n);
                 out.write(buf, 0, n);
             }
-        } catch (ZipException e) {
+        } catch (ZipException | EOFException e) {
             throw new Failed("bad deflated member", false);
         } finally {
             inf.end();

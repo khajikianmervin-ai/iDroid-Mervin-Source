@@ -699,7 +699,6 @@ void* audio_main(void* arg) {
   uint32_t format[4] = {};      // the driver's first record; format[0] == 0: not seen yet
   size_t may_lag = 0;           // bytes a client may be behind before it loses cycles (200 ms)
   int client = -1;
-  bool client_has_format = false;
   std::vector<uint8_t> out;     // what the client's socket has not taken yet
   std::vector<uint8_t> record(1 << 16);
   auto drop_client = [&] {
@@ -707,12 +706,14 @@ void* audio_main(void* arg) {
     client = -1;
     out.clear();
   };
+  // Queue the header as soon as both sides are ready. accept and a short
+  // sound's only PCM record can arrive in the same poll result.
+  auto queue_format = [&] {
+    if (client < 0 || !format[0]) return;
+    const uint8_t* f = reinterpret_cast<const uint8_t*>(format);
+    out.insert(out.end(), f, f + sizeof format);
+  };
   while (true) {
-    if (client >= 0 && !client_has_format && format[0]) {
-      const uint8_t* f = reinterpret_cast<const uint8_t*>(format);
-      out.insert(out.end(), f, f + sizeof format);
-      client_has_format = true;
-    }
     while (client >= 0 && !out.empty()) {
       ssize_t w = send(client, out.data(), out.size(), MSG_NOSIGNAL | MSG_DONTWAIT);
       if (w > 0) {
@@ -744,7 +745,7 @@ void* audio_main(void* arg) {
         int one = 1;
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
         client = fd;
-        client_has_format = false;
+        queue_format();
       }
     }
     if (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
@@ -762,9 +763,10 @@ void* audio_main(void* arg) {
           break;
         }
         memcpy(format, f, sizeof f);
+        queue_format();
         may_lag = static_cast<size_t>(f[1]) * f[2] * (f[3] / 8) / 5;
         logf("ikernel: speaker: %u Hz, %u channels, %u bits", f[1], f[2], f[3]);
-      } else if (client >= 0 && client_has_format && out.size() <= may_lag) {
+      } else if (client >= 0 && out.size() <= may_lag) {
         out.insert(out.end(), record.data(), record.data() + r);
       }
     }
