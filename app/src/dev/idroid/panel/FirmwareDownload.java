@@ -112,9 +112,9 @@ final class FirmwareDownload {
         File part = part(c, member), list = chunks(c, member);
         long[] got = new long[(int) ((size + CHUNK - 1) / CHUNK)];
         if (!part.exists()) return got;
+        long have = part.length();
+        if (have > size) return got;  // not this member's
         if (!list.exists()) {
-            long have = part.length();
-            if (have > size) return got;  // not this member's
             for (int i = 0; i < got.length; i++) got[i] = Math.max(0, Math.min(chunkSize(size, i), have - i * CHUNK));
             return got;
         }
@@ -133,7 +133,10 @@ final class FirmwareDownload {
                 int i = Integer.parseInt(plus < 0 ? line : line.substring(0, plus));
                 if (i < 0 || i >= got.length) continue;
                 long n = plus < 0 ? chunkSize(size, i) : Long.parseLong(line.substring(plus + 1));
-                if (n >= 0 && n <= chunkSize(size, i)) got[i] = Math.max(got[i], n);
+                if (n >= 0 && n <= chunkSize(size, i)) {
+                    // A progress record cannot vouch for bytes past the end of a truncated part.
+                    got[i] = Math.max(got[i], Math.min(n, have - i * CHUNK));
+                }
             } catch (NumberFormatException e) {
                 // not a line of this format: ignored
             }
@@ -379,7 +382,9 @@ final class FirmwareDownload {
             List<Integer> todo = new ArrayList<>();
             for (int i = 0; i < got.length; i++) if (got[i] < chunkSize(size, i)) todo.add(i);
             status.phase = Phase.DOWNLOADING;
-            if (!list.exists()) {
+            if (!list.exists() || part.length() < size) {
+                // Also replace a stale list before extending a short file: otherwise
+                // a second interruption would count the new zero-filled tail as data.
                 // A .part an earlier build wrote from its start, or none: the list says what of
                 // it is there before the .part is made whole size (which ends what an earlier
                 // build's .part says by its length). Written aside and renamed, so a list is
