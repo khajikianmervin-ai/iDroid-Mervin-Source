@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+// Embedded Mach-O code-signature parser for ikernel (codesign.cpp) and host tests.
+// Layouts and constants follow Darwin's mach-o/loader.h, mach-o/fat.h, and
+// CS_SuperBlob / CS_CodeDirectory (Security/CSCommon.h, kern/cs_blobs.h).
+
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>

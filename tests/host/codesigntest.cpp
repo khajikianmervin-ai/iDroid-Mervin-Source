@@ -127,8 +127,10 @@ int main() {
     check(sig.has_cdhash, "thin has cdhash");
     check(sig.slice_offset == 0, "thin slice_offset is 0");
     check(sig.superblob != nullptr && sig.superblob_len == sb.size(), "thin superblob copied");
-    check(sig.ents != nullptr && sig.ents_len == xml.size(), "thin xml ents copied");
-    check(sig.der != nullptr && sig.der_len == der.size(), "thin der ents copied");
+    check(sig.ents != nullptr && sig.ents_len == xml.size() &&
+          memcmp(sig.ents, xml.data(), xml.size()) == 0, "thin xml ents copied");
+    check(sig.der != nullptr && sig.der_len == der.size() &&
+          memcmp(sig.der, der.data(), der.size()) == 0, "thin der ents copied");
     free_parsed_sig(&sig);
   }
 
@@ -174,16 +176,15 @@ int main() {
     free_parsed_sig(&sig);
   }
 
-  // 5. Malformed cmdsize == 0 (must not infinite-loop).
+  // 5. Malformed cmdsize == 0 on an otherwise valid signed Mach-O (must reject, not repeat).
   {
-    std::vector<uint8_t> m(64, 0);
-    put_le32(&m[0], 0xFEEDFACF);
-    put_le32(&m[16], 2);   // ncmds
-    put_le32(&m[20], 32);  // sizeofcmds
-    put_le32(&m[32], 0x1d);
-    put_le32(&m[36], 0);   // cmdsize == 0
+    auto sb = make_superblob({{0, make_code_dir("com.example.zero", nullptr)}});
+    auto m = make_thin_macho(sb);
+    put_le32(&m[16], 2);  // ncmds
+    put_le32(&m[36], 0);  // cmdsize == 0
     ParsedSig sig{};
     check(!parse_buf(m, &sig), "cmdsize == 0 terminates and fails");
+    check(sig.ident[0] == 0 && sig.superblob == nullptr, "cmdsize == 0 extracts no signature");
     free_parsed_sig(&sig);
   }
 
@@ -216,7 +217,7 @@ int main() {
     free_parsed_sig(&sig);
   }
 
-  // 8. CodeDirectory with non-NUL-terminated ident and truncated team header.
+  // 8. CodeDirectory with non-NUL-terminated ident.
   {
     auto cd = make_code_dir("nonul", nullptr, false);
     auto sb = make_superblob({{0, cd}});
@@ -225,6 +226,23 @@ int main() {
     check(parse_buf(m, &sig), "bounded non-NUL ident parses safely");
     check(strcmp(sig.ident, "nonul") == 0, "non-NUL ident bounded to blen");
     check(sig.team[0] == 0, "absent team stays empty");
+    free_parsed_sig(&sig);
+  }
+
+  // 9. CodeDirectory declaring version 0x20200 with length < 52 bytes (blen >= 52 guard).
+  {
+    std::vector<uint8_t> cd(28, 0);
+    put_be32(&cd[0], 0xfade0c02);
+    put_be32(&cd[4], 28);
+    put_be32(&cd[8], 0x20200);
+    put_be32(&cd[20], 24);
+    memcpy(&cd[24], "ab", 3);
+    auto sb = make_superblob({{0, cd}});
+    auto m = make_thin_macho(sb);
+    ParsedSig sig{};
+    check(parse_buf(m, &sig), "short v0x20200 CodeDirectory parses safely");
+    check(strcmp(sig.ident, "ab") == 0, "short v0x20200 ident matches");
+    check(sig.team[0] == 0, "short v0x20200 leaves team empty");
     free_parsed_sig(&sig);
   }
 
