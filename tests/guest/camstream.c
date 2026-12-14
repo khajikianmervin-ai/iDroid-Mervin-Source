@@ -21,9 +21,7 @@ static int fail(const char* msg) {
 
 int main(int argc, char** argv) {
   const char* dev = argc > 1 ? argv[1] : "/dev/idroid-camera-telephoto-stream";
-  struct stat st;
-  if (stat(dev, &st) != 0) return fail("stat");
-  if (!S_ISCHR(st.st_mode)) return fail("not a char device");
+  // No stat: the kernel intercepts these paths in open() (devfs has no node for them).
   int fd = open(dev, O_RDWR | O_CLOEXEC);
   if (fd < 0) return fail("open");
 
