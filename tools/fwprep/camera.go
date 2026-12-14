@@ -34,6 +34,10 @@ const ultraWideCamera = "Back Ultra Wide Camera"
 // An iPad's only front camera (Center Stage), which becomes the "Front Camera".
 const padFrontCamera = "Front Ultra Wide Camera"
 
+// The telephoto the phone's own camera has but the D27 firmware does not (an iPhone 14 is
+// dual-camera): its D27 device is cloned from the back camera's profile entry.
+const telephotoCamera = "Back Telephoto Camera"
+
 var cameraLensKinds = map[string]struct {
 	stream int
 	port   string
@@ -41,13 +45,14 @@ var cameraLensKinds = map[string]struct {
 	"Back Camera":   {5, "PortTypeBack"},
 	ultraWideCamera: {6, "PortTypeBackSuperWide"},
 	"Front Camera":  {7, "PortTypeFront"},
+	telephotoCamera: {8, "PortTypeBackTelephoto"},
 }
 
 // profileLensName is the inventory's name of the D27 profile device `unique`, or "" for none: the
 // wide lenses by their own names, and the ultra wide one by any name that says so.
 func profileLensName(unique string) string {
 	switch unique {
-	case "Back Camera", "Front Camera", ultraWideCamera:
+	case "Back Camera", "Front Camera", ultraWideCamera, telephotoCamera:
 		return unique
 	}
 	folded := strings.ToLower(strings.ReplaceAll(unique, " ", ""))
@@ -142,6 +147,35 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens) ([]byte
 		return nil, err
 	}
 	devices, _ := profile["AVCaptureDevices"].([]any)
+	// The D27 profile is a dual-camera one: it has no telephoto device of its own. Where the
+	// phone has that lens, give it a device cloned from the back camera's entry (the session
+	// presets and stream formats are replaced with the telephoto lens's own below).
+	if _, ok := lenses[telephotoCamera]; ok {
+		hasTele := false
+		var backEntry map[string]any
+		for _, entry := range devices {
+			device, _ := entry.(map[string]any)
+			unique, _ := device["uniqueName"].(string)
+			if profileLensName(unique) == telephotoCamera {
+				hasTele = true
+			}
+			if unique == "Back Camera" {
+				backEntry = device
+			}
+		}
+		if !hasTele && backEntry != nil {
+			raw, err := plist.Marshal(backEntry, plist.BinaryFormat)
+			if err != nil {
+				return nil, err
+			}
+			var clone map[string]any
+			if _, err := plist.Unmarshal(raw, &clone); err != nil {
+				return nil, err
+			}
+			clone["uniqueName"] = telephotoCamera
+			devices = append(devices, clone)
+		}
+	}
 	var active []any
 	seen := map[string]bool{}
 	// The back camera's preset names, which the ultra wide device takes where it has none.

@@ -761,12 +761,14 @@ int ISPCaptureDeviceCreate(CFAllocatorRef alloc, CFTypeRef deviceID,
     if (!kind && [name isEqualToString:@"Back Camera"]) kind = 5;
     const char *path = kind == 5 ? "/dev/idroid-camera-stream"
                      : kind == 6 ? "/dev/idroid-camera-ultrawide-stream"
-                     : kind == 7 ? "/dev/idroid-camera-front-stream" : NULL;
+                     : kind == 7 ? "/dev/idroid-camera-front-stream"
+                     : kind == 8 ? "/dev/idroid-camera-telephoto-stream" : NULL;
     if (!path) continue;
     BOOL front = kind == 7;
     NSString *port = device[@"iDroidPortType"];
     if (![port isKindOfClass:[NSString class]])
-      port = front ? @"PortTypeFront" : kind == 6 ? @"PortTypeBackSuperWide" : @"PortTypeBack";
+      port = front ? @"PortTypeFront" : kind == 6 ? @"PortTypeBackSuperWide"
+           : kind == 8 ? @"PortTypeBackTelephoto" : @"PortTypeBack";
     NSDictionary *formats = device[@"MultiStream"][@"FigCaptureStreamFormats"];
     // Prepared profiles have one physical stream format per wide-angle lens.
     NSDictionary *format = formats.count == 1 ? [formats allValues].firstObject : nil;

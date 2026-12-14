@@ -54,16 +54,19 @@ final class CameraLink implements Closeable {
         final boolean front;
         /** The back camera at its widest zoom ratio, the guest's "Back Ultra Wide Camera". */
         final boolean wide;
+        /** The back camera at its telephoto zoom ratio, the guest's "Back Telephoto Camera". */
+        final boolean tele;
         // Camera handler only. Each shutter byte needs its own frame on a preview-only stream.
         int pendingPreviewShots;
         boolean asked; // UI thread only, once per guest connection
         // The guest reads the frame sizes once, at the start of its connection: what it was
         // told, as the streams deliver them (before rotation), for every camera opened after.
         Size sentPreview, sentStill;
-        Client(LocalSocket socket, boolean front, boolean wide) {
+        Client(LocalSocket socket, boolean front, boolean wide, boolean tele) {
             this.socket = socket;
             this.front = front;
             this.wide = wide;
+            this.tele = tele;
         }
     }
 
@@ -97,6 +100,8 @@ final class CameraLink implements Closeable {
     private Float zoomRatio;
     /** The name the guest's ultrawide lens has in the capabilities and the D27 profile. */
     static final String ULTRA_WIDE = "Back Ultra Wide Camera";
+    /** The name the guest's telephoto lens has in the capabilities and the D27 profile. */
+    static final String TELEPHOTO = "Back Telephoto Camera";
     private int copyRotation;
 
     CameraLink(Activity activity) throws IOException {
@@ -136,9 +141,9 @@ final class CameraLink implements Closeable {
             if (socket.getPeerCredentials().getUid() != android.os.Process.myUid()) return;
             socket.setSoTimeout(5000);
             int mode = socket.getInputStream().read();
-            if (mode != 5 && mode != 6 && mode != 7) return;
+            if (mode != 5 && mode != 6 && mode != 7 && mode != 8) return;
             socket.setSoTimeout(0);
-            client = new Client(socket, mode == 7, mode == 6);
+            client = new Client(socket, mode == 7, mode == 6, mode == 8);
             Client previous;
             synchronized (this) {
                 if (closed) return;
@@ -206,7 +211,13 @@ final class CameraLink implements Closeable {
         if (manager == null) { disconnect(client.socket); return; }
         try {
             int facing = client.front ? CameraCharacteristics.LENS_FACING_FRONT : CameraCharacteristics.LENS_FACING_BACK;
-            for (String id : manager.getCameraIdList()) {
+            // The telephoto is opened by its physical camera id directly (the logical camera
+            // that contains it is not exposed to third-party apps on Xiaomi).
+            String telephotoId = client.tele ? telephotoPhysicalId(manager) : null;
+            if (client.tele && telephotoId == null) { disconnect(client.socket); return; }
+            Iterable<String> candidates = client.tele ? java.util.Collections.singletonList(telephotoId)
+                    : java.util.Arrays.asList(manager.getCameraIdList());
+            for (String id : candidates) {
                 CameraCharacteristics info = manager.getCameraCharacteristics(id);
                 if (!Integer.valueOf(facing).equals(info.get(CameraCharacteristics.LENS_FACING))) continue;
                 Size[] sizes = yuvSizes(info);
@@ -379,11 +390,16 @@ final class CameraLink implements Closeable {
         CameraManager manager = context.getSystemService(CameraManager.class);
         JSONObject lenses = new JSONObject();
         if (manager == null) return lenses;
+        JSONObject telephoto = null;
         for (String id : manager.getCameraIdList()) {
             CameraCharacteristics info = manager.getCameraCharacteristics(id);
             Integer facing = info.get(CameraCharacteristics.LENS_FACING);
             if (facing == null || (facing != CameraCharacteristics.LENS_FACING_FRONT &&
                                   facing != CameraCharacteristics.LENS_FACING_BACK)) continue;
+            // The telephoto physical camera is not necessarily part of the first back camera's
+            // logical group: every back camera is a candidate, even ones whose own lens is taken.
+            if (facing == CameraCharacteristics.LENS_FACING_BACK && telephoto == null)
+                telephoto = telephotoLens(context, manager);
             String name = facing == CameraCharacteristics.LENS_FACING_FRONT ? "Front Camera" : "Back Camera";
             if (lenses.has(name)) continue;
             Size[] sizes = yuvSizes(info);
@@ -426,7 +442,75 @@ final class CameraLink implements Closeable {
                 lenses.put(ULTRA_WIDE, wide);
             }
         }
+        if (telephoto != null) lenses.put(TELEPHOTO, telephoto);
         return lenses;
+    }
+
+    /**
+     * The physical camera id of the phone's telephoto, or null where there is none. Candidates
+     * are every exposed logical camera's physical ids, plus a small numeric probe: on Xiaomi
+     * the logical camera that contains the telephoto is not exposed to third-party apps, but
+     * the physical camera itself is readable and can be opened directly.
+     */
+    private static String telephotoPhysicalId(CameraManager manager) throws CameraAccessException {
+        java.util.Set<String> candidates = new java.util.LinkedHashSet<>();
+        float mainFocal = 0;
+        for (String id : manager.getCameraIdList()) {
+            CameraCharacteristics info = manager.getCameraCharacteristics(id);
+            Integer facing = info.get(CameraCharacteristics.LENS_FACING);
+            if (facing == null || facing != CameraCharacteristics.LENS_FACING_BACK) continue;
+            candidates.addAll(info.getPhysicalCameraIds());
+            float[] f = info.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
+            if (f != null && f.length > 0 && mainFocal == 0) mainFocal = f[0];
+        }
+        for (int i = 0; i <= 9; i++) candidates.add(String.valueOf(i));
+        String best = null;
+        float bestFocal = mainFocal * 1.4f;
+        for (String id : candidates) {
+            try {
+                CameraCharacteristics c = manager.getCameraCharacteristics(id);
+                Integer facing = c.get(CameraCharacteristics.LENS_FACING);
+                if (facing == null || facing != CameraCharacteristics.LENS_FACING_BACK) continue;
+                float[] f = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
+                if (f == null || f.length == 0 || yuvSizes(c) == null) continue;
+                if (f[0] > bestFocal) {
+                    bestFocal = f[0];
+                    best = id;
+                }
+            } catch (CameraAccessException | IllegalArgumentException e) {
+                // not readable: not this one
+            }
+        }
+        return best;
+    }
+
+    /**
+     * The "Back Telephoto Camera" lens from the telephoto physical camera's own characteristics,
+     * or null where the phone has none. Opened by physical id, no zoom ratio is involved.
+     */
+    private static JSONObject telephotoLens(Context context, CameraManager manager)
+            throws CameraAccessException, JSONException {
+        String id = telephotoPhysicalId(manager);
+        Log.i("iDroidCamera", "telephotoLens physical id=" + id);
+        if (id == null) return null;
+        CameraCharacteristics info = manager.getCameraCharacteristics(id);
+        Size[] sizes = yuvSizes(info);
+        if (sizes == null) return null;
+        Size still = stillSize(context, info, sizes);
+        if (still == null) return null;
+        JSONObject lens = new JSONObject();
+        lens.put("width", still.getWidth()).put("height", still.getHeight());
+        float[] focal = info.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
+        float[] apertures = info.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES);
+        SizeF physical = info.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE);
+        Size pixels = info.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE);
+        Float focus = info.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE);
+        if (focal != null && focal.length > 0) lens.put("FocalLength", focal[0]);
+        if (apertures != null && apertures.length > 0) lens.put("LensFNumber", apertures[0]);
+        if (physical != null && pixels != null && pixels.getWidth() > 0)
+            lens.put("PixelSize", 1000.0 * physical.getWidth() / pixels.getWidth());
+        if (focus != null) lens.put("hasAutoFocus", focus > 0);
+        return lens;
     }
 
     /**
