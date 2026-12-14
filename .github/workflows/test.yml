@@ -176,6 +176,7 @@ jobs:
             build/host/waittest
             build/host/stattest
             build/host/torchtest
+            build/host/codesigntest
             build/host/iokittest
             build/host/threadinfotest
             build/host/vulkanadapttest
