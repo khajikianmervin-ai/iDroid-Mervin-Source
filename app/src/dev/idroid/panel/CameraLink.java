@@ -54,6 +54,8 @@ final class CameraLink implements Closeable {
         final boolean wide;
         // Camera handler only. Each shutter byte needs its own frame on a preview-only stream.
         int pendingPreviewShots;
+        // The guest reads the frame sizes once, at the start of its connection.
+        boolean sizesSent;
         Client(LocalSocket socket, boolean front, boolean wide) {
             this.socket = socket;
             this.front = front;
@@ -66,6 +68,7 @@ final class CameraLink implements Closeable {
     private LocalServerSocket listener;
     private volatile Client current;
     private volatile boolean closed;
+    private volatile boolean paused;
     private Client activeClient;
     private CameraDevice camera;
     private ImageReader reader;
@@ -159,7 +162,7 @@ final class CameraLink implements Closeable {
     }
 
     private void open(Client client) {
-        if (closed || current != client) return;
+        if (closed || paused || current != client) return;
         releaseCamera();
         activeClient = client;
         CameraManager manager = activity.getSystemService(CameraManager.class);
@@ -180,7 +183,7 @@ final class CameraLink implements Closeable {
                         ? 0 : degrees;
                 manager.openCamera(id, new CameraDevice.StateCallback() {
                     @Override public void onOpened(CameraDevice device) {
-                        if (current != client || closed) { device.close(); return; }
+                        if (current != client || closed || paused) { device.close(); return; }
                         camera = device;
                         cameraRotation = rotation;
                         zoomRatio = zoom;
@@ -441,7 +444,7 @@ final class CameraLink implements Closeable {
         CaptureRequest preview = request(CameraDevice.TEMPLATE_PREVIEW, reader.getSurface());
         camera.createCaptureSession(targets, new CameraCaptureSession.StateCallback() {
             @Override public void onConfigured(CameraCaptureSession configured) {
-                if (current != client || closed) { configured.close(); return; }
+                if (current != client || closed || paused) { configured.close(); return; }
                 session = configured;
                 try {
                     ImageReader still = stillReader != null ? stillReader : reader;
@@ -449,7 +452,8 @@ final class CameraLink implements Closeable {
                     ByteBuffer dimensions = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN);
                     for (ImageReader src : new ImageReader[]{reader, still})
                         dimensions.putInt(swap ? src.getHeight() : src.getWidth()).putInt(swap ? src.getWidth() : src.getHeight());
-                    client.socket.getOutputStream().write(dimensions.array());
+                    if (!client.sizesSent) client.socket.getOutputStream().write(dimensions.array());
+                    client.sizesSent = true;
                     Log.i("iDroidCamera", "Camera2 " + camera.getId() + " preview " + reader.getWidth() + "x" +
                           reader.getHeight() + " still " + still.getWidth() + "x" + still.getHeight() + " copy rotation " + copyRotation);
                     configured.setRepeatingRequest(preview, null, handler);
@@ -550,17 +554,21 @@ final class CameraLink implements Closeable {
         try { peer.shutdownOutput(); } catch (IOException ignored) {}
     }
 
-    @Override public void close() {
-        Client peer;
-        synchronized (this) {
-            closed = true;
-            peer = current;
-            current = null;
-        }
-        if (peer != null) disconnect(peer.socket);
-        try { listener.close(); } catch (IOException ignored) {}
-        try { bound.close(); } catch (IOException ignored) {}
-        path.delete();
+    /** The activity is out of sight: let Android's camera go, but keep the guest's connection.
+     *  iOS does not reconnect a stream that is cut, and its preview stayed frozen. */
+    void pause() {
+        paused = true;
+        releaseNow();
+    }
+
+    void resume() {
+        if (!paused) return;
+        paused = false;
+        Client client = current;
+        if (client != null) handler.post(() -> open(client));
+    }
+
+    private void releaseNow() {
         if (Thread.currentThread() == thread) {
             releaseCamera();
         } else {
@@ -573,6 +581,20 @@ final class CameraLink implements Closeable {
                 catch (InterruptedException e) { Thread.currentThread().interrupt(); }
             }
         }
+    }
+
+    @Override public void close() {
+        Client peer;
+        synchronized (this) {
+            closed = true;
+            peer = current;
+            current = null;
+        }
+        if (peer != null) disconnect(peer.socket);
+        try { listener.close(); } catch (IOException ignored) {}
+        try { bound.close(); } catch (IOException ignored) {}
+        path.delete();
+        releaseNow();
         thread.quitSafely();
         socketThread.quitSafely();
     }
