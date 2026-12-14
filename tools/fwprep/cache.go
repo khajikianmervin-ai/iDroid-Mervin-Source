@@ -162,6 +162,23 @@ var codePatches = []codePatch{
 		words: []uint32{branch(0x18BFF7CAC, 0x18BFF7D00)}},
 	{addr: 0x18C07A738, phone: true, sum: "081d2d7226185a2c2cae462a82d5197c19ab6977f7db695a0c81d46897c05a09",
 		words: []uint32{branch(0x18C07A738, 0x18C07A774)}},
+	// SpringBoard (24B156): SBCreateSnapshotBelowWindowWithOptions puts
+	// window.screen.displayConfiguration.name in its options. If there's no
+	// name, the dictionary raises during the switcher's crossfade (#1811).
+	// Return no image, as on buffer allocation failure, rather than guessing
+	// which display to capture. The two sites are in the same subcache, so
+	// applyCodePatches checks both before changing either.
+	// Pair the stores of the first two keys and values (fp = sp + 0x3b0).
+	// Load the display name and origin X keys from the same page in x11
+	// and store them together, freeing four words after the name lookup.
+	{addr: 0x227045778, phone: true, sum: "10c5a6548d1cbed0baaabd082601433c29beefa4e181d83cc31d2b08ef050d87",
+		words: []uint32{0xA925ABA8, 0xA928DBA9, 0xF02087EB, 0xF945E16C,
+			0xF946156D, 0xF940018C, 0xF94001AD, 0xA926B7AC}},
+	// cbnz x25, continue; release the display configuration in x23,
+	// clear x23 (the result) and join the tail that releases the surface in x22.
+	{addr: 0x2270457B8, phone: true, sum: "e26ea49c68fc940479701a30b6461dce4be53b016e1445afb0df5e47c2106f55",
+		words: []uint32{0xB5000099, branch(0x2270457BC, 0x22813F3C0) | 0x80000000,
+			0xAA1F03F7, branch(0x2270457C4, 0x227045888)}},
 }
 
 const posterPC = 0x222D56470
@@ -1147,7 +1164,7 @@ func patchCache(dir string) error {
 // each version of the list (a patch already made is left). The Data volume is not touched.
 const (
 	watchCachePatchVersion = "2\n"       // 1: the empty face gallery; 2: appsRestoreFile
-	phoneCachePatchVersion = "phone-5\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad
+	phoneCachePatchVersion = "phone-6\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot
 )
 
 func refreshCachePatches(root string) error {
