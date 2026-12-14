@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -48,6 +49,7 @@ const (
 type codePatch struct {
 	padCPU      bool   // CPU overlay target verified on the pad as well as the phone
 	cpuSubcache string // when set, validate here and apply privately on the CPU only
+	cpuApp      bool   // gate on the app's Metal device, not the window server's
 	phone       bool   // only on the known phone cache, plus the known pad if alsoPad
 	alsoPad     bool   // the same target verified in padCacheUUID
 	addr        uint64
@@ -155,6 +157,24 @@ var codePatches = []codePatch{
 	// adrp/add x8, UTTypePNG (0x1E0BDCCE0), before the existing load.
 	{addr: 0x1C60B3DC0, cpuSubcache: ".17", sum: "4eef8fc7e52ca4aff89ea1862559cc88a4908aee046a2c448b11deb7391ecec6",
 		words: []uint32{0xB00D5948, 0x91338108}},
+	// WeatherUI: WeatherConditionBackgroundModel.canShowAnimatedBackground
+	// takes its disabled path. Weather keeps the gradient instead of submitting
+	// a VFXLoadRequest. Removal requests still reach executeRequests: after
+	// clearing pendingRequests, release the batch as for an empty queue.
+	{addr: 0x204EF2CE0, cpuSubcache: ".28", cpuApp: true, sum: "c693e1a59039b59acf290d351674b8d49d6a2a0bd8383f90ef41b2c1e19295e6",
+		words: []uint32{branch(0x204EF2CE0, 0x204EF2CF8)}},
+	{addr: 0x204EB8A9C, cpuSubcache: ".28", cpuApp: true, sum: "6d2dac4a3f443bf3f00716095fc9b3f727c4d05a7c23a3dc9fb19eed7c73f78e",
+		words: []uint32{branch(0x204EB8A9C, 0x204EB9110)}},
+	// Even with no animation, Weather calls WeatherConditionBackgroundManager
+	// pause at launch. Both play and pause force its lazy VFXScene, whose
+	// ShaderCache passes the nil default Metal device to swift_getObjectType
+	// (#1911). Use MicaBackgroundAnimation's non-VFX play. For pause, finish
+	// synchronously: call the optional completion in x21 with its Swift
+	// context (x19) in x20, then take the manager's usual return path.
+	{addr: 0x2051E8F9C, cpuSubcache: ".28", cpuApp: true, sum: "b5b2271f7ac63bb3e8bda7bd86321f8f47e1f11565615786cc0eff39933d40fb",
+		words: []uint32{branch(0x2051E8F9C, 0x2051EC290)}},
+	{addr: 0x2051E9018, cpuSubcache: ".28", cpuApp: true, sum: "a20231b72d9e2596f8afb88225d3536fefd9c5d03073462ebd9d91c488213c55",
+		words: []uint32{cbz64(0x2051E9018, 21, 0x2051E9050), 0xAA1303F4, 0xD63F02A0, branch(0x2051E9024, 0x2051E9050)}},
 	// ChronoServices IconStore: HEVC encoding fails with -12782, leaving
 	// chronod with empty temporary files to discard on every boot. Take
 	// the PNG case for both the cache URL and the ImageIO destination.
@@ -786,16 +806,19 @@ func saveRestoreFiles(dir string) error {
 }
 
 // The phone and pad have different UIKit addresses. Only include explicitly
-// verified targets on the pad. The overlay modifies private mappings only.
+// verified targets on the pad. The overlays modify private mappings only:
+// snapshots depend on the window server, app rendering on whether the process
+// itself has Metal. Those can differ on the same boot.
 const phoneCacheUUID = "2031cc2ca338374fac86d04d7e4b2b5c"
 const padCacheUUID = "a9b5c49dec3a39079f126fb734da05a1"
 const cpuFile = "idroid-cpu"
+const cpuAppsFile = "idroid-cpu-apps"
 
 // Also runs on an existing install from fwprep job. Only read the
 // subcaches the overlay uses, and never rebase or modify them.
 func saveCPUOverlay(dir string) error {
-	const main = "dyld_shared_cache_arm64e"
-	f, err := os.Open(filepath.Join(dir, main))
+	main := filepath.Join(dir, "dyld_shared_cache_arm64e")
+	f, err := os.Open(main)
 	if os.IsNotExist(err) {
 		return nil
 	}
@@ -809,15 +832,21 @@ func saveCPUOverlay(dir string) error {
 	if err != nil || (id != phoneCacheUUID && id != padCacheUUID) {
 		return nil
 	}
+	if id == phoneCacheUUID {
+		return errors.Join(saveCPUFile(main, dir, id, cpuFile), saveCPUFile(main, dir, id, cpuAppsFile))
+	}
+	return saveCPUFile(main, dir, id, cpuFile)
+}
 
-	path := filepath.Join(dir, cpuFile)
+func saveCPUFile(main, dir, id, name string) error {
+	path := filepath.Join(dir, name)
 	var out strings.Builder
 	fmt.Fprintf(&out, "uuid %s\n", id)
 	for _, p := range codePatches {
-		if p.cpuSubcache == "" || (id == padCacheUUID && !p.padCPU) {
+		if p.cpuSubcache == "" || (id == padCacheUUID && !p.padCPU) || p.cpuApp != (name == cpuAppsFile) {
 			continue
 		}
-		if err := checkCPUCode(filepath.Join(dir, main+p.cpuSubcache), p); err != nil {
+		if err := checkCPUCode(main+p.cpuSubcache, p); err != nil {
 			// An app boot can continue after a failed job. Discard a stale overlay.
 			if e := os.Remove(path); e != nil && !os.IsNotExist(e) {
 				return e
