@@ -14,9 +14,9 @@ static void print_device(AVCaptureDevice *d) {
   printf("camtele: device name=\"%s\" type=%s uid=%s model=%s\n",
          d.localizedName.UTF8String, d.deviceType.UTF8String,
          d.uniqueID.UTF8String, d.modelID.UTF8String);
-  printf("camtele:   position=%ld focalLength=%.2fmm activeFOV=%.1f activeFormat=%s\n",
-         (long)d.position, d.activeFormat.videoFocalLength,
-         d.activeFormat.videoFieldOfView, d.activeFormat.formatDescription ? "yes" : "no");
+  printf("camtele:   position=%ld activeFOV=%.1f activeFormat=%s\n",
+         (long)d.position, d.activeFormat.videoFieldOfView,
+         d.activeFormat.formatDescription ? "yes" : "no");
 }
 
 @interface CamTeleDelegate : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate>
