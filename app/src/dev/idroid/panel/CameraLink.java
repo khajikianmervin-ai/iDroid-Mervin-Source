@@ -69,6 +69,8 @@ final class CameraLink implements Closeable {
     private volatile Client current;
     private volatile boolean closed;
     private volatile boolean paused;
+    /** Android's camera went from under an open stream: open it again on the next resume. */
+    private volatile boolean lost;
     private Client activeClient;
     private CameraDevice camera;
     private ImageReader reader;
@@ -149,6 +151,7 @@ final class CameraLink implements Closeable {
                     wasCurrent = (current == finishing);
                     if (wasCurrent) current = null;
                 }
+                if (wasCurrent) Log.i("iDroidCamera", "stream ended" + (paused ? " while away" : ""));
                 if (wasCurrent) handler.post(() -> releaseCameraIf(finishing));
             }
         }
@@ -164,6 +167,7 @@ final class CameraLink implements Closeable {
     private void open(Client client) {
         if (closed || paused || current != client) return;
         releaseCamera();
+        lost = false;
         activeClient = client;
         CameraManager manager = activity.getSystemService(CameraManager.class);
         if (manager == null) { disconnect(client.socket); return; }
@@ -193,18 +197,24 @@ final class CameraLink implements Closeable {
                     @Override public void onDisconnected(CameraDevice device) {
                         if (camera == device) releaseCamera();
                         else device.close();
-                        disconnect(client.socket);
+                        Log.w("iDroidCamera", "Android took the camera away");
+                        lost = true;  // the guest stays: iOS does not reconnect a cut stream
                     }
                     @Override public void onError(CameraDevice device, int error) {
+                        Log.w("iDroidCamera", "Camera error " + error);
                         if (camera == device) releaseCamera();
                         else device.close();
-                        disconnect(client.socket);
+                        lost = true;
                     }
                 }, handler);
                 return;
             }
         } catch (CameraAccessException | SecurityException e) {
             Log.w("iDroidCamera", "Cannot open requested camera", e);
+            if (e instanceof CameraAccessException) {  // in use elsewhere, for now
+                lost = true;
+                return;
+            }
         }
         disconnect(client.socket);
     }
@@ -433,7 +443,9 @@ final class CameraLink implements Closeable {
             catch (IllegalArgumentException e) { retryPreviewOnly(client); }
         } catch (IOException | CameraAccessException | IllegalStateException | IllegalArgumentException e) {
             Log.w("iDroidCamera", "Preview configuration failed", e);
-            disconnect(client.socket);
+            // The camera went while it was being set up, or the guest's end failed.
+            if (e instanceof CameraAccessException || e instanceof IllegalStateException) lost = true;
+            else disconnect(client.socket);
         }
     }
 
@@ -457,7 +469,8 @@ final class CameraLink implements Closeable {
                     Log.i("iDroidCamera", "Camera2 " + camera.getId() + " preview " + reader.getWidth() + "x" +
                           reader.getHeight() + " still " + still.getWidth() + "x" + still.getHeight() + " copy rotation " + copyRotation);
                     configured.setRepeatingRequest(preview, null, handler);
-                } catch (IOException | CameraAccessException | IllegalStateException e) { disconnect(client.socket); }
+                } catch (CameraAccessException | IllegalStateException e) { lost = true; }
+                catch (IOException e) { disconnect(client.socket); }
             }
             @Override public void onConfigureFailed(CameraCaptureSession failed) {
                 if (current != client || closed) return;
@@ -531,10 +544,10 @@ final class CameraLink implements Closeable {
             session.capture(shot, new CameraCaptureSession.CaptureCallback() {
                 @Override public void onCaptureFailed(CameraCaptureSession s, CaptureRequest req,
                                                       CaptureFailure failure) {
-                    disconnect(client.socket);
+                    if (!paused && !lost) disconnect(client.socket);
                 }
             }, handler);
-        } catch (CameraAccessException | IllegalStateException e) { disconnect(client.socket); }
+        } catch (CameraAccessException | IllegalStateException e) { lost = true; }
     }
 
     private void releaseCameraIf(Client owner) {
@@ -558,13 +571,16 @@ final class CameraLink implements Closeable {
      *  iOS does not reconnect a stream that is cut, and its preview stayed frozen. */
     void pause() {
         paused = true;
+        Log.i("iDroidCamera", "paused, " + (current != null ? "iOS connected" : "no stream"));
         releaseNow();
     }
 
     void resume() {
-        if (!paused) return;
+        if (!paused && !lost) return;
         paused = false;
+        lost = false;
         Client client = current;
+        Log.i("iDroidCamera", "resumed, " + (client != null ? "iOS connected" : "no stream"));
         if (client != null) handler.post(() -> open(client));
     }
 
