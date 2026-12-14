@@ -64,6 +64,35 @@ final class Gpu {
         Driver(String id, String label) { this.id = id; this.label = label; }
     }
 
+    enum DriverMode {
+        AUTO(R.string.settings_gpu_driver_auto),
+        TURNIP(R.string.settings_gpu_driver_turnip),
+        SYSTEM(R.string.settings_gpu_driver_system);
+
+        private static final String PREF = "gpu_driver_mode";
+        final int label;
+
+        DriverMode(int label) {
+            this.label = label;
+        }
+
+        static DriverMode current(Context c) {
+            String saved = c.getSharedPreferences("panel", Context.MODE_PRIVATE).getString(PREF, AUTO.name());
+            try { return valueOf(saved); }
+            catch (IllegalArgumentException e) { return AUTO; }
+        }
+
+        void save(Context c) {
+            c.getSharedPreferences("panel", Context.MODE_PRIVATE).edit().putString(PREF, name()).apply();
+        }
+    }
+
+    private static boolean prefersTurnipSoc() {
+        if (android.os.Build.VERSION.SDK_INT < 31) return false;
+        String soc = android.os.Build.SOC_MODEL;
+        return "SM6475".equalsIgnoreCase(soc);
+    }
+
     enum TurnipMode {
         SAFE(R.string.settings_turnip_safe, "TU_DEBUG=noubwc"),
         UBWC_HINT(R.string.settings_turnip_ubwc_hint, "TU_DEBUG=", "FD_DEV_FEATURES=enable_tp_ubwc_flag_hint=1"),
@@ -315,20 +344,27 @@ final class Gpu {
         available.add(Driver.SYSTEM);
         if (hasDriver(c, Driver.TURNIP)) available.add(Driver.TURNIP);
         if (hasDriver(c, Driver.PANVK)) available.add(Driver.PANVK);
-        if (home != null) {
-            String currentStamp = stamp(c);
-            if (available.contains(Driver.TURNIP) && preferTurnip(home, currentStamp, Device.current(c))) {
-                available.remove(Driver.TURNIP);
-                available.add(0, Driver.TURNIP);
-            } else {
-                List<String> saved = Kernel.lines(new File(home, DRIVER));
-                if (saved.size() == 2 && currentStamp.equals(saved.get(1))) {
-                    for (Driver d : available) {
-                        if (d.id.equals(saved.get(0))) {
-                            available.remove(d);
-                            available.add(0, d);
-                            break;
-                        }
+        DriverMode pref = DriverMode.current(c);
+        if (pref == DriverMode.TURNIP && available.contains(Driver.TURNIP)) {
+            available.remove(Driver.TURNIP);
+            available.add(0, Driver.TURNIP);
+            return available;
+        }
+        if (pref == DriverMode.SYSTEM) {
+            return available;
+        }
+        String currentStamp = stamp(c);
+        if (available.contains(Driver.TURNIP) && preferTurnip(home, currentStamp, Device.current(c))) {
+            available.remove(Driver.TURNIP);
+            available.add(0, Driver.TURNIP);
+        } else if (home != null) {
+            List<String> saved = Kernel.lines(new File(home, DRIVER));
+            if (saved.size() == 2 && currentStamp.equals(saved.get(1))) {
+                for (Driver d : available) {
+                    if (d.id.equals(saved.get(0))) {
+                        available.remove(d);
+                        available.add(0, d);
+                        break;
                     }
                 }
             }
@@ -337,11 +373,18 @@ final class Gpu {
     }
 
     static boolean preferTurnip(File home, String stamp, Device device) {
-        List<String> record = Kernel.lines(new File(home, DRIVER));
+        return preferTurnip(home, stamp, device, prefersTurnipSoc());
+    }
+
+    static boolean preferTurnip(File home, String stamp, Device device, boolean preferSoc) {
+        List<String> record = home != null ? Kernel.lines(new File(home, DRIVER))
+                : java.util.Collections.emptyList();
+        if (preferSoc && (record.size() != 2 || !stamp.equals(record.get(1)))) return true;
         if (record.equals(java.util.Arrays.asList("turnip", stamp))) return true;
         // The probe only creates a device. It can still be lost drawing the first
         // login frame. Check the previous boot's first 64 KiB before clearing it.
-        return device == Device.MAC && record.equals(java.util.Arrays.asList("system", stamp))
+        return home != null && device == Device.MAC
+                && record.equals(java.util.Arrays.asList("system", stamp))
                 && says(new File(home, "gpu-host.log"), 0, "(rt-device-lost)");
     }
 
