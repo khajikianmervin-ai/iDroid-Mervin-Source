@@ -62,7 +62,7 @@ uint32_t path_hash(const char* s) {
 }
 
 // A descriptor on the file a process runs (img), now that its path names another: the one
-// the process holds (proc.cpp: hold_image), taken over with pidfd_getfd or reopened through
+// the process holds (proc.cpp: record_exec_image), taken over with pidfd_getfd or reopened through
 // /proc. -1 when neither is allowed, or the process holds no such file.
 int open_image(const proc::ExecImage& img, const FileId& want) {
   if (img.fd < 0 || img.host_pid <= 0) return -1;
