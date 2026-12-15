@@ -9,7 +9,9 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <string>
+#include <system_error>
 
 #include "../../kernel/darwin.h"
 #include "../../kernel/path.h"
@@ -35,14 +37,17 @@ int main() {
     perror("mkdtemp");
     return 2;
   }
-  if (system(("mkdir -p " + root).c_str()) != 0) return 2;
   idroid::path::set_root(root.c_str());
   root = idroid::path::root();  // resolved, as the paths the kernel asks about are
   const std::string app = root + "/private/var/containers/Bundle/Application/ID/A.app";
   const std::string data = root + "/private/var/mobile/Documents";
   // The same names further down, as in a staging tree: no installed app's.
   const std::string copy = root + "/private/var/tmp/restore/private/var/containers/Bundle/Application/ID/A.app";
-  if (system(("mkdir -p " + app + "/dir " + data + " " + copy).c_str()) != 0) return 2;
+  std::error_code error;
+  for (const std::string& dir : {app + "/dir", data, copy}) {
+    std::filesystem::create_directories(dir, error);
+    if (error) return 2;
+  }
   close(open((copy + "/resource").c_str(), O_CREAT | O_WRONLY, 0644));
   chmod(copy.c_str(), 0755);
   const std::string file = app + "/resource", missing = app + "/none";
@@ -74,7 +79,8 @@ int main() {
   d::apply_guest_mode(st, app.c_str(), -1);
   if (st.st_uid == 501) expect("mobile's own directory", d::app_bundle_denies(file.c_str(), 501, 501, true), 0);
 
-  if (system(("rm -rf " + root).c_str()) != 0) return 2;
+  std::filesystem::remove_all(root, error);
+  if (error) return 2;
   printf(failures ? "FAILED\n" : "done\n");
   return failures != 0;
 }
