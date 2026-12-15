@@ -5,6 +5,7 @@
 // rather than pointers so the tables can move to memory shared between processes (P2).
 #pragma once
 #include <cstdint>
+#include <optional>
 
 #include "mig.h"
 #include "trap.h"
@@ -53,8 +54,8 @@ int registered_set(int task, int which, uint32_t name);
 uint32_t semaphore_create(int32_t value);
 uint64_t semaphore_destroy(uint32_t name);
 uint64_t semaphore_signal(uint32_t name, bool all);
-// timeout_ns < 0: forever. Returns KERN_SUCCESS or KERN_OPERATION_TIMED_OUT.
-uint64_t semaphore_wait(uint32_t name, int64_t timeout_ns);
+// timeout_ns < 0: forever. A supplied signal name (even zero) must be checked before waiting.
+uint64_t semaphore_wait(uint32_t name, int64_t timeout_ns, std::optional<uint32_t> signal_name = std::nullopt);
 // How many threads are in semaphore_wait on it, asleep or about to be (tests/host); -1: no semaphore.
 int semaphore_waiters(uint32_t name);
 
@@ -171,7 +172,7 @@ using ReadyHook = void (*)(uint64_t cookie);
 using ReadyBatchHook = void (*)(const uint64_t* cookies, int n);
 void set_ready_hook(uint32_t name, ReadyHook hook, uint64_t cookie);
 void set_ready_batch_hook(ReadyBatchHook hook);
-void clear_ready_hook(uint32_t name);
+void clear_ready_hook(uint32_t name, uint64_t cookie);
 
 // --- mk_timer ----------------------------------------------------------------------
 uint32_t mk_timer_create();

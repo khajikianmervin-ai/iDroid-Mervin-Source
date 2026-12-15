@@ -51,9 +51,10 @@ final class DisplayLink {
         setSurface(surface, parent != null && parent.isValid() ? parent : null);
     }
 
-    /** The panel's rectangle on that surface, and whether the panel is on. */
-    static synchronized void panel(PanelView view, int left, int top, int width, int height, boolean on) {
-        if (view == owner) setPanel(left, top, width, height, on);
+    /** The panel's rectangle on that surface, its quarter-turn rotation from portrait, and whether it is on. */
+    static synchronized void panel(PanelView view, int left, int top, int width, int height,
+                                   int quarterTurns, boolean on) {
+        if (view == owner) setPanel(left, top, width, height, quarterTurns, on);
     }
 
     /** How much the layer shows, from 0 (hidden: what is under it shows) to 1. */
@@ -131,7 +132,7 @@ final class DisplayLink {
 
     private static native boolean onScreenNative();
 
-    private static native void setPanel(int left, int top, int width, int height, boolean on);
+    private static native void setPanel(int left, int top, int width, int height, int quarterTurns, boolean on);
 
     private DisplayLink() {}
 }
