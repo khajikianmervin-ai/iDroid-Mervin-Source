@@ -317,6 +317,13 @@ static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
   *out = NULL;
   struct StreamState *state = CMBaseObjectGetDerivedStorage(o);
   enum { minFrameRate = 15, maxFrameRate = 30 };
+  // cameraInfoByPortType expects a 3x4 float matrix in an NSData object. With no
+  // physical cross-lens calibration, identity describes the unshifted camera view.
+  static const float identityCameraView[] = {
+    1, 0, 0, 0,
+    0, 1, 0, 0,
+    0, 0, 1, 0,
+  };
   NSDictionary *empty = [NSDictionary dictionary];
   NSDictionary *configuration =
       @{@"Width" : @(state->width),
@@ -335,6 +342,12 @@ static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
 
     @"SupportedColorSpaces" : @[ @0 ],
     @"FormatIndex" : @0,
+    // cameraInfoByPortType copies this dictionary into the preview stitcher's
+    // per-port camera information. Adaptive-correction registration requires
+    // both lowercase keys and fails graph creation when the property is absent.
+    @"SensorDimensions" : @{@"width" : @(state->width), @"height" : @(state->height)},
+    @"CameraViewMatrix" : [NSData dataWithBytes:identityCameraView length:sizeof(identityCameraView)],
+    @"OpticalCenterOffsetInPhysicalSensorDimensions" : @{@"X" : @0.0, @"Y" : @0.0},
     @"PortType" : (NSString *)state->port,
     @"UniqueID" : (NSString *)state->unique
   };
@@ -348,6 +361,16 @@ static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
       @"ModuleIntegratorID" : @0,
       @"ModuleIRFilterID" : @0
     });
+    return 0;
+  }
+  if (CFEqual(k, CFSTR("WhiteBalanceGain"))) {
+    *out = CFRetain((CFTypeRef) @{
+      @"RedGain" : @1.0, @"GreenGain" : @1.0, @"BlueGain" : @1.0
+    });
+    return 0;
+  }
+  if (CFEqual(k, CFSTR("DepthEngineSupportedOutputConfigurations"))) {
+    *out = CFRetain((CFTypeRef) @[]);
     return 0;
   }
   if (CFEqual(k, CFSTR("TorchLevel"))) {
@@ -378,6 +401,8 @@ static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
     props[@"StillImageCaptureNow"] = [NSDictionary dictionary];
     props[@"SupportedFormatsArray"] = [NSDictionary dictionary];
     props[@"ModuleInfo"] = [NSDictionary dictionary];
+    props[@"WhiteBalanceGain"] = [NSDictionary dictionary];
+    props[@"DepthEngineSupportedOutputConfigurations"] = [NSDictionary dictionary];
     *out = CFRetain((CFTypeRef)props);
     return 0;
   }
