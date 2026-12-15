@@ -319,11 +319,11 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
     return host(torch::open_device(lflags & O_ACCMODE, (lflags & O_CLOEXEC) != 0,
                                    (lflags & O_NONBLOCK) != 0));
   int fd = open(host_path, lflags, narrow ? (want | 0600) : want);
-  if (fd >= 0 && download::writer(g_exe_path, host_path, lflags) &&
-      flock(fd, LOCK_EX | LOCK_NB) != 0) {
-    int e = d::err(errno);
-    close(fd);
-    return Sys::fail(e);
+  if (fd >= 0 && download::writer(g_exe_path, host_path, lflags)) {
+    if (int error = download::lock_writer(fd, host_path)) {
+      close(fd);
+      return Sys::fail(d::err(error));
+    }
   }
   if (fd >= 0 && narrow) d::set_guest_mode(nullptr, fd, want);
   if (fd >= 0 && creating) d::set_owner(host_path, fd, proc::cred().euid, proc::cred().egid, true, true);

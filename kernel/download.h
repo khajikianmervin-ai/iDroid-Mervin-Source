@@ -28,6 +28,18 @@ inline bool importing(const char* exe, const char* path) {
   return std::string_view(exe).ends_with("/com.apple.DocumentManagerCore.Downloads") && staging(path);
 }
 
+// Called only for a successful O_CREAT | O_EXCL. On failure allow WebKit
+// to retry the same name, unless it already names a different file.
+inline int lock_writer(int fd, const char* path) {
+  if (flock(fd, LOCK_EX | LOCK_NB) == 0) return 0;
+  int error = errno;
+  struct stat opened, named;
+  if (fstat(fd, &opened) == 0 && lstat(path, &named) == 0 &&
+      opened.st_dev == named.st_dev && opened.st_ino == named.st_ino)
+    unlink(path);
+  return error;
+}
+
 // The writer holds LOCK_EX until the last close of its open file description,
 // including on process exit. Check on the opened inode and refresh even when
 // the lock is immediately available: the old lstat could predate that close.

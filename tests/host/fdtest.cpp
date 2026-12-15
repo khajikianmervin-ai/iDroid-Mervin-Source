@@ -96,9 +96,20 @@ static void download_snapshot(const char* root) {
   snprintf(file, sizeof file, "%s/staging", root);
   int out = open(file, flags, 0600);
   int in = open(file, O_RDONLY);
+  check(flock(in, LOCK_SH | LOCK_NB) == 0 && download::lock_writer(out, file) == EWOULDBLOCK,
+        "writer reports lock contention");
+  int retry = open(file, flags, 0600);
+  check(retry >= 0, "exclusive creation can retry after a failed lock");
+  check(download::lock_writer(out, file) == EWOULDBLOCK && access(file, F_OK) == 0,
+        "a replacement at the staging name survives cleanup");
+  close(out);
+  close(in);
+  out = retry;
+  in = open(file, O_RDONLY);
+  check(download::lock_writer(out, file) == 0, "lock the new staging file");
   unlink(file);
   struct stat st{};
-  check(flock(out, LOCK_EX | LOCK_NB) == 0 && write(out, "a", 1) == 1 &&
+  check(write(out, "a", 1) == 1 &&
         fstat(in, &st) == 0 && st.st_size == 1, "first block in staging");
   int tail = dup(out);
   close(out);
