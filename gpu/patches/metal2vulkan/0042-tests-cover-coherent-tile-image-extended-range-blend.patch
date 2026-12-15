@@ -1,0 +1,261 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: zmxnpquryet-gif <270620095+zmxnpquryet-gif@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 16:33:02 +0900
+Subject: [PATCH] tests: cover coherent tile-image extended-range blends
+
+An extended-range blend a device cannot express with its own blend state
+(RGB10A8_2P_XR10's destination alpha, screen factors) may read its
+destination planes through coherent tile images on a feedback-loop device
+without rasterization order: fragment lowering takes
+LoweringInputs::tile_image_attachments as the ordering guarantee, and
+linking accepts the tile reads in place of the rasterization-order
+feature plus input-attachment descriptors, on the color plane and on the
+alpha plane at its own location, while a two-plane multiply the device
+blends itself stays fixed-function even where the function fetches the
+attachment on its own.
+
+The behavior is the tile path the "Blend extended-range targets through
+coherent tile images" patch adds; this patch adds the coverage beside the
+input-attachment one. Destination-over and screen blends on such a
+profile compile and link with no fixed blend on the color plane, declare
+tile variables instead of input-attachment descriptors, read exactly the
+planes the blend uses ([0, 3] for destination-over, [0] for screen,
+traced through OpColorAttachmentReadEXT -> OpLoad -> OpVariable ->
+Location) and pass L3; the same profile without tile inputs refuses, as
+the feedback-loop layout alone orders nothing; and exf_fetch_blend's
+two-plane multiply, whose explicit fetch populates in_place_colors,
+keeps SRC_ALPHA / ONE_MINUS_SRC_COLOR at link with the fixed-function
+window note instead of turning into a shader blend the function never
+computed.
+
+iDroid: #943
+Upstream-Status: Pending
+Signed-off-by: zmxnpquryet-gif <270620095+zmxnpquryet-gif@users.noreply.github.com>
+---
+ .../tests/engine_extended_range/targets.rs    | 216 ++++++++++++++++++
+ 1 file changed, 216 insertions(+)
+
+diff --git a/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs b/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
+index 8bf234e21a65feafd940ff30b50c0ef43183b76b..a59ac960873535fc6608f63f99841abe1a063c2b 100644
+--- a/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
++++ b/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
+@@ -1375,3 +1375,219 @@ fn tile_image_source_in_reads_both_planes_without_subpass_descriptors() {
+     inputs.input_attachments.remove(&2);
+     assert!(compile_with(&bc, "rt6_fill_rgba16float", p, &inputs).is_err());
+ }
++
++/// Coherent tile-image reads execute in rasterization order, so a shader-emulated
++/// extended-range blend over them needs neither
++/// `VkFeature::RasterizationOrderColorAttachmentAccess` nor input-attachment
++/// descriptors: on a feedback-loop profile with `VK_EXT_shader_tile_image` color read
++/// access (and no rasterization order) the blend lowers, links with no fixed-function
++/// blend on the color plane, and reads its destination planes through the tile
++/// variables of exactly those planes. The same profile without tile inputs refuses, and
++/// the two-plane multiply the device still blends itself stays fixed-function even where
++/// the fragment function fetches the attachment on its own: the feedback-loop layout
++/// alone orders nothing, and a fetch's in-place read must not turn a planned native
++/// blend into one the function never computed.
++#[test]
++fn tile_image_shader_blends_without_rasterization_order() {
++    use crate::device::{Device, VkExtension, VkFeature};
++    use crate::metal::{BlendFactor as F, BlendOperation as O};
++    use crate::pipeline::sym::ResourceKind;
++    let Some(bc) = fixture() else { return };
++    let mut desc = crate::pipeline::testing::description("lavapipe").unwrap();
++    desc.features
++        .remove(&VkFeature::RasterizationOrderColorAttachmentAccess);
++    desc.features
++        .remove(&VkFeature::RasterizationOrderDepthAttachmentAccess);
++    desc.features
++        .remove(&VkFeature::RasterizationOrderStencilAttachmentAccess);
++    desc.extensions
++        .remove(&VkExtension::ExtRasterizationOrderAttachmentAccess);
++    desc.extensions.insert(VkExtension::ExtShaderTileImage);
++    desc.features
++        .insert(VkFeature::ShaderTileImageColorReadAccess);
++    desc.extensions
++        .insert(VkExtension::ExtAttachmentFeedbackLoopLayout);
++    desc.features
++        .insert(VkFeature::AttachmentFeedbackLoopLayout);
++    let dev = Device::from_queries(desc).unwrap();
++    let p = dev.profile();
++    assert!(
++        !p.fields()
++            .enabled
++            .features
++            .contains(&VkFeature::RasterizationOrderColorAttachmentAccess),
++        "tile profile has no rasterization order"
++    );
++    assert!(
++        p.fields()
++            .enabled
++            .features
++            .contains(&VkFeature::ShaderTileImageColorReadAccess),
++        "tile profile reads colors through tile images"
++    );
++    let v = compile(&bc, "rt6_fill_vertex", p).expect("vertex");
++    // The locations of the tile images the module reads, through the variable each
++    // `OpColorAttachmentReadEXT` image comes from: `OpLoad` names it, and its
++    // `Location` decoration is the color attachment.
++    let tile_read_locations = |words: &[u32]| {
++        use std::collections::BTreeMap;
++        let mut locations = BTreeMap::<u32, u32>::new();
++        let mut loads = BTreeMap::<u32, u32>::new();
++        let mut read_imgs = Vec::<u32>::new();
++        let mut i = 5usize;
++        while i < words.len() {
++            let (len, opcode) = ((words[i] >> 16) as usize, words[i] & 0xFFFF);
++            assert!(len > 0 && i + len <= words.len(), "malformed module");
++            if opcode == crate::spv::Op::Decorate as u32
++                && len >= 4
++                && words[i + 2] == crate::spv::Decoration::Location as u32
++            {
++                locations.insert(words[i + 1], words[i + 3]);
++            } else if opcode == crate::spv::Op::Load as u32 && len >= 4 {
++                loads.insert(words[i + 2], words[i + 3]);
++            } else if opcode == crate::spv::Op::ColorAttachmentReadEXT as u32 && len >= 4 {
++                read_imgs.push(words[i + 3]);
++            }
++            i += len;
++        }
++        let mut locs: Vec<u32> = read_imgs
++            .into_iter()
++            .map(|img| {
++                let var = *loads
++                    .get(&img)
++                    .expect("ColorAttachmentReadEXT image operand comes from OpLoad");
++                *locations
++                    .get(&var)
++                    .expect("TileImageEXT variable carries a Location decoration")
++            })
++            .collect();
++        locs.sort_unstable();
++        locs
++    };
++
++    for (name, src, dst, needs_alpha) in [
++        (
++            "destination-over",
++            F::OneMinusDestinationAlpha,
++            F::One,
++            true,
++        ),
++        ("screen", F::One, F::OneMinusSourceColor, false),
++    ] {
++        let mut r = RenderLinkInputs::new();
++        let mut c0 = ColorAttachmentDescriptor::new(PixelFormat::RGB10A82PXR10);
++        c0.blending_enabled = true;
++        c0.source_rgb_blend_factor = src;
++        c0.destination_rgb_blend_factor = dst;
++        c0.rgb_blend_operation = O::Add;
++        c0.source_alpha_blend_factor = src;
++        c0.destination_alpha_blend_factor = dst;
++        c0.alpha_blend_operation = O::Add;
++        r.color_attachments[0] = Some(c0);
++        r.color_attachments[1] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA16Float));
++        r.color_attachments[2] = Some(ColorAttachmentDescriptor::new(PixelFormat::R32Float));
++
++        let mut inputs = fragment_inputs(&r, p);
++        inputs.input_attachments =
++            crate::pipeline::color_writes::input_attachments(&r.color_attachments, false, p);
++        inputs.tile_image_attachments = true;
++        let f = compile_with(&bc, "rt6_fill_rgba16float", p, &inputs)
++            .unwrap_or_else(|e| panic!("tile {name}: {e}"));
++        assert_eq!(f.interface.in_place_colors, [0u32], "tile {name}");
++        assert!(
++            !f.interface
++                .descriptors
++                .iter()
++                .any(|d| matches!(d.slot.kind, ResourceKind::InputAttachment(_))),
++            "tile {name}: tile variables, not input-attachment descriptors"
++        );
++        assert!(
++            f.requirements
++                .features
++                .contains(&VkFeature::ShaderTileImageColorReadAccess),
++            "tile {name}"
++        );
++        let l = link(&[&v, &f], &render(&r), p).unwrap_or_else(|e| panic!("tile {name} link: {e}"));
++        let states = &l.graphics.as_ref().expect("graphics").color_attachments;
++        let s0 = states[0].expect("color 0");
++        assert!(s0.blend.is_none(), "tile {name}: shader-blended");
++        if needs_alpha {
++            let sp = states[3].expect("alpha plane at 3");
++            assert_eq!(sp.format, vk::Format::R8_UNORM, "tile {name}");
++        }
++        for s in [&*v, &*f] {
++            let w = relocate(s, &l.table).expect("relocate");
++            check_words_valid(&w, &s.requirements, p)
++                .unwrap_or_else(|e| panic!("tile {name} L3: {e}"));
++        }
++        // The blend's destination reads are coherent tile reads of the exact attachment
++        // locations the blend uses: color at 0, and the alpha plane at 3 when the
++        // destination alpha is read.
++        let w = relocate(&f, &l.table).expect("relocate");
++        let want_locs: &[u32] = if needs_alpha { &[0, 3] } else { &[0] };
++        assert_eq!(
++            tile_read_locations(&w),
++            want_locs,
++            "tile {name}: coherent tile reads must target locations {want_locs:?}"
++        );
++
++        // The same profile without tile inputs refuses: the feedback-loop layout alone
++        // gives no ordering, tile or no tile.
++        let mut plain = inputs.clone();
++        plain.tile_image_attachments = false;
++        let e = compile_with(&bc, "rt6_fill_rgba16float", p, &plain)
++            .expect_err("tile profile without tile inputs must refuse");
++        assert!(is_format_refusal(&e), "tile-less {name}: {e:?}");
++    }
++
++    // The two-plane multiply on the same profile stays fixed-function even when the
++    // fragment shader independently fetches color 0 (`exf_fetch_blend`, which populates
++    // `in_place_colors`): the device's fixed blend covers it without rasterization
++    // order, so linking must keep `SRC_ALPHA`/`ONE_MINUS_SRC_COLOR` rather than drop it
++    // for a shader blend the function never computed.
++    if let Ok(fetch_bc) = llvm_assemble(&engine_dir().join("exf_fetch_blend.ll")) {
++        use crate::pipeline::artifact::PrecisionNote;
++        let mut r = RenderLinkInputs::new();
++        let mut c0 = ColorAttachmentDescriptor::new(PixelFormat::RGB10A82PXR10);
++        c0.blending_enabled = true;
++        c0.source_rgb_blend_factor = F::DestinationColor;
++        c0.destination_rgb_blend_factor = F::Zero;
++        c0.rgb_blend_operation = O::Add;
++        c0.source_alpha_blend_factor = F::DestinationColor;
++        c0.destination_alpha_blend_factor = F::Zero;
++        c0.alpha_blend_operation = O::Add;
++        r.color_attachments[0] = Some(c0);
++        r.color_attachments[1] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA16Float));
++        let mut inputs = fragment_inputs(&r, p);
++        inputs.input_attachments =
++            crate::pipeline::color_writes::input_attachments(&r.color_attachments, false, p);
++        inputs.tile_image_attachments = true;
++        let f = compile_with(&fetch_bc, "exf_fetch_blend", p, &inputs)
++            .expect("tile fetch+multiply compiles fixed-function");
++        assert!(
++            f.interface.in_place_colors.contains(&0),
++            "tile fetch+multiply: explicit fetch populates in_place_colors"
++        );
++        assert!(
++            f.precision
++                .contains(&PrecisionNote::ExtendedRangeBlendWindow),
++            "tile fetch+multiply: fixed-function window note"
++        );
++        let l = link(&[&v, &f], &render(&r), p).expect("tile fetch+multiply link");
++        let states = &l.graphics.as_ref().unwrap().color_attachments;
++        let rgb = states[0]
++            .unwrap()
++            .blend
++            .expect("tile fetch+multiply: fixed blend preserved at link");
++        assert_eq!(
++            (rgb.src_color, rgb.dst_color),
++            (
++                vk::BlendFactor::SRC_ALPHA,
++                vk::BlendFactor::ONE_MINUS_SRC_COLOR
++            ),
++            "tile fetch+multiply: fixed-function multiply factors preserved"
++        );
++        let w = relocate(&f, &l.table).expect("relocate");
++        check_words_valid(&w, &f.requirements, p).expect("tile fetch+multiply L3");
++    }
++}
