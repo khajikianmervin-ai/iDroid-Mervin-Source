@@ -3706,30 +3706,25 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         if (selector > 2) { out.ret = kIOReturnUnsupported; return true; }
         if (selector == 2 && cn.fast_path) {
           const MotionSensor* m = motion_sensor_of(cn.node);
-          const uint64_t now = now_ns();
+          auto copy_latest = [&](auto* slot) {
+            if (!slot) {
+              __atomic_store_n(cn.fast_path, 0u, __ATOMIC_RELEASE);
+              return;
+            }
+            shm::Hold hold(slot->lock);
+            const uint64_t now = now_ns();
+            if (slot->time_ns && now >= slot->time_ns && now - slot->time_ns < 250000000ull) {
+              memcpy(cn.fast_path + 1, &slot->event, sizeof slot->event);
+              __atomic_store_n(cn.fast_path, static_cast<uint32_t>(sizeof slot->event),
+                               __ATOMIC_RELEASE);
+            } else {
+              __atomic_store_n(cn.fast_path, 0u, __ATOMIC_RELEASE);
+            }
+          };
           if (m && m->sensor == hostlink::kCompassMotion) {
-            if (g_latest_compass_motion) {
-              shm::Hold hold(g_latest_compass_motion->lock);
-              if (g_latest_compass_motion->time_ns && now - g_latest_compass_motion->time_ns < 250000000ull) {
-                memcpy(cn.fast_path + 1, &g_latest_compass_motion->event, sizeof g_latest_compass_motion->event);
-                __atomic_store_n(cn.fast_path, static_cast<uint32_t>(sizeof g_latest_compass_motion->event),
-                                 __ATOMIC_RELEASE);
-              } else {
-                __atomic_store_n(cn.fast_path, 0u, __ATOMIC_RELEASE);
-              }
-            } else {
-              __atomic_store_n(cn.fast_path, 0u, __ATOMIC_RELEASE);
-            }
-          } else if (g_latest_motion) {
-            shm::Hold hold(g_latest_motion->lock);
-            if (g_latest_motion->time_ns && now - g_latest_motion->time_ns < 250000000ull) {
-              memcpy(cn.fast_path + 1, &g_latest_motion->event, sizeof g_latest_motion->event);
-              __atomic_store_n(cn.fast_path, static_cast<uint32_t>(sizeof g_latest_motion->event), __ATOMIC_RELEASE);
-            } else {
-              __atomic_store_n(cn.fast_path, 0u, __ATOMIC_RELEASE);
-            }
+            copy_latest(g_latest_compass_motion);
           } else {
-            __atomic_store_n(cn.fast_path, 0u, __ATOMIC_RELEASE);
+            copy_latest(g_latest_motion);
           }
         }
       } else if (conforms(g_nodes[cn.node], gpu::kServiceClass)) {
