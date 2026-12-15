@@ -195,6 +195,8 @@ class PrHygieneTest(unittest.TestCase):
 
     def test_spdx_valid_positions_and_zones(self):
         self.write("kernel/new.cpp", "// SPDX-License-Identifier: GPL-3.0-or-later\nint x;\n")
+        self.write("tests/guest/shader.metal", "// SPDX-License-Identifier: GPL-3.0-or-later\nkernel void k() {}\n")
+        self.write("gpu/host/fns.inc", "// SPDX-License-Identifier: GPL-3.0-or-later\nFN(Foo)\n")
         self.write("scripts/tool.sh", "#!/bin/sh\n# SPDX-License-Identifier: GPL-3.0-or-later\necho hi\n")
         self.write("scripts/tool.py", "#!/usr/bin/env python3\n# SPDX-License-Identifier: GPL-3.0-or-later\n")
         self.write(
@@ -219,6 +221,7 @@ class PrHygieneTest(unittest.TestCase):
         # Non-enforced and skipped paths:
         self.write("docs/notes.md", "# Notes without SPDX\n")
         self.write("kernel/gen/generated.c", "/* generated table */\n")
+        self.write("kernel/gen/generated_names.inc", "/* generated inc table */\n")
         self.write("site/page.xml", "<urlset/>\n")
         self.write("site/app.js", "console.log(1);\n")
         self.write("tests/abi/expected/foo.txt", "ok\n")
@@ -232,6 +235,16 @@ class PrHygieneTest(unittest.TestCase):
     def test_spdx_missing_wrong_zone_and_misplaced(self):
         cases = [
             ("kernel/missing.cpp", "int x;\n", "missing SPDX-License-Identifier: GPL-3.0-or-later"),
+            (
+                "tests/guest/missing.metal",
+                "kernel void k() {}\n",
+                "missing SPDX-License-Identifier: GPL-3.0-or-later",
+            ),
+            (
+                "gpu/host/missing.inc",
+                "FN(Foo)\n",
+                "missing SPDX-License-Identifier: GPL-3.0-or-later",
+            ),
             (
                 "app/res/values-es/no_spdx.xml",
                 '<?xml version="1.0" encoding="utf-8"?>\n<resources/>\n',
@@ -251,6 +264,11 @@ class PrHygieneTest(unittest.TestCase):
                 "gpu/bundle/compat/wrong.h",
                 "// SPDX-License-Identifier: GPL-3.0-or-later\n",
                 "expected GPL-2.0-or-later OR LGPL-3.0-or-later",
+            ),
+            (
+                "gpu/patches/mesa/wrong_dual.sh",
+                "#!/bin/sh\n# SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later\n",
+                "expected MIT",
             ),
             (
                 "tools/fwprep/aea/wrong.go",
@@ -354,6 +372,29 @@ class PrHygieneTest(unittest.TestCase):
             contains="wrong SPDX-License-Identifier 'GPL-3.0-or-later'",
         )
 
+    def test_inner_patch_mesa_rejects_dual_license(self):
+        wrong_mesa_diff = (
+            "diff --git a/src/util/bad_helper.c b/src/util/bad_helper.c\n"
+            "new file mode 100644\n"
+            "index 0000000..1111111\n"
+            "--- /dev/null\n"
+            "+++ b/src/util/bad_helper.c\n"
+            "@@ -0,0 +1,2 @@\n"
+            "+/* SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later */\n"
+            "+int bad = 1;\n"
+        )
+        self.write(
+            "gpu/patches/mesa/0001-bad-mesa-license.patch",
+            make_patch("bad mesa license", diff_body=wrong_mesa_diff),
+        )
+        self.commit("wrong dual license in mesa patch", signoff=True)
+        out = self.assert_fails(
+            "--base",
+            self.base,
+            contains="wrong SPDX-License-Identifier 'GPL-2.0-or-later OR LGPL-3.0-or-later'",
+        )
+        self.assertIn("expected MIT", out)
+
     # --- gpu/patches/ numbering & Upstream-Status tests ---
 
     def test_gpu_patches_numbering_gap_fails(self):
@@ -378,11 +419,33 @@ class PrHygieneTest(unittest.TestCase):
         )
         self.assert_fails("--patches-only", contains="missing Upstream-Status: trailer")
 
-        self.write(
-            "gpu/patches/reims-vgpu/0002-no-us.patch",
-            make_patch("bad upstream status", upstream_status="Maybe"),
-        )
-        self.assert_fails("--patches-only", contains="invalid Upstream-Status 'Maybe'")
+        invalid_values = [
+            "",
+            "Maybe",
+            "Pending extra",
+            "Submitted",
+            "Submitted not-a-url",
+            "Submitted https://",
+            "Submitted https://example.com/pr/1 extra",
+            "Inappropriate",
+            "Inappropriate []",
+            "Inappropriate [   ]",
+            "Inappropriate no-brackets",
+            "Inappropriate [why] extra",
+            "Accepted",
+            "Denied",
+            "Backport",
+        ]
+        for bad_val in invalid_values:
+            with self.subTest(upstream_status=bad_val):
+                self.write(
+                    "gpu/patches/reims-vgpu/0002-no-us.patch",
+                    make_patch("bad upstream status", upstream_status=bad_val),
+                )
+                self.assert_fails(
+                    "--patches-only",
+                    contains=f"invalid Upstream-Status '{bad_val}'",
+                )
 
         # Upstream-Status only inside diff body (after ---) must not count.
         self.write(
@@ -402,6 +465,85 @@ class PrHygieneTest(unittest.TestCase):
         )
         self.assert_fails("--patches-only", contains="missing Upstream-Status: trailer")
 
+        # Body-only Upstream-Status lines before prose must not count as a trailer.
+        body_only_cases = [
+            (
+                "From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001\n"
+                "From: Test Author <test@example.com>\n"
+                "Date: Mon, 14 Dec 2026 00:00:00 +0000\n"
+                "Subject: [PATCH] body only before trailing prose\n"
+                "\n"
+                "Upstream-Status: Pending\n"
+                "\n"
+                "Trailing prose paragraph means the line above is not in the trailer block.\n"
+                "---\n"
+                "diff --git a/a.txt b/a.txt\n"
+                "--- a/a.txt\n"
+                "+++ a/a.txt\n"
+                "@@ -1 +1,2 @@\n"
+                " x\n"
+                "+y\n"
+            ),
+            (
+                "From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001\n"
+                "From: Test Author <test@example.com>\n"
+                "Date: Mon, 14 Dec 2026 00:00:00 +0000\n"
+                "Subject: [PATCH] body only before prose and signoff\n"
+                "\n"
+                "Upstream-Status: Pending\n"
+                "\n"
+                "More explanation in the body.\n"
+                "\n"
+                "Signed-off-by: Test Author <test@example.com>\n"
+                "---\n"
+                "diff --git a/a.txt b/a.txt\n"
+                "--- a/a.txt\n"
+                "+++ a/a.txt\n"
+                "@@ -1 +1,2 @@\n"
+                " x\n"
+                "+y\n"
+            ),
+            (
+                "From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001\n"
+                "From: Test Author <test@example.com>\n"
+                "Date: Mon, 14 Dec 2026 00:00:00 +0000\n"
+                "Subject: [PATCH] example block before signoff\n"
+                "\n"
+                "Example:\n"
+                "Upstream-Status: Pending\n"
+                "\n"
+                "Signed-off-by: Test Author <test@example.com>\n"
+                "---\n"
+                "diff --git a/a.txt b/a.txt\n"
+                "--- a/a.txt\n"
+                "+++ a/a.txt\n"
+                "@@ -1 +1,2 @@\n"
+                " x\n"
+                "+y\n"
+            ),
+            (
+                "From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001\n"
+                "From: Test Author <test@example.com>\n"
+                "Date: Mon, 14 Dec 2026 00:00:00 +0000\n"
+                "Subject: [PATCH] non-trailer line between status and signoff\n"
+                "\n"
+                "Upstream-Status: Pending\n"
+                "Some prose breaking the trailer block.\n"
+                "Signed-off-by: Test Author <test@example.com>\n"
+                "---\n"
+                "diff --git a/a.txt b/a.txt\n"
+                "--- a/a.txt\n"
+                "+++ a/a.txt\n"
+                "@@ -1 +1,2 @@\n"
+                " x\n"
+                "+y\n"
+            ),
+        ]
+        for idx, patch_text in enumerate(body_only_cases):
+            with self.subTest(body_case=idx):
+                self.write("gpu/patches/reims-vgpu/0002-no-us.patch", patch_text)
+                self.assert_fails("--patches-only", contains="missing Upstream-Status: trailer")
+
     def test_gpu_patches_valid_upstream_statuses(self):
         self.write(
             "gpu/patches/metal2vulkan/0001-pending.patch",
@@ -415,8 +557,53 @@ class PrHygieneTest(unittest.TestCase):
             "gpu/patches/metal2vulkan/0003-inappropriate.patch",
             make_patch("inappropriate", upstream_status="Inappropriate [iDroid specific]"),
         )
+        # Multi-group trailer paragraphs (blank lines between trailer groups) and attribution line.
+        self.write(
+            "gpu/patches/metal2vulkan/0004-split-trailers.patch",
+            (
+                "From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001\n"
+                "From: Test Author <test@example.com>\n"
+                "Date: Mon, 14 Dec 2026 00:00:00 +0000\n"
+                "Subject: [PATCH] split trailer groups\n"
+                "\n"
+                "Upstream-Status: Pending\n"
+                "\n"
+                "Signed-off-by: Test Author <test@example.com>\n"
+                "\n"
+                "Co-authored-by: Helper <helper@example.com>\n"
+                "---\n"
+                "diff --git a/a.txt b/a.txt\n"
+                "--- a/a.txt\n"
+                "+++ a/a.txt\n"
+                "@@ -1 +1,2 @@\n"
+                " x\n"
+                "+y\n"
+            ),
+        )
+        self.write(
+            "gpu/patches/metal2vulkan/0005-attribution-before-trailers.patch",
+            (
+                "From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001\n"
+                "From: Test Author <test@example.com>\n"
+                "Date: Mon, 14 Dec 2026 00:00:00 +0000\n"
+                "Subject: [PATCH] attribution line before trailers\n"
+                "\n"
+                "Body description.\n"
+                "\n"
+                "Based on upstream discussion.\n"
+                "Upstream-Status: Pending\n"
+                "Signed-off-by: Test Author <test@example.com>\n"
+                "---\n"
+                "diff --git a/a.txt b/a.txt\n"
+                "--- a/a.txt\n"
+                "+++ a/a.txt\n"
+                "@@ -1 +1,2 @@\n"
+                " x\n"
+                "+y\n"
+            ),
+        )
         out = self.assert_ok("--patches-only")
-        self.assertIn("gpu/patches: ok (2 series, 4 patch(es))", out)
+        self.assertIn("gpu/patches: ok (2 series, 6 patch(es))", out)
 
     # --- Regression tests for edge cases ---
 

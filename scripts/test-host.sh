@@ -10,8 +10,9 @@ cd "$(dirname "$0")/.."
 # The shell tools test needs no cross build: it runs here, on the host.
 sh tests/host/triagelogtest.sh
 
-# Keep these lists sorted, one test per line, so concurrent PRs adding host tests
-# do not collide on a single line. locktest stays last at run time because callers
+# Keep these lists one test per line so concurrent PRs adding host tests do not
+# collide on a single line. PREBUILT_TESTS is sorted; HOST_TESTS preserves the
+# original execution order, and locktest stays last at run time because callers
 # check its final "done" line (and local mode execs it).
 PREBUILT_TESTS="
   credtest
@@ -28,40 +29,40 @@ PREBUILT_TESTS="
 "
 
 HOST_TESTS="
-  aiotest
-  bundletest
-  codesigntest
-  commpagetest
-  cputopotest
+  machotest
+  pathtest
   credtest
   fdtest
-  fileporttest
-  framehinttest
-  gpuperftest
-  iokittest
-  iosurfacetest
-  keventidletest
-  machotest
-  memobjtest
-  msgtest
-  pathtest
-  peerwatchtest
-  plainformtest
-  regiontest
-  semtest
-  sensorstest
-  shareabletest
-  shmtest
-  signtest
+  waittest
   socktest
   stattest
-  sysctltest
-  threadinfotest
-  torchtest
-  vulkanadapttest
-  waittest
-  wifitest
   xattrtest
+  bundletest
+  torchtest
+  wifitest
+  fileporttest
+  sensorstest
+  msgtest
+  memobjtest
+  iokittest
+  signtest
+  semtest
+  codesigntest
+  sysctltest
+  framehinttest
+  peerwatchtest
+  keventidletest
+  vulkanadapttest
+  gpuperftest
+  cputopotest
+  iosurfacetest
+  plainformtest
+  regiontest
+  commpagetest
+  aiotest
+  shareabletest
+  threadinfotest
+  shmtest
 "
 
 have_prebuilt_tests() {

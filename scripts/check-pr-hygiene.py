@@ -37,10 +37,11 @@ SPDX_LINE_RE = re.compile(
 # gpu/patches/<series>/NNNN-subject.patch
 PATCH_NAME_RE = re.compile(r"^(\d{4})-(.+)\.patch$")
 
-# gpu/README.md: Pending, Submitted <url>, or Inappropriate [why] (plus standard git/Yocto states).
-UPSTREAM_STATUS_LINE_RE = re.compile(r"^Upstream-Status:(.*)$", re.MULTILINE)
+# gpu/README.md: Pending, Submitted <url>, or Inappropriate [why] in the final trailer block.
+TRAILER_LINE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9-]*:\s+\S.*$")
+UPSTREAM_STATUS_LINE_RE = re.compile(r"^Upstream-Status:(.*)$")
 UPSTREAM_STATUS_VAL_RE = re.compile(
-    r"^(Pending|Submitted|Inappropriate|Accepted|Backport|Denied)(?:\s+\S.*)?$"
+    r"^(?:Pending|Submitted\s+https?://\S+|Inappropriate\s+\[[^\[\]]*\S[^\[\]]*\])$"
 )
 
 SPDX_SOURCE_EXTS = {
@@ -53,6 +54,8 @@ SPDX_SOURCE_EXTS = {
     ".hh",
     ".m",
     ".mm",
+    ".metal",
+    ".inc",
     ".s",
     ".java",
     ".go",
@@ -116,7 +119,7 @@ def is_inner_patch_source(rel_path: str) -> bool:
 
 def expected_licenses(rel_path: str) -> tuple[str, ...]:
     if rel_path.startswith("gpu/patches/mesa/"):
-        return ("MIT", "GPL-2.0-or-later OR LGPL-3.0-or-later")
+        return ("MIT",)
     if rel_path.startswith("gpu/patches/") or rel_path.startswith("gpu/bundle/compat/"):
         return ("GPL-2.0-or-later OR LGPL-3.0-or-later",)
     if rel_path.startswith("tools/fwprep/aea/"):
@@ -230,6 +233,58 @@ def split_patch_header_and_diff(patch_text: str) -> tuple[str, list[str]]:
         if is_real_diff_git_line(lines, m):
             return "\n".join(lines[:m]), lines[m:]
     return "\n".join(lines), []
+
+
+def is_trailer_line(line: str) -> bool:
+    return bool(TRAILER_LINE_RE.match(line) or UPSTREAM_STATUS_LINE_RE.match(line))
+
+
+def extract_patch_trailer_lines(header: str) -> list[str]:
+    """Return trailer lines from the final trailer block of a git format-patch header."""
+    lines = header.splitlines()
+    # Skip RFC-2822 mail headers (From/Date/Subject/MIME-Version/...) up to the first blank line.
+    first_blank: int | None = None
+    for idx, line in enumerate(lines):
+        if line == "":
+            first_blank = idx
+            break
+    if first_blank is None:
+        return []
+    body = lines[first_blank + 1 :]
+
+    paragraphs: list[list[str]] = []
+    cur: list[str] = []
+    for line in body:
+        if line.strip():
+            cur.append(line)
+        elif cur:
+            paragraphs.append(cur)
+            cur = []
+    if cur:
+        paragraphs.append(cur)
+    if not paragraphs:
+        return []
+
+    # Take the trailing contiguous trailer lines from the final paragraph (allowing an
+    # attribution line immediately above trailers in that paragraph, as git does).
+    last_para = paragraphs[-1]
+    trailers: list[str] = []
+    idx = len(last_para) - 1
+    while idx >= 0 and is_trailer_line(last_para[idx]):
+        trailers.append(last_para[idx])
+        idx -= 1
+    trailers.reverse()
+
+    # If the entire final paragraph consists solely of trailers (e.g. blank lines between
+    # Upstream-Status / Signed-off-by / Co-authored-by groups), also walk back across
+    # immediately preceding pure-trailer paragraphs.
+    if idx < 0:
+        for para in reversed(paragraphs[:-1]):
+            if all(is_trailer_line(line) for line in para):
+                trailers = para + trailers
+            else:
+                break
+    return trailers
 
 
 def parse_patch_new_files(patch_text: str) -> list[tuple[str, list[str]]]:
@@ -467,19 +522,26 @@ def check_gpu_patches_tree(patches_dir: Path) -> tuple[int, int, list[str]]:
 
             text = pf.read_text(encoding="utf-8", errors="replace")
             header, _ = split_patch_header_and_diff(text)
-            us_matches = UPSTREAM_STATUS_LINE_RE.findall(header)
+            trailer_lines = extract_patch_trailer_lines(header)
+            us_matches = [
+                m.group(1)
+                for line in trailer_lines
+                for m in (UPSTREAM_STATUS_LINE_RE.match(line),)
+                if m
+            ]
             if not us_matches:
                 errors.append(
                     f"{rel_patch}: missing Upstream-Status: trailer "
                     "(expected Pending, Submitted <url>, or Inappropriate [why])"
                 )
             else:
-                val = us_matches[-1].strip()
-                if not UPSTREAM_STATUS_VAL_RE.match(val):
-                    errors.append(
-                        f"{rel_patch}: invalid Upstream-Status '{val}' "
-                        "(expected Pending, Submitted <url>, or Inappropriate [why])"
-                    )
+                for raw_val in us_matches:
+                    val = raw_val.strip()
+                    if not UPSTREAM_STATUS_VAL_RE.match(val):
+                        errors.append(
+                            f"{rel_patch}: invalid Upstream-Status '{val}' "
+                            "(expected Pending, Submitted <url>, or Inappropriate [why])"
+                        )
 
         for num, files in sorted(by_num.items()):
             if len(files) > 1:
