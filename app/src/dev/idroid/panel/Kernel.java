@@ -37,6 +37,7 @@ final class Kernel {
     private static final String HEVC_DECODER = "--hevc-decoder";
     private static VideoDecoderLink video;  // owned by this boot, not by an Activity
     private static volatile int generation;  // one more for each boot, to tell a watcher its boot is gone
+    private static volatile State lastBoot;
     private static final Object bootLock = new Object();  // a boot beginning and a watcher reporting do not cross
 
     enum State { NO_FIRMWARE, RUNNING, FAILED }
@@ -57,7 +58,9 @@ final class Kernel {
     static synchronized State boot(Context c) {
         if (BackupActivity.busy || DownloadService.running()
                 || (SettingsActivity.moving && SettingsActivity.deletingDevice == Device.current(c))) return State.FAILED;
-        return boot(c, false);
+        State state = boot(c, false);
+        lastBoot = state;
+        return state;
     }
 
     static synchronized State safeBoot(Context c) throws IOException {
@@ -70,7 +73,9 @@ final class Kernel {
         if (Installer.busy())
             throw new IOException(c.getString(R.string.settings_delete_system_installing));
         offline(c);
-        return boot(c, true);
+        State state = boot(c, true);
+        lastBoot = state;
+        return state;
     }
 
     private static State boot(Context c, boolean safe) {
@@ -271,6 +276,13 @@ final class Kernel {
         return generation;
     }
 
+    /** The phone's current boot has reached a running system (fresh boot or reattach). */
+    static boolean launchReady(Context c) {
+        if (Device.current(c) != Device.PHONE || lastBoot != State.RUNNING) return false;
+        Process p = process;
+        return p == null || p.isAlive();
+    }
+
     /** Reports on a boot that ended, unless a later one has begun meanwhile. */
     static void report(int boot, Runnable report) {
         synchronized (bootLock) {  // a boot cannot begin between the check and the report
@@ -360,6 +372,7 @@ final class Kernel {
         killAll();
         stats = null;
         process = null;
+        lastBoot = null;
         activeMacPanelSpec = null;
         saveMacPanelSpec(c, null);
         // The processes are ending, not ended: the new device's system starts once the old
@@ -595,6 +608,7 @@ final class Kernel {
         killAll();
         stats = null;
         process = null;
+        lastBoot = null;
         activeMacPanelSpec = null;
         File f = lastMacPanelFile;
         if (f != null) f.delete();

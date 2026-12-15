@@ -42,7 +42,9 @@ identifiers, rejects references to another volume, binds legacy unqualified ids 
 instance, and asks Android to reload roots after switches and journal recovery. Offline volume
 work waits for in-flight document changes and open writers, then rejects new writes, renames and
 deletes; pending IPA shares are isolated per active volume and cleared when that instance is
-deleted.
+deleted. Restore opens its backup source before taking the offline document lock and keeps the
+descriptor open through the transfer. Shortcut launches wait for the current Kernel boot result
+and that boot's HomeReady marker; queued launch requests expire with a failure notice.
 
 App restore imports into staging before touching live data. After authentication
 and bundle checks, it replaces the staged container metadata with an independent

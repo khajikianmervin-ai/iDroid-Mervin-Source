@@ -130,13 +130,18 @@ final class GuestBridge {
                     for (String tag : posted.keySet()) nm.cancel(tag, 0);
                     posted.clear();
                 }
+                for (Iterator<Request> it = requests.iterator(); it.hasNext(); ) {
+                    Request request = it.next();
+                    if (now < request.deadline) continue;
+                    if ("launch".equals(request.value.optString("kind"))) failedLaunch(c);
+                    it.remove();
+                }
                 if (inflight != null && now >= inflight.deadline) {
-                    if ("launch".equals(inflight.value.optString("kind")))
-                        main.post(() -> Toast.makeText(c, R.string.tools_launch_failed, Toast.LENGTH_LONG).show());
+                    if ("launch".equals(inflight.value.optString("kind"))) failedLaunch(c);
                     inflight = null;
                 }
                 if (inflight == null) {
-                    if (HomeReady.isSince(c, 0)) {
+                    if (launchReady(c)) {
                         inflight = requests.pollFirst();
                     } else {
                         for (Iterator<Request> it = requests.iterator(); it.hasNext(); ) {
@@ -154,8 +159,14 @@ final class GuestBridge {
                     }
                 }
                 if (inflight != null && now - inflight.last >= 1500) {
-                    inflight.last = now;
-                    send(inflight.value);
+                    if ("launch".equals(inflight.value.optString("kind")) && !launchReady(c)) {
+                        inflight.last = 0;
+                        requests.addFirst(inflight);
+                        inflight = null;
+                    } else {
+                        inflight.last = now;
+                        send(inflight.value);
+                    }
                 }
             }
         } catch (Exception e) {
@@ -238,5 +249,14 @@ final class GuestBridge {
         posted.put(tag, new JSONObject().put("bundle", bundle).put("bulletin", bulletin).toString());
         if (posted.size() > 40) { String first = posted.keySet().iterator().next(); nm.cancel(first, 0); posted.remove(first); }
     }
+    private static boolean launchReady(Context c) {
+        return Kernel.launchReady(c) && HomeReady.isSince(c, 0);
+    }
+
+    private static void failedLaunch(Context c) {
+        if (c != null)
+            main.post(() -> Toast.makeText(c, R.string.tools_launch_failed, Toast.LENGTH_LONG).show());
+    }
+
     private static String trim(String s, int length) { return s.length() > length ? s.substring(0, length) : s; }
 }

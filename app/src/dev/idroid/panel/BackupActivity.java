@@ -282,7 +282,15 @@ public final class BackupActivity extends Activity {
         Volumes.transfers.execute(() -> {
             boolean restored = false;
             String message = getString(R.string.backup_done);
+            InputStream backup = null;
             try {
+                if (SettingsActivity.deleting || Device.current(this) != Device.PHONE || DownloadService.running())
+                    throw new IOException(getString(R.string.settings_device_busy));
+                if (!expected.equals(Volumes.identity(home))) throw new IOException(getString(R.string.backup_busy));
+                if (op == LOAD || op == RESTORE || op == LOAD_APP) {
+                    backup = getContentResolver().openInputStream(uri);
+                    if (backup == null) throw new IOException("Document unavailable");
+                }
                 try { IosFiles.beginOffline(); }
                 catch (IOException e) { throw new IOException(getString(R.string.backup_busy)); }
                 // 等待先前的 IPA 任务时不持有内核锁，离线操作期间才阻止启动和切换设备。
@@ -299,7 +307,7 @@ public final class BackupActivity extends Activity {
                             Volumes.select(home, id);
                             IosFiles.rootsChanged(this);
                         } else {
-                            transfer(op, uri, password, id);
+                            transfer(op, uri, password, id, backup);
                             restored = op == RESTORE;
                             if (op == LOAD || op == CLONE) {
                                 // Configure before publishing the new volume. A failed configuration
@@ -312,6 +320,9 @@ public final class BackupActivity extends Activity {
                     } finally { IosFiles.endOffline(); }
                 }
             } catch (Exception e) { message = getString(R.string.backup_error, e.getMessage()); }
+            finally {
+                if (backup != null) try { backup.close(); } catch (IOException ignored) { }
+            }
             boolean success = restored;
             String result = message;
             runOnUiThread(() -> {
@@ -343,7 +354,7 @@ public final class BackupActivity extends Activity {
 
     @Override public void onBackPressed() { if (!working) super.onBackPressed(); }
 
-    private void transfer(int op, Uri uri, String password, String id) throws Exception {
+    private void transfer(int op, Uri uri, String password, String id, InputStream backup) throws Exception {
         String lib = getApplicationInfo().nativeLibraryDir;
         String action = op == SAVE ? "save-data" : op == FULL ? "save-full" :
                 op == SAVE_APP ? "save-app" : op == LOAD_APP ? "restore-app" :
@@ -359,7 +370,8 @@ public final class BackupActivity extends Activity {
             try (OutputStream stdin = p.getOutputStream()) {
                 if (op != CLONE) stdin.write((password + "\n").getBytes(StandardCharsets.UTF_8));
                 if (op == LOAD || op == RESTORE || op == LOAD_APP) {
-                    try (InputStream src = getContentResolver().openInputStream(uri)) { copy(src, stdin); }
+                    if (backup == null) throw new IOException("Document unavailable");
+                    copy(backup, stdin);
                 }
             }
             try (InputStream stdout = p.getInputStream()) {
