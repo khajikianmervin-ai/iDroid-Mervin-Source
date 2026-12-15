@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package dev.idroid.panel;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.Set;
 
 public final class IpaPayloadTest {
     static void check(boolean ok) { if (!ok) throw new AssertionError(); }
@@ -217,7 +219,52 @@ public final class IpaPayloadTest {
             check(bare.mkdirs());
             check(IpaPayload.ONE_APP.equals(IpaPayload.check(bare)));
 
-            System.out.println("IpaPayloadTest passed: XML and binary Info.plist, truncation, missing app and executable");
+            // Central-directory UNIX S_IFLNK discovery and ZIP64/error fallback.
+            File symlinkZip = new File(home, "symlinks.ipa");
+            write(symlinkZip, zipWithEntries(new Object[][]{
+                    {"Payload/Reader.app/Reader", 3, 0100755, "Mach-O"},
+                    {"Payload/Reader.app/Frameworks/", 3, 0040755, ""},
+                    {"Payload/Reader.app/dos-mode", 0, 0120777, "ignored"},
+                    {"Payload/Reader.app/Frameworks/Bar.framework/Bar", 3, 0120777, "Versions/Current/Bar"},
+                    {"./Payload/Reader.app/Frameworks/Bar.framework/Versions/Current", 3, 0120777, "A"},
+            }, false));
+            Set<String> symlinks = IpaPayload.readSymlinkEntries(symlinkZip);
+            check(symlinks.size() == 2);
+            check(symlinks.contains("Payload/Reader.app/Frameworks/Bar.framework/Bar"));
+            check(symlinks.contains("./Payload/Reader.app/Frameworks/Bar.framework/Versions/Current"));
+            check(!symlinks.contains("Payload/Reader.app/dos-mode"));
+
+            File zip64 = new File(home, "zip64.ipa");
+            write(zip64, zipWithEntries(new Object[][]{
+                    {"Payload/Reader.app/Link", 3, 0120777, "Target"},
+            }, true));
+            Set<String> z64Links = IpaPayload.readSymlinkEntries(zip64);
+            check(z64Links.size() == 1 && z64Links.contains("Payload/Reader.app/Link"));
+
+            File brokenZip = new File(home, "broken.ipa");
+            write(brokenZip, "not a zip");
+            check(IpaPayload.readSymlinkEntries(brokenZip).isEmpty());
+            check(IpaPayload.readSymlinkEntries(new File(home, "does-not-exist.ipa")).isEmpty());
+
+            // Symlink target containment inside Payload/.
+            File payloadRoot = new File(home, "links/Payload");
+            File fwLink = new File(payloadRoot, "Reader.app/Frameworks/Bar.framework/Bar");
+            File curLink = new File(payloadRoot, "Reader.app/Frameworks/Bar.framework/Versions/Current");
+            File extLink = new File(payloadRoot, "Reader.app/PlugIns/Ext.appex/Frameworks");
+            File appChildLink = new File(payloadRoot, "Reader.app/Link");
+            check(IpaPayload.symlinkTargetSafe(payloadRoot, fwLink, "Versions/Current/Bar"));
+            check(IpaPayload.symlinkTargetSafe(payloadRoot, curLink, "A"));
+            check(IpaPayload.symlinkTargetSafe(payloadRoot, extLink, "../../Frameworks"));
+            check(!IpaPayload.symlinkTargetSafe(payloadRoot, fwLink, null));
+            check(!IpaPayload.symlinkTargetSafe(payloadRoot, fwLink, ""));
+            check(!IpaPayload.symlinkTargetSafe(payloadRoot, fwLink, "a\0b"));
+            check(!IpaPayload.symlinkTargetSafe(payloadRoot, fwLink, "/etc/passwd"));
+            check(!IpaPayload.symlinkTargetSafe(payloadRoot, fwLink, "../../../../outside"));
+            check(!IpaPayload.symlinkTargetSafe(payloadRoot, appChildLink, ".."));
+            check(!IpaPayload.symlinkTargetSafe(payloadRoot, new File(payloadRoot, "top"), "."));
+            check(!IpaPayload.symlinkTargetSafe(payloadRoot, new File(home, "outside/Link"), "Target"));
+
+            System.out.println("IpaPayloadTest passed: XML and binary Info.plist, truncation, missing app and executable, symlinks");
         } finally {
             delete(home);
         }
@@ -227,5 +274,100 @@ public final class IpaPayloadTest {
         File[] children = f.listFiles();
         if (children != null) for (File child : children) delete(child);
         f.delete();
+    }
+
+    /** Builds a stored ZIP (or ZIP64 EOCD) central directory with configurable creator OS and mode. */
+    static byte[] zipWithEntries(Object[][] entries, boolean zip64) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream cd = new ByteArrayOutputStream();
+        for (Object[] spec : entries) {
+            String name = (String) spec[0];
+            int os = (Integer) spec[1];
+            int mode = (Integer) spec[2];
+            byte[] data = ((String) spec[3]).getBytes(StandardCharsets.UTF_8);
+            byte[] nameBytes = name.getBytes(StandardCharsets.UTF_8);
+            int localOffset = out.size();
+
+            // Local file header (30 bytes) + name + data
+            put32(out, 0x04034b50L);
+            put16(out, 20);
+            put16(out, 0x0800);
+            put16(out, 0);
+            put16(out, 0);
+            put16(out, 0);
+            put32(out, 0);
+            put32(out, data.length);
+            put32(out, data.length);
+            put16(out, nameBytes.length);
+            put16(out, 0);
+            out.write(nameBytes);
+            out.write(data);
+
+            // Central directory header (46 bytes) + name
+            put32(cd, 0x02014b50L);
+            put16(cd, (os << 8) | 20);
+            put16(cd, 20);
+            put16(cd, 0x0800);
+            put16(cd, 0);
+            put16(cd, 0);
+            put16(cd, 0);
+            put32(cd, 0);
+            put32(cd, data.length);
+            put32(cd, data.length);
+            put16(cd, nameBytes.length);
+            put16(cd, 0);
+            put16(cd, 0);
+            put16(cd, 0);
+            put16(cd, 0);
+            put32(cd, ((long) mode) << 16);
+            put32(cd, localOffset);
+            cd.write(nameBytes);
+        }
+
+        int cdOffset = out.size();
+        byte[] cdBytes = cd.toByteArray();
+        out.write(cdBytes);
+
+        if (zip64) {
+            int z64Offset = out.size();
+            put32(out, 0x06064b50L);
+            put64(out, 44);
+            put16(out, 45);
+            put16(out, 45);
+            put32(out, 0);
+            put32(out, 0);
+            put64(out, entries.length);
+            put64(out, entries.length);
+            put64(out, cdBytes.length);
+            put64(out, cdOffset);
+
+            put32(out, 0x07064b50L);
+            put32(out, 0);
+            put64(out, z64Offset);
+            put32(out, 1);
+        }
+
+        put32(out, 0x06054b50L);
+        put16(out, 0);
+        put16(out, 0);
+        put16(out, zip64 ? 0xffff : entries.length);
+        put16(out, zip64 ? 0xffff : entries.length);
+        put32(out, zip64 ? 0xffffffffL : cdBytes.length);
+        put32(out, zip64 ? 0xffffffffL : cdOffset);
+        put16(out, 0);
+        return out.toByteArray();
+    }
+
+    private static void put16(ByteArrayOutputStream out, int v) {
+        out.write(v & 0xff);
+        out.write((v >>> 8) & 0xff);
+    }
+
+    private static void put32(ByteArrayOutputStream out, long v) {
+        for (int i = 0; i < 4; i++) out.write((int) ((v >>> (i * 8)) & 0xff));
+    }
+
+    private static void put64(ByteArrayOutputStream out, long v) {
+        for (int i = 0; i < 8; i++) out.write((int) ((v >>> (i * 8)) & 0xff));
     }
 }

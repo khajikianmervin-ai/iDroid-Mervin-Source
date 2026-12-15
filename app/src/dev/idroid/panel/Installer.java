@@ -24,8 +24,14 @@ import java.io.FileDescriptor;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.zip.ZipEntry;
@@ -280,18 +286,21 @@ final class Installer {
             long length = asset.getParcelFileDescriptor().getStatSize();
             boolean whole = length >= 0 && asset.getStartOffset() == 0
                     && (asset.getDeclaredLength() < 0 || asset.getDeclaredLength() == length);
-            space.check(whole ? IpaSpace.payloadBytes(new File("/proc/self/fd/" +
-                    asset.getParcelFileDescriptor().getFd())) : 0);
+            File fd = new File("/proc/self/fd/" + asset.getParcelFileDescriptor().getFd());
+            space.check(whole ? IpaSpace.payloadBytes(fd) : 0);
+            Set<String> symlinks = whole ? IpaPayload.readSymlinkEntries(fd) : Collections.emptySet();
             try (ZipInputStream zip = new ZipInputStream(new BufferedInputStream(asset.createInputStream(), 1 << 16))) {
-                return extract(to, store, job, zip, space);
+                return extract(to, store, job, zip, space, symlinks);
             }
         }
     }
 
     private static int extract(File to, InstallJobs store, InstallJobs.Job job,
-                               ZipInputStream zip, IpaSpace space) throws IOException {
+                               ZipInputStream zip, IpaSpace space, Set<String> symlinks) throws IOException {
         boolean any = false, payload = false;
         InstallJobs.Payload entries = new InstallJobs.Payload();
+        File payloadRoot = new File(to.getCanonicalFile(), "Payload");
+        Map<File, String> pendingSymlinks = new LinkedHashMap<>();
         long last = android.os.SystemClock.elapsedRealtime();
         byte[] buf = new byte[1 << 16];
         for (ZipEntry e; (e = zip.getNextEntry()) != null; ) {
@@ -305,6 +314,14 @@ final class Installer {
             space.entry();
             if (e.isDirectory()) {
                 f.mkdirs();
+                continue;
+            }
+            if (symlinks.contains(e.getName())) {
+                String target = readSymlinkTarget(zip);
+                if (target != null && IpaPayload.symlinkTargetSafe(payloadRoot, f, target)
+                        && !pendingSymlinks.containsKey(f)) {
+                    pendingSymlinks.put(f, target);
+                }
                 continue;
             }
             f.getParentFile().mkdirs();
@@ -321,8 +338,45 @@ final class Installer {
                 }
             }
         }
+        createSymlinks(payloadRoot, pendingSymlinks);
         space.check(0);
         return !any ? -1 : payload ? 0 : 1;
+    }
+
+    private static String readSymlinkTarget(ZipInputStream zip) throws IOException {
+        byte[] buf = new byte[4096];
+        int total = 0;
+        for (int n; total < buf.length && (n = zip.read(buf, total, buf.length - total)) > 0; ) {
+            total += n;
+        }
+        if (total == 0 || zip.read() != -1) return null;
+        return new String(buf, 0, total, StandardCharsets.UTF_8);
+    }
+
+    private static void createSymlinks(File payloadRoot, Map<File, String> pending) throws IOException {
+        if (pending.isEmpty()) return;
+        Path root = payloadRoot.toPath().toAbsolutePath().normalize();
+        // Defer symlink creation until regular entries finish so extracted writes cannot traverse them.
+        for (Map.Entry<File, String> entry : pending.entrySet()) {
+            File linkFile = entry.getKey();
+            File parent = linkFile.getParentFile();
+            if (parent == null) continue;
+            parent.mkdirs();
+            if (hasSymlinkAncestor(parent.toPath().toAbsolutePath().normalize(), root)) continue;
+            if (Files.exists(linkFile.toPath(), LinkOption.NOFOLLOW_LINKS)) continue;
+            try {
+                Os.symlink(entry.getValue(), linkFile.getPath());
+            } catch (ErrnoException x) {
+                throw new IOException("symlink " + linkFile.getName(), x);
+            }
+        }
+    }
+
+    private static boolean hasSymlinkAncestor(Path dir, Path root) {
+        for (Path cur = dir; cur != null && cur.startsWith(root) && !cur.equals(root); cur = cur.getParent()) {
+            if (Files.isSymbolicLink(cur)) return true;
+        }
+        return false;
     }
 
     private static boolean diskFull(Throwable error) {
