@@ -320,7 +320,7 @@ final class Kernel {
             for (File f : all) {
                 try {
                     if (Os.stat(f.getPath()).st_uid == android.os.Process.myUid()
-                            && Os.readlink(f + "/exe").endsWith("/libikernel.so")) {
+                            && exePath(Os.readlink(f + "/exe")).endsWith("/libikernel.so")) {
                         alive = true;
                         break;
                     }
@@ -572,7 +572,7 @@ final class Kernel {
             }
             ++mine;
             try {
-                String exe = Os.readlink("/proc/" + pid + "/exe");
+                String exe = exePath(Os.readlink("/proc/" + pid + "/exe"));
                 if (exe.endsWith("/libikernel.so")) {
                     android.os.Process.killProcess(pid);
                 } else if (exe.endsWith("/" + Gpu.HOST)) {
@@ -610,6 +610,12 @@ final class Kernel {
             }
             if (new File("/proc/" + pid).exists()) android.os.Process.killProcess(pid);
         }
+    }
+
+    /** Strips Linux's unlinked-binary suffix so upgraded-APK orphans still match by basename. */
+    private static String exePath(String path) {
+        final String suffix = " (deleted)";
+        return path.endsWith(suffix) ? path.substring(0, path.length() - suffix.length()) : path;
     }
 
     /**
