@@ -1820,14 +1820,39 @@ void* show_swaps(void*) {
   return nullptr;
 }
 
-// The panel is turned off: after the swaps given so far, it shows no surface.
+bool is_eventless_swap(const Swap& swap) {
+  return !swap.blank && swap.waits.empty() && swap.signals.empty();
+}
+
+void release_swaps(std::vector<Swap>& swaps) {
+  for (Swap& s : swaps) {
+    if (s.held) iosurface::unhold(s.surface);
+  }
+  // Clearing also drops each SwapLayer::held custom deleter (iosurface::unhold).
+  swaps.clear();
+}
+
+// The panel is turned off: queued eventless swaps are dropped (nothing would see them),
+// evented ones still run, then it shows no surface.
 void swaps_blank() {
-  std::lock_guard<std::mutex> hold(g_swaps_lock);
-  if (g_swaps_pid != getpid()) return;  // no swap of this process went to the GPU's host
-  Swap blank;
-  blank.blank = true;
-  g_swaps.push_back(std::move(blank));
-  g_swaps_changed.notify_one();
+  std::vector<Swap> dropped;
+  bool pushed = false;
+  {
+    std::lock_guard<std::mutex> hold(g_swaps_lock);
+    if (g_swaps_pid != getpid()) return;  // no swap of this process went to the GPU's host
+    while (!g_swaps.empty() && is_eventless_swap(g_swaps.back())) {
+      dropped.push_back(std::move(g_swaps.back()));
+      g_swaps.pop_back();
+    }
+    if (g_swaps.empty() || !g_swaps.back().blank) {
+      Swap blank;
+      blank.blank = true;
+      g_swaps.push_back(std::move(blank));
+      pushed = true;
+    }
+  }
+  if (pushed) g_swaps_changed.notify_one();
+  release_swaps(dropped);
 }
 
 // The event a port of the caller's names in a swap's state: 0 where it is none of the GPU's.
@@ -1861,14 +1886,29 @@ void swap_end(Swap swap) {
     pthread_detach(thread);
     g_swaps_pid = getpid();
   }
-  if (swap.surface && swap.waits.empty() && swap.signals.empty()) {
+  if (swap.surface && is_eventless_swap(swap)) {
     iosurface::Props lay;
     void* base = nullptr;
     swap.held = iosurface::hold(swap.surface, &lay, &base);
   }
   swap.queued_ns = frames_now_ns();
+  // Eventless swaps return immediately from SwapEnd; drop superseded older ones
+  // so hidden-display pacing cannot build a backlog or replay stale frames on resume.
+  // Only coalesce when the incoming swap is also eventless so an evented swap's
+  // waits cannot overtake an earlier swap that was about to release previous signals.
+  std::vector<Swap> dropped;
+  if (is_eventless_swap(swap)) {
+    const bool replaces_frame = swap.surface || Composer::composes(swap);
+    while (!g_swaps.empty() && is_eventless_swap(g_swaps.back()) &&
+           (replaces_frame || (!g_swaps.back().surface && !Composer::composes(g_swaps.back())))) {
+      dropped.push_back(std::move(g_swaps.back()));
+      g_swaps.pop_back();
+    }
+  }
   g_swaps.push_back(std::move(swap));
+  hold.unlock();
   g_swaps_changed.notify_all();
+  release_swaps(dropped);
 }
 
 }  // namespace

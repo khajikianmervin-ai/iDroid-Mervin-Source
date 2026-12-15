@@ -39,6 +39,7 @@
 #include <utility>
 #include <vector>
 
+#include "display_gate.hpp"
 #include "display_link.h"
 
 class DisplayOut {
@@ -61,9 +62,12 @@ class DisplayOut {
   uint32_t height() const { return height_; }
 
   // Whether the app shows what is presented now.
-  bool showing() {
-    std::lock_guard<std::mutex> hold(lock_);
-    return link_ >= 0 && showing_ && !retired_;
+  bool showing() const { return gate_.showing(); }
+
+  // Waits up to `timeout` while a compatible app explicitly reports no visible display
+  // surface, waking immediately when the surface returns or the link falls back.
+  bool wait_until_showing(std::chrono::milliseconds timeout) {
+    return gate_.wait_until_showing(timeout);
   }
 
   // A second's count, for the log: frames sent, and since the start. A present shows the
@@ -147,6 +151,7 @@ class DisplayOut {
         reader_ = next;
         held_.clear();  // AImageReader_delete also deletes each acquired image.
         retired_ = false;
+        sync_gate_locked();
       }
       drop = take_fallback_buffers_locked(discard);
     }
@@ -313,6 +318,10 @@ class DisplayOut {
     }
   }
 
+  void sync_gate_locked() {
+    gate_.set_state(DisplayGate::classify(link_ >= 0, retired_, showing_, hidden_by_app_));
+  }
+
   // The relay, for as long as it lives, again and again: the app may come and go.
   void link_loop() {
     pthread_setname_np(pthread_self(), "display-link");
@@ -340,6 +349,7 @@ class DisplayOut {
       {
         std::lock_guard<std::mutex> hold(lock_);
         link_ = sv[0];
+        sync_gate_locked();
       }
       for (;;) {
         DisplayPacket p;
@@ -394,6 +404,8 @@ class DisplayOut {
           // 重新取得显示层后从首帧开始计时，同一层的重复通知保留当前统计。
           if (showing && !showing_) reset_counts_locked(0);
           showing_ = showing;
+          hidden_by_app_ = compatible && !showing;
+          sync_gate_locked();
         }
         if (fence >= 0) close(fence);
       }
@@ -406,11 +418,13 @@ class DisplayOut {
         if (showing_) say_("the display: the app is gone");
         link_ = -1;
         showing_ = false;
+        hidden_by_app_ = false;
         release_fences_ = false;
         sent_.clear();
         drop = take_fallback_buffers_locked(nullptr);
         // Keep unresolved images acquired while this producer still owns the queue.
         retired = retired_ = !held_.empty();
+        sync_gate_locked();
         image_released_.notify_one();
       }
       release_buffers(drop);
@@ -443,6 +457,7 @@ class DisplayOut {
   std::string relay_;
   bool panvk_ = false;
   ANativeWindow* window_ = nullptr;  // initial window, for graphics device creation only
+  DisplayGate gate_;
 
   std::mutex lock_;  // all below
   AImageReader* reader_ = nullptr;
@@ -450,6 +465,7 @@ class DisplayOut {
   std::condition_variable image_released_;
   int link_ = -1;
   bool showing_ = false;
+  bool hidden_by_app_ = false;  // compatible app explicitly sent kDisplayShowing(0)
   bool release_fences_ = false;
   bool retired_ = false;
   bool hidden_ = false;  // the app's layer is hidden (hide), until the next present

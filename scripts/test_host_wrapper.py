@@ -56,6 +56,7 @@ EXPECTED_HOST_ORDER = [
     "inocachetest",
     "procpathtest",
     "fchmodexttest",
+    "displaygatetest",
     "workqtest",
     "locktest",
 ]
