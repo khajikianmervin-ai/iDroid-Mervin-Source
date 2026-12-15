@@ -3672,8 +3672,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
                                (cls == "IOSurfaceRoot" && selector == 58));
       // Exclude sensitive AppleKeyStore key/plaintext payloads from the raw 120-byte body hex
       // dump so keychain secrets never enter diagnostic logs.
-      const bool redact_body = cls == "AppleKeyStore" &&
-                               (selector == 10 || selector == 11 || selector == 43);
+      // A request to the credential manager can carry a credential: its own branch below logs
+      // the command's id, and the body stays out of the log.
+      const bool redact_body = (cls == "AppleKeyStore" &&
+                                (selector == 10 || selector == 11 || selector == 43)) ||
+                               cls == "AppleCredentialManager";
       if (log_on(Log::kMissing) && !gpu_call && !frame_call) {
         if (!redact_body) {
           char hex[400] = {};
@@ -4148,6 +4151,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               inband_out = 0;
               break;
             case 0x19: case 0x29:
+              if (inband_out < 4) { out.ret = kIOReturnNoSpace; return true; }
               inband_out = 4;
               obytes.assign(4, 0);
               break;
