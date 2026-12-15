@@ -181,11 +181,19 @@ jobs:
             app/src/dev/idroid/panel/BundleAssets.java tests/host/BundleAssetsTest.java \
             app/src/dev/idroid/panel/FirmwareRange.java tests/host/FirmwareRangeTest.java \
             app/src/dev/idroid/panel/PanelOutbox.java tests/host/PanelOutboxTest.java \
-            app/src/dev/idroid/panel/OrientationLockSyncState.java tests/host/OrientationLockSyncTest.java
+            app/src/dev/idroid/panel/OrientationLockSyncState.java tests/host/OrientationLockSyncTest.java \
+            app/src/dev/idroid/panel/AppCrashes.java tests/android/AppCrashesTest.java \
+            app/src/dev/idroid/panel/BootStats.java tests/android/BootStatsTest.java \
+            app/src/dev/idroid/panel/CameraYuv.java tests/android/CameraYuvTest.java \
+            app/src/dev/idroid/panel/ExitSummary.java tests/android/ExitSummaryTest.java \
+            app/src/dev/idroid/panel/HapticDetector.java tests/android/HapticDetectorTest.java \
+            app/src/dev/idroid/panel/NetworkReport.java tests/android/NetworkReportTest.java \
+            app/src/dev/idroid/panel/NetworkSummary.java tests/host/NetworkSummaryTest.java
           for cls in PhoneDisplayTest PosterCacheTest MacDesktopTest ScrollPacingTest MacKeyMapTest \
                      ExternalTrackpadTest TorchLinkTest FirmwareChunkLogTest IpaSpaceTest IpaPayloadTest \
                      InstallJobsTest MotionAxesTest BundleAssetsTest FirmwareRangeTest PanelOutboxTest \
-                     OrientationLockSyncTest; do
+                     OrientationLockSyncTest AppCrashesTest BootStatsTest CameraYuvTest ExitSummaryTest \
+                     HapticDetectorTest NetworkReportTest NetworkSummaryTest; do
             java -cp build/host/java-classes "dev.idroid.panel.$cls"
           done
 
