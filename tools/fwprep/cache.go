@@ -318,6 +318,7 @@ func cameraCapabilityPatches(p cameraPatchParams) []codePatch {
 		telephotoPtr = 0x1BF3D1DB0 // -[CAMCaptureCapabilities telephotoDisplayZoomFactor]
 		backTelePtr  = 0x1BF3D1DA0 // -[CAMCaptureCapabilities isBackTelephotoSupported]
 		triplePtr    = 0x1BF20D6CC // -[CAMCaptureCapabilities isBackTripleCameraSupported]
+		defaultZoom  = 0x1BF3CF3D4 // -[CAMCaptureCapabilities defaultZoomFactorForMode:device:videoConfiguration:captureOrientation:videoStabilizationStrength:videoEncodingBehavior:customLens:outputToExternalStorage:isTrueVideo:frontRearSimultaneousVideoEnabled:prefersHDR10BitVideo:smartFramingFieldOfView:overrodeWithForcedZoomValue:]
 	)
 	stub := func(v float64) []uint32 {
 		bits := math.Float64bits(v)
@@ -359,6 +360,16 @@ func cameraCapabilityPatches(p cameraPatchParams) []codePatch {
 				sum:   "86bb84e2c986791517474e4c9d66405c59e7d57fb66b00433d2d7792dac9ce55",
 				words: []uint32{branch(telephotoPtr, slotAddr+16)}},
 		)
+	}
+	if p.ultra && p.tele {
+		// CAMCaptureCapabilities picks 2x (the wide-dual switch-over zoom) as the default
+		// back-camera zoom for this synthesized triple-camera capability set. Return 1.0
+		// (the wide camera's native factor) so the Camera app opens at 1x: fmov d0,#1.0; ret.
+		patches = append(patches, codePatch{
+			addr: defaultZoom,
+			sum:   "33d616f9f5b8cb9d6a3bf723795ce65945796486185e48b3d8481b6024a710d6",
+			words: []uint32{0x1E6E1000, 0xD65F03C0},
+		})
 	}
 	return patches
 }
@@ -1361,7 +1372,7 @@ func patchCache(dir string) error {
 // each version of the list (a patch already made is left). The Data volume is not touched.
 const (
 	watchCachePatchVersion = "2\n"                  // 1: the empty face gallery; 2: appsRestoreFile
-	phoneCachePatchVersion = "phone-10-inventory\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search; 8: CameraUI telephoto capabilities; 9: 0.6x/3.2x display factors; 10: phone lenses' steps from the camera inventory
+	phoneCachePatchVersion = "phone-11-defaults\n"  // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search; 8: CameraUI telephoto capabilities; 9: 0.6x/3.2x display factors; 10: phone lenses' steps from the camera inventory; 11: three-lens CameraUI defaults (1x zoom)
 )
 
 func refreshCachePatches(root string) error {

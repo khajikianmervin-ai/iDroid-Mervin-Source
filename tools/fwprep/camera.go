@@ -266,7 +266,10 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens) ([]byte
 		device["stillImageNoiseReductionAndFusionScheme"] = 0
 		device["MultiStream"] = map[string]any{"AVCaptureSessionPresets": presets, "AVCaptureDeviceFormats": formats,
 			"FigCaptureStreamFormats": map[string]any{format: map[string]any{"SensorWidth": lens.Width, "SensorHeight": lens.Height, "MaxFrameRate": 30, "SensorID": cameraSensorIDs[name]}}}
-		if lens.HasAutoFocus != nil {
+		// D27's ultra wide tuning has no focus actuator or gravity factor: the capture
+		// stack reads those for a stream that has autofocus, so this lens keeps the
+		// profile's fixed-focus behavior even if Camera2 reports autofocus.
+		if lens.HasAutoFocus != nil && name != ultraWideCamera {
 			device["hasAutoFocus"] = *lens.HasAutoFocus
 			if !*lens.HasAutoFocus {
 				device["smoothAutoFocusSupported"] = false

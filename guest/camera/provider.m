@@ -73,6 +73,7 @@ struct StreamState {
   bool hasStillOutput;
   int width, height;
   bool front;
+  bool hasAutoFocus;
   /* The kernel device the stream opens (its byte to the app: 5 back, 6 ultra wide, 7 front),
      the Fig port type and the profile's uniqueName (fwprep's iDroidStream, iDroidPortType). */
   const char *device;
@@ -337,6 +338,18 @@ static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
     @"PortType" : (NSString *)state->port,
     @"UniqueID" : (NSString *)state->unique
   };
+  if (CFEqual(k, CFSTR("ModuleInfo"))) {
+    *out = CFRetain((CFTypeRef) @{
+      @"sensorID" : @(state->sensorID),
+      @"SensorID" : @(state->sensorID),
+      @"ModuleLensID" : @(state->hasAutoFocus ? 0 : 1),
+      @"ModuleFocusID" : @(state->hasAutoFocus ? 1 : 0),
+      @"ModuleActuatorID" : @0,
+      @"ModuleIntegratorID" : @0,
+      @"ModuleIRFilterID" : @0
+    });
+    return 0;
+  }
   if (CFEqual(k, CFSTR("TorchLevel"))) {
     if (!torch_host_has_flash(state)) return -12784;
     pthread_mutex_lock(&state->lock);
@@ -364,6 +377,7 @@ static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
       props[@"TorchLevel"] = [NSDictionary dictionary];
     props[@"StillImageCaptureNow"] = [NSDictionary dictionary];
     props[@"SupportedFormatsArray"] = [NSDictionary dictionary];
+    props[@"ModuleInfo"] = [NSDictionary dictionary];
     *out = CFRetain((CFTypeRef)props);
     return 0;
   }
@@ -786,6 +800,7 @@ int ISPCaptureDeviceCreate(CFAllocatorRef alloc, CFTypeRef deviceID,
     state->height = [format[@"SensorHeight"] intValue];
     state->sensorID = [format[@"SensorID"] intValue];
     state->front = front;
+    state->hasAutoFocus = [device[@"hasAutoFocus"] boolValue];
     state->device = path;
     state->port = CFRetain((CFStringRef)port);
     state->unique = CFRetain((CFStringRef)name);
