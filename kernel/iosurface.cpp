@@ -64,10 +64,22 @@ struct Surface {
   uint64_t ram_at, ram_len;
 };
 
+constexpr size_t kKvLockStripes = 64;
+static_assert((kKvLockStripes & (kKvLockStripes - 1)) == 0);
+
+// Space stripe locks 64 bytes apart so no two lock words share a cache line, without raising
+// alignof(Table) past shm::alloc's 16-byte alignment. Never take a kv_locks stripe under g->lock.
+struct KvStripe {
+  shm::Lock lock;
+  uint8_t pad[64 - sizeof(shm::Lock)];
+};
+static_assert(sizeof(KvStripe) == 64);
+
 struct Table {
   shm::Lock lock;
   uint32_t next_id;
   Surface s[kMaxSurfaces];
+  KvStripe kv_locks[kKvLockStripes];
 };
 
 Table* g;
@@ -316,8 +328,11 @@ bool write_all_fd(int fd, const uint8_t* data, size_t len) {
 }
 
 bool write_file_atomic(const char* dst, const uint8_t* data, size_t len) {
-  char tmp[path::kMax + 96];
-  snprintf(tmp, sizeof tmp, "%s.tmp.%d", dst, static_cast<int>(getpid()));
+  static std::atomic<uint64_t> tmp_seq{0};
+  char tmp[path::kMax + 128];
+  const int n = snprintf(tmp, sizeof tmp, "%s.tmp.%d.%llu", dst, static_cast<int>(getpid()),
+                         static_cast<unsigned long long>(tmp_seq.fetch_add(1, std::memory_order_relaxed)));
+  if (n < 0 || static_cast<size_t>(n) >= sizeof tmp) return false;
   int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
   if (fd < 0) return false;
   bool ok = write_all_fd(fd, data, len);
@@ -377,12 +392,12 @@ KvLoadStatus kv_load(uint32_t id, std::vector<KvEntry>& entries) {
 }
 
 bool kv_save(uint32_t id, const std::vector<KvEntry>& entries) {
-  mkdir(path::shm_dir(), 0777);
   char f[path::kMax + 64];
   kv_file_of(id, f, sizeof f);
   if (entries.empty()) {
     return unlink(f) == 0 || errno == ENOENT;
   }
+  mkdir(path::shm_dir(), 0777);
   size_t total = 0;
   for (const auto& e : entries) {
     if (e.key.size() > kMaxKvStoreBytes || e.val.size() > kMaxKvStoreBytes) return false;
@@ -609,6 +624,56 @@ void reply(const Props& p, uint32_t id, const Local& l, std::vector<uint8_t>& ou
 
 std::atomic<uint32_t>* word(const Local& l, uint64_t off) {
   return reinterpret_cast<std::atomic<uint32_t>*>(l.addr + off);
+}
+
+shm::Lock& kv_lock_for(uint32_t id) {
+  return g->kv_locks[id & (kKvLockStripes - 1)].lock;
+}
+
+// Pins a live surface's global refcount across KV file I/O so drop_global cannot unlink
+// ios-<id>-kv or recycle the slot while g->lock is released. Never construct or destroy
+// while holding a kv_locks stripe.
+struct SurfacePin {
+  uint32_t id;
+  bool pinned;
+  explicit SurfacePin(uint32_t id_) : id(id_), pinned(false) {
+    shm::Hold h(g->lock);
+    Surface* s = find(id);
+    if (s) {
+      s->refs++;
+      pinned = true;
+    }
+  }
+  ~SurfacePin() {
+    if (pinned) drop_global(id);
+  }
+  SurfacePin(const SurfacePin&) = delete;
+  SurfacePin& operator=(const SurfacePin&) = delete;
+};
+
+// State-page attachment metadata updates hold g_local_lock so a concurrent detach cannot
+// unmap the state page underneath the store. Lock order: kv_locks -> g_local_lock.
+uint32_t bump_attach_state(uint32_t id, uint32_t size) {
+  std::lock_guard<std::mutex> hold(g_local_lock);
+  for (const auto& l : g_local) {
+    if (l.id != id) continue;
+    uint32_t cur = word(l, kStAttachSeed)->load();
+    uint32_t seed = (cur | 1u) + 2u;
+    word(l, kStAttachSize)->store(size);
+    word(l, kStAttachSeed)->store(seed);
+    return seed;
+  }
+  return 3;
+}
+
+uint32_t read_attach_seed(uint32_t id) {
+  std::lock_guard<std::mutex> hold(g_local_lock);
+  for (const auto& l : g_local) {
+    if (l.id != id) continue;
+    uint32_t s = word(l, kStAttachSeed)->load();
+    return s ? s : 3;
+  }
+  return 3;
 }
 
 int32_t lookup(uint32_t id, std::vector<uint8_t>& out) {
@@ -985,12 +1050,11 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
                                updates)) {
         return kIOReturnBadArgument;
       }
-      Local l;
-      const bool have_local = local(id, &l);
       uint32_t seed = 3;
       {
-        shm::Hold h(g->lock);
-        if (!find(id)) return kIOReturnNotFound;
+        SurfacePin pin(id);
+        if (!pin.pinned) return kIOReturnNotFound;
+        shm::Hold kh(kv_lock_for(id));
         std::vector<KvEntry> entries;
         if (kv_load(id, entries) == KvLoadStatus::kError) return kIOReturnNoMemory;
         for (auto& u : updates) {
@@ -1003,12 +1067,7 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
         std::vector<uint8_t> dict_blob;
         oss_build_dict(entries, dict_blob);
         if (!kv_save(id, entries)) return kIOReturnNoMemory;
-        if (have_local) {
-          uint32_t cur = word(l, kStAttachSeed)->load();
-          seed = (cur | 1u) + 2u;
-          word(l, kStAttachSize)->store(static_cast<uint32_t>(dict_blob.size()));
-          word(l, kStAttachSeed)->store(seed);
-        }
+        seed = bump_attach_state(id, static_cast<uint32_t>(dict_blob.size()));
       }
       struct_out.resize(4);
       memcpy(struct_out.data(), &seed, 4);
@@ -1021,25 +1080,21 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       size_t max_k = struct_in.size() - 12;
       size_t klen = strnlen(reinterpret_cast<const char*>(struct_in.data() + 12), max_k);
       std::string key(reinterpret_cast<const char*>(struct_in.data() + 12), klen);
-      Local l;
-      const bool have_local = local(id, &l);
       uint32_t seed = 3;
-      std::vector<uint8_t> payload;
+      std::vector<KvEntry> entries;
       {
-        shm::Hold h(g->lock);
-        if (!find(id)) return kIOReturnNotFound;
-        if (have_local) {
-          uint32_t s = word(l, kStAttachSeed)->load();
-          if (s) seed = s;
-        }
-        std::vector<KvEntry> entries;
+        SurfacePin pin(id);
+        if (!pin.pinned) return kIOReturnNotFound;
+        shm::Hold kh(kv_lock_for(id));
+        seed = read_attach_seed(id);
         if (kv_load(id, entries) == KvLoadStatus::kError) return kIOReturnNoMemory;
-        if (key.empty()) {
-          oss_build_dict(entries, payload);
-        } else {
-          for (auto& e : entries) {
-            if (e.key == key) { payload = std::move(e.val); break; }
-          }
+      }
+      std::vector<uint8_t> payload;
+      if (key.empty()) {
+        oss_build_dict(entries, payload);
+      } else {
+        for (auto& e : entries) {
+          if (e.key == key) { payload = std::move(e.val); break; }
         }
       }
       if (payload.empty()) {
@@ -1059,30 +1114,26 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       size_t max_k = struct_in.size() - 12;
       size_t klen = strnlen(reinterpret_cast<const char*>(struct_in.data() + 12), max_k);
       std::string key(reinterpret_cast<const char*>(struct_in.data() + 12), klen);
-      Local l;
-      const bool have_local = local(id, &l);
       uint32_t seed = 3;
       {
-        shm::Hold h(g->lock);
-        if (!find(id)) return kIOReturnNotFound;
+        SurfacePin pin(id);
+        if (!pin.pinned) return kIOReturnNotFound;
+        shm::Hold kh(kv_lock_for(id));
         std::vector<KvEntry> entries;
-        if (kv_load(id, entries) == KvLoadStatus::kError) return kIOReturnNoMemory;
-        if (key.empty()) {
-          entries.clear();
-        } else {
+        if (!key.empty()) {
+          if (kv_load(id, entries) == KvLoadStatus::kError) return kIOReturnNoMemory;
           entries.erase(std::remove_if(entries.begin(), entries.end(),
                                        [&](const KvEntry& e) { return e.key == key; }),
                         entries.end());
         }
-        std::vector<uint8_t> dict_blob;
-        oss_build_dict(entries, dict_blob);
-        if (!kv_save(id, entries)) return kIOReturnNoMemory;
-        if (have_local) {
-          uint32_t cur = word(l, kStAttachSeed)->load();
-          seed = (cur | 1u) + 2u;
-          word(l, kStAttachSize)->store(entries.empty() ? 0u : static_cast<uint32_t>(dict_blob.size()));
-          word(l, kStAttachSeed)->store(seed);
+        uint32_t dict_size = 0;
+        if (!entries.empty()) {
+          std::vector<uint8_t> dict_blob;
+          oss_build_dict(entries, dict_blob);
+          dict_size = static_cast<uint32_t>(dict_blob.size());
         }
+        if (!kv_save(id, entries)) return kIOReturnNoMemory;
+        seed = bump_attach_state(id, dict_size);
       }
       struct_out.resize(4);
       memcpy(struct_out.data(), &seed, 4);
