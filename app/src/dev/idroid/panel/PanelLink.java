@@ -53,15 +53,15 @@ final class PanelLink {
     interface Listener {
         /** A frame: width * height RGBA pixels in `pixels` (valid until the call returns). */
         void onFrame(int width, int height, ByteBuffer pixels);
-        void onPower(boolean on);
-        /** How often iOS draws at most, a second: what this screen should refresh at. */
-        void onRefreshRate(int hz);
+        /** Power and maximum refresh rate from the same display notification. */
+        void onPower(PanelLink source, boolean on, int hz);
         void onConnection(PanelLink source, boolean connected);
     }
 
     private final Listener listener;
     private final android.content.Context context;
     private MotionSensors sensors;
+    private volatile int displayQuarterTurns;
     private final Object queueLock = new Object();
     private final PanelOutbox outbox = new PanelOutbox();
     private volatile boolean running = true;
@@ -83,10 +83,17 @@ final class PanelLink {
         this.port = port;
         started = true;
         sensors = new MotionSensors(context, this);
+        sensors.setDisplayQuarterTurns(displayQuarterTurns);
         reader = new Thread(this::readLoop, "panel-link-in");
         writer = new Thread(this::writeLoop, "panel-link-out");
         reader.start();
         writer.start();
+    }
+
+    void refreshDisplayRotation() {
+        MotionSensors ms;
+        synchronized (this) { ms = sensors; }
+        if (ms != null) ms.refreshDisplayRotation();
     }
 
     void stop() {
@@ -148,6 +155,20 @@ final class PanelLink {
         sendInput(true, nanos, b);
     }
 
+    /** Syncs iOS's device orientation sensor with Android's display rotation (0..3). */
+    void setDisplayQuarterTurns(int quarterTurns) {
+        displayQuarterTurns = quarterTurns & 3;
+        MotionSensors ms;
+        synchronized (this) { ms = sensors; }
+        if (ms != null) ms.setDisplayQuarterTurns(displayQuarterTurns);
+    }
+
+    /** Re-emits the current display orientation once iOS's Home Screen is up. */
+    void resyncOrientation() {
+        MotionSensors ms;
+        synchronized (this) { ms = sensors; }
+        if (ms != null) ms.resyncOrientation();
+    }
     /** Pointer movement (relative pixels, or normalized 0..1 with POINTER_ABSOLUTE) and button mask. */
     void pointer(long nanos, int buttons, int flags, float x, float y) {
         sendInput(true, nanos, packet(POINTER).putInt(buttons).putInt(flags).putFloat(x).putFloat(y));
@@ -176,6 +197,14 @@ final class PanelLink {
     /** Sends a HID key press/release on any usage page (0x07 keyboard, 0x0C consumer). */
     void hidKey(int page, int usage, boolean down) {
         send(packet(KEY).putInt(page).putInt(usage).putInt(down ? 1 : 0).putInt(0));
+    }
+
+    // One outbox entry: a reconnect or batch boundary must not split the two key records.
+    void tapReturn() {
+        ByteBuffer pair = ByteBuffer.allocate(40).order(ByteOrder.LITTLE_ENDIAN);
+        pair.putInt(KEY).putInt(PAGE_KEYBOARD).putInt(USAGE_RETURN).putInt(1).putInt(0);
+        pair.putInt(KEY).putInt(PAGE_KEYBOARD).putInt(USAGE_RETURN).putInt(0).putInt(0);
+        send(pair);
     }
 
     /** The ring/silent switch's position: at ring, or at silent. Each new server is told it. */
@@ -243,6 +272,7 @@ final class PanelLink {
                 // The pictures the GPU's host shows come as its buffers (DisplayLink), not here.
                 if (DisplayLink.LOADED) send(packet(NO_PICTURES).putInt(1).putInt(0).putInt(0).putInt(0));
                 sendRinger();
+                sensors.seedHostOrientation();
                 listener.onConnection(this, true);
                 notified = true;
                 DataInputStream in = new DataInputStream(s.getInputStream());
@@ -251,8 +281,7 @@ final class PanelLink {
                     ByteBuffer h = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN);
                     int magic = h.getInt(), a = h.getInt(), b = h.getInt();
                     if (magic == POWER) {
-                        if (b > 0) listener.onRefreshRate(b);
-                        listener.onPower(a != 0);
+                        listener.onPower(this, a != 0, b);
                     } else if (magic == SENSOR_RATE) {
                         sensors.rate(a, b);
                     } else if (magic == FRAME && a > 0 && b > 0 && a <= 8192 && b <= 8192) {

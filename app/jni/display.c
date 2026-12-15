@@ -66,6 +66,7 @@ static ASurfaceControl* g_parent;    // what the layer lies on
 static int g_parent_owned;           // g_parent is ours (a window host layer), not the view's
 static struct Layer* g_layer;
 static int g_left, g_top, g_width, g_height;  // the panel's rectangle on the surface
+static int32_t g_transform = ANATIVEWINDOW_TRANSFORM_IDENTITY;
 static int g_shown = 1;                       // the panel is on
 static float g_alpha = 0;                     // how much the layer shows (Java's boot animation is under it)
 static int64_t g_frames;                      // frames the host has sent, all told
@@ -91,6 +92,18 @@ static jclass g_display_link;
 static jmethodID g_on_frame_size;
 static jmethodID g_on_layer_shown;
 
+static int32_t transform_for_quarter_turns(int q) {
+  switch (q & 3) {
+    case 1:
+      return ANATIVEWINDOW_TRANSFORM_ROTATE_270;
+    case 2:
+      return ANATIVEWINDOW_TRANSFORM_ROTATE_180;
+    case 3:
+      return ANATIVEWINDOW_TRANSFORM_ROTATE_90;
+    default:
+      return ANATIVEWINDOW_TRANSFORM_IDENTITY;
+  }
+}
 
 // Android ADPF (API 33+ / 35+): resolved dynamically so this library still loads on Android 10+.
 typedef struct APerformanceHintManager APerformanceHintManager;
@@ -353,7 +366,7 @@ static void on_complete(void* context, ASurfaceTransactionStats* stats) {
 // queue policy: a faster guest (144 on a 120 Hz screen) would fill a FIFO.
 static pthread_mutex_t g_pace = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_committed = PTHREAD_COND_INITIALIZER;
-static int64_t g_pace_end, g_wait_ns;
+static int64_t g_pace_end, g_wait_ns, g_commit_deadline;
 static int g_drag, g_matched;
 static uintptr_t g_ticket, g_pending;  // late commits must not unblock a newer transaction
 static void (*g_on_commit)(ASurfaceTransaction*, void*, ASurfaceTransaction_OnCommit);
@@ -408,8 +421,10 @@ static int superseded(int fd) {
   const int matched = g_matched;
   const int queued = matched && next_is_frame(fd);
   if (g_pending && now < g_pace_end) {
-    int64_t limit = now + g_wait_ns;
-    if (limit > g_pace_end) limit = g_pace_end;
+    // Charge time spent drawing the next frame against the wait. A slow page transition
+    // must not start a fresh refresh-long timeout after the previous frame's deadline.
+    int64_t limit = g_commit_deadline < g_pace_end ? g_commit_deadline : g_pace_end;
+    if (now >= limit) g_pending = 0;
     struct timespec until = {limit / 1000000000, limit % 1000000000};
     while (g_pending) {
       if (pthread_cond_timedwait_monotonic_np(&g_committed, &g_pace, &until) != 0) {
@@ -439,7 +454,9 @@ static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int 
   ASurfaceTransaction* t = ASurfaceTransaction_create();
   if (buffer) {
     pthread_mutex_lock(&g_pace);
-    uintptr_t ticket = g_pace_end && mono_ns() < g_pace_end ? ++g_ticket : 0;
+    const int64_t now = g_pace_end ? mono_ns() : 0;
+    uintptr_t ticket = now < g_pace_end ? ++g_ticket : 0;
+    if (ticket) g_commit_deadline = now + g_wait_ns;
     g_pending = ticket;
     pthread_mutex_unlock(&g_pace);
     if (ticket) g_on_commit(t, (void*)ticket, on_commit);
@@ -473,7 +490,7 @@ static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int 
     ARect source = {0, 0, (int32_t)width, (int32_t)height};
     ARect dest = {g_left, g_top, g_left + g_width, g_top + g_height};
     if (g_width > 0 && g_height > 0)
-      ASurfaceTransaction_setGeometry(t, g_layer->control, &source, &dest, ANATIVEWINDOW_TRANSFORM_IDENTITY);
+      ASurfaceTransaction_setGeometry(t, g_layer->control, &source, &dest, g_transform);
     g_on_screen = 1;
     g_on_screen_seq = seq;
     if (width != g_frame_width || height != g_frame_height) g_size_changed = 1;
@@ -872,11 +889,13 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setFrameRate(JNIEnv* en
 
 // The panel's rectangle on the surface, in its pixels, and whether the panel is on.
 JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setPanel(JNIEnv* env, jclass cls, jint left, jint top,
-                                                                   jint width, jint height, jboolean on) {
+                                                                   jint width, jint height, jint quarter_turns,
+                                                                   jboolean on) {
   (void)env;
   (void)cls;
   pthread_mutex_lock(&g_lock);
   g_left = left, g_top = top, g_width = width, g_height = height;
+  g_transform = transform_for_quarter_turns(quarter_turns);
   g_shown = on;
   if (!on) pace(0, 0, 0);
   if (g_layer) {
@@ -884,7 +903,7 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setPanel(JNIEnv* env, j
     if (g_on_screen && g_width > 0 && g_height > 0) {
       ARect source = {0, 0, (int32_t)g_frame_width, (int32_t)g_frame_height};
       ARect dest = {g_left, g_top, g_left + g_width, g_top + g_height};
-      ASurfaceTransaction_setGeometry(t, g_layer->control, &source, &dest, ANATIVEWINDOW_TRANSFORM_IDENTITY);
+      ASurfaceTransaction_setGeometry(t, g_layer->control, &source, &dest, g_transform);
     }
     set_shown(t);
     ASurfaceTransaction_apply(t);
