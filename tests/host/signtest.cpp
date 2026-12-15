@@ -550,6 +550,45 @@ int main() {
           "2c: binary with <data> entitlement left untouched");
     unlink(p2_data.c_str());
 
+    // 2c-3d: Conflicting XML and DER entitlement values must skip re-signing and stay untouched.
+    static const char kXmlGroupA[] =
+        "<plist version=\"1.0\"><dict>"
+        "<key>com.apple.security.application-groups</key>"
+        "<array><string>group.a</string></array>"
+        "</dict></plist>\n";
+    static const char kDerGroupsAB[] =
+        "<plist version=\"1.0\"><dict>"
+        "<key>com.apple.security.application-groups</key>"
+        "<array><string>group.a</string><string>group.b</string></array>"
+        "</dict></plist>\n";
+    struct AdhocPlistVal* der_ab_ast = nullptr;
+    check(adhoc_plist_parse_xml(reinterpret_cast<const uint8_t*>(kDerGroupsAB),
+                                strlen(kDerGroupsAB), &der_ab_ast),
+          "2c: parse dual-encoding conflict DER plist");
+    adhoc_plist_sort(der_ab_ast);
+    uint8_t *ab_unused_xml = nullptr, *ab_der = nullptr;
+    size_t ab_unused_xml_len = 0, ab_der_len = 0;
+    check(adhoc_plist_emit(der_ab_ast, &ab_unused_xml, &ab_unused_xml_len, &ab_der, &ab_der_len),
+          "2c: emit conflicting DER entitlements");
+    std::string p_conflict = std::string(dir) + "/XmlDerConflict";
+    check(write_file(p_conflict, raw1.data(), raw1.size()),
+          "2c: write MH_EXECUTE for XML/DER conflict");
+    struct AdhocSignInfo conflict_pre = {
+        "com.example.app", nullptr, reinterpret_cast<const uint8_t*>(kXmlGroupA),
+        strlen(kXmlGroupA), ab_der, ab_der_len, false};
+    check(adhoc_sign_file_info(p_conflict.c_str(), &conflict_pre) == ADHOC_SIGN_SIGNED,
+          "2c: pre-sign with conflicting XML and DER application-groups");
+    std::vector<uint8_t> conflict_before, conflict_after;
+    check(read_file(p_conflict, &conflict_before), "2c: read conflicting dual-encoding binary");
+    check(adhoc_sign_file_info(p_conflict.c_str(), &app_info) == ADHOC_SIGN_SKIPPED,
+          "2c: skip re-signing when XML and DER entitlement values conflict");
+    check(read_file(p_conflict, &conflict_after) && conflict_after == conflict_before,
+          "2c: conflicting dual-encoding binary left untouched");
+    adhoc_plist_free(der_ab_ast);
+    free(ab_unused_xml);
+    free(ab_der);
+    unlink(p_conflict.c_str());
+
     // 2c-3c: Bundled Assistant pattern: existing Folder.entitlements + keep_existing_signature=true
     //        must leave signature untouched byte-for-byte.
     std::string p_assist = std::string(dir) + "/Folder";

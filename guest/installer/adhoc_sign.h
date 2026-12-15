@@ -1181,6 +1181,30 @@ static inline void adhoc_track_end(uint64_t* max_end, uint64_t off, uint64_t sz)
   if (off + sz > *max_end) *max_end = off + sz;
 }
 
+static inline bool adhoc_plist_equal(const struct AdhocPlistVal* a, const struct AdhocPlistVal* b) {
+  if (a == b) return true;
+  if (!a || !b || a->kind != b->kind) return false;
+  if (a->kind == ADHOC_PLIST_BOOL) return a->u.b == b->u.b;
+  if (a->kind == ADHOC_PLIST_INT) return a->u.i == b->u.i;
+  if (a->kind == ADHOC_PLIST_STRING) return strcmp(a->u.s, b->u.s) == 0;
+  if (a->kind == ADHOC_PLIST_ARRAY) {
+    if (a->u.arr.count != b->u.arr.count) return false;
+    for (size_t i = 0; i < a->u.arr.count; ++i) {
+      if (!adhoc_plist_equal(a->u.arr.items[i], b->u.arr.items[i])) return false;
+    }
+    return true;
+  }
+  if (a->kind == ADHOC_PLIST_DICT) {
+    if (a->u.dict.count != b->u.dict.count) return false;
+    for (size_t i = 0; i < a->u.dict.count; ++i) {
+      const struct AdhocPlistVal* other = adhoc_plist_dict_find(b, a->u.dict.entries[i].key);
+      if (!other || !adhoc_plist_equal(a->u.dict.entries[i].val, other)) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
 enum AdhocEntsPrep {
   ADHOC_ENTS_USE_CALLER = 0,
   ADHOC_ENTS_USE_MERGED = 1,
@@ -1245,7 +1269,10 @@ static inline enum AdhocEntsPrep adhoc_prepare_resign_entitlements(
   if (xml_dict && der_dict) {
     for (size_t i = 0; i < der_dict->u.dict.count; ++i) {
       const char* k = der_dict->u.dict.entries[i].key;
-      if (!adhoc_plist_dict_find(base, k)) {
+      const struct AdhocPlistVal* existing = adhoc_plist_dict_find(base, k);
+      if (existing) {
+        if (!adhoc_plist_equal(existing, der_dict->u.dict.entries[i].val)) goto done;
+      } else {
         struct AdhocPlistVal* clone = adhoc_plist_clone(der_dict->u.dict.entries[i].val);
         if (!clone || !adhoc_plist_dict_put(base, k, clone)) {
           adhoc_plist_free(clone);
