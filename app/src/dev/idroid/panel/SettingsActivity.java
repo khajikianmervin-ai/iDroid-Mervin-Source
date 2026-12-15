@@ -246,7 +246,10 @@ public final class SettingsActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(request, permissions, results);
-        if (request == MicLink.REQUEST) {
+        if (request == REQUEST_LAN && results.length > 0) {
+            getSharedPreferences("panel", MODE_PRIVATE).edit().putBoolean("lanAsked", true).apply();
+            if (lanDetail != null) lanDetail.setText(lanSummary());
+        } else if (request == MicLink.REQUEST) {
             boolean granted = results.length > 0 &&
                     results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED;
             MicLink.toggle(this, granted);
@@ -1178,14 +1181,6 @@ public final class SettingsActivity extends Activity {
                     android.net.Uri.fromParts("package", getPackageName(), null)));
         } catch (ActivityNotFoundException e) {
             openSettingsAction(Settings.ACTION_SETTINGS);
-        }
-    }
-
-    @Override public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {
-        super.onRequestPermissionsResult(code, permissions, results);
-        if (code == REQUEST_LAN && results.length > 0) {
-            getSharedPreferences("panel", MODE_PRIVATE).edit().putBoolean("lanAsked", true).apply();
-            if (lanDetail != null) lanDetail.setText(lanSummary());
         }
     }
 
