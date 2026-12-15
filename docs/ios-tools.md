@@ -1,9 +1,10 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # iPhone tools: local integration
 
-This branch adds tools for the iPhone device in the Android launcher. The changes
-are local and uncommitted after merge `5ff3af5`. They have not been built or run on
-an Android/iOS device. Syntax and resource checks do not establish runtime support.
+This branch adds tools for the iPhone device in the Android launcher. It builds on
+LiangKam's #608 work and was merged with current upstream main (`b0846d3`) in
+`204d48e`. It has not been built or run on an Android/iOS device. Syntax and
+resource checks do not establish runtime support.
 
 ## Features and entry points
 
@@ -16,7 +17,7 @@ an Android/iOS device. Syntax and resource checks do not establish runtime suppo
 | Notification bridge | Settings → Notification bridge | Opt-in iOS-to-Android notification forwarding with app filters and private lock-screen content. Tap opens the iOS app; Android dismissal requests removal on iOS. Arbitrary Android notifications are not mirrored into iOS. |
 | Storage management | Settings → iPhone storage | Show firmware, downloads, active data, app data/cache/tmp and inactive instances. Confirmed cleanup stops iOS and only removes downloads, app cache/tmp or an inactive instance. |
 | Controller, keyboard and mouse mapping | Settings → Controller and keyboard mapping | Map physical keys, left/right stick and hat directions, and three mouse buttons to fixed touch positions. Positions use percentages of the displayed iOS screen. This implements held touches, not macros, pointer aiming or native game-controller forwarding. |
-| Android sensors | Settings → Android sensors | Per-instance controls for the existing accelerometer, gyro, magnetometer and fused device-motion bridge. Missing hardware is shown as unavailable. Display orientation remains handled by the existing orientation path. |
+| Android sensors | Settings → Android sensors | Per-instance controls for the existing accelerometer, gyro, magnetometer and fused device-motion bridges, including the Compass/Measure MotionLink path. Missing hardware is shown as unavailable. Display orientation remains handled by the existing orientation path. |
 
 Storage figures are logical regular-file sizes, deduplicated by file identity within
 each traversal. They are not physical allocated-block usage. App and cache rows are
@@ -91,8 +92,9 @@ remain unverified on the target firmware.
 
 - LiangKam's [tiann/iDroid#608](https://github.com/tiann/iDroid/pull/608) supplies the
   backup stream and data-volume foundation. Its original history is preserved by
-  local merge `5ff3af5`, based on upstream `52f9428`. This is not an upstream merge
-  or acceptance of that PR.
+  local merge `5ff3af5`, based on upstream `52f9428`; current upstream main
+  (`b0846d3`) was merged in `204d48e`. PR #608 remains unmerged upstream, and its
+  presence here is not acceptance of that PR.
 - Single-app backup work was carried forward from the local
   `feat/guest-management` history and adapted to the #608 snapshot implementation.
   Any future commit series must preserve this provenance and the original notices.
@@ -110,15 +112,17 @@ remain unverified on the target firmware.
 
 Completed without compilation:
 
-- Java syntax parsing for all 19 modified/new Java files, Android XML parsing and
+- Java syntax parsing for all 24 changed/added Java files, Android XML parsing and
   selected resource-reference checks.
-- Go syntax parsing for `backup.go`, `backup_test.go`, `snapshot/copy.go` and the
-  Linux/non-Linux snapshot attribute files.
+- Go syntax parsing for all 8 changed/added Go files, including `backup.go`,
+  `backup_test.go`, `snapshot/copy.go` and the snapshot archive/attribute files.
 - Objective-C syntax parsing for `host_bridge.h` and `idroid-installd.m`.
 - C++ syntax parsing for `kernel/identity.cpp` and `kernel/bsd.cpp`.
-- Translation checker: Simplified Chinese 543/543 resources; all format and
+- Translation checker: Simplified Chinese 596/598 resources; all format and
   duplicate-key checks passed. Other locales retain their existing fallback gaps.
 - Seven Python translation tests passed; `git diff --check` passed.
+- `scripts/check-pr-hygiene.py --base origin/main --head HEAD` passed (DCO, SPDX,
+  and GPU patch series checks).
 
 Added, reviewed but not executed: `tools/fwprep/backup_test.go`, covering invalid
 password/firmware, truncated/tampered/trailing data, authenticated metadata mismatch,
@@ -137,5 +141,5 @@ Still required before claiming a working release:
 5. Verify all display modes, FPS limits, real touch/input mapping combinations,
    controller disconnection and sensor units/orientation on device.
 
-The user's current constraints prohibit local compilation, pushing and opening a
-PR. None of these build or device checks have been performed for this integration.
+No local compilation or device verification has been performed for this
+integration; the results above are static checks only.
