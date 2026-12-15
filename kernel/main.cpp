@@ -14,6 +14,7 @@
 #include <string>
 
 #include "battery.h"
+#include "cpu_topo.h"
 #include "darwin.h"
 #include "fileport.h"
 #include "sensors.h"
@@ -256,6 +257,7 @@ int main(int argc, char** argv) {
       closedir(d);
     }
   }
+  cpu_topo::init();
   shm::init();
   iokit::init_panel_power();
   battery::init();  // before the first fork: every guest process reads the same report
