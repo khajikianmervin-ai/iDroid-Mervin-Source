@@ -65,7 +65,8 @@
     <string name="phantom_item">子プロセス数の制限</string>
     <string name="phantom_off">解除済み</string>
     <string name="phantom_adb_confirmed">ADB で解除済み（自己申告）</string>
-    <string name="phantom_on">有効：iOS が強制終了される可能性があります</string>
+    <string name="phantom_on">制限の解除を確認できません</string>
+    <string name="phantom_adb_verify">ADB を使用済みの場合は次のコマンドで確認してください。max_phantom_processes=2147483647 と表示されたら、警告が残っていても下の「%1$s」をタップできます。それ以外の場合は手順に従って制限を解除してください。</string>
     <string name="phantom_not_needed">この Android バージョンにはこの制限はありません。</string>
     <string name="phantom_how_settings">開発者向けオプションで <b>子プロセス制限を無効にする</b> をオンにしてから戻ってください。</string>
     <string name="phantom_how_devoptions">開発者向けオプションが非表示です。<b>デバイス情報</b> を開き、<b>ビルド番号</b>（端末によっては OS バージョン）を 7 回タップしてから戻ってください。</string>
