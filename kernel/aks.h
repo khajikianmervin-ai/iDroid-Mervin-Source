@@ -495,6 +495,8 @@ inline int32_t ref_key_method(int32_t /*keybag_handle*/, const uint8_t* in, size
     return kReturnSuccess;
   }
 
+  // Stateless software model: validates the blob, protection class, and delete ACL, but keeps
+  // no server-side revocation table (callers already drop the ref-key blob on delete).
   if (str_eq(op_str, "odel")) {
     DerView rk_der;
     if (!dict_find(req, "rk", rk_der)) return kReturnBadArgument;

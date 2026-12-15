@@ -109,9 +109,9 @@ int main() {
 
   // Verify ciphertext is a valid single DER element (required by aks_ref_key_decrypt)
   DerView cipher_inner;
-  check(read_exact_tlv({cipher_der.data(), cipher_der.size()}, kTagOctet, cipher_inner) &&
-            cipher_inner.len == kCipherHeaderSize + plaintext.size(),
-        "ciphertext is canonical DER OCTET STRING");
+  const bool cipher_ok = read_exact_tlv({cipher_der.data(), cipher_der.size()}, kTagOctet, cipher_inner) &&
+                         cipher_inner.len == kCipherHeaderSize + plaintext.size();
+  check(cipher_ok, "ciphertext is canonical DER OCTET STRING");
 
   // Decrypt returns DER OCTET STRING containing exact plaintext (decoded by securityd der_decode_plist)
   const auto dec_req = make_dict({
@@ -165,15 +165,17 @@ int main() {
         "decrypt with different ref-key of different class is rejected with kReturnDecodeError");
 
   // Tamper key_class inside ciphertext envelope
-  auto tampered_cipher = cipher_der;
-  // Envelope starts right after OCTET STRING tag+len; byte +4..+7 of envelope is key_class
-  const size_t env_off = static_cast<size_t>(cipher_inner.data - cipher_der.data());
-  tampered_cipher[env_off + 4] ^= 0x01;
-  const auto class_mismatch_dec =
-      make_dict({{"o", der_str("od")}, {"rk", blob}, {"d", tampered_cipher}});
-  check(ref_key_method(0, class_mismatch_dec.data(), class_mismatch_dec.size(), out) ==
-            kReturnDecodeError,
-        "class mismatch in ciphertext envelope is rejected with kReturnDecodeError");
+  if (cipher_ok) {
+    auto tampered_cipher = cipher_der;
+    // Envelope starts right after OCTET STRING tag+len; byte +4..+7 of envelope is key_class
+    const size_t env_off = static_cast<size_t>(cipher_inner.data - cipher_der.data());
+    tampered_cipher[env_off + 4] ^= 0x01;
+    const auto class_mismatch_dec =
+        make_dict({{"o", der_str("od")}, {"rk", blob}, {"d", tampered_cipher}});
+    check(ref_key_method(0, class_mismatch_dec.data(), class_mismatch_dec.size(), out) ==
+              kReturnDecodeError,
+          "class mismatch in ciphertext envelope is rejected with kReturnDecodeError");
+  }
 
   // Tamper ref-key magic
   auto tampered_blob = blob;
