@@ -109,7 +109,7 @@ struct Proc {
   std::atomic<uint32_t> suspend_seq;
   uint32_t execs;                 // EVFILT_PROC: images entered (NOTE_EXEC)
   uint32_t forks;                 // children created (NOTE_FORK)
-  char path[512];
+  char path[path::kMax];
   ExecImage image;                // the file the executable was mapped from (see proc.h)
   char comm[17];                  // the executable's name (p_comm, MAXCOMLEN), from its full path
   Cred cred;                      // inherited by spawned children
@@ -895,8 +895,24 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     }
   }
   char** argv = copy_strings(a[3]);
+  // A relative spawn with a CHDIR/FCHDIR file action resolves in the child's new cwd at
+  // exec_image, so keep the caller path here instead of using the parent cwd's resolution.
+  bool spawn_has_chdir = false;
+  if (fa && gpath[0] != '/') {
+    int count = 0;
+    memcpy(&count, reinterpret_cast<uint8_t*>(fa) + 4, 4);
+    for (int i = 0; i < count && i < 256; ++i) {
+      int type = 0;
+      memcpy(&type, reinterpret_cast<uint8_t*>(fa) + 8 + i * 1040, 4);
+      if (type == 5 || type == 6) {
+        spawn_has_chdir = true;
+        break;
+      }
+    }
+  }
+  const char* spawn_path = spawn_has_chdir ? gpath : canonical;
   const char* added[18];
-  const int nadded = guest_env(canonical, added);
+  const int nadded = guest_env(spawn_path, added);
   char** envp = copy_strings(a[4], added, nadded);
   if (!spawn_container[0] && envp) {
     // Fallback when launchd/runningboardd passes the app's Data container via
@@ -967,8 +983,8 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     shm::wake_all(&g->events);
     p.task = slot;
     p.suspend_count = (flags & 0x80) ? 1 : 0;  // POSIX_SPAWN_START_SUSPENDED
-    snprintf(p.path, sizeof p.path, "%s", canonical);
-    set_comm(p, canonical);
+    snprintf(p.path, sizeof p.path, "%s", spawn_path);
+    set_comm(p, spawn_path);
   }
 
   // Port actions: special ports for the child (TASK_BOOTSTRAP_PORT, ...).

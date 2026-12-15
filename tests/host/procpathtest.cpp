@@ -125,8 +125,8 @@ int main() {
 
   const char* want = "/private/var/containers/Bundle/Application/UUID-1/Demo.app/Demo";
   char canonical[path::kMax] = {};
-  char got_path[512] = {};
-  char img_path[512] = {};
+  char got_path[path::kMax] = {};
+  char img_path[path::kMax] = {};
   proc::ExecImage img{};
   proc::Info info{};
 
@@ -173,7 +173,39 @@ int main() {
   check("path_of ELOOP fallback", proc::path_of(100, got_path, sizeof got_path));
   check_str("path_of preserves caller path on ELOOP", got_path, "/loop_a");
 
+  // 6. Canonical expansion crossing the 512-byte boundary (/var -> /private/var) must not truncate.
+  std::string long_rel = "/private/var";
+  std::string long_dirs[10];
+  for (int i = 0; i < 10; ++i) {
+    char seg[64];
+    snprintf(seg, sizeof seg, "/seg%d_0123456789abcdef0123456789abcdef0123456789", i);
+    long_rel += seg;
+    long_dirs[i] = long_rel;
+    mk(long_rel.c_str());
+  }
+  const std::string long_leaf = "/long_exec_target_01234";
+  const std::string long_want = long_rel + long_leaf;
+  const std::string long_var = "/var" + long_want.substr(12);  // strip "/private/var"
+  const std::string long_host = std::string(root) + long_want;
+  fd = open(long_host.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0755);
+  if (fd < 0 || write(fd, "bin", 3) != 3) {
+    perror("create long binary");
+    return 2;
+  }
+  close(fd);
+  check("long /var path fits under 512 while canonical exceeds 512",
+        long_var.size() < 512 && long_want.size() > 512);
+  proc::record_exec_image(long_var.c_str(), canonical, sizeof canonical);
+  check_str("long path canonical_out untruncated", canonical, long_want.c_str());
+  check("path_of long canonical path", proc::path_of(100, got_path, sizeof got_path));
+  check_str("path_of long canonical path untruncated", got_path, long_want.c_str());
+  check("image_of long canonical path", proc::image_of(100, img_path, sizeof img_path, &img));
+  check_str("image_of long canonical path untruncated", img_path, long_want.c_str());
+  check("image_of long canonical path records inode", img.ino != 0);
+
   // Direct cleanup without shelling out through system().
+  unlink(long_host.c_str());
+  for (int i = 9; i >= 0; --i) rmdir((std::string(root) + long_dirs[i]).c_str());
   unlink(loop_b.c_str());
   unlink(loop_a.c_str());
   unlink(alias_link.c_str());

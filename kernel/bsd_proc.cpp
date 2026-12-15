@@ -193,7 +193,7 @@ Sys proc_info(Ctx&, const uint64_t* a) {
   const int32_t caller = proc::self_pid();
   int self = caller;
   int32_t target_ppid = 0;
-  char target_path[512] = {};
+  char target_path[path::kMax] = {};
   if (call == 2) {
     // Any process in the table: answers are about it (`self` below means the target).
     int32_t t = pid ? pid : self;
