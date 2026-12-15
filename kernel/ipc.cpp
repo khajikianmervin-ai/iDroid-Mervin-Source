@@ -1766,64 +1766,69 @@ void become_task(int t) {
 }
 
 void task_destroy(int t, int32_t pid) {
-  IpcHold h;
-  if (t < 0 || t >= kMaxTasks) return;
-  Task& tk = g->tasks[t];
-  if (!tk.used || tk.pid != pid) return;
-  Entry* tbl = names(t);
-  uint32_t hi = tk.name_hi;
-  if (hi > kMaxNames) hi = kMaxNames;
-  for (uint32_t i = 0x10; i < hi; ++i) {
-    Entry& e = tbl[i];
-    if (!e.used) continue;
-    uint32_t ep = e.port;
-    uint32_t ep_gen = e.port_gen;
-    bool was_pset = e.pset;
-    bool was_recv = e.recv;
-    uint32_t send_urefs = e.send_urefs;
-    uint32_t sonce = e.sonce;
-    NotifyRef dn = e.dn_notify;
-    detach_dn_notify(t, i, e);
-    clear_rev(t, ep, i);
-    e = {};
-    if (was_pset) {
-      destroy_set(ep, false);
-    } else {
-      if (was_recv && port_alive(ep, ep_gen)) kill_port(ep, false);
-      // If a port-destroyed notification kept the port alive, still drop this task's send rights.
-      if (send_urefs && port_alive(ep, ep_gen)) {
-        for (uint32_t k = 0; k < send_urefs; ++k) drop_send(ep);
+  bool destroyed = false;
+  {
+    IpcHold h;
+    if (t < 0 || t >= kMaxTasks) return;
+    Task& tk = g->tasks[t];
+    if (!tk.used || tk.pid != pid) return;
+    Entry* tbl = names(t);
+    uint32_t hi = tk.name_hi;
+    if (hi > kMaxNames) hi = kMaxNames;
+    for (uint32_t i = 0x10; i < hi; ++i) {
+      Entry& e = tbl[i];
+      if (!e.used) continue;
+      uint32_t ep = e.port;
+      uint32_t ep_gen = e.port_gen;
+      bool was_pset = e.pset;
+      bool was_recv = e.recv;
+      uint32_t send_urefs = e.send_urefs;
+      uint32_t sonce = e.sonce;
+      NotifyRef dn = e.dn_notify;
+      detach_dn_notify(t, i, e);
+      clear_rev(t, ep, i);
+      e = {};
+      if (was_pset) {
+        destroy_set(ep, false);
+      } else {
+        if (was_recv && port_alive(ep, ep_gen)) kill_port(ep, false);
+        // If a port-destroyed notification kept the port alive, still drop this task's send rights.
+        if (send_urefs && port_alive(ep, ep_gen)) {
+          for (uint32_t k = 0; k < send_urefs; ++k) drop_send(ep);
+        }
       }
+      if (sonce && port_alive(ep, ep_gen))
+        for (uint32_t k = 0; k < sonce; ++k) notify_send_once(ep);
+      if (notify_alive(dn) && g->ports[dn.port].recv_task != t)
+        notify(dn, 65 /*MACH_NOTIFY_PORT_DELETED*/, name_of(i));
     }
-    if (sonce && port_alive(ep, ep_gen))
-      for (uint32_t k = 0; k < sonce; ++k) notify_send_once(ep);
-    if (notify_alive(dn) && g->ports[dn.port].recv_task != t)
-      notify(dn, 65 /*MACH_NOTIFY_PORT_DELETED*/, name_of(i));
+    for (uint32_t i = 0; i < 0x10; ++i) {
+      Entry& e = tbl[i];
+      if (!e.used) continue;
+      NotifyRef dn = e.dn_notify;
+      detach_dn_notify(t, i, e);
+      clear_rev(t, e.port, i);
+      e = {};
+      if (notify_alive(dn) && g->ports[dn.port].recv_task != t)
+        notify(dn, 65 /*MACH_NOTIFY_PORT_DELETED*/, name_of(i));
+    }
+    for (int i = 0; i < 16; ++i) drop_send(tk.special[i]);
+    for (int i = 0; i < 3; ++i) drop_send(tk.registered[i]);
+    // Its threads and semaphores go with it (whoever else holds a right has a dead name).
+    while (uint32_t id = tk.owned_head) {
+      owner_unlink(id);
+      kill_port(id);
+    }
+    tk.owned = 0;
+    tk.reclaim_addr = 0;
+    tk.reclaim_size = 0;
+    kill_port(tk.task_port);
+    kill_port(tk.task_name_port);
+    tk.used = false;
+    memobj::task_gone(t);
+    destroyed = true;
   }
-  for (uint32_t i = 0; i < 0x10; ++i) {
-    Entry& e = tbl[i];
-    if (!e.used) continue;
-    NotifyRef dn = e.dn_notify;
-    detach_dn_notify(t, i, e);
-    clear_rev(t, e.port, i);
-    e = {};
-    if (notify_alive(dn) && g->ports[dn.port].recv_task != t)
-      notify(dn, 65 /*MACH_NOTIFY_PORT_DELETED*/, name_of(i));
-  }
-  for (int i = 0; i < 16; ++i) drop_send(tk.special[i]);
-  for (int i = 0; i < 3; ++i) drop_send(tk.registered[i]);
-  // Its threads and semaphores go with it (whoever else holds a right has a dead name).
-  while (uint32_t id = tk.owned_head) {
-    owner_unlink(id);
-    kill_port(id);
-  }
-  tk.owned = 0;
-  tk.reclaim_addr = 0;
-  tk.reclaim_size = 0;
-  kill_port(tk.task_port);
-  kill_port(tk.task_name_port);
-  tk.used = false;
-  memobj::task_gone(t);
+  if (destroyed) iosurface::task_gone(t, pid);
 }
 
 void set_reclaim_buffer(uint64_t addr, uint64_t size) {

@@ -66,6 +66,7 @@ pid_t fork_guest() {
   fileport::before_fork();
   trap::necp_before_fork();
   gpu::before_fork();
+  iosurface::before_fork();
   probes_before_fork();
   pid_t child = ::fork();
   const int saved_errno = errno;
@@ -74,6 +75,7 @@ pid_t fork_guest() {
     shm::reset_after_fork();
     path::fork_child();
   }
+  iosurface::after_fork(child == 0);
   gpu::after_fork(child == 0);
   trap::necp_after_fork();
   fileport::after_fork(child == 0);
@@ -421,8 +423,10 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
 
   ILOG(kLoad, "exec %s: fd0 %s", path_buf, fcntl(0, F_GETFD) >= 0 ? "open" : "closed");
   bsd_aio::reset();
-  iosurface::reset();
+  // Closing this process's GPU client before dropping its IOSurface refs helps gpu-host
+  // release its surface blocks before iosurface::reset() calls gpu::surface_gone().
   gpu::reset();
+  iosurface::reset();
   loader::reset_and_map_shared_cache(loader::shared_cache_dir());
   commpage::install();
   loader::Image exe;
@@ -513,6 +517,10 @@ void on_exit(int status) {
     }
     shm::wake_all(&g->events);
     torch::on_process_exit();
+    // Disconnecting from gpu-host before task_destroy() drops IOSurface refs helps
+    // gpu::surface_gone() avoid waiting for this dying process's own GPU connections.
+    gpu::reset_on_exit();
+    iosurface::begin_exit();
     ipc::task_destroy(self().task, self().pid);
     {
       shm::Hold h(g->lock);

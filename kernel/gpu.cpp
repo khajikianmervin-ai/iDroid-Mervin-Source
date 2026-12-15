@@ -732,6 +732,22 @@ void reset() {
   give_back();
 }
 
+void reset_on_exit() {
+  {
+    std::unique_lock<std::mutex> hold(g_calls_lock, std::try_to_lock);
+    if (hold.owns_lock()) g_calls = {};
+  }
+  std::unique_lock<std::mutex> hold(g_lock, std::try_to_lock);
+  if (!hold.owns_lock()) return;
+  g_opens = 0;
+  g_window = 0;
+  if (!g_host.empty()) {
+    end_client();
+    return;
+  }
+  give_back();
+}
+
 void before_fork() { g_plain_lock.lock(); }
 
 void after_fork(bool child) {

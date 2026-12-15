@@ -46,11 +46,18 @@ void set_bulk_attachments(uint8_t* at, const uint8_t* from, uint64_t have, uint6
 
 // Creates the shared table (first process, before any fork).
 void init();
-// Forgets this process's mappings (exec: the address space is gone).
+// Forgets this process's mappings and drains its tracked task refs (exec: the address space is gone).
 void reset();
+// Keep local mapping state stable across the host fork.
+void before_fork();
+void after_fork(bool child);
 // In a fork's child: a lock a thread of the parent's held is not held here.
 void reset_after_fork();
+// Marks this process as exiting and detaches in-RAM local mappings before task teardown.
+void begin_exit();
 void port_gone(uint32_t id);
+// Releases all client surface references held by a task that has ended or exec'd.
+void task_gone(int task, int32_t pid);
 
 // A user-client method (io_connect_method on IOSurfaceRoot). props is set for selector 0.
 // Returns an IOReturn; struct_out is resized to the bytes produced.

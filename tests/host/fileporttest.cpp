@@ -28,6 +28,7 @@ void fd_gone(int) {}
 }
 namespace iosurface {
 void port_gone(uint32_t) {}
+void task_gone(int, int32_t) {}
 }
 namespace trap {
 void necp_duplicated(int, int, bool, bool) {}

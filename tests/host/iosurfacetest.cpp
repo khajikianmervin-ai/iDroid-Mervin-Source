@@ -5,20 +5,25 @@
 // trailing stride padding ((rows - 1) * stride + row_bytes, or row_bytes for a 1-row surface),
 // while omitted sizes still derive full rows * stride and short strides/sizes are refused.
 //   scripts/test-host.sh
+#include <fcntl.h>
 #include <pthread.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <limits>
 #include <mutex>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "../../kernel/gpu.h"
 #include "../../kernel/iosurface.h"
@@ -30,11 +35,23 @@
 namespace idroid {
 char g_exe_path[1024] = "iosurfacetest";
 uint32_t g_log_mask = 0;
+std::atomic<uint32_t> g_task_ref_full_logs{0};
+std::atomic<uint32_t> g_surface_table_full_logs{0};
+std::atomic<uint32_t> g_tearing_down_logs{0};
+std::atomic<uint32_t> g_owner_lookup_failed_logs{0};
+std::atomic<uint32_t> g_not_isolated_logs{0};
 void logf(const char* fmt, ...) {
+  char buf[512];
   va_list ap;
   va_start(ap, fmt);
-  vfprintf(stderr, fmt, ap);
+  vsnprintf(buf, sizeof buf, fmt, ap);
   va_end(ap);
+  if (strstr(buf, "task-ref table full")) g_task_ref_full_logs.fetch_add(1, std::memory_order_relaxed);
+  if (strstr(buf, "surface table full")) g_surface_table_full_logs.fetch_add(1, std::memory_order_relaxed);
+  if (strstr(buf, "task tearing down")) g_tearing_down_logs.fetch_add(1, std::memory_order_relaxed);
+  if (strstr(buf, "owner lookup failed")) g_owner_lookup_failed_logs.fetch_add(1, std::memory_order_relaxed);
+  if (strstr(buf, "could not be isolated")) g_not_isolated_logs.fetch_add(1, std::memory_order_relaxed);
+  fputs(buf, stderr);
   fputc(10, stderr);
 }
 [[noreturn]] void fatal(const char* fmt, ...) {
@@ -56,22 +73,69 @@ void Lock::lock() { g_shm_lock_mtx.lock(); }
 void Lock::unlock() { g_shm_lock_mtx.unlock(); }
 }  // namespace shm
 namespace vm {
+std::mutex g_vm_lock;
+std::vector<std::pair<uint64_t, uint64_t>> g_live_maps;
+std::atomic<bool> g_fail_alloc{false};
+std::atomic<uint32_t> g_releases{0};
 uint64_t allocate(uint64_t len, uint64_t, uint64_t) {
+  if (g_fail_alloc.load(std::memory_order_acquire)) return 0;
   void* p = mmap(nullptr, len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  return p == MAP_FAILED ? 0 : reinterpret_cast<uint64_t>(p);
+  if (p == MAP_FAILED) return 0;
+  const uint64_t addr = reinterpret_cast<uint64_t>(p);
+  std::lock_guard<std::mutex> hold(g_vm_lock);
+  g_live_maps.emplace_back(addr, len);
+  return addr;
 }
-void release(uint64_t addr, uint64_t len) { munmap(reinterpret_cast<void*>(addr), len); }
+void release(uint64_t addr, uint64_t len) {
+  g_releases.fetch_add(1, std::memory_order_relaxed);
+  {
+    std::lock_guard<std::mutex> hold(g_vm_lock);
+    for (size_t i = 0; i < g_live_maps.size(); ++i) {
+      if (g_live_maps[i].first == addr) {
+        g_live_maps[i] = g_live_maps.back();
+        g_live_maps.pop_back();
+        break;
+      }
+    }
+  }
+  munmap(reinterpret_cast<void*>(addr), len);
+}
+void release_all_stub_maps() {
+  std::vector<std::pair<uint64_t, uint64_t>> maps;
+  {
+    std::lock_guard<std::mutex> hold(g_vm_lock);
+    maps.swap(g_live_maps);
+  }
+  for (const auto& [addr, len] : maps) munmap(reinterpret_cast<void*>(addr), len);
+}
 }  // namespace vm
 namespace ipc {
 uint32_t g_next_port = 0;
+std::atomic<int> g_cur_task{-1};
+std::atomic<int32_t> g_cur_pid{0};
+std::atomic<uint32_t> g_pid_lookups{0};
+int current_task() { return g_cur_task.load(std::memory_order_acquire); }
+int32_t pid_of_task(int t) {
+  g_pid_lookups.fetch_add(1, std::memory_order_relaxed);
+  return t == g_cur_task.load(std::memory_order_acquire)
+             ? g_cur_pid.load(std::memory_order_acquire)
+             : -1;
+}
 mig::Kobj kobject_of(uint32_t, uint64_t*) { return mig::Kobj::kNone; }
 uint32_t kobject_port(mig::Kobj, uint64_t) { return g_next_port; }
 }  // namespace ipc
 namespace gpu {
 // The GPU host's alignment of linear images' rows, as the device info gives it (64: none).
 uint32_t g_rows = 64;
+int g_ram_fd = -1;
+uint64_t g_ram_size = 0;
 uint32_t surface_row_alignment() { return g_rows; }
-bool surface_ram(int*, uint64_t*) { return false; }
+bool surface_ram(int* fd, uint64_t* size) {
+  if (g_ram_fd < 0) return false;
+  *fd = g_ram_fd;
+  *size = g_ram_size;
+  return true;
+}
 bool surface_gone(uint32_t) { return true; }
 void surface_lock(uint32_t, bool) {}
 }  // namespace gpu
@@ -818,6 +882,780 @@ int main() {
           iosurface::trap(5, tp);
         }
       }
+    }
+    // Dead-task cleanup (task_gone), teardown isolation, Mach port survival, hold/unhold,
+    // rollback, fork/exec lifecycle, full-table fallback, and concurrency stress.
+    {
+      constexpr int32_t kNoMem = static_cast<int32_t>(0xe00002bd);
+      constexpr int32_t kNotFound = static_cast<int32_t>(0xe00002f0);
+      auto set_task = [](int t, int32_t pid) {
+        ipc::g_cur_task.store(t, std::memory_order_release);
+        ipc::g_cur_pid.store(pid, std::memory_order_release);
+      };
+      auto make_one = [](uint32_t* id_out, uint64_t* state_out = nullptr,
+                         uint64_t* pixels_out = nullptr) -> bool {
+        iosurface::Props p{};
+        p.width = p.height = 16;
+        p.pixel_format = 0x42475241;
+        std::vector<uint64_t> out;
+        std::vector<uint8_t> made;
+        if (iosurface::method(0, {}, "", &p, out, made) != 0 || made.size() < 0x1c) return false;
+        memcpy(id_out, made.data() + 0x18, 4);
+        if (state_out) memcpy(state_out, made.data() + 0x08, 8);
+        if (pixels_out) memcpy(pixels_out, made.data() + 0x00, 8);
+        return true;
+      };
+      auto open_ram = [](const char* name, uint64_t bytes, char* path_out, size_t cap) -> int {
+        mkdir(path::g_shm_dir, 0777);
+        snprintf(path_out, cap, "%s/%s", path::g_shm_dir, name);
+        int fd = open(path_out, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        if (fd < 0 || ftruncate(fd, static_cast<off_t>(bytes)) != 0) {
+          if (fd >= 0) close(fd);
+          return -1;
+        }
+        gpu::g_ram_fd = fd;
+        gpu::g_ram_size = bytes;
+        return fd;
+      };
+      auto close_ram = [](int& fd, const char* path_in) {
+        gpu::g_ram_fd = -1;
+        gpu::g_ram_size = 0;
+        if (fd >= 0) {
+          close(fd);
+          fd = -1;
+        }
+        if (path_in && *path_in) unlink(path_in);
+      };
+
+      std::vector<uint64_t> out;
+      std::vector<uint8_t> looked;
+
+      // (a) task_gone() with uninitialized g_owner / pid_of_task(t) == -1 and slot-reuse PID mismatch.
+      {
+        set_task(1, 1001);
+        iosurface::reset_after_fork();
+        uint32_t s_priv = 0, s_shared = 0;
+        check(make_one(&s_priv) && make_one(&s_shared), "task 1 creates private and shared surfaces");
+
+        set_task(2, 1002);
+        iosurface::reset_after_fork();
+        vm::release_all_stub_maps();
+        check(iosurface::method(4, {s_shared}, "", nullptr, out, looked) == 0, "task 2 looks up shared surface");
+
+        // A stale task_gone with the wrong pid must not drop task 1's refs.
+        iosurface::task_gone(1, 9999);
+        check(iosurface::method(4, {s_priv}, "", nullptr, out, looked) == 0,
+              "task_gone with mismatched pid spares live task's surface");
+        const uint64_t rel_tmp[6] = {s_priv};
+        check(iosurface::trap(5, rel_tmp) == 0, "drop temporary lookup ref on s_priv");
+
+        // Clear g_owner (uninitialized) and simulate a dead IPC task slot (pid_of_task == -1).
+        set_task(-1, 0);
+        iosurface::reset_after_fork();
+        vm::release_all_stub_maps();
+        set_task(1, -1);
+
+        // Dead task (task >= 0, pid <= 0) must be rejected, never silently treated as untracked.
+        const uint32_t owner_fail_before = g_owner_lookup_failed_logs.load(std::memory_order_relaxed);
+        const uint32_t td_before_dead = g_tearing_down_logs.load(std::memory_order_relaxed);
+        const uint32_t full_before_dead = g_surface_table_full_logs.load(std::memory_order_relaxed);
+        uint32_t dead_id = 0;
+        check(!make_one(&dead_id), "dead task (pid_of_task == -1) cannot create a surface");
+        check(g_owner_lookup_failed_logs.load(std::memory_order_relaxed) == owner_fail_before + 1 &&
+                  g_tearing_down_logs.load(std::memory_order_relaxed) == td_before_dead &&
+                  g_surface_table_full_logs.load(std::memory_order_relaxed) == full_before_dead,
+              "dead task rejection logs 'owner lookup failed' rather than 'task tearing down'");
+        check(iosurface::method(4, {s_shared}, "", nullptr, out, looked) == kNoMem,
+              "dead task (pid_of_task == -1) cannot look up a surface");
+        iosurface::Props dead_lay{};
+        void* dead_base = nullptr;
+        check(!iosurface::hold(s_shared, &dead_lay, &dead_base),
+              "dead task (pid_of_task == -1) cannot hold a surface");
+
+        // task_gone() must never call ipc::pid_of_task(), even with uninitialized g_owner.
+        const uint32_t lookups_before = ipc::g_pid_lookups.load(std::memory_order_relaxed);
+        iosurface::task_gone(1, 1001);
+        check(ipc::g_pid_lookups.load(std::memory_order_relaxed) == lookups_before,
+              "task_gone never calls ipc::pid_of_task");
+
+        set_task(2, 1002);
+        iosurface::reset_after_fork();
+        check(iosurface::method(4, {s_priv}, "", nullptr, out, looked) == kNotFound,
+              "task_gone frees unfreed private surface");
+        check(iosurface::method(4, {s_shared}, "", nullptr, out, looked) == 0,
+              "task_gone preserves surface still referenced by task 2");
+        const uint64_t rel_sh[6] = {s_shared};
+        check(iosurface::trap(5, rel_sh) == 0, "drop temporary lookup ref on s_shared");
+        iosurface::task_gone(2, 1002);
+        check(iosurface::method(4, {s_shared}, "", nullptr, out, looked) == kNoMem,
+              "self task_gone sets g_tearing_down and rejects subsequent lookup");
+        set_task(3, 1003);
+        iosurface::reset_after_fork();
+        check(iosurface::method(4, {s_shared}, "", nullptr, out, looked) == kNotFound,
+              "s_shared is freed once task 2 also ends");
+        vm::release_all_stub_maps();
+      }
+
+      // (b) Eager g_owner + g_tearing_down rejecting create/lookup/hold and distinguishing log reason.
+      {
+        set_task(1, 1001);
+        iosurface::reset_after_fork();
+        uint32_t s_td = 0;
+        check(make_one(&s_td), "task 1 creates surface for teardown rejection checks");
+        set_task(2, 1002);
+        iosurface::reset_after_fork();
+        vm::release_all_stub_maps();
+        check(iosurface::method(4, {s_td}, "", nullptr, out, looked) == 0, "task 2 retains s_td");
+
+        // Re-enter task 1 (eagerly populating g_owner) and attach s_td.
+        set_task(1, 1001);
+        iosurface::reset_after_fork();
+        vm::release_all_stub_maps();
+        check(iosurface::method(4, {s_td}, "", nullptr, out, looked) == 0, "task 1 re-attaches s_td");
+
+        // Simulate ipc::task_destroy() clearing tk.used before calling task_gone().
+        set_task(1, -1);
+        const uint32_t pid_lookups_before = ipc::g_pid_lookups.load(std::memory_order_relaxed);
+        iosurface::task_gone(1, 1001);
+        check(ipc::g_pid_lookups.load(std::memory_order_relaxed) == pid_lookups_before,
+              "self task_gone uses eagerly cached g_owner without querying IPC");
+
+        // Restore live pid in stub so rejection comes solely from g_tearing_down.
+        set_task(1, 1001);
+        const uint32_t full_before = g_surface_table_full_logs.load(std::memory_order_relaxed);
+        const uint32_t td_before = g_tearing_down_logs.load(std::memory_order_relaxed);
+        const uint32_t owner_before = g_owner_lookup_failed_logs.load(std::memory_order_relaxed);
+        iosurface::Props p{};
+        p.width = p.height = 16;
+        p.pixel_format = 0x42475241;
+        std::vector<uint8_t> made;
+        check(iosurface::method(0, {}, "", &p, out, made) == kNoMem,
+              "g_tearing_down rejects create");
+        check(g_surface_table_full_logs.load(std::memory_order_relaxed) == full_before &&
+                  g_owner_lookup_failed_logs.load(std::memory_order_relaxed) == owner_before &&
+                  g_tearing_down_logs.load(std::memory_order_relaxed) == td_before + 1,
+              "teardown rejection logs 'task tearing down' rather than 'owner lookup failed' or 'surface table full'");
+        check(iosurface::method(4, {s_td}, "", nullptr, out, looked) == kNoMem,
+              "g_tearing_down rejects lookup");
+        iosurface::Props lay{};
+        void* base = nullptr;
+        check(!iosurface::hold(s_td, &lay, &base), "g_tearing_down rejects hold");
+
+        // Late trap 5 after self task_gone finds local mappings cleared and never steals task 2's ref.
+        const uint64_t rel_td[6] = {s_td};
+        check(iosurface::trap(5, rel_td) == static_cast<uint32_t>(kNotFound),
+              "late trap 5 after self task_gone sees cleared local mappings");
+
+        // begin_exit() also marks g_tearing_down before task_destroy() runs.
+        set_task(2, 1002);
+        iosurface::reset_after_fork();
+        vm::release_all_stub_maps();
+        iosurface::begin_exit();
+        check(iosurface::method(0, {}, "", &p, out, made) == kNoMem &&
+                  iosurface::method(4, {s_td}, "", nullptr, out, looked) == kNoMem &&
+                  !iosurface::hold(s_td, &lay, &base),
+              "begin_exit rejects create, lookup, and hold before task_destroy");
+        iosurface::task_gone(2, 1002);
+
+        set_task(3, 1003);
+        iosurface::reset_after_fork();
+        check(iosurface::method(4, {s_td}, "", nullptr, out, looked) == kNotFound,
+              "s_td is freed after task 2 exits");
+        vm::release_all_stub_maps();
+      }
+
+      // (c) Mach port survival: method(35) -> creator task_gone() -> lives -> port_gone() frees it.
+      {
+        set_task(1, 1001);
+        iosurface::reset_after_fork();
+        uint32_t s_port = 0;
+        check(make_one(&s_port), "task 1 creates surface for Mach port survival");
+        out.assign(1, 0);
+        ipc::g_next_port = 42;
+        check(iosurface::method(35, {s_port}, "", nullptr, out, looked) == 0 && out[0] == 42,
+              "method 35 creates Mach port reference on surface");
+        ipc::g_next_port = 0;
+        iosurface::task_gone(1, 1001);
+
+        set_task(2, 1002);
+        iosurface::reset_after_fork();
+        vm::release_all_stub_maps();
+        check(iosurface::method(4, {s_port}, "", nullptr, out, looked) == 0,
+              "surface survives creator task_gone while Mach port reference is live");
+        const uint64_t rel_p[6] = {s_port};
+        check(iosurface::trap(5, rel_p) == 0, "drop task 2 temporary lookup ref on s_port");
+        iosurface::port_gone(s_port);
+        check(iosurface::method(4, {s_port}, "", nullptr, out, looked) == kNotFound,
+              "port_gone frees surface once last Mach port send right drops");
+        vm::release_all_stub_maps();
+      }
+
+      // (d) hold/unhold cleanup + attach() failure rollback.
+      {
+        set_task(1, 1001);
+        iosurface::reset_after_fork();
+        uint32_t s_h1 = 0, s_h2 = 0, s_rb = 0;
+        check(make_one(&s_h1) && make_one(&s_h2) && make_one(&s_rb),
+              "task 1 creates surfaces for hold/unhold and attach rollback");
+
+        set_task(2, 1002);
+        iosurface::reset_after_fork();
+        vm::release_all_stub_maps();
+        iosurface::Props lay{};
+        void* base1 = nullptr;
+        void* base2 = nullptr;
+        check(iosurface::hold(s_h1, &lay, &base1) && base1 != nullptr &&
+                  iosurface::hold(s_h2, &lay, &base2) && base2 != nullptr,
+              "task 2 holds s_h1 and s_h2");
+        iosurface::unhold(s_h2);
+
+        // attach() rollback on create, lookup, and hold must not leak surface slots or refs.
+        vm::g_fail_alloc.store(true, std::memory_order_release);
+        uint32_t s_fail = 0;
+        check(!make_one(&s_fail), "create fails when attach/vm::allocate fails");
+        check(iosurface::method(4, {s_rb}, "", nullptr, out, looked) == kNoMem,
+              "lookup fails when attach/vm::allocate fails");
+        void* fail_base = nullptr;
+        check(!iosurface::hold(s_rb, &lay, &fail_base), "hold fails when attach/vm::allocate fails");
+        vm::g_fail_alloc.store(false, std::memory_order_release);
+
+        // Task 1 ends: s_h2 (unheld) and s_rb (rollback left no task 2 refs) must both be freed;
+        // s_h1 stays alive until task 2 ends.
+        iosurface::task_gone(1, 1001);
+        check(iosurface::method(4, {s_h2}, "", nullptr, out, looked) == kNotFound,
+              "unhold drops tracked ref so creator task_gone frees s_h2");
+        check(iosurface::method(4, {s_rb}, "", nullptr, out, looked) == kNotFound,
+              "failed lookup and hold roll back refs cleanly without leaking s_rb");
+        check(iosurface::method(4, {s_h1}, "", nullptr, out, looked) == 0,
+              "live hold in task 2 keeps s_h1 alive after creator task_gone");
+        const uint64_t rel_h1[6] = {s_h1};
+        check(iosurface::trap(5, rel_h1) == 0, "drop temporary lookup ref on s_h1");
+
+        // Task 2 ends without calling unhold(s_h1): task_gone must drain hold refs too.
+        iosurface::task_gone(2, 1002);
+        set_task(3, 1003);
+        iosurface::reset_after_fork();
+        check(iosurface::method(4, {s_h1}, "", nullptr, out, looked) == kNotFound,
+              "task_gone frees surface kept alive only by hold()");
+        vm::release_all_stub_maps();
+      }
+
+      // Fork (before_fork / after_fork / reset_after_fork) and exec (reset).
+      {
+        set_task(3, 1003);
+        iosurface::reset_after_fork();
+        uint32_t s_fork = 0;
+        check(make_one(&s_fork), "task 3 creates surface before fork");
+
+        // Parent path across fork keeps local mapping intact.
+        iosurface::before_fork();
+        iosurface::after_fork(false);
+        const uint64_t chk_fk[6] = {s_fork};
+        check(iosurface::trap(4, chk_fk) == 0, "after_fork(false) preserves parent local mapping");
+
+        // Child path clears local mappings without calling vm::release() or dropping parent's ref.
+        const uint32_t rel_before = vm::g_releases.load(std::memory_order_relaxed);
+        iosurface::before_fork();
+        iosurface::after_fork(true);
+        set_task(4, 1004);
+        iosurface::reset_after_fork();
+        check(vm::g_releases.load(std::memory_order_relaxed) == rel_before,
+              "after_fork/reset_after_fork does not call vm::release before sync reset");
+        check(iosurface::trap(5, chk_fk) == static_cast<uint32_t>(kNotFound),
+              "child does not inherit parent local mapping entries");
+        check(iosurface::method(4, {s_fork}, "", nullptr, out, looked) == 0,
+              "reset_after_fork does not drop parent's global surface reference");
+        check(iosurface::trap(5, chk_fk) == 0, "drop task 4 lookup ref on s_fork");
+
+        // exec (iosurface::reset) drains old image's refs and allows the new image to create again.
+        set_task(3, 1003);
+        iosurface::reset();
+        check(iosurface::method(4, {s_fork}, "", nullptr, out, looked) == kNotFound,
+              "iosurface::reset drains old image's surface refs on exec");
+        uint32_t s_after_exec = 0;
+        check(make_one(&s_after_exec), "new image in same task can create surfaces after reset");
+        const uint64_t rel_ex[6] = {s_after_exec};
+        check(iosurface::trap(5, rel_ex) == 0, "release post-exec surface");
+        vm::release_all_stub_maps();
+      }
+
+      // (e) MAP_FIXED|MAP_PRIVATE|MAP_ANONYMOUS remap on self-task_gone() and reset() prevents
+      // dying sibling writes from corrupting a new surface reusing the same surface RAM range.
+      {
+        char ram_path[320] = {};
+        int ram_fd = open_ram("surface-ram-isolate.bin", 256 * 1024, ram_path, sizeof ram_path);
+        check(ram_fd >= 0, "open temporary surface RAM backing file");
+        if (ram_fd >= 0) {
+          set_task(1, 1001);
+          iosurface::reset_after_fork();
+          uint32_t s1 = 0;
+          uint64_t st1 = 0, pix1 = 0;
+          check(make_one(&s1, &st1, &pix1) && st1 != 0 && pix1 != 0, "task 1 creates in-RAM surface s1");
+          auto* p1 = reinterpret_cast<uint8_t*>(pix1);
+          auto* sp1 = reinterpret_cast<uint8_t*>(st1);
+          memset(p1, 0x11, 64);
+
+          // Self-teardown remaps s1's range to private anonymous scratch pages before freeing offset 0.
+          iosurface::task_gone(1, 1001);
+
+          set_task(2, 1002);
+          iosurface::reset_after_fork();
+          uint32_t s2 = 0;
+          uint64_t st2 = 0, pix2 = 0;
+          check(make_one(&s2, &st2, &pix2) && st2 != 0 && pix2 != 0,
+                "task 2 creates in-RAM surface s2 reusing freed RAM offset");
+          auto* p2 = reinterpret_cast<uint8_t*>(pix2);
+          memset(p2, 0x22, 64);
+
+          // Simulate dying sibling thread in task 1 writing into old s1 pointers.
+          memset(p1, 0xdd, 64);
+          memset(sp1, 0xee, 16);
+          uint64_t rid2 = 0;
+          memcpy(&rid2, reinterpret_cast<const void*>(st2), 8);
+          check(p1[0] == 0xdd && p2[0] == 0x22 && p2[63] == 0x22 && rid2 == 0x100001000ull + s2,
+                "self task_gone remaps in-RAM mapping so old pointer writes do not corrupt reused surface RAM");
+
+          // Verify the same isolation on exec (iosurface::reset).
+          iosurface::reset();
+          uint32_t s3 = 0;
+          uint64_t st3 = 0, pix3 = 0;
+          check(make_one(&s3, &st3, &pix3) && st3 != 0 && pix3 != 0,
+                "post-exec surface s3 reuses freed RAM offset");
+          auto* p3 = reinterpret_cast<uint8_t*>(pix3);
+          memset(p3, 0x33, 64);
+          memset(p2, 0xcc, 64);
+          check(p2[0] == 0xcc && p3[0] == 0x33 && p3[63] == 0x33,
+                "iosurface::reset remaps in-RAM mapping before freeing surface RAM");
+          const uint64_t rel_s3[6] = {s3};
+          check(iosurface::trap(5, rel_s3) == 0, "release s3");
+          vm::release_all_stub_maps();
+          close_ram(ram_fd, ram_path);
+        }
+      }
+
+      // (f.1) Full-table untracked fallback (no spurious NoMemory) + full hash-table drain.
+      {
+        char ram_path[320] = {};
+        int ram_fd = open_ram("surface-ram-full.bin", 2 * 1024 * 1024, ram_path, sizeof ram_path);
+        check(ram_fd >= 0, "open temporary surface RAM for full-table fallback test");
+        if (ram_fd >= 0) {
+          constexpr int kSurfs = 64;
+          constexpr int kFirstTask = 10;
+          constexpr int kNumTasks = 384;  // 384 * 64 = 24576 == kTaskRefMaxLoad
+          uint32_t ids[kSurfs] = {};
+          set_task(kFirstTask, 2000 + kFirstTask);
+          iosurface::reset_after_fork();
+          bool created_all = true;
+          for (int k = 0; k < kSurfs; ++k) {
+            if (!make_one(&ids[k])) created_all = false;
+          }
+          check(created_all, "create 64 surfaces to saturate task-ref hash table");
+          iosurface::reset_after_fork();
+          vm::release_all_stub_maps();
+
+          bool filled_all = true;
+          for (int t = kFirstTask + 1; t < kFirstTask + kNumTasks && filled_all; ++t) {
+            set_task(t, 2000 + t);
+            iosurface::reset_after_fork();
+            for (int k = 0; k < kSurfs; ++k) {
+              if (iosurface::method(4, {ids[k]}, "", nullptr, out, looked) != 0) {
+                filled_all = false;
+                break;
+              }
+            }
+            iosurface::reset_after_fork();
+            vm::release_all_stub_maps();
+          }
+          check(filled_all, "fill all 24576 task-ref hash table entries");
+
+          // Table is full: create, lookup, and hold must fall back to untracked refs (not NoMemory)
+          // and log once.
+          set_task(450, 2450);
+          iosurface::reset_after_fork();
+          const uint32_t full_log_before = g_task_ref_full_logs.load(std::memory_order_relaxed);
+          uint32_t s_over = 0;
+          check(make_one(&s_over), "create succeeds via untracked fallback when task-ref table is full");
+          check(iosurface::method(4, {ids[0]}, "", nullptr, out, looked) == 0,
+                "lookup succeeds via untracked fallback when task-ref table is full");
+          iosurface::Props lay{};
+          void* base = nullptr;
+          check(iosurface::hold(ids[1], &lay, &base) && base != nullptr,
+                "hold succeeds via untracked fallback when task-ref table is full");
+          check(g_task_ref_full_logs.load(std::memory_order_relaxed) == full_log_before + 1,
+                "task-ref table full warning is logged once");
+
+          // Rollback and clean release of untracked fallback refs must drop global refs cleanly
+          // (ids[2] is not yet in task 450's g_local, so attach() exercises vm::allocate()).
+          vm::g_fail_alloc.store(true, std::memory_order_release);
+          uint32_t s_over_fail = 0;
+          check(!make_one(&s_over_fail),
+                "untracked fallback create fails cleanly when attach fails");
+          check(iosurface::method(4, {ids[2]}, "", nullptr, out, looked) == kNoMem,
+                "untracked fallback lookup fails cleanly when attach fails");
+          void* over_fail_base = nullptr;
+          check(!iosurface::hold(ids[2], &lay, &over_fail_base),
+                "untracked fallback hold fails cleanly when attach fails");
+          vm::g_fail_alloc.store(false, std::memory_order_release);
+          const uint64_t rel_over[6] = {s_over};
+          const uint64_t rel_id0[6] = {ids[0]};
+          check(iosurface::trap(5, rel_over) == 0, "trap 5 releases untracked fallback surface");
+          check(iosurface::method(4, {s_over}, "", nullptr, out, looked) == kNotFound,
+                "untracked fallback surface is freed with zero ref leak");
+          check(iosurface::trap(5, rel_id0) == 0, "trap 5 releases untracked fallback lookup ref");
+          iosurface::unhold(ids[1]);
+
+          // Drain all 384 tasks via task_gone and verify every surface is freed cleanly.
+          for (int t = kFirstTask; t < kFirstTask + kNumTasks; ++t) iosurface::task_gone(t, 2000 + t);
+          bool all_freed = true;
+          for (int k = 0; k < kSurfs; ++k) {
+            if (iosurface::method(4, {ids[k]}, "", nullptr, out, looked) != kNotFound) {
+              all_freed = false;
+              break;
+            }
+          }
+          check(all_freed, "draining all 24576 hash-table entries frees every surface cleanly");
+          vm::release_all_stub_maps();
+          close_ram(ram_fd, ram_path);
+        }
+      }
+
+      // (f.2) Multi-threaded concurrency stress: concurrent create/lookup/hold/trap5 racing
+      // begin_exit() + task_gone() in the same process.
+      {
+        char ram_path[320] = {};
+        int ram_fd = open_ram("surface-ram-mt.bin", 1024 * 1024, ram_path, sizeof ram_path);
+        check(ram_fd >= 0, "open temporary surface RAM for concurrency stress test");
+        if (ram_fd >= 0) {
+          set_task(20, 3020);
+          iosurface::reset_after_fork();
+          uint32_t s_keep = 0;
+          uint64_t st_keep = 0, pix_keep = 0;
+          check(make_one(&s_keep, &st_keep, &pix_keep) && pix_keep != 0,
+                "bystander task 20 creates surface s_keep");
+          memset(reinterpret_cast<void*>(pix_keep), 0x5a, 64);
+          iosurface::reset_after_fork();
+          vm::release_all_stub_maps();
+
+          bool mt_ok = true;
+          for (int round = 0; round < 40 && mt_ok; ++round) {
+            set_task(10, 3010);
+            iosurface::reset_after_fork();
+
+            pthread_barrier_t bar;
+            pthread_barrier_init(&bar, nullptr, 5);
+            std::mutex ids_mtx;
+            std::vector<uint32_t> created_ids;
+
+            struct WorkerArg {
+              pthread_barrier_t* bar;
+              uint32_t s_keep;
+              int role;
+              int round;
+              std::mutex* ids_mtx;
+              std::vector<uint32_t>* created_ids;
+            };
+
+            auto worker_fn = +[](void* vp) -> void* {
+              auto* a = static_cast<WorkerArg*>(vp);
+              pthread_barrier_wait(a->bar);
+              if (a->role == 0 || a->role == 1) {
+                for (int i = 0; i < 24; ++i) {
+                  iosurface::Props p{};
+                  p.width = p.height = 16;
+                  p.pixel_format = 0x42475241;
+                  std::vector<uint64_t> wout;
+                  std::vector<uint8_t> wmade;
+                  if (iosurface::method(0, {}, "", &p, wout, wmade) == 0 && wmade.size() >= 0x1c) {
+                    uint32_t id = 0;
+                    uint64_t pix = 0;
+                    memcpy(&id, wmade.data() + 0x18, 4);
+                    memcpy(&pix, wmade.data() + 0x00, 8);
+                    // Simulate guest thread writing pixels immediately after create returns.
+                    if (pix) *reinterpret_cast<volatile uint8_t*>(pix) = 0xab;
+                    {
+                      std::lock_guard<std::mutex> hold(*a->ids_mtx);
+                      a->created_ids->push_back(id);
+                    }
+                    if ((i & 1) == 0) {
+                      const uint64_t tp[6] = {id};
+                      iosurface::trap(5, tp);
+                    }
+                  }
+                }
+              } else if (a->role == 2) {
+                for (int i = 0; i < 32; ++i) {
+                  std::vector<uint64_t> wout;
+                  std::vector<uint8_t> wlook;
+                  if (iosurface::method(4, {a->s_keep}, "", nullptr, wout, wlook) == 0) {
+                    const uint64_t tp[6] = {a->s_keep};
+                    iosurface::trap(5, tp);
+                  }
+                }
+              } else if (a->role == 3) {
+                for (int i = 0; i < 32; ++i) {
+                  iosurface::Props lay{};
+                  void* base = nullptr;
+                  if (iosurface::hold(a->s_keep, &lay, &base)) iosurface::unhold(a->s_keep);
+                }
+              } else {
+                usleep(static_cast<useconds_t>((a->round % 7) * 40));
+                iosurface::begin_exit();
+                iosurface::task_gone(10, 3010);
+              }
+              return nullptr;
+            };
+
+            WorkerArg args[5] = {
+                {&bar, s_keep, 0, round, &ids_mtx, &created_ids},
+                {&bar, s_keep, 1, round, &ids_mtx, &created_ids},
+                {&bar, s_keep, 2, round, &ids_mtx, &created_ids},
+                {&bar, s_keep, 3, round, &ids_mtx, &created_ids},
+                {&bar, s_keep, 4, round, &ids_mtx, &created_ids},
+            };
+            pthread_t th[5];
+            for (int i = 0; i < 5; ++i) pthread_create(&th[i], nullptr, worker_fn, &args[i]);
+            for (int i = 0; i < 5; ++i) pthread_join(th[i], nullptr);
+            pthread_barrier_destroy(&bar);
+
+            vm::release_all_stub_maps();
+            set_task(20, 3020);
+            iosurface::reset_after_fork();
+            for (uint32_t cid : created_ids) {
+              if (iosurface::method(4, {cid}, "", nullptr, out, looked) != kNotFound) {
+                mt_ok = false;
+                break;
+              }
+            }
+            iosurface::Props lay{};
+            void* keep_base = nullptr;
+            if (!iosurface::hold(s_keep, &lay, &keep_base) || !keep_base ||
+                static_cast<const uint8_t*>(keep_base)[0] != 0x5a ||
+                static_cast<const uint8_t*>(keep_base)[63] != 0x5a) {
+              mt_ok = false;
+            } else {
+              iosurface::unhold(s_keep);
+            }
+          }
+          check(mt_ok, "multi-threaded create/lookup/hold/trap5 racing begin_exit+task_gone is race-free");
+          iosurface::task_gone(20, 3020);
+          set_task(21, 3021);
+          iosurface::reset_after_fork();
+          check(iosurface::method(4, {s_keep}, "", nullptr, out, looked) == kNotFound,
+                "bystander s_keep is freed once task 20 ends");
+          vm::release_all_stub_maps();
+          close_ram(ram_fd, ram_path);
+        }
+      }
+
+      // (g) isolate_local_mappings() failure fallback: keep in_ram dead surfaces dying/unreused
+      // while still draining task_refs and freeing file-backed surfaces cleanly.
+      {
+        char ram_path[320] = {};
+        constexpr uint64_t kRamBytes = 256 * 1024;
+        int ram_fd = open_ram("surface-ram-iso-fail.bin", kRamBytes, ram_path, sizeof ram_path);
+        check(ram_fd >= 0, "open temporary surface RAM for isolation-failure fallback test");
+        if (ram_fd >= 0) {
+          // (g.1) Failure via t_holding_local_lock already set on the exiting thread.
+          set_task(30, 4030);
+          iosurface::reset_after_fork();
+          uint32_t s_ram = 0, s_file = 0;
+          uint64_t st_ram = 0, pix_ram = 0;
+          check(make_one(&s_ram, &st_ram, &pix_ram) && pix_ram != 0,
+                "task 30 creates in-RAM surface before lock-held crash exit");
+          memset(reinterpret_cast<void*>(pix_ram), 0x11, 64);
+
+          gpu::g_ram_fd = -1;
+          gpu::g_ram_size = 0;
+          check(make_one(&s_file), "task 30 creates file-backed surface alongside in-RAM surface");
+          gpu::g_ram_fd = ram_fd;
+          gpu::g_ram_size = kRamBytes;
+
+          char fpath[320] = {};
+          snprintf(fpath, sizeof fpath, "%s/ios-%u", path::g_shm_dir, s_file);
+          check(access(fpath, F_OK) == 0, "file-backed surface backing file exists before teardown");
+
+          const uint32_t iso_logs_before = g_not_isolated_logs.load(std::memory_order_relaxed);
+          iosurface::before_fork();  // sets t_holding_local_lock and acquires g_local_lock
+          iosurface::begin_exit();
+          iosurface::task_gone(30, 4030);
+          iosurface::after_fork(false);
+
+          check(g_not_isolated_logs.load(std::memory_order_relaxed) == iso_logs_before + 1,
+                "failed isolation logs once for the in-RAM surface only");
+          check(access(fpath, F_OK) != 0 && errno == ENOENT,
+                "file-backed surface is unlinked cleanly even when local isolation fails");
+
+          set_task(31, 4031);
+          iosurface::reset_after_fork();
+          check(iosurface::method(4, {s_file}, "", nullptr, out, looked) == kNotFound,
+                "file-backed surface is gone after failed-isolation task_gone");
+          check(iosurface::method(4, {s_ram}, "", nullptr, out, looked) == kNotFound,
+                "in-RAM surface is marked dying (not findable) after failed-isolation task_gone");
+
+          uint32_t s_next = 0;
+          uint64_t st_next = 0, pix_next = 0;
+          check(make_one(&s_next, &st_next, &pix_next) && pix_next != 0,
+                "task 31 creates new in-RAM surface after failed-isolation teardown");
+          memset(reinterpret_cast<void*>(pix_next), 0x22, 64);
+          // Old un-isolated pointer still maps offset vm::kPage of ram_fd; writing it must not
+          // touch s_next because s_ram stayed dying and its RAM range was not reused.
+          memset(reinterpret_cast<void*>(pix_ram), 0xdd, 64);
+          uint8_t raw_pix[64] = {};
+          const ssize_t nread = pread(ram_fd, raw_pix, sizeof raw_pix, static_cast<off_t>(vm::kPage));
+          const auto* p_next = reinterpret_cast<const uint8_t*>(pix_next);
+          check(nread == static_cast<ssize_t>(sizeof raw_pix) && raw_pix[0] == 0xdd &&
+                    p_next[0] == 0x22 && p_next[63] == 0x22,
+                "t_holding_local_lock fallback keeps in-RAM surface dying so old writes never corrupt new surface");
+          const uint64_t rel_next[6] = {s_next};
+          check(iosurface::trap(5, rel_next) == 0, "release s_next");
+
+          // (g.2) Failure via 50 ms lock timeout while a sibling thread holds g_local_lock.
+          set_task(32, 4032);
+          iosurface::reset_after_fork();
+          uint32_t s_ram2 = 0, s_file2 = 0;
+          uint64_t st_ram2 = 0, pix_ram2 = 0;
+          check(make_one(&s_ram2, &st_ram2, &pix_ram2) && pix_ram2 != 0,
+                "task 32 creates in-RAM surface before lock-timeout exit");
+          memset(reinterpret_cast<void*>(pix_ram2), 0x33, 64);
+
+          gpu::g_ram_fd = -1;
+          gpu::g_ram_size = 0;
+          check(make_one(&s_file2), "task 32 creates file-backed surface before lock-timeout exit");
+          gpu::g_ram_fd = ram_fd;
+          gpu::g_ram_size = kRamBytes;
+
+          char fpath2[320] = {};
+          snprintf(fpath2, sizeof fpath2, "%s/ios-%u", path::g_shm_dir, s_file2);
+          check(access(fpath2, F_OK) == 0, "second file-backed surface exists before timeout teardown");
+
+          struct LockHolder {
+            std::atomic<bool> locked{false};
+            std::atomic<bool> release{false};
+          } holder;
+          auto hold_fn = +[](void* vp) -> void* {
+            auto* h = static_cast<LockHolder*>(vp);
+            iosurface::before_fork();
+            h->locked.store(true, std::memory_order_release);
+            while (!h->release.load(std::memory_order_acquire)) usleep(1000);
+            iosurface::after_fork(false);
+            return nullptr;
+          };
+          pthread_t holder_th;
+          pthread_create(&holder_th, nullptr, hold_fn, &holder);
+          while (!holder.locked.load(std::memory_order_acquire)) usleep(500);
+
+          const uint32_t iso_logs_before2 = g_not_isolated_logs.load(std::memory_order_relaxed);
+          iosurface::task_gone(32, 4032);
+          holder.release.store(true, std::memory_order_release);
+          pthread_join(holder_th, nullptr);
+
+          check(g_not_isolated_logs.load(std::memory_order_relaxed) == iso_logs_before2 + 1,
+                "lock-timeout isolation failure logs once for the in-RAM surface");
+          check(access(fpath2, F_OK) != 0 && errno == ENOENT,
+                "file-backed surface is still unlinked on lock-timeout isolation failure");
+
+          set_task(33, 4033);
+          iosurface::reset_after_fork();
+          check(iosurface::method(4, {s_file2}, "", nullptr, out, looked) == kNotFound &&
+                    iosurface::method(4, {s_ram2}, "", nullptr, out, looked) == kNotFound,
+                "both surfaces are drained from lookup after lock-timeout task_gone");
+
+          uint32_t s_next2 = 0;
+          uint64_t st_next2 = 0, pix_next2 = 0;
+          check(make_one(&s_next2, &st_next2, &pix_next2) && pix_next2 != 0,
+                "task 33 creates new in-RAM surface after lock-timeout teardown");
+          memset(reinterpret_cast<void*>(pix_next2), 0x44, 64);
+          memset(reinterpret_cast<void*>(pix_ram2), 0xee, 64);
+          const auto* p_next2 = reinterpret_cast<const uint8_t*>(pix_next2);
+          check(p_next2[0] == 0x44 && p_next2[63] == 0x44,
+                "lock-timeout fallback keeps in-RAM surface dying so old writes never corrupt new surface");
+          const uint64_t rel_next2[6] = {s_next2};
+          check(iosurface::trap(5, rel_next2) == 0, "release s_next2");
+
+          vm::release_all_stub_maps();
+          close_ram(ram_fd, ram_path);
+        }
+      }
+
+      // (h) Per-task ref count accounting and task_ref_count[task] == 0 fast-skip in task_gone().
+      {
+        set_task(40, 5040);
+        iosurface::reset_after_fork();
+        uint32_t s_busy = 0;
+        check(make_one(&s_busy), "task 40 creates live surface so global task_ref_total stays nonzero");
+
+        // Partial drops (2 refs on one surface + 1 ref on another) and mismatched-pid task_gone
+        // must keep task_ref_count[41] accurate until the final slot is drained.
+        set_task(41, 5041);
+        iosurface::reset_after_fork();
+        vm::release_all_stub_maps();
+        uint32_t s_a = 0, s_b = 0;
+        check(make_one(&s_a) && make_one(&s_b), "task 41 creates two surfaces");
+        check(iosurface::method(4, {s_a}, "", nullptr, out, looked) == 0, "task 41 takes second ref on s_a");
+        const uint64_t rel_a[6] = {s_a};
+        const uint64_t rel_b[6] = {s_b};
+        check(iosurface::trap(5, rel_a) == 0 && iosurface::trap(5, rel_b) == 0,
+              "task 41 drops one ref on s_a and sole ref on s_b");
+        iosurface::task_gone(41, 9999);
+        check(iosurface::method(4, {s_a}, "", nullptr, out, looked) == 0 && iosurface::trap(5, rel_a) == 0,
+              "mismatched-pid task_gone keeps s_a alive and preserves task_ref_count");
+        iosurface::task_gone(41, 5041);
+        iosurface::task_gone(41, 5041);  // second call hits task_ref_count[41] == 0 fast-skip
+
+        // Self task_gone with 0 refs still sets g_tearing_down before fast-skipping the scan.
+        set_task(42, 5042);
+        iosurface::reset_after_fork();
+        vm::release_all_stub_maps();
+        uint32_t s_tmp = 0;
+        check(make_one(&s_tmp), "task 42 creates temporary surface");
+        const uint64_t rel_tmp[6] = {s_tmp};
+        check(iosurface::trap(5, rel_tmp) == 0, "task 42 drops its only surface so task_ref_count returns to 0");
+        iosurface::task_gone(42, 5042);
+        check(iosurface::method(4, {s_busy}, "", nullptr, out, looked) == kNoMem,
+              "self task_gone with 0 tracked refs still sets g_tearing_down");
+
+        set_task(43, 5043);
+        iosurface::reset_after_fork();
+        check(iosurface::method(4, {s_a}, "", nullptr, out, looked) == kNotFound &&
+                  iosurface::method(4, {s_b}, "", nullptr, out, looked) == kNotFound &&
+                  iosurface::method(4, {s_tmp}, "", nullptr, out, looked) == kNotFound,
+              "drained surfaces of tasks 41 and 42 are freed cleanly");
+
+        // Compare task_gone() on a 0-ref task (fast-skip) vs a 1-ref task with mismatched pid
+        // (full 32k-slot scan) while global task_ref_total > 0.
+        auto mono_ns = []() -> int64_t {
+          timespec ts{};
+          clock_gettime(CLOCK_MONOTONIC, &ts);
+          return static_cast<int64_t>(ts.tv_sec) * 1000000000ll + ts.tv_nsec;
+        };
+        int64_t min_fast = std::numeric_limits<int64_t>::max();
+        int64_t min_scan = std::numeric_limits<int64_t>::max();
+        constexpr int kIters = 512;
+        for (int trial = 0; trial < 3; ++trial) {
+          const int64_t t0 = mono_ns();
+          for (int i = 0; i < kIters; ++i) iosurface::task_gone(44, 5044);
+          const int64_t dt_fast = mono_ns() - t0;
+          const int64_t t1 = mono_ns();
+          for (int i = 0; i < kIters; ++i) iosurface::task_gone(40, 9999);
+          const int64_t dt_scan = mono_ns() - t1;
+          if (dt_fast < min_fast) min_fast = dt_fast;
+          if (dt_scan < min_scan) min_scan = dt_scan;
+        }
+        check(min_fast * 10 < min_scan,
+              "task_ref_count == 0 fast-skips 32k-slot scan when another task holds refs");
+
+        check(iosurface::method(4, {s_busy}, "", nullptr, out, looked) == 0,
+              "bystander task 40 surface survives fast-skip and mismatched-pid calls");
+        const uint64_t rel_busy[6] = {s_busy};
+        check(iosurface::trap(5, rel_busy) == 0, "drop task 43 lookup ref on s_busy");
+        iosurface::task_gone(40, 5040);
+        check(iosurface::method(4, {s_busy}, "", nullptr, out, looked) == kNotFound,
+              "task 40 surface is freed once task 40 ends");
+        vm::release_all_stub_maps();
+      }
+
+      set_task(-1, 0);
+      iosurface::reset_after_fork();
     }
     check(rmdir(path::g_shm_dir) == 0, "surface release cleans up ios-<id> and ios-<id>-kv");
   }
