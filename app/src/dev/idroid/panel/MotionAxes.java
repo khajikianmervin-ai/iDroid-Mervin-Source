@@ -177,4 +177,28 @@ final class MotionAxes {
         float c = bearingDeg % 360f;
         return c < 0f ? c + 360f : (c >= 360f ? 0f : c);
     }
+
+    /**
+     * Computes iOS compass calibration level (0 = suppress, 2 = low, 4 = medium, 5 = high) and
+     * heading accuracy in degrees. Uses calibrated TYPE_MAGNETIC_FIELD accuracy when available;
+     * never promotes an uncalibrated magnetometer's default HIGH status to calibrated when the
+     * rotation vector lacks a heading accuracy estimate (headingAccuracyRad <= 0).
+     */
+    static int compassCalibration(int magAccuracy, boolean fromCalibratedMag,
+                                  int rotationAccuracy, float headingAccuracyRad,
+                                  float[] outAccDeg) {
+        if (rotationAccuracy <= 0) return 0;
+        if (Float.isFinite(headingAccuracyRad) && headingAccuracyRad > 0f) {
+            float estDeg = (float) Math.toDegrees(headingAccuracyRad);
+            if (estDeg > 90f) return 0;
+            if (fromCalibratedMag && magAccuracy <= 0) return 0;
+            float accDeg = Math.max(10f, estDeg);
+            outAccDeg[0] = accDeg;
+            return accDeg <= 15f ? 5 : (accDeg <= 25f ? 4 : 2);
+        }
+        if (!fromCalibratedMag || magAccuracy <= 0) return 0;
+        int calLevel = magAccuracy >= 3 ? 5 : (magAccuracy == 2 ? 4 : 2);
+        outAccDeg[0] = calLevel == 5 ? 10f : (calLevel == 4 ? 15f : 25f);
+        return calLevel;
+    }
 }

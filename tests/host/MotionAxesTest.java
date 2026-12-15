@@ -192,13 +192,18 @@ public final class MotionAxesTest {
         }
 
         // 3. Upright 90° portrait (user holding phone vertically looking at screen):
-        //    q_enu = q_z(-H) * q_x(+90°). Sightline out of back camera (-Z_screen) points along H.
-        for (float h : new float[]{0f, 90f, 180f, 270f}) {
+        //    q_enu = q_z(-H) * q_x(+90°). Sightline out of back camera (-Z_screen) points along H,
+        //    and screen +Y points straight up (+Z_world).
+        for (float h : new float[]{0f, 45f, 90f, 180f, 270f}) {
             double half = Math.toRadians(-h * 0.5);
             float cz = (float) Math.cos(half), sz = (float) Math.sin(half);
             // Hamilton product (cz, 0, 0, sz) * (S2, S2, 0, 0) in [w, x, y, z] order:
-            float[] qUpright = {cz * S2, cz * S2, -sz * S2, sz * S2};
+            float[] qUpright = {cz * S2, cz * S2, sz * S2, sz * S2};
             MotionAxes.remapQuaternion(MotionAxes.ROTATION_0, qUpright, enu);
+            // World Z component of screen +Y axis: 2 * (y*z + w*x) in [x, y, z, w] order.
+            float screenYWorldZ = 2f * (enu[1] * enu[2] + enu[3] * enu[0]);
+            check(near(screenYWorldZ, 1f),
+                  "upright 90° portrait screen +Y points upward at " + h + "°");
             check(nearDeg(MotionAxes.headingFromEnuQuaternion(enu), h),
                   "upright 90° portrait compass heading avoids gimbal lock at " + h + "°");
         }
@@ -240,6 +245,20 @@ public final class MotionAxesTest {
               "moving >= 1.0 m/s emits normalized true course");
         check(near(MotionAxes.filterCourse(true, -15f, true, 5.0f), 345f),
               "negative bearing wraps to [0, 360)");
+
+        // Compass calibration gating: uncalibrated default HIGH without heading estimate must suppress.
+        float[] accOut = new float[1];
+        check(MotionAxes.compassCalibration(3, false, 3, -1f, accOut) == 0,
+              "uncalibrated mag default HIGH without heading estimate is suppressed");
+        check(MotionAxes.compassCalibration(0, true, 3, -1f, accOut) == 0,
+              "unreliable calibrated mag is suppressed");
+        check(MotionAxes.compassCalibration(0, true, 3, 0.1f, accOut) == 0,
+              "unreliable calibrated mag suppresses even with heading estimate");
+        check(MotionAxes.compassCalibration(3, true, 3, -1f, accOut) == 5 && near(accOut[0], 10f),
+              "calibrated mag HIGH maps to level 5 / 10 deg");
+        check(MotionAxes.compassCalibration(3, false, 3, (float) Math.toRadians(20.0), accOut) == 4
+                  && near(accOut[0], 20f),
+              "explicit 20 deg heading estimate maps to level 4 even without calibrated mag");
     }
 
     public static void main(String[] args) {
