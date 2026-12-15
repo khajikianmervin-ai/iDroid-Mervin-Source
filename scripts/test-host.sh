@@ -9,6 +9,83 @@ set -e
 cd "$(dirname "$0")/.."
 # The shell tools test needs no cross build: it runs here, on the host.
 sh tests/host/triagelogtest.sh
+
+# Keep these lists sorted, one test per line, so concurrent PRs adding host tests
+# do not collide on a single line. locktest stays last at run time because callers
+# check its final "done" line (and local mode execs it).
+PREBUILT_TESTS="
+  credtest
+  gpuperftest
+  iokittest
+  locktest
+  pathtest
+  semtest
+  stattest
+  threadinfotest
+  torchtest
+  vulkanadapttest
+  waittest
+"
+
+HOST_TESTS="
+  aiotest
+  bundletest
+  codesigntest
+  commpagetest
+  cputopotest
+  credtest
+  fdtest
+  fileporttest
+  framehinttest
+  gpuperftest
+  iokittest
+  iosurfacetest
+  keventidletest
+  machotest
+  memobjtest
+  msgtest
+  pathtest
+  peerwatchtest
+  plainformtest
+  regiontest
+  semtest
+  sensorstest
+  shareabletest
+  shmtest
+  signtest
+  socktest
+  stattest
+  sysctltest
+  threadinfotest
+  torchtest
+  vulkanadapttest
+  waittest
+  wifitest
+  xattrtest
+"
+
+have_prebuilt_tests() {
+  for t in $PREBUILT_TESTS; do
+    [ -f "build/host/$t" ] || return 1
+  done
+}
+
+chmod_host_tests() {
+  set --
+  for t in $HOST_TESTS locktest; do
+    set -- "$@" "build/host/$t"
+  done
+  chmod 755 "$@"
+}
+
+push_host_tests() {
+  set --
+  for t in $HOST_TESTS locktest; do
+    set -- "$@" "build/host/$t"
+  done
+  adb push -q "$@" /data/local/tmp/idroid/ >/dev/null
+}
+
 export ANDROID_SERIAL="${ANDROID_SERIAL:-emulator-5554}"
 NDK="${ANDROID_NDK:-$HOME/dev/env/android-sdk/ndk/29.0.14206865}"
 CXX="$(ls -d "$NDK"/toolchains/llvm/prebuilt/*/bin 2>/dev/null | head -1)/clang++"
@@ -104,7 +181,7 @@ if [ -x "$CXX" ]; then
 elif [ "$1" = build ] || [ "$TARGET" != local ]; then
   echo "test-host.sh: no NDK ($NDK)" >&2
   exit 1
-elif [ ! -f build/host/locktest ] || [ ! -f build/host/pathtest ] || [ ! -f build/host/waittest ] || [ ! -f build/host/stattest ] || [ ! -f build/host/torchtest ] || [ ! -f build/host/iokittest ] || [ ! -f build/host/credtest ] || [ ! -f build/host/semtest ] || [ ! -f build/host/threadinfotest ] || [ ! -f build/host/vulkanadapttest ] || [ ! -f build/host/gpuperftest ]; then
+elif ! have_prebuilt_tests; then
   echo "test-host.sh: no NDK ($NDK) and no build/host binaries from another machine" >&2
   exit 1
 fi
@@ -229,79 +306,14 @@ fi
 [ "$1" = build ] && exit 0
 if [ "$TARGET" = local ]; then
   . scripts/device.sh
-  chmod 755 build/host/locktest build/host/pathtest build/host/credtest build/host/fdtest build/host/waittest build/host/socktest build/host/stattest build/host/xattrtest build/host/bundletest build/host/torchtest build/host/sensorstest build/host/wifitest build/host/fileporttest build/host/machotest build/host/msgtest build/host/memobjtest build/host/iokittest build/host/signtest build/host/codesigntest build/host/sysctltest build/host/semtest build/host/framehinttest build/host/keventidletest build/host/peerwatchtest build/host/gpuperftest build/host/cputopotest build/host/iosurfacetest build/host/plainformtest build/host/regiontest build/host/commpagetest build/host/aiotest build/host/shareabletest build/host/shmtest build/host/threadinfotest
-  build/host/machotest
-  build/host/pathtest
-  build/host/credtest
-  build/host/fdtest
-  build/host/waittest
-  build/host/socktest
-  build/host/stattest
-  build/host/xattrtest
-  build/host/bundletest
-  build/host/torchtest
-  build/host/wifitest
-  build/host/fileporttest
-  build/host/sensorstest
-  build/host/msgtest
-  build/host/memobjtest
-  build/host/iokittest
-  build/host/signtest
-  build/host/semtest
-  build/host/codesigntest
-  build/host/sysctltest
-  build/host/framehinttest
-  build/host/peerwatchtest
-  build/host/keventidletest
-  chmod 755 build/host/vulkanadapttest
-  build/host/vulkanadapttest
-  build/host/gpuperftest
-  build/host/cputopotest
-  build/host/iosurfacetest
-  build/host/plainformtest
-  build/host/regiontest
-  build/host/commpagetest
-  build/host/aiotest
-  build/host/shareabletest
-  build/host/threadinfotest
-  build/host/shmtest
+  chmod_host_tests
+  for t in $HOST_TESTS; do
+    "build/host/$t"
+  done
   build/host/workqtest
   exec build/host/locktest
 fi
-adb push -q build/host/locktest build/host/pathtest build/host/credtest build/host/fdtest build/host/waittest build/host/socktest build/host/stattest build/host/xattrtest build/host/bundletest build/host/torchtest build/host/sensorstest build/host/wifitest build/host/fileporttest build/host/machotest build/host/msgtest build/host/memobjtest build/host/iokittest build/host/signtest build/host/codesigntest build/host/sysctltest build/host/semtest build/host/framehinttest build/host/keventidletest build/host/peerwatchtest build/host/gpuperftest build/host/cputopotest build/host/iosurfacetest build/host/plainformtest build/host/regiontest build/host/commpagetest build/host/aiotest build/host/shareabletest build/host/shmtest build/host/threadinfotest /data/local/tmp/idroid/ >/dev/null
-adb shell /data/local/tmp/idroid/machotest
-adb shell /data/local/tmp/idroid/pathtest
-adb shell /data/local/tmp/idroid/credtest
-adb shell /data/local/tmp/idroid/fdtest
-adb shell /data/local/tmp/idroid/waittest
-adb shell /data/local/tmp/idroid/socktest
-adb shell /data/local/tmp/idroid/stattest
-adb shell /data/local/tmp/idroid/xattrtest
-adb shell /data/local/tmp/idroid/bundletest
-adb shell /data/local/tmp/idroid/torchtest
-adb shell /data/local/tmp/idroid/wifitest
-adb shell /data/local/tmp/idroid/fileporttest
-adb shell /data/local/tmp/idroid/sensorstest
-adb shell /data/local/tmp/idroid/msgtest
-adb shell /data/local/tmp/idroid/memobjtest
-adb shell /data/local/tmp/idroid/iokittest
-adb shell /data/local/tmp/idroid/signtest
-adb shell /data/local/tmp/idroid/semtest
-adb shell /data/local/tmp/idroid/codesigntest
-adb shell /data/local/tmp/idroid/sysctltest
-adb shell /data/local/tmp/idroid/framehinttest
-adb shell /data/local/tmp/idroid/peerwatchtest
-adb shell /data/local/tmp/idroid/keventidletest
-adb push -q build/host/vulkanadapttest /data/local/tmp/idroid/ >/dev/null
-adb shell /data/local/tmp/idroid/vulkanadapttest
-adb shell /data/local/tmp/idroid/gpuperftest
-adb shell /data/local/tmp/idroid/cputopotest
-adb shell /data/local/tmp/idroid/iosurfacetest
-adb shell /data/local/tmp/idroid/plainformtest
-adb shell /data/local/tmp/idroid/regiontest
-adb shell /data/local/tmp/idroid/commpagetest
-adb shell /data/local/tmp/idroid/aiotest
-adb shell /data/local/tmp/idroid/shareabletest
-adb shell /data/local/tmp/idroid/shmtest
-adb shell /data/local/tmp/idroid/threadinfotest
-adb shell /data/local/tmp/idroid/locktest
+push_host_tests
+for t in $HOST_TESTS locktest; do
+  adb shell "/data/local/tmp/idroid/$t"
+done
