@@ -270,7 +270,7 @@
     <string name="diag_none">이번 앱 세션에 기록된 로컬 부팅이 없습니다.</string>
     <string name="diag_ended">종료됨</string>
     <string name="diag_host">사용 가능한 RAM  %1$d / %2$d MiB\nAndroid 발열 상태  %3$s</string>
-    <string name="diag_boot">부팅 경과  %1$s\n프로세스 시작  %2$s\n패널 연결  %3$s\n첫 프레임 확인  %4$s\n홈 준비 신호  %5$s\n요청한 렌더링  %9$s\n\n마지막 프레임 이후  %6$s\n마지막 측정  %7$s fps (%8$s 전)\n\n패널이 보이는 동안 측정합니다. 정지 화면은 갱신이 0회일 수 있습니다.</string>
+    <string name="diag_boot">부팅 경과  %1$s\n프로세스 시작  %2$s\n패널 연결  %3$s\n첫 프레임 확인  %4$s\n홈 준비 신호  %5$s\n요청한 렌더링  %9$s\n\n마지막 프레임 이후  %6$s\n마지막 측정  %7$s fps (%8$s 전)\nAndroid 화면 주사율  %10$s Hz\n\n패널이 보이는 동안 측정합니다. 정지 화면은 갱신이 0회일 수 있습니다.</string>
     <string-array name="diag_heat"><item>없음</item><item>약간</item><item>보통</item><item>심함</item><item>위험</item><item>긴급</item><item>종료</item></string-array>
     <string name="exit_title">마지막 게스트 오류</string>
     <string name="crashes_title">앱 및 확장 충돌</string>

@@ -260,7 +260,7 @@
     <string name="diag_none">本次應用執行期間沒有本地啟動記錄。</string>
     <string name="diag_ended">已結束</string>
     <string name="diag_host">可用記憶體  %1$d / %2$d MiB\n安卓溫控狀態  %3$s</string>
-    <string name="diag_boot">啟動至今  %1$s\n程序啟動  %2$s\n面板連線  %3$s\n首次觀測到畫面  %4$s\n桌面就緒訊號  %5$s\n請求渲染模式  %9$s\n\n距上次畫面更新  %6$s\n最近取樣  %7$s fps（%8$s 前）\n\n僅面板可見時取樣。靜止畫面可能沒有更新。</string>
+    <string name="diag_boot">啟動至今  %1$s\n程序啟動  %2$s\n面板連線  %3$s\n首次觀測到畫面  %4$s\n桌面就緒訊號  %5$s\n請求渲染模式  %9$s\n\n距上次畫面更新  %6$s\n最近取樣  %7$s fps（%8$s 前）\nAndroid 螢幕更新率  %10$s Hz\n\n僅面板可見時取樣。靜止畫面可能沒有更新。</string>
     <string-array name="diag_heat"><item>正常</item><item>輕度</item><item>中度</item><item>嚴重</item><item>臨界</item><item>緊急</item><item>關機</item></string-array>
 
     <string name="exit_title">最近一次客體異常</string>

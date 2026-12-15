@@ -281,7 +281,7 @@
     <string name="diag_none">本次应用运行期间没有本地启动记录。</string>
     <string name="diag_ended">已结束</string>
     <string name="diag_host">可用内存  %1$d / %2$d MiB\n安卓温控状态  %3$s</string>
-    <string name="diag_boot">启动至今  %1$s\n进程启动  %2$s\n面板连接  %3$s\n首次观测到画面  %4$s\n桌面就绪信号  %5$s\n请求渲染模式  %9$s\n\n距上次画面更新  %6$s\n最近采样  %7$s fps（%8$s 前）\n\n仅面板可见时采样。静止画面可能没有更新。</string>
+    <string name="diag_boot">启动至今  %1$s\n进程启动  %2$s\n面板连接  %3$s\n首次观测到画面  %4$s\n桌面就绪信号  %5$s\n请求渲染模式  %9$s\n\n距上次画面更新  %6$s\n最近采样  %7$s fps（%8$s 前）\nAndroid 屏幕刷新率  %10$s Hz\n\n仅面板可见时采样。静止画面可能没有更新。</string>
     <string-array name="diag_heat"><item>正常</item><item>轻度</item><item>中度</item><item>严重</item><item>临界</item><item>紧急</item><item>关机</item></string-array>
 
     <string name="exit_title">最近一次客体异常</string>

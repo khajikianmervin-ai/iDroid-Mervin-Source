@@ -178,9 +178,14 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     void sampleFrames() {
+        // The diagnostics window may be on a different display or running at a
+        // different rate. Record the panel's rate alongside the frame sample.
+        Display display = getDisplay();
+        int hz = display == null ? 0 : Math.round(display.getRefreshRate());
         synchronized (lock) {
             if (stats != null && stats == Kernel.stats && !stats.ended())
-                stats.sample(android.os.SystemClock.elapsedRealtime(), DisplayLink.frames() + linkFrames - linkBaseline);
+                stats.sample(android.os.SystemClock.elapsedRealtime(), DisplayLink.frames() + linkFrames - linkBaseline,
+                        externalHolder == null ? hz : 0);
         }
     }
 

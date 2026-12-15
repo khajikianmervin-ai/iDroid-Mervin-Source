@@ -72,7 +72,8 @@ final class BootDiagnostics {
                     b.fps < 0 ? "—" : Long.toString(b.fps),
                     b.sampled < 0 ? "—" : seconds(now, b.sampled),
                     b.launched < 0 ? "—" : b.serviceGpu ? a.getString(R.string.diag_service_gpu)
-                            : b.gpu ? "GPU" : "CPU");
+                            : b.gpu ? "GPU" : "CPU",
+                    b.displayHz > 0 ? Integer.toString(b.displayHz) : "—");
         }
         return boot + "\n\n" + host;
     }
