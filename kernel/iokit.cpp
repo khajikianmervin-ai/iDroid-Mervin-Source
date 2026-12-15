@@ -3583,17 +3583,6 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       std::vector<uint64_t> scalars = rd.scalars();
       std::string inband = rd.inband();
       uint64_t ool_in = rd.u64(), ool_in_size = rd.u64();
-      if (ool_in_size) {
-        if (!ool_in || ool_in_size > (64u << 20)) {
-          out.ret = kIOReturnBadArgument;
-          return true;
-        }
-        inband.resize(ool_in_size);
-        if (!trap::copy_in(inband.data(), ool_in, ool_in_size)) {
-          out.ret = kIOReturnBadArgument;
-          return true;
-        }
-      }
       uint32_t inband_out = rd.u32(), scalar_out = rd.u32();
       // A struct output of more than 4096 bytes is written at ool_output, in the caller.
       uint64_t ool_addr = rd.u64();
@@ -3621,6 +3610,18 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         }
         method_reply(nullptr, 0, oscal);
         return true;
+      }
+      if (ool_in_size) {
+        // Validate the guest range before resizing inband (up to 64 MiB) on an invalid pointer.
+        if (!ool_in || ool_in_size > (64u << 20) || !vm::range_in_guest(ool_in, ool_in_size)) {
+          out.ret = kIOReturnBadArgument;
+          return true;
+        }
+        inband.resize(ool_in_size);
+        if (!trap::copy_in(inband.data(), ool_in, ool_in_size)) {
+          out.ret = kIOReturnBadArgument;
+          return true;
+        }
       }
       const Connection cn = *conn;
       const std::string& cls = g_nodes[cn.node].cls;

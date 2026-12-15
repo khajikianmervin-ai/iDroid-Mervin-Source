@@ -764,10 +764,13 @@ static void test_aks_ref_key_dispatch() {
            1);
   }
 
-  // Unknown AKS selector 43 op returns kIOReturnUnsupported
+  // Unknown AKS selector 43 op and non-symmetric key type return kIOReturnUnsupported
   const auto bad_op = der_d({{"o", der_s("osgn")}});
   expect("AKS selector 43 unknown op returns kIOReturnUnsupported",
          call_method(aks_conn, 43, {0}, bad_op.data(), bad_op.size(), 256).ret, kUnsupported);
+  const auto ec_create = der_d({{"o", der_s("oc")}, {"bc", der_i(13)}, {"kt", der_i(4)}});
+  expect("AKS selector 43 non-symmetric key type returns kIOReturnUnsupported",
+         call_method(aks_conn, 43, {0}, ec_create.data(), ec_create.size(), 256).ret, kUnsupported);
 }
 
 // Threads that look services up and open them all at once, from the process's first call on, which

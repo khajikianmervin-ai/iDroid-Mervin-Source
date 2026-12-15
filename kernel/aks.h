@@ -38,6 +38,10 @@ constexpr int32_t kReturnDecodeError = static_cast<int32_t>(0xe007c013);
 // Protection class WhenPasscodeSetThisDeviceOnly (key_class_akpu): unavailable without a passcode.
 constexpr uint32_t kKeyClassAkpu = 12;
 
+// Only symmetric ref-keys (key_type_sym = 0) are modeled; asymmetric/EC/attestation key types
+// require SEP hardware and public-key generation, so they return kReturnUnsupported.
+constexpr int64_t kKeyTypeSym = 0;
+
 // Internal envelope markers for software ref-keys and their ciphertexts (there is no SEP).
 constexpr uint32_t kRefKeyMagic = 0x4b524449u;     // 'IDRK'
 constexpr uint32_t kRefCipherMagic = 0x43524449u;  // 'IDRC'
@@ -251,9 +255,9 @@ inline bool find_external_data(DerView dict, DerView& out_ed) {
 }
 
 // Checks whether `ed` (the external_data DER dictionary attached to a ref-key) permits `op`.
-// Absent or empty `acl` is allowed (matching SecAccessControl's unconstrained default).
-// Otherwise only known metadata ("prp": false) and supported operation keys ("dacl", "oe",
-// "od", "odel") whose constraint is BOOLEAN true are accepted; unsupported operation keys or
+// Absent or empty `acl` is unconstrained (matching SecAccessControl's empty-ACL default).
+// A non-empty `acl` must grant at least one supported operation ("dacl", "oe", "od", "odel")
+// with BOOLEAN true; metadata alone (e.g. only "prp": false), unsupported operation keys, or
 // non-true constraints are refused with kReturnPolicyError.
 inline int32_t check_acl(DerView ed, const char* op) {
   if (!ed.data) return kReturnSuccess;
@@ -269,6 +273,7 @@ inline int32_t check_acl(DerView ed, const char* op) {
   if (!dict_find(dict, "acl", acl)) return kReturnSuccess;
   if (!dict_validate(acl)) return kReturnPolicyInvalid;
 
+  bool has_prp = false;
   bool has_prp_true = false;
   bool bad_prp = false;
   bool has_unsupported_or_false = false;
@@ -278,6 +283,7 @@ inline int32_t check_acl(DerView ed, const char* op) {
 
   dict_walk(acl, [&](DerView k, DerView v) {
     if (str_eq(k, "prp")) {
+      has_prp = true;
       bool req = false;
       if (!read_bool(v, req)) bad_prp = true;
       else if (req) has_prp_true = true;
@@ -297,7 +303,10 @@ inline int32_t check_acl(DerView ed, const char* op) {
 
   if (bad_prp) return kReturnPolicyInvalid;
   if (has_prp_true || has_unsupported_or_false) return kReturnPolicyError;
-  if (op_entries == 0 || !op) return kReturnSuccess;
+  // Empty acl ({}) is unconstrained; a non-empty acl with only metadata (e.g. prp: false)
+  // and no operation grants permits nothing.
+  if (op_entries == 0) return has_prp ? kReturnPolicyError : kReturnSuccess;
+  if (!op) return kReturnSuccess;
 
   DerView chosen = op_constraint.data ? op_constraint : dacl_constraint;
   bool allowed = false;
@@ -339,6 +348,7 @@ inline int32_t parse_ref_key_blob(DerView blob, ParsedRefKey& parsed) {
   DerView ed;
   if (!find_external_data(blob, ed)) return kReturnDecodeError;
   parsed.ed = ed;
+  if (parsed.key_type != kKeyTypeSym) return kReturnUnsupported;
   return check_key_class(parsed.key_class, kReturnDecodeError);
 }
 
@@ -361,6 +371,7 @@ inline bool default_random(uint8_t* dst, size_t len) {
 inline int32_t build_ref_key_blob(int64_t key_class, int64_t key_type, DerView ed,
                                   uint8_t key_id_out[kRefKeyIdSize], std::vector<uint8_t>& blob_out,
                                   RandomFn rng) {
+  if (key_type != kKeyTypeSym) return kReturnUnsupported;
   if (int32_t r = check_key_class(key_class, kReturnBadArgument)) return r;
   if (int32_t r = check_acl(ed, nullptr)) return r;
   if (!rng(key_id_out, kRefKeyIdSize)) return kReturnError;
@@ -479,6 +490,8 @@ inline int32_t ref_key_method(int32_t /*keybag_handle*/, const uint8_t* in, size
     if (!dict_find(req, "d", data_der) || !read_exact_tlv(data_der, kTagOctet, plain))
       return kReturnBadArgument;
     if (!find_external_data(req, ed_der)) return kReturnBadArgument;
+    // Reject unsupported key types before ACL/RNG checks so kReturnUnsupported wins consistently.
+    if (key_type != kKeyTypeSym) return kReturnUnsupported;
     if (int32_t r = check_acl(ed_der, "oe")) return r;
 
     uint8_t key_id[kRefKeyIdSize];

@@ -320,6 +320,7 @@ int main() {
       {"dacl", der_bool(true)},
       {"prp", der_bool(true)},
   });
+  const auto prp_only_false_acl = make_dict({{"prp", der_bool(false)}});
   const auto false_acl = make_dict({{"dacl", der_bool(false)}});
 
   for (const auto& [label, acl] : std::vector<std::pair<const char*, std::vector<uint8_t>>>{
@@ -330,6 +331,7 @@ int main() {
            {"protected delete (odel)", odel_cup_acl},
            {"unknown ACL operation (osgn)", unknown_op_acl},
            {"application password (prp)", prp_acl},
+           {"prp-only false ACL without op grants", prp_only_false_acl},
            {"explicit false ACL", false_acl},
        }) {
     const auto req = make_dict({
@@ -343,14 +345,45 @@ int main() {
     check(r == kReturnPolicyError, msg.c_str());
   }
 
+  // Empty acl ({}) and {"prp": false, "dacl": true} are both permitted
+  for (const auto& [label, acl] : std::vector<std::pair<const char*, std::vector<uint8_t>>>{
+           {"empty acl dict ({})", make_dict({})},
+           {"prp: false with dacl: true", make_dict({{"prp", der_bool(false)}, {"dacl", der_bool(true)}})},
+       }) {
+    const auto req = make_dict({
+        {"o", der_str("oc")},
+        {"bc", der_num(10)},
+        {"kt", der_num(0)},
+        {"ed", make_ed_with_acl(acl)},
+    });
+    std::string msg = std::string("allow create for ") + label;
+    check(ref_key_method(0, req.data(), req.size(), out, fixed_rng) == kReturnSuccess, msg.c_str());
+  }
+
+  // Non-symmetric key types (anything other than kKeyTypeSym = 0) return kReturnUnsupported.
+  for (int64_t bad_kt : {int64_t{-1}, int64_t{1}, int64_t{4}}) {
+    const auto kt_create = make_dict({{"o", der_str("oc")}, {"bc", der_num(13)}, {"kt", der_num(bad_kt)}});
+    check(ref_key_method(0, kt_create.data(), kt_create.size(), out, fixed_rng) == kReturnUnsupported,
+          "non-symmetric key_type create returns kReturnUnsupported");
+    const auto kt_ocwe = make_dict({
+        {"o", der_str("ocwe")},
+        {"bc", der_num(10)},
+        {"kt", der_num(bad_kt)},
+        {"d", der_data(symkey)},
+    });
+    check(ref_key_method(0, kt_ocwe.data(), kt_ocwe.size(), out, fixed_rng) == kReturnUnsupported,
+          "non-symmetric key_type ocwe returns kReturnUnsupported");
+  }
+
   // Also check decrypt/delete refusal if a pre-existing blob carries a protected ACL or akpu class
   {
-    auto craft_blob = [&](int64_t cls, std::vector<uint8_t> ed_val, uint8_t id_fill) {
+    auto craft_blob = [&](int64_t cls, std::vector<uint8_t> ed_val, uint8_t id_fill,
+                          int64_t kt = kKeyTypeSym) {
       uint8_t fake_id[kRefKeyIdFieldSize];
       memcpy(fake_id, &kRefKeyMagic, 4);
       memset(fake_id + 4, id_fill, kRefKeyIdSize);
       auto inner = make_dict({{"bc", der_num(cls)},
-                              {"kt", der_num(0)},
+                              {"kt", der_num(kt)},
                               {"kv", der_num(1)},
                               {"id", der_data(std::vector<uint8_t>(fake_id, fake_id + sizeof fake_id))}});
       return make_dict({{"rk", std::move(inner)}, {"ed", std::move(ed_val)}});
@@ -394,10 +427,35 @@ int main() {
             "combined create-and-crypt refuses ACL lacking oe permission");
     }
 
+    auto prp_only_blob = craft_blob(10, make_ed_with_acl(prp_only_false_acl), 0x3a);
+    const auto prp_only_del = make_dict({{"o", der_str("odel")}, {"rk", prp_only_blob}});
+    check(ref_key_method(0, prp_only_del.data(), prp_only_del.size(), out) == kReturnPolicyError,
+          "delete on prp-only false ACL blob is refused with kReturnPolicyError");
+
+    {
+      const auto prp_oe_ed = make_ed_with_acl(make_dict({{"prp", der_bool(false)}, {"oe", der_bool(true)}}));
+      uint8_t oe_id_raw[kRefKeyIdSize];
+      memset(oe_id_raw, 0x3b, sizeof oe_id_raw);
+      auto prp_oe_blob = craft_blob(10, prp_oe_ed, 0x3b);
+      std::vector<uint8_t> oe_c;
+      seal_payload(10, oe_id_raw, {symkey.data(), symkey.size()}, oe_c);
+      const auto prp_oe_enc = make_dict({{"o", der_str("oe")}, {"rk", prp_oe_blob}, {"d", der_data(symkey)}});
+      check(ref_key_method(0, prp_oe_enc.data(), prp_oe_enc.size(), out) == kReturnSuccess,
+            "encrypt succeeds when ACL has prp: false and oe: true");
+      const auto prp_oe_dec = make_dict({{"o", der_str("od")}, {"rk", prp_oe_blob}, {"d", oe_c}});
+      check(ref_key_method(0, prp_oe_dec.data(), prp_oe_dec.size(), out) == kReturnPolicyError,
+            "decrypt fails when ACL has prp: false and oe: true without od or dacl");
+    }
+
     auto akpu_blob = craft_blob(kKeyClassAkpu, ed_empty, 0x35);
     const auto akpu_del = make_dict({{"o", der_str("odel")}, {"rk", akpu_blob}});
     check(ref_key_method(0, akpu_del.data(), akpu_del.size(), out) == kReturnNotFound,
           "delete on akpu blob is refused with kReturnNotFound");
+
+    auto ec_blob = craft_blob(10, ed_empty, 0x39, 4);
+    const auto ec_del = make_dict({{"o", der_str("odel")}, {"rk", ec_blob}});
+    check(ref_key_method(0, ec_del.data(), ec_del.size(), out) == kReturnUnsupported,
+          "delete on non-symmetric key_type blob returns kReturnUnsupported");
 
     for (int64_t bad_cls : {int64_t{-1}, int64_t{0x100000000ll}}) {
       const auto bad_cls_create = make_dict({
