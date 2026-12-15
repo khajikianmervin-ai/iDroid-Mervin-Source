@@ -1,21 +1,33 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package dev.idroid.panel;
 
+import android.net.LocalServerSocket;
+import android.net.LocalSocket;
+import android.net.LocalSocketAddress;
+import android.system.Os;
+import android.system.OsConstants;
+import android.system.StructPollfd;
+
+import java.io.File;
 import java.io.OutputStream;
-import java.net.InetAddress;
-import java.net.ServerSocket;
-import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 
-/** Run under app_process on a phone with a working audio output. All PCM is silent. */
+/** Run with a writable java.io.tmpdir and working audio output. All PCM is silent. */
 public final class AudioEofTest {
     private static void burst(boolean eof) throws Exception {
         AudioLink link = new AudioLink();
-        try (ServerSocket server = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
-            server.setSoTimeout(3000);
-            link.start(server.getLocalPort());
-            try (Socket peer = server.accept()) {
+        File path = File.createTempFile("audio", ".sock");
+        if (!path.delete()) throw new AssertionError("cannot prepare socket path");
+        try (LocalSocket listener = new LocalSocket(LocalSocket.SOCKET_STREAM)) {
+            listener.bind(new LocalSocketAddress(path.getPath(), LocalSocketAddress.Namespace.FILESYSTEM));
+            LocalServerSocket server = new LocalServerSocket(listener.getFileDescriptor());
+            link.start(path);
+            StructPollfd poll = new StructPollfd();
+            poll.fd = listener.getFileDescriptor();
+            poll.events = (short) OsConstants.POLLIN;
+            if (Os.poll(new StructPollfd[]{poll}, 3000) == 0) throw new AssertionError("no connection");
+            try (LocalSocket peer = server.accept()) {
                 OutputStream out = peer.getOutputStream();
                 out.write(ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)
                         .putInt(0x55414449).putInt(48000).putInt(2).putInt(16).array());
@@ -34,6 +46,7 @@ public final class AudioEofTest {
             }
         } finally {
             link.stop();
+            path.delete();
         }
     }
 
