@@ -773,6 +773,10 @@ static void test_aks_ref_key_dispatch() {
          call_method(aks_conn, 43, {0}, ec_create.data(), ec_create.size(), 256).ret, kUnsupported);
 }
 
+// The directory main() made for this run: tmpfile() would look for Android's, which the
+// Linux machine that runs this static binary does not have.
+static const char* g_scratch;
+
 // io_connect_method with a struct in and room for `room` bytes out, with the log taken: the
 // request's body must not be in it, and a reply never exceeds the room.
 static int32_t acm_call(uint64_t conn, const std::string& command, uint32_t room,
@@ -794,7 +798,12 @@ static int32_t acm_call(uint64_t conn, const std::string& command, uint32_t room
   rq.data_size = static_cast<uint32_t>(rq_data.size());
   rq.size = 24 + rq.data_size;
   mig::ReplySpec out;
-  FILE* capture = tmpfile();
+  char name[path::kMax];
+  snprintf(name, sizeof name, "%s/log.XXXXXX", g_scratch);
+  const int capture_fd = mkstemp(name);
+  FILE* capture = capture_fd < 0 ? nullptr : fdopen(capture_fd, "w+");
+  if (!capture) return 0x7fffffff;
+  unlink(name);
   const int saved_fd = dup(kLogFd);
   const uint32_t saved_mask = g_log_mask;
   dup2(fileno(capture), kLogFd);
@@ -1066,6 +1075,7 @@ int main() {
   expect("threads at once: matches of another's iterator", g_wrong_match.load(), 0);
   expect("threads at once: connections to another's service", g_wrong_connection.load(), 0);
 
+  g_scratch = root;
   test_credential_manager();
 
   expect("camera without GPU", ask(2860, 0, cameraClass), notFound);
