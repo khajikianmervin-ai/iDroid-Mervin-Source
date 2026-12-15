@@ -275,6 +275,13 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens) ([]byte
 				device["smoothAutoFocusSupported"] = false
 			}
 		}
+		if name == ultraWideCamera {
+			// The Apple ISP's geometric distortion correction needs stream outputs
+			// (IntermediateTap) that the Camera2 passthrough does not provide; with
+			// it enabled the video graph fails to build for the ultra wide stream.
+			delete(device, "geometricDistortionCorrection")
+			delete(device, "GeometricDistortionCorrectionExpandsImageDimensions")
+		}
 		props := map[string]any{}
 		for key, value := range map[string]*float64{"PixelSize": lens.PixelSize, "FocalLength": lens.FocalLength, "LensFNumber": lens.LensFNumber} {
 			if value != nil {
