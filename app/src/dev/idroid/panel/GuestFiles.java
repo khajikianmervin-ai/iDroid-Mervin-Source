@@ -30,7 +30,7 @@ final class GuestFiles {
 
     private GuestFiles() { }
 
-    static void install(Context c, File root) {
+    static void install(Context c, File root, boolean enableCamera) {
         Device device = Device.current(c);
         if (device == Device.MAC) {
             copy(c, "assets/audio-mac/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
@@ -47,20 +47,21 @@ final class GuestFiles {
             registry(c, root);
             return;
         }
+        if (device == Device.PHONE) MicLink.prepare(c, root.getParentFile());
         copy(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
         copy(c, "assets/daemons/", new File(root, "usr/libexec"));
         daemonJobs(c, root);
         shallowFramebuffer(root);
         timeZone(root, device);
         registry(c, root);
-        camera(c, root);
+        if (enableCamera) camera(c, root);
         if (device == Device.PHONE) island(c, root);
     }
 
     /**
      * Settings' Dynamic Island: `fwprep island` sets MobileGestalt's answers and SpringBoard's
      * default for it (tools/fwprep/island.go), or puts back what it changed. Kernel boots the
-     * panel as an iPhone 14 Pro's (PhoneDisplay.island). Nothing runs for a root it never changed.
+     * panel as an iPhone 14 Pro's (PhoneDisplay.withIsland). Nothing runs for a root it never changed.
      */
     private static void island(Context c, File root) {
         boolean on = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE)

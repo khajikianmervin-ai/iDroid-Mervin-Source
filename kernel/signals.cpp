@@ -3,6 +3,8 @@
 #include "signals.h"
 
 #include <asm/sigcontext.h>
+#include <climits>
+#include <cstdio>
 #include <cstdint>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
@@ -13,6 +15,7 @@
 #include <sys/auxv.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -25,6 +28,7 @@
 #include <initializer_list>
 #include <linux/futex.h>
 
+#include "avc.h"
 #include "commpage.h"
 #include "darwin.h"
 #include "isa_compat.h"
@@ -569,9 +573,11 @@ int thread_resume_port(uint32_t port) {
 int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_t* count) {
   ThreadHost* th = live_find(port);
   if (!th) return 4;
-  constexpr uint32_t kWords = 68;  // ARM_THREAD_STATE64_COUNT
+  constexpr uint32_t kWords = 68;   // ARM_THREAD_STATE64_COUNT
+  constexpr uint32_t kNeonWords = 132;  // ARM_NEON_STATE64_COUNT
   uint32_t head = flavor == 1 ? 2 : 0;
-  if ((flavor != 6 && flavor != 1) || *count < head + kWords) {
+  if (flavor == 17 ? *count < kNeonWords
+                   : ((flavor != 6 && flavor != 1) || *count < head + kWords)) {
     logf("ikernel: thread_get_state: flavor %u count %u", flavor, *count);
     return 4;
   }
@@ -587,6 +593,25 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
   }
   if (!uc) return 5;
   auto& m = uc->uc_mcontext;
+  if (flavor == 17) {  // ARM_NEON_STATE64: v0..v31, fpsr, fpcr, two zero pad words
+    fpsimd_context* fp = find_fpsimd(m);
+    if (!fp && uc == &th->fast_uc) {
+      // A fast svc's frame carries no fpsimd record: entry.S saved the registers in fast_q
+      // and the status/control pair beside it.
+      memcpy(out, th->fast_q, sizeof th->fast_q);
+      out[128] = th->fast_fpsr;
+      out[129] = th->fast_fpcr;
+    } else if (!fp) {
+      return 5;
+    } else {
+      memcpy(out, fp->vregs, sizeof fp->vregs);
+      out[128] = fp->fpsr;
+      out[129] = fp->fpcr;
+    }
+    out[130] = out[131] = 0;
+    *count = 132;
+    return 0;
+  }
   // arm_thread_state64: x0..x28, fp, lr, sp, pc, cpsr, flags (NO_PTRAUTH: plain pointers)
   uint64_t st[34];
   for (int i = 0; i < 29; ++i) st[i] = m.regs[i];
@@ -605,9 +630,186 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
   return 0;
 }
 
+namespace {
+
+enum class ProcStat { kOk, kGone, kError };
+
+ProcStat read_proc_thread_stat(int32_t host_tid, uint64_t* user_us, uint64_t* sys_us, char* state) {
+  char path[64];
+  snprintf(path, sizeof path, "/proc/self/task/%d/stat", host_tid);
+  int fd;
+  do {
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+  } while (fd < 0 && errno == EINTR);
+  if (fd < 0) return (errno == ENOENT || errno == ESRCH) ? ProcStat::kGone : ProcStat::kError;
+  char buf[1024];
+  size_t total = 0;
+  int rerr = 0;
+  while (total < sizeof buf - 1) {
+    ssize_t n = read(fd, buf + total, sizeof buf - 1 - total);
+    if (n > 0) {
+      total += static_cast<size_t>(n);
+      continue;
+    }
+    if (n == 0) break;
+    if (errno == EINTR) continue;
+    rerr = errno;
+    break;
+  }
+  close(fd);
+  if (rerr != 0) return (rerr == ENOENT || rerr == ESRCH) ? ProcStat::kGone : ProcStat::kError;
+  if (total == 0) return ProcStat::kError;
+  buf[total] = 0;
+  // comm in (...) may contain spaces or ')': locate the last ')' before field 3 (state).
+  const char* rp = strrchr(buf, ')');
+  if (!rp) return ProcStat::kError;
+  char st = 0;
+  unsigned long long ut = 0, kt = 0;
+  if (sscanf(rp + 1, " %c %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %llu %llu", &st, &ut, &kt) != 3)
+    return ProcStat::kError;
+  long hz = sysconf(_SC_CLK_TCK);
+  if (hz <= 0) hz = 100;
+  const uint64_t h = static_cast<uint64_t>(hz);
+  auto ticks_to_us = [h](unsigned long long ticks) -> uint64_t {
+    return (ticks / h) * 1000000ull + ((ticks % h) * 1000000ull) / h;
+  };
+  *user_us = ticks_to_us(ut);
+  *sys_us = ticks_to_us(kt);
+  *state = st;
+  return ProcStat::kOk;
+}
+
+void read_proc_thread_comm(int32_t host_tid, char out[64]) {
+  memset(out, 0, 64);
+  char path[64];
+  snprintf(path, sizeof path, "/proc/self/task/%d/comm", host_tid);
+  int fd;
+  do {
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+  } while (fd < 0 && errno == EINTR);
+  if (fd < 0) return;
+  ssize_t n;
+  do {
+    n = read(fd, out, 63);
+  } while (n < 0 && errno == EINTR);
+  close(fd);
+  if (n <= 0) {
+    out[0] = 0;
+    return;
+  }
+  out[n] = 0;
+  while (n > 0 && (out[n - 1] == '\n' || out[n - 1] == '\r')) out[--n] = 0;
+}
+
+}  // namespace
+
+int thread_info_port(uint32_t port, int32_t flavor, uint32_t* out, uint32_t* count) {
+  if (!out || !count) return 4;
+  ThreadHost* th = (port && g_tls_th &&
+                    __atomic_load_n(&g_tls_th->thread_port, __ATOMIC_ACQUIRE) == port)
+                       ? g_tls_th
+                       : live_find(port);
+  if (!th) return 4;  // KERN_INVALID_ARGUMENT
+
+  const bool self = (th == g_tls_th);
+  const int32_t host_tid = th->host_tid;
+  const uint64_t tsd = __atomic_load_n(&th->tsd, __ATOMIC_RELAXED);
+  const int32_t susp = load(&th->suspend_count);
+
+  if (flavor == 4) {  // THREAD_IDENTIFIER_INFO (6 words)
+    constexpr uint32_t kWords = 6;
+    if (*count < kWords) return 4;
+    if (!self && thread_gone(host_tid)) return 4;
+    uint64_t v[3] = {static_cast<uint64_t>(host_tid), tsd, 0};
+    memcpy(out, v, sizeof v);
+    // XNU's THREAD_IDENTIFIER_INFO does not overwrite *thread_info_outCnt on return.
+    return 0;
+  }
+
+  if (flavor == 10) {  // THREAD_SCHED_TIMESHARE_INFO (mach/policy.h)
+    if (*count < 5 || (!self && thread_gone(host_tid))) return 4;
+    // Same default priorities as THREAD_EXTENDED_INFO: maximum, base, current.
+    // The thread is not depressed and has no saved priority.
+    const int32_t info[5] = {63, 31, 31, 0, -1};
+    memcpy(out, info, sizeof info);
+    *count = 5;
+    return 0;
+  }
+
+  if (flavor != 3 && flavor != 5) {
+    ILOG(kMissing, "thread_info: flavor %d count %u", flavor, *count);
+    return 4;
+  }
+
+  const uint32_t need = flavor == 3 ? 10u : 28u;
+  if (*count < need) return 4;
+
+  uint64_t user_us = 0, sys_us = 0;
+  char st = 'R';
+  if (self) {
+    struct rusage ru{};
+    if (getrusage(RUSAGE_THREAD, &ru) == 0) {
+      auto tv_to_us = [](const struct timeval& tv) -> uint64_t {
+        if (tv.tv_sec < 0) return 0;
+        uint64_t u = tv.tv_usec > 0 ? static_cast<uint64_t>(tv.tv_usec) : 0;
+        return static_cast<uint64_t>(tv.tv_sec) * 1000000ull + u;
+      };
+      user_us = tv_to_us(ru.ru_utime);
+      sys_us = tv_to_us(ru.ru_stime);
+    } else {
+      struct timespec ts{};
+      if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0 && ts.tv_sec >= 0) {
+        uint64_t ns = ts.tv_nsec > 0 ? static_cast<uint64_t>(ts.tv_nsec) : 0;
+        user_us = static_cast<uint64_t>(ts.tv_sec) * 1000000ull + ns / 1000ull;
+      }
+    }
+  } else {
+    ProcStat ps = read_proc_thread_stat(host_tid, &user_us, &sys_us, &st);
+    if (ps == ProcStat::kGone) return 4;  // KERN_INVALID_ARGUMENT
+    if (ps != ProcStat::kOk) return thread_gone(host_tid) ? 4 : 5;  // KERN_INVALID_ARGUMENT / KERN_FAILURE
+  }
+
+  int32_t run_state = 1;  // TH_STATE_RUNNING
+  if (susp > 0 || st == 'T' || st == 't') run_state = 2;       // TH_STATE_STOPPED
+  else if (!self && (st == 'S' || st == 'D')) run_state = 3;   // TH_STATE_WAITING
+
+  if (flavor == 3) {  // THREAD_BASIC_INFO (10 words)
+    auto split_tv = [](uint64_t us, int32_t* sec, int32_t* usec) {
+      uint64_t s = us / 1000000ull;
+      *sec = s > static_cast<uint64_t>(INT32_MAX) ? INT32_MAX : static_cast<int32_t>(s);
+      *usec = static_cast<int32_t>(us % 1000000ull);
+    };
+    int32_t info[10] = {};
+    split_tv(user_us, &info[0], &info[1]);
+    split_tv(sys_us, &info[2], &info[3]);
+    info[4] = 0;          // cpu_usage (placeholder)
+    info[5] = 1;          // POLICY_TIMESHARE
+    info[6] = run_state;  // run_state
+    info[7] = 0;          // flags
+    info[8] = susp;       // suspend_count
+    info[9] = 0;          // sleep_time (placeholder)
+    memcpy(out, info, sizeof info);
+    *count = 10;
+    return 0;
+  }
+
+  // THREAD_EXTENDED_INFO (28 words, 112 bytes): measured CPU times plus placeholder
+  // cpu_usage/sleep_time (0) and default Mach timeshare priorities (31/31/63).
+  uint8_t ext[112] = {};
+  uint64_t times_ns[2] = {user_us * 1000ull, sys_us * 1000ull};
+  int32_t meta[8] = {0, 1 /*POLICY_TIMESHARE*/, run_state, 0, 0, 31, 31, 63};
+  memcpy(ext, times_ns, 16);
+  memcpy(ext + 16, meta, 32);
+  read_proc_thread_comm(host_tid, reinterpret_cast<char*>(ext + 48));
+  memcpy(out, ext, sizeof ext);
+  *count = 28;
+  return 0;
+}
+
 void thread_retire() {
-  ThreadHost* th = current_thread();
+  ThreadHost* th = g_tls_th ? g_tls_th : current_thread();
   if (!th) return;
+  g_tls_th = nullptr;
   dump_signal_mask(SIG_BLOCK);
   live_remove(th);
   RetiredHold h;
@@ -804,6 +1006,13 @@ struct Probe {
 };
 Probe g_probes[64];
 int g_nprobes = 0;
+bool g_decoder_registration = false;
+// A second thread may already have fetched a breakpoint while the first
+// restores it. Never block in a signal handler (SA_NODEFER permits nesting).
+std::atomic_flag g_probe_busy = ATOMIC_FLAG_INIT;
+struct ReleaseProbe {
+  ~ReleaseProbe() { g_probe_busy.clear(std::memory_order_release); }
+};
 constexpr uint32_t kProbeBrk = 0xD420FA00, kRearmBrk = 0xD420FA20;  // brk #0x7d0 / #0x7d1
 
 bool poke(uint64_t addr, uint32_t insn) { return vm::write_code(addr, &insn, 4); }
@@ -818,14 +1027,38 @@ bool is_branch(uint32_t i) {
 
 bool probe_hit(ucontext_t* uc) {
   auto& m = uc->uc_mcontext;
-  for (int k = 0; k < g_nprobes; ++k) {
+  // The configured addresses are immutable while guest threads run. Don't
+  // turn an unrelated breakpoint into a retry if the probe happens to be busy.
+  int i = 0;
+  while (i < g_nprobes && m.pc != g_probes[i].addr && m.pc != g_probes[i].addr + 4) ++i;
+  if (i == g_nprobes) return false;
+
+  // VTRegisterVideoDecoderWithInfo(codec, info, factory). Two threads can
+  // trap before either restores the instruction. Update each saved context
+  // before retrying, even if the other thread owns the patching step.
+  if (g_decoder_registration && m.pc == avc::kRegistration) {
+    if ((avc::requested & avc::kAvc) && m.regs[0] == 0x61766331 && m.regs[2] == avc::kFactory) {
+      m.regs[2] = reinterpret_cast<uintptr_t>(&avc::create);
+      if (!(avc::registered.fetch_or(avc::kAvc) & avc::kAvc)) logf("ikernel: registered Android AVC decoder");
+    } else if ((avc::requested & avc::kHevc) && m.regs[0] == 0x68766331 && m.regs[2] == avc::kHevcFactory) {
+      m.regs[2] = reinterpret_cast<uintptr_t>(&avc::create_hevc);
+      if (!(avc::registered.fetch_or(avc::kHevc) & avc::kHevc)) logf("ikernel: registered Android HEVC decoder");
+    }
+  }
+  if (g_probe_busy.test_and_set(std::memory_order_acquire)) return true;
+  ReleaseProbe release;
+  for (int k = i; k < g_nprobes; ++k) {
     Probe& p = g_probes[k];
     if (m.pc == p.addr && p.armed) {
-      logf("probe %#llx tid %d: x0 %#llx x1 %#llx x2 %#llx x3 %#llx x8 %#llx x9 %#llx x19 %#llx x20 %#llx lr %#llx",
-           (unsigned long long)p.addr, static_cast<int>(gettid()), (unsigned long long)m.regs[0],
-           (unsigned long long)m.regs[1], (unsigned long long)m.regs[2], (unsigned long long)m.regs[3],
-           (unsigned long long)m.regs[8], (unsigned long long)m.regs[9], (unsigned long long)m.regs[19],
-           (unsigned long long)m.regs[20], (unsigned long long)m.regs[30]);
+      if (g_decoder_registration) {
+        if (avc::registered == avc::requested) p.hits_left = 1;
+      } else {
+        logf("probe %#llx tid %d: x0 %#llx x1 %#llx x2 %#llx x3 %#llx x8 %#llx x9 %#llx x19 %#llx x20 %#llx lr %#llx",
+             (unsigned long long)p.addr, static_cast<int>(gettid()), (unsigned long long)m.regs[0],
+             (unsigned long long)m.regs[1], (unsigned long long)m.regs[2], (unsigned long long)m.regs[3],
+             (unsigned long long)m.regs[8], (unsigned long long)m.regs[9], (unsigned long long)m.regs[19],
+             (unsigned long long)m.regs[20], (unsigned long long)m.regs[30]);
+      }
       if (p.reg >= 0) {
         uint64_t a = m.regs[p.reg] + p.off, v = 0, v2 = 0;
         if (vm::range_in_guest(a, 8)) memcpy(&v, reinterpret_cast<void*>(a), 8);
@@ -834,7 +1067,7 @@ bool probe_hit(ucontext_t* uc) {
         logf("  [x%d+%#llx] = %#llx%s%#llx", p.reg, (unsigned long long)p.off, (unsigned long long)v,
              p.off2 != INT64_MIN ? " -> " : " ", (unsigned long long)v2);
       }
-      poke(p.addr, p.orig);
+      if (!poke(p.addr, p.orig)) return false;
       p.armed = false;
       if (--p.hits_left > 0 && !is_branch(p.orig)) {
         memcpy(&p.next_orig, reinterpret_cast<void*>(p.addr + 4), 4);
@@ -843,10 +1076,19 @@ bool probe_hit(ucontext_t* uc) {
       return true;
     }
     if (m.pc == p.addr + 4 && p.rearm_armed) {
-      poke(p.addr + 4, p.next_orig);
+      if (!poke(p.addr + 4, p.next_orig)) return false;
       p.rearm_armed = false;
       p.armed = poke(p.addr, kProbeBrk);
       return true;
+    }
+    // A stale trap may resume only at an instruction we actually restored.
+    if (m.pc == p.addr || m.pc == p.addr + 4) {
+      uint32_t saved = m.pc == p.addr ? p.orig : p.next_orig;
+      uint32_t now;
+      if (saved && (saved & 0xffe0001f) != 0xd4200000 && vm::range_in_guest(m.pc, 4)) {
+        memcpy(&now, reinterpret_cast<void*>(m.pc), 4);
+        if (now == saved) return true;
+      }
     }
   }
   return false;
@@ -1046,6 +1288,7 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
     signal(sig, SIG_DFL);
     return;
   }
+  proc::stay_if_ending();  // (nor does a fault of such a thread count)
   switch (sig) {
     case SIGSYS: {
       ThreadHost* th = current_thread();
@@ -1084,9 +1327,37 @@ std::atomic<uint32_t> g_probe_traps{0};
 uint32_t g_probe_after = 2000;  // --probe-after N: arm at the program's Nth trap
 extern int g_npokes;
 void probes_arm();
+static bool has_decoder_abi() {
+  uint64_t fingerprint = 14695981039346656037ull;
+  for (uint8_t b : loader::g_cache.uuid) fingerprint = (fingerprint ^ b) * 1099511628211ull;
+  if (fingerprint != avc::kCacheFingerprint) return false;
+  for (uintptr_t pc : {avc::kRegistration, avc::kResolve, avc::kFactory, avc::kHevcFactory}) {
+    if (pc == avc::kFactory && !(avc::requested & avc::kAvc)) continue;
+    if (pc == avc::kHevcFactory && !(avc::requested & avc::kHevc)) continue;
+    memobj::Region r{};
+    constexpr int rx = PROT_READ | PROT_EXEC;
+    if (!memobj::region(pc, &r) || r.lo > pc || r.hi < pc + 8 || (r.prot & rx) != rx) return false;
+  }
+  return true;
+}
+
 void probes_enable(bool on) {
+  if (g_decoder_registration) {
+    avc::registered = 0;
+    g_decoder_registration = false;
+    g_nprobes = 0;
+  }
   g_probes_on = on;
   g_probe_traps = 0;  // counted from this program's start
+  // The optional decoder uses the existing process-local probe for registration
+  // only. An explicit debugger session takes precedence. Nothing is written to
+  // the firmware, and the probe retires before the first frame is decoded.
+  if (avc::requested && !probes_configured() && !strcmp(g_exe_path, avc::kService) && has_decoder_abi()) {
+    g_decoder_registration = true;
+    g_probes_on = false;
+    probe_add(avc::kRegistration, 32);
+    probes_arm();
+  }
 }
 bool probes_configured() { return g_nprobes > 0 || g_npokes > 0; }
 void probe_tick() {
@@ -1102,7 +1373,18 @@ void poke_add(uint64_t addr, uint32_t insn) {
   if (g_npokes < 16) g_pokes[g_npokes++] = {addr, insn};
 }
 
+// Do not copy a half-restored instruction or another thread's held flag into a child.
+void probes_before_fork() {
+  if (!g_nprobes && !g_npokes) return;
+  while (g_probe_busy.test_and_set(std::memory_order_acquire)) asm volatile("yield");
+}
+void probes_after_fork() {
+  if (g_nprobes || g_npokes) g_probe_busy.clear(std::memory_order_release);
+}
+
 void probes_arm() {
+  while (g_probe_busy.test_and_set(std::memory_order_acquire)) asm volatile("yield");
+  ReleaseProbe release;
   for (int k = 0; k < g_npokes; ++k)
     logf("ikernel: poke %#llx = %#x: %s", (unsigned long long)g_pokes[k].addr, g_pokes[k].insn,
          poke(g_pokes[k].addr, g_pokes[k].insn) ? "done" : "cannot write");
@@ -1110,7 +1392,8 @@ void probes_arm() {
     Probe& p = g_probes[k];
     memcpy(&p.orig, reinterpret_cast<void*>(p.addr), 4);
     p.armed = poke(p.addr, kProbeBrk);
-    logf("ikernel: probe %#llx (%#x): %s", (unsigned long long)p.addr, p.orig, p.armed ? "armed" : "cannot write");
+    if (!g_decoder_registration)
+      logf("ikernel: probe %#llx (%#x): %s", (unsigned long long)p.addr, p.orig, p.armed ? "armed" : "cannot write");
   }
 }
 

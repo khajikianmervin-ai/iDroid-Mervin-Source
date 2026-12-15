@@ -64,7 +64,8 @@ public final class InstallJobsTest {
     }
 
     static void helper(File home) throws IOException {
-        String[] parts = {"Info.plist", "Install", "PlugIns/Share.appex/Info.plist", "PlugIns/Share.appex/Share"};
+        String[] parts = {"Info.plist", "Install", "PlugIns/Share.appex/Info.plist", "PlugIns/Share.appex/Share",
+                "PlugIns/Folder.appex/Info.plist", "PlugIns/Folder.appex/Folder"};
         for (int omit = -1; omit < parts.length; omit++) {
             File apk = new File(home, "helper.zip");
             try (java.util.zip.ZipOutputStream out = new java.util.zip.ZipOutputStream(Files.newOutputStream(apk.toPath()))) {
@@ -82,7 +83,11 @@ public final class InstallJobsTest {
 
     static void metadata(File staging) throws IOException {
         String info = "Payload/Reader.app/Info.plist";
-        for (String second : new String[]{info, "Payload/Other.app/Info.plist"}) {
+        check(InstallJobs.payloadFile(staging, "././" + info).equals(InstallJobs.payloadFile(staging, info)));
+        check(InstallJobs.payloadFile(staging, "./Payload/") == null);
+        check(InstallJobs.payloadFile(staging, "../" + info) == null);
+        check(InstallJobs.payloadFile(staging, "/" + info) == null);
+        for (String second : new String[]{info, "./" + info, "Payload/Other.app/Info.plist"}) {
             InstallJobs.Payload payload = new InstallJobs.Payload();
             payload.entry(staging, info);
             payload.entry(staging, "Payload/Reader.app/PlugIns/Share.appex/Info.plist");
@@ -105,7 +110,8 @@ public final class InstallJobsTest {
             check(InstallJobs.payloadFile(staged, "iTunesMetadata.plist") == null);
             check(InstallJobs.payloadFile(staged, "Payload/Reader.app/Info.plist")
                     .equals(new File(staged, "Payload/Reader.app/Info.plist").getCanonicalFile()));
-            for (String name : new String[]{"Payload/../.phase", "Payload/../Payload2/data", "Payload/../../other"}) {
+            for (String name : new String[]{"Payload/../.phase", "Payload/../Payload2/data", "Payload/../../other",
+                    "./Payload/../.phase"}) {
                 try {
                     InstallJobs.payloadFile(staged, name);
                     throw new AssertionError(name);

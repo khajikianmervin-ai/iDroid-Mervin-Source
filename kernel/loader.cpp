@@ -22,6 +22,7 @@
 #include "darwin.h"
 #include "gpu.h"
 #include "log.h"
+#include "memobj.h"
 #include "macho.h"
 #include "path.h"
 #include "signals.h"
@@ -66,11 +67,22 @@ int g_nwr_maps = 0;
 vm::Range g_ro_ranges[kMaxRoRanges];
 int g_nro_ranges = 0;
 bool g_cache_ready = false;
-// An exec can cross the --gpu-only boundary in either direction. The inherited
+// An exec can cross a --gpu-only or --gpu-not boundary. The inherited
 // read-only mappings then have the wrong CAMetalContextCreate implementation.
 bool g_cache_metal = false;
 bool needs_metal() {
-  return gpu::present() && (!gpu::restricted() || !gpu::kept_from_here());
+  if (!gpu::present()) return false;
+  // In an apps-only iOS boot, backboardd keeps the software renderer while
+  // applications and wallpaper extensions still need CAMetalContextCreate.
+  if (gpu::restricted() || (identity::ios() && gpu::kept_from("backboardd")))
+    return !gpu::kept_from_here();
+  return true;
+}
+// A process excluded with --gpu-not has no accelerator even when the
+// window server uses Metal. Its private app patches must not cross exec.
+bool g_cache_cpu_apps = false;
+bool needs_cpu_apps() {
+  return identity::phone() && (!gpu::present() || gpu::kept_from_here());
 }
 bool g_cache_overflow = false;
 
@@ -124,6 +136,7 @@ void map_cache_file(const char* host_path, bool first) {
                    MAP_PRIVATE | MAP_FIXED, fd, static_cast<off_t>(cm.file_off));
     if (r == MAP_FAILED) fatal("map %s @%#llx: %s", host_path, (unsigned long long)cm.addr, strerror(errno));
     vm::mark(cm.addr, cm.size, true);
+    memobj::bump_maps_gen();
     if (first && (!g_cache.base || cm.addr < g_cache.base)) g_cache.base = cm.addr;
     if ((cm.addr & (vm::kPage - 1)) || (cm.size & (vm::kPage - 1))) {
       g_cache_overflow = true;
@@ -232,8 +245,9 @@ void restore_metal_compositor() {
 // before fwprep kept it) stays as it is, drawn on the CPU. Where the window server is kept
 // from the GPU (--gpu-not backboardd: a GPU that draws for the apps alone), the words are
 // those of fwprep's second file, which has all but the window server's (appsRestoreFile).
-// For a phone without Metal, idroid-cpu supplies the PosterBoard fallback
-// instead. Its terminator keeps a short read from installing half the pair.
+// With software compositing, idroid-cpu supplies this cache's fallbacks;
+// for a phone process without Metal, idroid-cpu-apps supplies app fallbacks.
+// Their terminators keep a short read from installing a partial overlay.
 void apply_cache_words(const char* host_dir, const char* file) {
   char p[path::kMax];
   snprintf(p, sizeof p, "%s/%s", host_dir, file);
@@ -246,7 +260,7 @@ void apply_cache_words(const char* host_dir, const char* file) {
   ssize_t n = read(fd, text, sizeof text - 1);
   close(fd);
   if (n < 38 || n == sizeof(text) - 1 || memchr(text, 0, n)) return;
-  if (strcmp(file, "idroid-cpu") == 0) {
+  if (strcmp(file, "idroid-cpu") == 0 || strcmp(file, "idroid-cpu-apps") == 0) {
     if (memcmp(text + n - 4, "end\n", 4) != 0) return;
     n -= 4;
   }
@@ -639,9 +653,11 @@ void map_shared_cache(const char* guest_dir) {
       apply_cache_words(host, gpu::kept_from("backboardd") ? "idroid-restore-apps" : "idroid-restore");
   }
   // Even GPU-backed extensions send their snapshots to the CPU window server.
-  if (identity::phone() && (!gpu::present() || (gpu::restricted() && gpu::kept_from("backboardd")))) {
+  if (identity::ios() && (!gpu::present() || gpu::kept_from("backboardd"))) {
     apply_cache_words(host, "idroid-cpu");
   }
+  g_cache_cpu_apps = needs_cpu_apps();
+  if (g_cache_cpu_apps) apply_cache_words(host, "idroid-cpu-apps");
   if (identity::phone()) set_counter_rate();
   patch_shared_cache_fast_svc();
   make_dynamic_region(guest_dir);
@@ -686,7 +702,8 @@ void map_shared_cache(const char* guest_dir) {
 }
 
 void reset_and_map_shared_cache(const char* guest_dir) {
-  if (g_cache_ready && g_cache_metal == needs_metal() && !vm::ro_cache_dirty() && strcmp(guest_dir, g_cache_dir) == 0) {
+  if (g_cache_ready && g_cache_metal == needs_metal() && g_cache_cpu_apps == needs_cpu_apps() &&
+      !vm::ro_cache_dirty() && strcmp(guest_dir, g_cache_dir) == 0) {
     vm::reset_keeping(g_ro_ranges, g_nro_ranges);
     g_nknown = 0;
     register_file(g_cache.dev, g_cache.ino, cache_guest_path());
@@ -733,7 +750,28 @@ void rewrite_tpidrro(uint64_t addr, uint64_t len) {
   }
 }
 
+// Look only in mapped dyld data segments. An absent or inconsistent section
+// leaves the initial record empty and does not change whether the image loads.
+static void find_dyld_info(const uint8_t* seg, uint32_t cmdsize, uint64_t mapped, Image* out) {
+  const char* name = reinterpret_cast<const char*>(seg + 8);
+  if (strncmp(name, "__DATA", 16) && strncmp(name, "__DATA_DIRTY", 16)) return;
+  uint32_t nsects = rd<uint32_t>(seg + 64);
+  if (nsects > (cmdsize - 72) / 80) return;  // segment_command_64 followed by section_64
+  uint64_t base = rd<uint64_t>(seg + 24), span = rd<uint64_t>(seg + 32);
+  if (mapped < base) return;
+  for (uint32_t i = 0; i < nsects; ++i) {
+    const uint8_t* sect = seg + 72 + i * 80;
+    if (memcmp(sect, "__all_image_info", 16) || memcmp(sect + 16, seg + 8, 16)) continue;
+    uint64_t addr = rd<uint64_t>(sect + 32), size = rd<uint64_t>(sect + 40);
+    if (!size || size > span || addr < base || addr - base > span - size) continue;
+    out->all_image_info_addr = mapped + (addr - base);
+    out->all_image_info_size = size;
+    return;
+  }
+}
+
 static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
+  *out = Image{};
   char host[path::kMax], canonical[path::kMax];
   if (int e = path::resolve(guest_path, true, host, canonical)) return e;
   int fd = open(host, O_RDONLY | O_CLOEXEC);
@@ -916,6 +954,8 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
           if (r == MAP_FAILED) { close(fd); return darwin::err(errno); }
         }
         vm::mark(vmaddr, vmsize, true);
+        memobj::bump_maps_gen();
+        if (filetype == 7 && !out->all_image_info_addr) find_dyld_info(c, size, vmaddr, out);
         ILOG(kLoad, "exe %s %#llx+%#llx prot %u", name, (unsigned long long)vmaddr,
              (unsigned long long)vmsize, initprot);
       }
@@ -949,6 +989,7 @@ uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const c
   if (mmap(reinterpret_cast<void*>(lo), kSize, PROT_READ | PROT_WRITE,
            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
     fatal("stack: %s", strerror(errno));
+  memobj::bump_maps_gen();
   *stack_lo = lo;
   *stack_hi = kTop;
 

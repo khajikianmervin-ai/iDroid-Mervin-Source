@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <vector>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -249,6 +250,7 @@ void remove_overlap_locked(uint64_t lo, uint64_t hi) {
       m.hi = lo;
       if (!insert_slot_locked(right) && right.cow_ro && (right.orig_prot & PROT_WRITE)) {
         mprotect(reinterpret_cast<void*>(right.lo), right.hi - right.lo, right.orig_prot);
+        bump_maps_gen();
       }
     }
   }
@@ -407,6 +409,7 @@ bool map_private_exec_from_fd(int fd, uint64_t addr, uint64_t len, uint64_t offs
     LocalGuard lg;
     remove_overlap_locked(addr, addr + len);
   }
+  bump_maps_gen();
   __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + len));
   return true;
 }
@@ -434,6 +437,7 @@ bool realize_remote_map(int32_t eid, uint64_t addr, uint64_t len, uint64_t offse
     if (prot & PROT_EXEC)
       __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + len));
     vm::mark(addr, len, true);
+    bump_maps_gen();
     return true;
   }
   if (use_private && (prot & PROT_EXEC) && errno == EACCES) {
@@ -841,6 +845,11 @@ int zero_mappings(uint64_t lo, uint64_t hi) {
   return kr;
 }
 
+// Reuse already faulted-in pages for repeated image copies. One buffer per process,
+// with independent mappings for larger or concurrent copies so no caller waits.
+alignas(kHostPage) uint8_t g_copy_stage[512 << 10];
+std::atomic_flag g_copy_busy = ATOMIC_FLAG_INIT;
+
 // Copies through a staging buffer: the whole source is read before any destination byte is
 // written, since it may overlap or alias the destination, or fault. A destination the caller
 // has not checked is checked here once the source is known to be good, unless it lies in one
@@ -849,8 +858,12 @@ int copy_bytes(uint64_t src, uint64_t size, uint64_t dst, bool dst_checked) {
   // A small copy stages on the stack: a mapping made and unmade per call costs more than it.
   constexpr uint64_t kStackStage = 16 << 10;
   alignas(16) uint8_t on_stack[kStackStage];
-  uint8_t* bytes = on_stack;
-  if (size > kStackStage) {
+  uint8_t* bytes;
+  if (size <= kStackStage) {
+    bytes = on_stack;
+  } else if (size <= sizeof g_copy_stage && !g_copy_busy.test_and_set(std::memory_order_acquire)) {
+    bytes = g_copy_stage;
+  } else {
     void* m = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (m == MAP_FAILED) return kKernResourceShortage;
     bytes = static_cast<uint8_t*>(m);
@@ -864,7 +877,8 @@ int copy_bytes(uint64_t src, uint64_t size, uint64_t dst, bool dst_checked) {
     kr = classify_copy_target(dst, size, &target, &prot);
   }
   if (!kr) kr = write_guest_bytes(dst, bytes, size);
-  if (bytes != on_stack) munmap(bytes, size);
+  if (bytes == g_copy_stage) g_copy_busy.clear(std::memory_order_release);
+  else if (bytes != on_stack) munmap(bytes, size);
   return kr;
 }
 
@@ -883,6 +897,7 @@ bool begin_cow_guard(uint64_t addr, uint64_t len, int orig_prot) {
       return false;
     }
   }
+  bump_maps_gen();
   return true;
 }
 
@@ -903,11 +918,13 @@ void commit_cow_guard(uint64_t addr, uint64_t len, int idx, int fd, int orig_pro
   if (r == MAP_FAILED) {
     erase_slot_locked(slot);
     if (orig_prot & PROT_WRITE) mprotect(reinterpret_cast<void*>(addr), len, orig_prot);
+    bump_maps_gen();
     return;
   }
   g_local[slot].entry_id = idx;
   g_local[slot].file_off = 0;
   g_local[slot].immutable = true;
+  bump_maps_gen();
 }
 
 void abort_cow_guard(uint64_t addr, uint64_t len) {
@@ -917,6 +934,7 @@ void abort_cow_guard(uint64_t addr, uint64_t len) {
       int orig = g_local[i].orig_prot;
       erase_slot_locked(i);
       if (orig & PROT_WRITE) mprotect(reinterpret_cast<void*>(addr), len, orig);
+      bump_maps_gen();
       return;
     }
   }
@@ -1013,17 +1031,58 @@ void init() { ensure_table(); }
 namespace {
 
 // The first mapping of the guest's that ends above `at`, from the host's map (the PROT_NONE
-// reservation counts as unmapped).
+// reservation counts as unmapped). Cached per thread and invalidated via g_maps_gen whenever
+// guest mappings change so full mach_vm_region walks run in O(N log N) instead of O(N^2).
 bool host_region(uint64_t at, Region* out) {
-  const int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
-  if (fd < 0) return false;
-  MapsReader reader(at, vm::kGuestLo, vm::guest_hi());
-  bool found = false;
-  for (ssize_t got; !found && (got = read(fd, g_maps_chunk, sizeof g_maps_chunk)) > 0;)
-    found = reader.take(g_maps_chunk, static_cast<size_t>(got));
-  close(fd);
-  if (found) *out = {reader.lo, reader.hi, reader.offset, logical_prot(reader.lo, reader.prot), reader.shared};
-  return found;
+  struct MapsSnap {
+    uint64_t gen = 0;
+    uint64_t ghi = 0;
+    pid_t pid = 0;
+    std::vector<Region> regs;
+  };
+  thread_local MapsSnap snap;
+
+  const uint64_t glo = vm::kGuestLo;
+  const uint64_t ghi = vm::guest_hi();
+  const uint64_t gen = g_maps_gen.load(std::memory_order_acquire);
+  const pid_t pid = getpid();
+
+  if (snap.gen != gen || snap.pid != pid || snap.ghi != ghi) {
+    const int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    snap.regs.clear();
+    MapsReader reader(0, glo, ghi);
+    bool done = false;
+    bool read_err = false;
+    while (!done) {
+      const ssize_t got = read(fd, g_maps_chunk, sizeof g_maps_chunk);
+      if (got < 0) {
+        if (errno == EINTR) continue;
+        read_err = true;
+        break;
+      }
+      if (got == 0) break;
+      done = reader.take_all(g_maps_chunk, static_cast<size_t>(got),
+                             [&](uint64_t lo, uint64_t hi, uint64_t off, int prot, bool shared) {
+                               snap.regs.push_back({lo, hi, off, prot, shared});
+                             });
+    }
+    close(fd);
+    if (read_err) {
+      snap.gen = 0;
+      snap.regs.clear();
+      return false;
+    }
+    snap.gen = gen;
+    snap.ghi = ghi;
+    snap.pid = pid;
+  }
+
+  auto it = std::upper_bound(snap.regs.begin(), snap.regs.end(), at,
+                             [](uint64_t addr, const Region& r) { return addr < r.hi; });
+  if (it == snap.regs.end()) return false;
+  *out = {it->lo, it->hi, it->offset, logical_prot(it->lo, it->prot), it->shared};
+  return true;
 }
 
 bool noted_region(uint64_t at, Region* out) {
@@ -1067,6 +1126,7 @@ bool on_write_fault(uint64_t addr) {
       if (mprotect(reinterpret_cast<void*>(lo), hi - lo, prot) != 0) return false;
       record_completed_mapping(lo, hi, PROT_WRITE);
       erase_slot_locked(i);
+      bump_maps_gen();
       return true;
     }
   }
@@ -1100,6 +1160,7 @@ bool prepare_write(uint64_t addr, uint64_t len) {
       changed = true;
     }
   }
+  if (changed) bump_maps_gen();
   return changed;
 }
 
@@ -1108,6 +1169,7 @@ void forget_region(uint64_t addr, uint64_t len) { g_regions.forget(addr, addr + 
 
 void on_unmap(uint64_t addr, uint64_t len) {
   if (!len) return;
+  bump_maps_gen();
   g_regions.forget(addr, addr + len);
   isa_compat::forget(addr, len);
   uint64_t u0 = addr, u1 = addr + len;
@@ -1185,6 +1247,7 @@ void on_unmap(uint64_t addr, uint64_t len) {
 
 void on_protect(uint64_t addr, uint64_t len, int new_prot) {
   if (!len) return;
+  bump_maps_gen();
   g_regions.forget(addr, addr + len);  // (the host may yet refuse it: its map answers from now on)
   // write_code restores RX. Stop rewriting as soon as a mapping requests
   // any other protection, even if there are no CoW mappings to update.
@@ -1234,10 +1297,12 @@ void on_protect(uint64_t addr, uint64_t len, int new_prot) {
 }
 
 void reset_local() {
+  bump_maps_gen();
   // Called during exec (single-threaded after fork): clear the spinlocks directly in case
   // another parent thread held them at the moment of fork(), matching vm::reset().
   isa_compat::forget_all();
   g_regions.reset(false);
+  g_copy_busy.clear(std::memory_order_relaxed);
   g_local_lock.clear(std::memory_order_relaxed);
   memset(g_local, 0, sizeof g_local);
   g_local_used = 0;
@@ -1253,6 +1318,7 @@ void reset_local() {
 void reset_lock_after_fork() {
   isa_compat::reset_after_fork();
   g_regions.reset(true);
+  g_copy_busy.clear(std::memory_order_relaxed);
   g_local_lock.clear(std::memory_order_relaxed);
   g_completed_lock.clear(std::memory_order_relaxed);
   memset(g_completed, 0, sizeof g_completed);
@@ -1336,6 +1402,7 @@ int vm_copy(uint64_t src, uint64_t size, uint64_t dst) {
         close(fd);
         port_gone(static_cast<uint64_t>(sm.entry_id));
         if (mapped_ok) {
+          bump_maps_gen();
           ILOG(kVm, "vm_copy zero-copy %#llx+%#llx -> %#llx (entry %d)",
                (unsigned long long)src, (unsigned long long)size, (unsigned long long)dst, sm.entry_id);
           return 0;
@@ -1379,6 +1446,7 @@ int vm_copy(uint64_t src, uint64_t size, uint64_t dst) {
         close(fd);
         port_gone(static_cast<uint64_t>(idx));
         if (dst_ok) {
+          bump_maps_gen();
           ILOG(kVm, "vm_copy snapshot %#llx+%#llx -> %#llx (new entry %d)",
                (unsigned long long)src, (unsigned long long)size, (unsigned long long)dst, idx);
           return 0;
@@ -1585,6 +1653,7 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
                         MAP_SHARED | MAP_FIXED, fd, static_cast<off_t>(s.lo - addr));
         if (sr == MAP_FAILED) {
           const int err = errno;
+          bump_maps_gen();
           close(fd);
           port_gone(static_cast<uint64_t>(idx));
           return err == EACCES ? 2 : 1;
@@ -1599,6 +1668,7 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
       for (const auto& s : slices) {
         insert_slot_locked({s.lo, s.hi, idx, s.lo - addr, s.prot, false, true, false});
       }
+      bump_maps_gen();
     }
   }
 
@@ -1728,6 +1798,7 @@ int map_entry(uint64_t index, uint64_t* addr_io, uint64_t size, uint64_t mask, u
       insert_slot_locked({addr, addr + len, file_id, file_off, prot, true, false, true});
     }
   }
+  bump_maps_gen();
   *addr_io = addr;
   ILOG(kVm, "map memory entry %llu (file %d+%#llx) at %#llx+%#llx", (unsigned long long)index, file_id,
        (unsigned long long)file_off, (unsigned long long)addr, (unsigned long long)len);
@@ -1809,6 +1880,7 @@ int remap(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, uint6
     safe_copy_from_guest(reinterpret_cast<void*>(addr), start, len, -1);
     mprotect(reinterpret_cast<void*>(addr), len, mi.prot);
   }
+  if (!shared) bump_maps_gen();
   *addr_io = addr + off_in_page;
   *cur = mi.prot;
   *max = 7;

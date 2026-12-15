@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -45,7 +47,11 @@ const (
 )
 
 type codePatch struct {
+	padCPU      bool   // CPU overlay target verified on the pad as well as the phone
 	cpuSubcache string // when set, validate here and apply privately on the CPU only
+	cpuApp      bool   // gate on the app's Metal device, not the window server's
+	phone       bool   // only on the known phone cache, plus the known pad if alsoPad
+	alsoPad     bool   // the same target verified in padCacheUUID
 	addr        uint64
 	expect      []uint32
 	words       []uint32
@@ -70,6 +76,13 @@ var codePatches = []codePatch{
 	// renderer() returns. (Where the GPU's host runs, ikernel undoes this at load:
 	// kernel/loader.cpp.)
 	{addr: 0x184301BB4, expect: []uint32{0xD503237F}, words: []uint32{branch(0x184301BB4, 0x1846713D8)}},
+	// QuartzCore query_displays starts a five-second retry budget before
+	// the first synchronous CASGetDisplays. At boot that call alone took
+	// 30.6 s on a Pixel 6 and returned 0xfb294002 (server not ready).
+	// chronod aborted before its first retry (#1847). Give the existing
+	// retry loop 40 s: add x21, x19, x0, lsl #3 (start + 8 * five seconds).
+	// The retry interval, success path and permanent errors stay the same.
+	{addr: 0x1843D6800, sum: "8b3b581f56412ca9ec38b6012a149fedef4e60d9e607670a29d4c888a4babdca", words: []uint32{0x8B000E75}},
 	// CAMetalContextCreate() waits 30 s for an IOAcceleratorES service: return NULL at once.
 	{addr: 0x1846BA540, words: []uint32{0xD2800000, 0xD65F03C0}},
 	// PencilKit: +[PKMetalResourceHandler sharedResourceHandlerWithDevice:] makes a handler
@@ -117,14 +130,23 @@ var codePatches = []codePatch{
 	// str x9, [x20, #8856]; nop.
 	{addr: 0x1843DA054, sum: "8714623e3f17da9f3d6fa1091a8f07e2f3e8afef6ea551aee478ea6ac0fe2ecb",
 		words: []uint32{0xF9415909, 0xB27D0129, 0xF9114E89, 0xD503201F}},
+	// WebCore PlatformCALayer::contentsFormatForLayer: request standard
+	// contents (mov w0, #1) for the software window server. With a P3 display
+	// the web process otherwise paints b3a8 and w30r tiles that the software
+	// compositor leaves blank even though links on the page work. Keep the
+	// display gamut for UIKit assets and the GPU compositor's formats.
+	{addr: 0x1A0687AC4, cpuSubcache: ".09", padCPU: true, sum: "3d086ff82ea1aca123d2ffba7a39a3b1fc80e502cc87552cc678999a2c44e7ec",
+		words: []uint32{0x52800020}},
 	// PosterBoard _imageForView: builds CARenderer options with a Metal command
 	// queue. Without a device that queue is nil and NSDictionary raises (#1343).
 	{addr: posterPC, cpuSubcache: ".36", sum: "b0231dcf2ed0a506533eed70b809c2644cbfa6f3719e1a3270c6dd7bf5f69915",
 		words: posterSnapshot()},
 	// _FBSSnapshot: request standard gamut (mov w2, #0 for
-	// kCASnapshotFormatWideGamut). The software window server fails to
-	// render the wide surface, leaving a transparent but cacheable image.
-	{addr: 0x1A88B49DC, cpuSubcache: ".11", sum: "1e30ca8f9b771c2ac76d416391fe1abe6face628dbea9e76339411707d7e1252",
+	// kCASnapshotFormatWideGamut), which it does not where the display has P3 (above). Neither
+	// the software window server nor the GPU's gives a wide picture: the two-plane surface
+	// ('b3a8') is left transparent, and PosterBoard keeps that as a wallpaper's preview. The
+	// framebuffer has 8 bits a colour in any case.
+	{addr: 0x1A88B49DC, phone: true, alsoPad: true, sum: "1e30ca8f9b771c2ac76d416391fe1abe6face628dbea9e76339411707d7e1252",
 		words: []uint32{0x52800002}},
 	// +[PUIImageOnDiskFormat defaultFormat]: use the framework's png
 	// format. The software compositor cannot display ASTC snapshots.
@@ -135,6 +157,48 @@ var codePatches = []codePatch{
 	// adrp/add x8, UTTypePNG (0x1E0BDCCE0), before the existing load.
 	{addr: 0x1C60B3DC0, cpuSubcache: ".17", sum: "4eef8fc7e52ca4aff89ea1862559cc88a4908aee046a2c448b11deb7391ecec6",
 		words: []uint32{0xB00D5948, 0x91338108}},
+	// WeatherUI: WeatherConditionBackgroundModel.canShowAnimatedBackground
+	// takes its disabled path. Weather keeps the gradient instead of submitting
+	// a VFXLoadRequest. Removal requests still reach executeRequests: after
+	// clearing pendingRequests, release the batch as for an empty queue.
+	{addr: 0x204EF2CE0, cpuSubcache: ".28", cpuApp: true, sum: "c693e1a59039b59acf290d351674b8d49d6a2a0bd8383f90ef41b2c1e19295e6",
+		words: []uint32{branch(0x204EF2CE0, 0x204EF2CF8)}},
+	{addr: 0x204EB8A9C, cpuSubcache: ".28", cpuApp: true, sum: "6d2dac4a3f443bf3f00716095fc9b3f727c4d05a7c23a3dc9fb19eed7c73f78e",
+		words: []uint32{branch(0x204EB8A9C, 0x204EB9110)}},
+	// Even with no animation, Weather calls WeatherConditionBackgroundManager
+	// pause at launch. Both play and pause force its lazy VFXScene, whose
+	// ShaderCache passes the nil default Metal device to swift_getObjectType
+	// (#1911). Use MicaBackgroundAnimation's non-VFX play. For pause, finish
+	// synchronously: call the optional completion in x21 with its Swift
+	// context (x19) in x20, then take the manager's usual return path.
+	{addr: 0x2051E8F9C, cpuSubcache: ".28", cpuApp: true, sum: "b5b2271f7ac63bb3e8bda7bd86321f8f47e1f11565615786cc0eff39933d40fb",
+		words: []uint32{branch(0x2051E8F9C, 0x2051EC290)}},
+	{addr: 0x2051E9018, cpuSubcache: ".28", cpuApp: true, sum: "a20231b72d9e2596f8afb88225d3536fefd9c5d03073462ebd9d91c488213c55",
+		words: []uint32{cbz64(0x2051E9018, 21, 0x2051E9050), 0xAA1303F4, 0xD63F02A0, branch(0x2051E9024, 0x2051E9050)}},
+	// ChronoServices IconStore: HEVC encoding fails with -12782, leaving
+	// chronod with empty temporary files to discard on every boot. Take
+	// the PNG case for both the cache URL and the ImageIO destination.
+	{addr: 0x18BFF7CAC, phone: true, sum: "149d00acb1a8ab810e3dc36ee798d2d806179a6107fb48c3524cada2f352decd",
+		words: []uint32{branch(0x18BFF7CAC, 0x18BFF7D00)}},
+	{addr: 0x18C07A738, phone: true, sum: "081d2d7226185a2c2cae462a82d5197c19ab6977f7db695a0c81d46897c05a09",
+		words: []uint32{branch(0x18C07A738, 0x18C07A774)}},
+	// SpringBoard (24B156): SBCreateSnapshotBelowWindowWithOptions puts
+	// window.screen.displayConfiguration.name in its options. If there's no
+	// name, the dictionary raises during the switcher's crossfade (#1811).
+	// Return no image, as on buffer allocation failure, rather than guessing
+	// which display to capture. The two sites are in the same subcache, so
+	// applyCodePatches checks both before changing either.
+	// Pair the stores of the first two keys and values (fp = sp + 0x3b0).
+	// Load the display name and origin X keys from the same page in x11
+	// and store them together, freeing four words after the name lookup.
+	{addr: 0x227045778, phone: true, sum: "10c5a6548d1cbed0baaabd082601433c29beefa4e181d83cc31d2b08ef050d87",
+		words: []uint32{0xA925ABA8, 0xA928DBA9, 0xF02087EB, 0xF945E16C,
+			0xF946156D, 0xF940018C, 0xF94001AD, 0xA926B7AC}},
+	// cbnz x25, continue; release the display configuration in x23,
+	// clear x23 (the result) and join the tail that releases the surface in x22.
+	{addr: 0x2270457B8, phone: true, sum: "e26ea49c68fc940479701a30b6461dce4be53b016e1445afb0df5e47c2106f55",
+		words: []uint32{0xB5000099, branch(0x2270457BC, 0x22813F3C0) | 0x80000000,
+			0xAA1F03F7, branch(0x2270457C4, 0x227045888)}},
 }
 
 const posterPC = 0x222D56470
@@ -314,6 +378,13 @@ func rewriteTpidrro(b []byte, m mapping) int {
 // 166,000 of them.
 // A host without LSE2 (Options.NoLse2) gets one check in each copy of objc_msgSend: see
 // emptySlotCheck.
+// PACGA is what the libraries check their own data with (libobjc's method caches,
+// CoreFoundation's objects): one function stores the code, another makes it again from the same
+// values and traps where it differs. How a processor computes it is its own affair, and the core
+// types of some chips do not agree on it (pacga_linux_arm64.go): a thread that went on on another
+// core found its data damaged. For such a host alone (Options.SoftPacga) it becomes a UDF, which
+// no core runs and whose number names its registers: ikernel computes the code, with a key of its
+// own, as it does where the processor has no PACGA (kernel/isa_compat.cpp).
 // Only instruction sections are looked at: the cache's executable mappings also hold
 // strings and constants, which a pattern of 19 fixed bits would match now and then.
 const (
@@ -353,6 +424,9 @@ const (
 	branchCondMask = 0xFF00001F
 	branchNE       = 0x54000001 // B.NE label
 	cbzX9          = 0xB4000009 // CBZ X9, label
+	pacgaMask      = 0xFFE0FC00
+	pacga          = 0x9AC03000 // PACGA Xd, Xn, Xm|SP
+	udfPacga       = 0x00008000 // UDF #(1<<15 | m<<10 | n<<5 | d): PACGA for ikernel to do
 )
 
 // emptySlotCheck is what the word at off becomes on a host without LSE2, or 0 where it stays.
@@ -399,6 +473,14 @@ func plainLdapr(w uint32) uint32 {
 		return 0
 	}
 	return ldar | w&0xC00003FF
+}
+
+// softPacga is the UDF that stands for w, or 0 where w is no PACGA.
+func softPacga(w uint32) uint32 {
+	if w&pacgaMask != pacga {
+		return 0
+	}
+	return udfPacga | (w>>16&0x1F)<<10 | w&0x3FF
 }
 
 // plainPauth is w's plain form, or 0 where w is none of the rewritten ones.
@@ -458,61 +540,71 @@ func rewriteCode(b []byte, m mapping, o Options) int {
 	n, images := 0, 0
 	end := m.foff + m.size
 	for h := m.foff; h+32 <= end; h += 0x1000 {
-		if le.Uint32(b[h:]) != machMagic64 || le.Uint32(b[h+4:]) != cpuTypeArm64 {
-			continue
-		}
-		images++
-		ncmds, cmdsEnd := le.Uint32(b[h+16:]), h+32+uint64(le.Uint32(b[h+20:]))
-		if cmdsEnd > end {
-			continue
-		}
-		// The load commands: (offset, cmd, size) of each that fits.
-		var cmds [][3]uint64
-		for i, lc := uint32(0), h+32; i < ncmds && lc+8 <= cmdsEnd; i++ {
-			cmd, size := le.Uint32(b[lc:]), uint64(le.Uint32(b[lc+4:]))
-			if size < 8 || lc+size > cmdsEnd {
-				break
-			}
-			cmds = append(cmds, [3]uint64{lc, uint64(cmd), size})
-			lc += size
-		}
-		if codeKeep[installName(b, cmds)] {
-			continue
-		}
-		for _, c := range cmds {
-			lc, size := c[0], c[2]
-			if c[1] != lcSegment64 || size < 72 {
-				continue
-			}
-			nsects := uint64(le.Uint32(b[lc+64:]))
-			for s := lc + 72; s+80 <= lc+size && nsects > 0; s, nsects = s+80, nsects-1 {
-				addr, ssize, flags := le.Uint64(b[s+32:]), le.Uint64(b[s+40:]), le.Uint32(b[s+64:])
-				if flags&(sectInstrPure|sectInstrSome) == 0 || addr < m.addr || addr+ssize > m.addr+m.size {
-					continue
-				}
-				from := m.foff + addr - m.addr
-				for off := from; off+4 <= from+ssize; off += 4 {
-					w := le.Uint32(b[off:])
-					p := plainPauth(w)
-					if p == 0 && o.NoPauth && w&xpacdMask == xpaci {
-						p = insnNop
-					}
-					if p == 0 && o.Ldar {
-						p = plainLdapr(w)
-					}
-					if p == 0 && o.NoLse2 {
-						p = emptySlotCheck(b, off, from, from+ssize)
-					}
-					if p != 0 {
-						le.PutUint32(b[off:], p)
-						n++
-					}
-				}
-			}
+		if le.Uint32(b[h:]) == machMagic64 && le.Uint32(b[h+4:]) == cpuTypeArm64 {
+			images++
+			n += rewriteImage(b, m, h, o)
 		}
 	}
 	if images == 0 && o.NoPauth {
 		n += rewriteStubs(b, m)
+	}
+	return n
+}
+
+// rewriteImage rewrites the instruction sections, as far as they lie in m, of the image whose
+// Mach-O header is at h in the file.
+func rewriteImage(b []byte, m mapping, h uint64, o Options) int {
+	n, end := 0, m.foff+m.size
+	ncmds, cmdsEnd := le.Uint32(b[h+16:]), h+32+uint64(le.Uint32(b[h+20:]))
+	if cmdsEnd > end {
+		return 0
+	}
+	// The load commands: (offset, cmd, size) of each that fits.
+	var cmds [][3]uint64
+	for i, lc := uint32(0), h+32; i < ncmds && lc+8 <= cmdsEnd; i++ {
+		cmd, size := le.Uint32(b[lc:]), uint64(le.Uint32(b[lc+4:]))
+		if size < 8 || lc+size > cmdsEnd {
+			break
+		}
+		cmds = append(cmds, [3]uint64{lc, uint64(cmd), size})
+		lc += size
+	}
+	if codeKeep[installName(b, cmds)] {
+		return 0
+	}
+	for _, c := range cmds {
+		lc, size := c[0], c[2]
+		if c[1] != lcSegment64 || size < 72 {
+			continue
+		}
+		nsects := uint64(le.Uint32(b[lc+64:]))
+		for s := lc + 72; s+80 <= lc+size && nsects > 0; s, nsects = s+80, nsects-1 {
+			addr, ssize, flags := le.Uint64(b[s+32:]), le.Uint64(b[s+40:]), le.Uint32(b[s+64:])
+			if flags&(sectInstrPure|sectInstrSome) == 0 || addr < m.addr || addr+ssize > m.addr+m.size {
+				continue
+			}
+			from := m.foff + addr - m.addr
+			for off := from; off+4 <= from+ssize; off += 4 {
+				w := le.Uint32(b[off:])
+				p := plainPauth(w)
+				if p == 0 && o.NoPauth && w&xpacdMask == xpaci {
+					p = insnNop
+				}
+				if p == 0 && o.Ldar {
+					p = plainLdapr(w)
+				}
+				if p == 0 && o.NoLse2 {
+					p = emptySlotCheck(b, off, from, from+ssize)
+				}
+				if p == 0 && o.SoftPacga {
+					p = softPacga(w)
+				}
+				if p != 0 {
+					le.PutUint32(b[off:], p)
+					n++
+				}
+			}
+		}
 	}
 	return n
 }
@@ -578,7 +670,12 @@ var restoreForGPUByCache = map[string]bool{
 
 // selectCodePatches chooses the patches for the cache in dir, for the calls that follow.
 func selectCodePatches(dir string) {
-	activePatches = codePatches
+	activePatches = nil // those for the iPhone's cache alone only once it is known to be that
+	for _, p := range codePatches {
+		if !p.phone {
+			activePatches = append(activePatches, p)
+		}
+	}
 	replaced.Lock()
 	replaced.uuid, replaced.words = "", map[uint64]uint32{}
 	replaced.Unlock()
@@ -592,6 +689,15 @@ func selectCodePatches(dir string) {
 		return
 	}
 	id := fmt.Sprintf("%x", uuid)
+	if id == phoneCacheUUID {
+		activePatches = codePatches
+	} else if id == padCacheUUID {
+		for _, p := range codePatches {
+			if p.phone && p.alsoPad {
+				activePatches = append(activePatches, p)
+			}
+		}
+	}
 	if p, ok := patchesByCache[id]; ok {
 		activePatches = p
 		if restoreForGPUByCache[id] {
@@ -716,17 +822,20 @@ func saveRestoreFiles(dir string) error {
 	return saveAppsRestore(dir)
 }
 
-// The phone and pad have different UIKit addresses. Only the verified phone
-// cache gets these words. As with the watch restore list, ikernel applies
-// them to private mappings, here only when there is no GPU.
+// The phone and pad have different UIKit addresses. Only include explicitly
+// verified targets on the pad. The overlays modify private mappings only:
+// snapshots depend on the window server, app rendering on whether the process
+// itself has Metal. Those can differ on the same boot.
 const phoneCacheUUID = "2031cc2ca338374fac86d04d7e4b2b5c"
+const padCacheUUID = "a9b5c49dec3a39079f126fb734da05a1"
 const cpuFile = "idroid-cpu"
+const cpuAppsFile = "idroid-cpu-apps"
 
 // Also runs on an existing install from fwprep job. Only read the
 // subcaches the overlay uses, and never rebase or modify them.
 func saveCPUOverlay(dir string) error {
-	const main = "dyld_shared_cache_arm64e"
-	f, err := os.Open(filepath.Join(dir, main))
+	main := filepath.Join(dir, "dyld_shared_cache_arm64e")
+	f, err := os.Open(main)
 	if os.IsNotExist(err) {
 		return nil
 	}
@@ -736,18 +845,25 @@ func saveCPUOverlay(dir string) error {
 	var uuid [16]byte
 	_, err = f.ReadAt(uuid[:], 0x58)
 	f.Close()
-	if err != nil || hex.EncodeToString(uuid[:]) != phoneCacheUUID {
+	id := hex.EncodeToString(uuid[:])
+	if err != nil || (id != phoneCacheUUID && id != padCacheUUID) {
 		return nil
 	}
+	if id == phoneCacheUUID {
+		return errors.Join(saveCPUFile(main, dir, id, cpuFile), saveCPUFile(main, dir, id, cpuAppsFile))
+	}
+	return saveCPUFile(main, dir, id, cpuFile)
+}
 
-	path := filepath.Join(dir, cpuFile)
+func saveCPUFile(main, dir, id, name string) error {
+	path := filepath.Join(dir, name)
 	var out strings.Builder
-	fmt.Fprintf(&out, "uuid %s\n", phoneCacheUUID)
+	fmt.Fprintf(&out, "uuid %s\n", id)
 	for _, p := range codePatches {
-		if p.cpuSubcache == "" {
+		if p.cpuSubcache == "" || (id == padCacheUUID && !p.padCPU) || p.cpuApp != (name == cpuAppsFile) {
 			continue
 		}
-		if err := checkCPUCode(filepath.Join(dir, main+p.cpuSubcache), p); err != nil {
+		if err := checkCPUCode(main+p.cpuSubcache, p); err != nil {
 			// An app boot can continue after a failed job. Discard a stale overlay.
 			if e := os.Remove(path); e != nil && !os.IsNotExist(e) {
 				return e
@@ -865,13 +981,17 @@ type Options struct {
 	Ldar    bool // LDAPR to LDAR: for a host without RCpc
 	NoPauth bool // XPACI to NOP, the stubs' BRAA to BR: for a host without PAuth
 	NoLse2  bool // objc_msgSend checks for an entry read in halves: for a host without LSE2
+	// PACGA to a UDF that ikernel answers: for a host whose cores do not agree on it
+	SoftPacga bool
 }
 
 // HostOptions are the options for the machine fwprep runs on (the phone, when the app
 // installs the firmware). Elsewhere (a Mac preparing a cache for a device) they are the
 // defaults, which suit a host with every feature.
 func HostOptions() Options {
-	return hostOptions(runtime.GOOS, runtime.GOARCH, hostHWCap)
+	o := hostOptions(runtime.GOOS, runtime.GOARCH, hostHWCap)
+	o.SoftPacga = coresDiffer(pacgaByCore())
+	return o
 }
 
 func hostOptions(goos, goarch string, hwcap func(uint64) bool) Options {
@@ -1073,7 +1193,7 @@ func patchCache(dir string) error {
 // each version of the list (a patch already made is left). The Data volume is not touched.
 const (
 	watchCachePatchVersion = "2\n"       // 1: the empty face gallery; 2: appsRestoreFile
-	phoneCachePatchVersion = "phone-1\n" // 1: the display's gamut (an iPad's too)
+	phoneCachePatchVersion = "phone-6\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot
 )
 
 func refreshCachePatches(root string) error {
@@ -1109,7 +1229,119 @@ func refreshCachePatches(root string) error {
 	return writeFileAtomic(stamp, []byte(version))
 }
 
-const macCachePatchVersion = "mac-2\n" // mac-1: libmalloc fallback; mac-2: .resolve/33, umask perms, 8-bit FB, LaunchAgents prune
+// The images that have PACGA (iOS 27.2.1's: 732 of them).
+var pacgaImages = []string{
+	"/usr/lib/libobjc.A.dylib",
+	"/usr/lib/system/libsystem_trace.dylib",
+	"/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",
+	"/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics",
+	"/System/Library/Frameworks/Foundation.framework/Foundation",
+	"/System/Library/Frameworks/JavaScriptCore.framework/JavaScriptCore",
+}
+
+// An iPhone's, iPad's or watch's cache whose PACGA were left, for want of the knowledge that this
+// host's cores do not agree on it, has them rewritten before a boot (`fwprep job`): by an older
+// fwprep, by one on a computer, or when Android let it run on some of the cores only. Preparing
+// the firmware anew would mean downloading it again. Only the images above are looked at, which
+// the main file's image table places. The stamp says it is done; where the cores agree, or cannot
+// be asked, there is none, and the next boot asks them again.
+const softPacgaVersion = "1\n"
+
+func refreshSoftPacga(root string, cores func() []coreCode) error {
+	if isMac(root) {
+		return nil
+	}
+	dir := ""
+	for _, rel := range []string{"private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld",
+		"System/Library/Caches/com.apple.dyld"} {
+		d := filepath.Join(root, rel)
+		if _, err := os.Stat(filepath.Join(d, "dyld_shared_cache_arm64e")); err == nil {
+			dir = d
+			break
+		}
+	}
+	if dir == "" {
+		return nil // no cache yet: an install prepares it so
+	}
+	stamp := filepath.Join(root, "System/Library/Caches/idroid/soft-pacga.version")
+	if b, err := os.ReadFile(stamp); err == nil && string(b) == softPacgaVersion {
+		return nil
+	}
+	codes := cores()
+	if !coresDiffer(codes) {
+		return nil
+	}
+	fmt.Printf("this processor's cores do not agree on PACGA (%s): ikernel computes it for the shared cache\n",
+		describeCores(codes))
+	at, err := imageAddresses(filepath.Join(dir, "dyld_shared_cache_arm64e"), pacgaImages)
+	if err != nil {
+		return err
+	}
+	all, err := filepath.Glob(filepath.Join(dir, "dyld_shared_cache_arm64e*"))
+	if err != nil {
+		return err
+	}
+	for _, p := range all {
+		if !cacheFileName.MatchString(filepath.Base(p)) {
+			continue
+		}
+		if err := mapFile(p, func(b []byte) error {
+			if !strings.HasPrefix(string(b[:7]), "dyld_v1") {
+				return nil
+			}
+			plain, err := plainMappings(b)
+			if err != nil {
+				return err
+			}
+			for _, m := range plain {
+				for _, a := range at {
+					if m.initp&4 != 0 && a >= m.addr && a+32 <= m.addr+m.size {
+						rewriteImage(b, m, m.foff+a-m.addr, Options{SoftPacga: true})
+					}
+				}
+			}
+			return nil
+		}); err != nil {
+			return fmt.Errorf("%s: %w", filepath.Base(p), err)
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(stamp), 0o755); err != nil {
+		return err
+	}
+	return writeFileAtomic(stamp, []byte(softPacgaVersion))
+}
+
+// imageAddresses looks the named images up in the image table of a cache's main file
+// (dyld_cache_header's imagesOffset and imagesCount, or the older fields where those are 0):
+// 32 bytes each, the header's address first and the path's file offset at 24.
+func imageAddresses(main string, names []string) ([]uint64, error) {
+	var at []uint64
+	err := mapFile(main, func(b []byte) error {
+		size := uint64(len(b))
+		off, count := uint64(le.Uint32(b[0x1C0:])), uint64(le.Uint32(b[0x1C4:]))
+		if count == 0 {
+			off, count = uint64(le.Uint32(b[0x18:])), uint64(le.Uint32(b[0x1C:]))
+		}
+		if off+count*32 > size {
+			return fmt.Errorf("image table outside the file")
+		}
+		for i := uint64(0); i < count; i++ {
+			e := b[off+i*32:]
+			path := uint64(le.Uint32(e[24:]))
+			if path >= size {
+				continue
+			}
+			name, _, _ := bytes.Cut(b[path:min(path+1024, size)], []byte{0})
+			if slices.Contains(names, string(name)) {
+				at = append(at, le.Uint64(e))
+			}
+		}
+		return nil
+	})
+	return at, err
+}
+
+const macCachePatchVersion = "mac-3\n" // mac-1: libmalloc fallback; mac-2: .resolve/33, umask perms, 8-bit FB, LaunchAgents prune; mac-3: HW cursor (CAUseSWCursor=false)
 
 func refreshMacCachePatches(root string) error {
 	if !isMac(root) {
@@ -1184,6 +1416,7 @@ func cacheCmd(args []string) error {
 	patchOnly := fl.Bool("patch-only", false, "only the code patches, in a prepared DIR")
 	o := HostOptions()
 	fl.BoolVar(&o.Ldar, "ldar", o.Ldar, "rewrite LDAPR to LDAR, for a device without RCpc (the default on such a device)")
+	fl.BoolVar(&o.SoftPacga, "softpacga", o.SoftPacga, "have ikernel compute PACGA, for a device whose cores do not agree on it (the default on such a device)")
 	fl.BoolVar(&o.NoPauth, "nopauth", o.NoPauth, "rewrite XPACI and the stubs' BRAA, for a device without PAuth (the default on such a device)")
 	fl.BoolVar(&o.NoLse2, "nolse2", o.NoLse2, "make objc_msgSend check for a method cache's entry read in halves, for a device without LSE2 (the default on such a device)")
 	fl.Parse(args)

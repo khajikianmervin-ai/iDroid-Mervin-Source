@@ -45,13 +45,14 @@ emulation:
   (`libfwprep.so`) and computer-side scripts run `tools/fwprep`. Put new shared-cache code
   patches in `codePatches` in `tools/fwprep/cache.go` (apply incrementally with
   `fwprep cache -patch-only DIR`).
-- **GPU patches live in `gpu/patches/`,** a series per upstream source
-  (`gpu/patches/NAME/NNNN-*.patch`, one change a patch). Work in `work/src/reims-vgpu` and
-  `work/src/metal2vulkan` on the branch `idroid`, where each patch is a commit: a new change is
-  a new commit, a change to an existing patch a `--fixup` of its commit squashed in
-  (`git rebase -i --autosquash refs/idroid/base`). Then run `scripts/gpu-sources.sh save` to
-  export the patches ([gpu/README.md](gpu/README.md), "The patches"). Never commit anything
-  under `work/` or `build/`.
+- **GPU patches live in `gpu/patches/`,** a series per upstream source: unnumbered
+  `<slug>.patch` files (one change a patch) listed in apply order in `gpu/patches/NAME/series`.
+  Work in `work/src/reims-vgpu` and `work/src/metal2vulkan` on the branch `idroid`, where each
+  patch is a commit: a new change is a new commit, a change to an existing patch a `--fixup` of
+  its commit squashed in (`git rebase -i --autosquash refs/idroid/base`). Then run
+  `scripts/gpu-sources.sh save` to export the patches and update `series`
+  ([gpu/README.md](gpu/README.md), "The patches"). Never commit anything under `work/` or
+  `build/`.
 - **Android app execution model.** `app/` (`dev.idroid.panel`) is plain Java with no Gradle
   (`scripts/build-apk.sh`). The app itself can only execute binaries packaged as native
   libraries (`lib/arm64/lib*.so`); however, `adb shell run-as dev.idroid.panel` can execute
@@ -139,6 +140,7 @@ Load only the document that matches your current task:
 
 | When your task involves… | Read |
 | --- | --- |
+| Android settings, user-facing text or translations | [docs/settings-and-translations.md](docs/settings-and-translations.md) |
 | `kernel/` internals, file-by-file breakdown, app internals, panel/audio links, `fwprep` pipeline | [docs/architecture.md](docs/architecture.md) |
 | Toolchains, building components, `demo.sh` staging, host-side `work/` firmware layout, `fwprep` CLI | [docs/building.md](docs/building.md) |
 | `ikernel` CLI flags (`--log`, `--probe`, `--poke`, `--scratch`, etc.), `files/ikernel.args`/`.run`, `IDROID_TARGET`, `panel.py`, `prepare-data.sh`, `fwprep cache -patch-only` | [docs/development.md](docs/development.md) |

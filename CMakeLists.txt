@@ -10,13 +10,20 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 add_compile_options(-Wall -Wextra -Wno-unused-parameter -fno-exceptions -fno-rtti
                     -fno-stack-protector -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0)
 
+# Guest callbacks execute host text with the guest's TLS and reserved x18.
+# Atomic operations must not call host runtime dispatch helpers either.
+set_source_files_properties(kernel/avc.cpp PROPERTIES COMPILE_OPTIONS "-ffixed-x18;-mno-outline-atomics")
+
 add_executable(ikernel
   kernel/main.cpp
+  kernel/avc.cpp
   kernel/log.cpp
   kernel/darwin.cpp
+  kernel/cred.cpp
   kernel/vm.cpp
   kernel/loader.cpp
   kernel/commpage.cpp
+  kernel/counter.cpp
   kernel/path.cpp
   kernel/identity.cpp
   kernel/signals.cpp
@@ -39,12 +46,15 @@ add_executable(ikernel
   kernel/mig.cpp
   kernel/ipc.cpp
   kernel/iosurface.cpp
+  kernel/scaler.cpp
   kernel/gpu.cpp
   kernel/shm.cpp
+  kernel/sem.cpp
   kernel/proc.cpp
   kernel/memobj.cpp
   kernel/iokit.cpp
   kernel/battery.cpp
+  kernel/sensors.cpp
   kernel/torch.cpp
   kernel/wifi.cpp
   kernel/hostlink.cpp

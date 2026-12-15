@@ -42,6 +42,7 @@ bool copy_out(uint64_t dst, const void* src, size_t n);
 
 // Implemented per family.
 Sys bsd(Ctx& c, int num, const uint64_t* a);
+void task_counters(int host_pid, uint8_t (&task)[96], bool want_vsize = true);
 uint64_t mach(Ctx& c, int num, const uint64_t* a);
 
 // In a forked child: forget the parent's psynch mutex handoffs.
@@ -51,10 +52,12 @@ void reset_sync_after_fork();
 uint32_t net_ipv4_source();
 bool net_en0_ipv4(uint32_t* addr, uint32_t* mask);
 void necp_route_event();
+bool necp_has_route_watch();
 void necp_route_tick();
 void necp_duplicated(int from, int to, bool clofork = false, bool fileport = false);
 int necp_clofork(int fd, int flags = -1);
 void net_fd_closed(int fd);
+bool net_is_internal_fd(int fd);
 void necp_before_fork();
 void necp_after_fork();
 enum class NecpReset { Fork, Spawn, Exec };
@@ -63,6 +66,15 @@ void necp_reset(NecpReset how);
 // The value of an entitlement in a program's code signature (codesign.cpp): false when it
 // is absent or false; otherwise out gets its first string, or "true".
 bool entitlement(const char* guest_path, const char* key, char* out, size_t cap);
+
+// Shared (fsid, inode) -> guest path cache in shm (bsd_fs.cpp), used by fsgetpath /
+// openbyid_np to resolve file-reference URLs and bookmarks across processes.
+void init_ino_cache();
+void record_inode_path(int32_t fsid, uint64_t ino, const char* guest_path, bool listed = false);
+void note_inode_path(int32_t fsid, uint64_t ino, const char* guest_path);
+bool lookup_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap);
+bool lookup_local_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap);
+bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap);
 
 // The device number of the volume a file is on (bsd_fs.cpp): what stat's st_dev, the
 // first word of an fsid (statfs, getattrlist) and dyld's file identities all are, one per

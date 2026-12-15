@@ -32,9 +32,9 @@ same thing as adb's shell user, for development.
 
 | Path | What |
 | --- | --- |
-| `gpu/patches/` | this tree's changes to the two upstream sources, each against one commit, a series of patches for each, one change a patch: `reims-vgpu/` (the library's Android port, its Android window, the bundle's iOS changes) and `metal2vulkan/` (driver workarounds, the floor's optional features, the XR10 blends). `reims-vgpu/prepare.sh` runs `android-as-linux.py`, the mechanical first step of the port, on the pinned commit before the series: the patches hold only what was written by hand ([The patches](#the-patches)) |
+| `gpu/patches/` | this tree's changes to the upstream sources, each against one commit, a series of patches for each, one change a patch: `reims-vgpu/` (the library's Android port, its Android window, the bundle's iOS changes), `metal2vulkan/` (driver workarounds, the floor's optional features, the XR10 blends), and `mesa/` (Android gralloc modifier import for Turnip). `reims-vgpu/prepare.sh` runs `android-as-linux.py`, the mechanical first step of the port, on the pinned commit before the series: the patches hold only what was written by hand ([The patches](#the-patches)) |
 | `gpu/sources.lock` | the upstream sources and the commit of each this tree is made against |
-| `gpu/host/` | `gpu-host`, and `vulkan_shim.c`, the Vulkan loader of a host given `--driver` (Turnip through libadrenotools, [docs/gpu/adreno-740-turnip.md](../docs/gpu/adreno-740-turnip.md)) |
+| `gpu/host/` | `gpu-host`, `vulkan_shim.c` for `--driver` (Turnip through libadrenotools, [docs/gpu/adreno-740-turnip.md](../docs/gpu/adreno-740-turnip.md)) and `vulkan_adapt.c` for `--adapt` (Vulkan 1.1 and 1.2) |
 | `gpu/bundle/compat/` | what the iOS SDK lacks for the bundle's build: a few headers, and the link stub of the private IOGPU framework; `watch/`: two constants of Metal that watchOS's does not export, for the watch's bundle (the same objects linked once more and marked as watchOS's, `build/gpu/bundle-watch`, which `build-apk.sh` packs as `assets/gpu-watch`) |
 | `gpu/record/` | `record-device.c` writes what a driver reads of a device before it opens a context; `adreno840.igdv` is that record of an Adreno 840 (ikernel `--gpu-record FILE` answers the bundle from it with no host: a device object and nothing drawn) |
 | `gpu/tests/` | tests run on the device |
@@ -62,9 +62,12 @@ Besides the device and build requirements ([README.md](../README.md),
   (`M2V_SMALL_FLOOR`; floor.rs, `small`: `shaderOutputLayer` not required, compute
   workgroups of 512), and the GPU then draws for the apps alone, the window server
   compositing on the CPU (`--gpu-not backboardd`, with fwprep's `idroid-restore-apps`).
-  On ARM Mali-G78 (Google Pixel 6 / Tensor, driver `v1.r54p3`), a phone's full compositor
-  still cannot run. The app retries the small floor for the built-in wallpaper
-  extensions and the camera service. For a development boot, start the host with
+  On ARM Mali-G78 (Google Pixel 6 / Tensor, driver `v1.r54p3`, Vulkan 1.4.305),
+  apps and wallpaper extensions can use Metal under the small floor while
+  `backboardd` composites on the CPU. This driver needs no API translation.
+  For a phone without the [adapter](#vulkan-adapter), or if that attempt fails,
+  the app can still accelerate just the built-in wallpaper extensions and the
+  camera service. To try this services-only mode in a development boot, start the host with
   `M2V_SMALL_FLOOR=1` and pass `--gpu SOCKET --gpu-only MercuryPosterExtension
   --gpu-only CollectionsPoster` to ikernel. When the guest has the Camera2 provider
   (`/System/Library/MediaCapture/ISP.mediacapture`), add `--gpu-only cameracaptured`
@@ -118,9 +121,31 @@ compiler to run (`xcrun: unable to find utility "metal"`); `RVG_COMMITTED_METALL
 environment takes the metallibs committed in the working copy instead, the path a Linux host always
 takes, whose record is checked against these sources the same way. It is the opt-in and nothing else:
 a Mac whose Xcode has a compiler that runs takes the committed metallibs too when the variable is
-set, and the build says so, because those are the ones it then links. The APK workflow sets it:
-with it the build script watches nothing of Xcode's, so the target directory the workflow keeps
-between runs is not built again on each runner.
+set, and the build says so, because those are the ones it then links. The APK workflow builds the
+library on a Linux runner, which takes them anyway; only the guest's parts and the Metal bundles
+are built on a Mac there.
+
+### Vulkan adapter
+
+To include the adapter without building Mesa, use these GPU build steps before
+`scripts/build-apk.sh`. The `driver` target also includes the adapter.
+
+```sh
+scripts/gpu-sources.sh reims-vgpu metal2vulkan libadrenotools
+scripts/build-gpu.sh lib bundle host shim
+```
+
+For a phone, setup and boot try each driver at the normal floor first. If none
+qualifies, the app retries the system driver with `M2V_SMALL_FLOOR=1` and
+`gpu-host --adapt`. On success it passes `--gpu-not backboardd` to ikernel.
+The CPU compositor needs the same standard-gamut PNG snapshots in this mode
+as in services-only mode.
+
+On Vulkan 1.1 and 1.2, the adapter implements the Vulkan 1.3 operations used by
+metal2vulkan through extensions or equivalent older commands. Device creation
+still checks features such as buffer device addresses, timeline semaphores
+and descriptor indexing, and the small floor still needs 512 invocations per
+compute workgroup. A version number alone cannot establish compatibility.
 
 ## The development boot
 
@@ -202,8 +227,8 @@ gpu/perf/drag.sh                # Home Screen pages; `drag.sh settings` scrolls 
 ```
 
 All three take `IDROID_TARGET`: with `app`, `boot-wait.sh` has the app boot its own
-system anew (the frame log through `files/ikernel.args`, for that boot), and the other
-two read the app's log and processes.
+system anew (the frame log, and the panel link on TCP for `scripts/panel.sh`, through
+`files/ikernel.args`, for that boot), and the other two read the app's log and processes.
 
 `drag.sh` prints ikernel's swaps a second and the frames on the glass. It needs root on
 the phone, and its coordinates are one phone's. It saves overlapping snapshots of the
@@ -213,6 +238,14 @@ the number of intervals from the first new frame to the last divided by their sp
 including stops between swipes. The first presentation of a ready buffer counts once,
 as does a refresh. A changing period or a lost window invalidates the run. This measures
 presentation cadence. Timing from finger down to lift also needs the input timestamps.
+
+Run `python3 gpu/perf/gaps.py build/gpu/latency.txt --min-ms 50` to count gaps at least
+50 ms long and locate the five longest. The offsets start at the first presentation.
+The final timestamp is the next frame's actual presentation in nanoseconds. Its
+ready-to-present time can start before the gap. It is unknown when several buffers
+share that refresh or the reported ready time follows presentation. Those frames still
+count towards cadence. A pause between gestures also produces a gap, so compare with
+the input or rendering trace before attributing one to the GPU.
 
 For a sustained 120 Hz check, keep the app in front, confirm the actual period in each
 snapshot (about 8.33 ms) and keep the same guest size and scale across builds. Record the
@@ -287,8 +320,9 @@ one per line, which replaces the host's `-v` for that boot.
   `files/ikernel.log`.
 - `HOST_ENV='REIMS_VGPU_LOG=warn,reims_vgpu::trip=debug'`: the library's own times for
   each stage of a command buffer (it costs frame rate).
-- `ikernel --log frames`: besides the swaps, the calls made to the host a second, with
-  their time.
+- `ikernel --log frames`: besides the swaps, each process's `gpu calls:` line gives the
+  time spent in calls, the slowest selector and the count returning an error. Match the
+  host PID to the client in gpu-host's log. Completion waits (0x107) are excluded.
 - `tests/guest/metaltri.m` also builds and runs on a Mac against the Mac's Metal: what a
   test expects is worth checking there before the transport is blamed.
 
@@ -301,32 +335,43 @@ one per line, which replaces the host's `-v` for that boot.
 - With frames on the display link, a panel link client's `shot` gets a picture only once
   the screen stands still.
 - Some phones refuse `adb shell input` (no INJECT_EVENTS for the shell): drive iOS with
-  `scripts/panel.sh`, look at the screen with `adb exec-out screencap -p`.
+  `scripts/panel.sh`, look at the screen with `adb exec-out screencap -p`. The app's system
+  serves the panel link on TCP only with `--panel-port 27042` in its `files/ikernel.args`.
 - Where a boot ends at a lock screen: `scripts/panel.sh wake sleep 1.5 swipe 0.5 0.995
   0.5 0.35 0.2` unlocks.
 
 ## In-place attachment reads (`gpu/patches/metal2vulkan`)
 
-On GPUs without `VK_EXT_attachment_feedback_loop_layout` (such as the Adreno 840 and
-Mali-G715), `metal2vulkan` lowers Metal's framebuffer fetch (`[[color(n)]]`) to Vulkan's
-own-inputs `VkRenderPass` (`subpassLoad` in `GENERAL` layout). Clean output on Core
-Animation's compositor (0 differing pixels on App Library against the copy-form reference,
-down from ~73,662) relies on four fixes in `gpu/patches/metal2vulkan`: clearing
-`DontCare` colour loads to zero, enabling `VK_EXT_rasterization_order_attachment_access`
-(and skipping per-draw in-pass barriers beyond the load-to-first-read barrier when it is
-active), emitting an explicit load-to-first-read `BY_REGION` barrier, and using a
-two-subpass own-inputs `VkRenderPass` on Qualcomm proprietary drivers for single-sample
-passes with ≥ 1 colour attachment to avoid an Adreno FlexRender direct-mode vs. GMEM
-split bug (which also affects `VK_KHR_dynamic_rendering_local_read`).
+The attachment feedback loop requires both `VK_EXT_attachment_feedback_loop_layout` and
+`VK_EXT_attachment_feedback_loop_dynamic_state` with their respective features. Each draw
+enables the loop for colour only when it reads through it. Tile-image reads additionally
+require `VK_EXT_shader_tile_image` with colour reads and accelerated coherent access.
 
-An uninterrupted colour pass with a stored output can omit the final write-back of
-cleared `Memoryless` scratch colours whose Metal store is `DontCare`. In the render
-pass object path, the first drawing subpass can record into a secondary command buffer.
-This lets the primary choose compatible stores after the draws. A barrier or copy that
-interrupts rendering forces the original stores before the next load. The initial zero
-clear, subpass ordering and load-to-read dependency stay in place. Late stores, queries,
-depth or stencil, additional planes, resolves, multisampling and layered rendering keep
-their stores. The dynamic rendering path is unchanged.
+Without the loop (as on the Adreno 840 and Mali-G715), `metal2vulkan` uses a Vulkan
+render pass object. When the colour attachments support input usage, Metal's framebuffer
+fetch (`[[color(n)]]`) reads the current pixel with `subpassLoad` in `GENERAL` layout.
+
+Four changes in `gpu/patches/metal2vulkan` brought the App Library comparison against
+the copy-form reference from about 73,662 differing pixels to zero.
+
+- Clear `DontCare` colour loads to zero.
+- Enable `VK_EXT_rasterization_order_attachment_access` where available. With this feature,
+  skip per-draw in-pass barriers after the first load-to-read barrier.
+- Always order the load before the first in-place read with a `BY_REGION` barrier.
+- On Qualcomm proprietary drivers, use two subpasses for single-sample passes with at least
+  one colour attachment. This avoids the Adreno FlexRender direct-mode and GMEM mismatch
+  that also affects `VK_KHR_dynamic_rendering_local_read`.
+
+An uninterrupted colour pass with a stored or resolved output can omit the final
+write-back of cleared `Memoryless` colours whose Metal store is `DontCare` or
+`MultisampleResolve` (keeping the resolve attachment's store). In the render pass object
+path, the first drawing subpass can record into a secondary command buffer. This lets
+the primary choose compatible stores after the draws. A barrier or copy that interrupts
+rendering forces the original stores before the next load. The initial zero clear,
+subpass ordering and load-to-read dependency stay in place. Late stores, queries, depth
+or stencil, additional planes, stand-in or copy-out resolves,
+`StoreAndMultisampleResolve` and layered rendering keep their stores. The dynamic
+rendering path is unchanged.
 
 For ARM Mali drivers that report `VK_EXT_robustness2::nullDescriptor` (tested on
 Mali-G715 `v1.r54p3` / Pixel 9a and Mali-G2 Ultra NX `v1.r56p0` / MT6995),
@@ -343,7 +388,7 @@ direct non-coherent imports so escaped GPU-address-only accesses receive submiss
 and completion invalidate without CPU copy-in. All other platforms and drivers keep the
 `HOST_COHERENT`-only requirement and copy fallback.
 
-`logicOp` and `dualSrcBlend` are optional too (`gpu/patches/metal2vulkan/0034`). A driver
+`logicOp` and `dualSrcBlend` are optional too in iDroid's metal2vulkan profile. A driver
 without them (Mali-G720 and Immortalis-G925 report neither) is above the floor where it meets
 the rest of it: the translator still takes `Copy` and `NoOp` without a logic operation, and
 refuses only a pipeline that asks for another logic operation, or whose fragment function
@@ -355,10 +400,45 @@ the full root-cause breakdown, standalone Vulkan reproducer table, compatibility
 invariants, and performance analysis.
 
 On devices without rasterization ordering, eligible single-sample triangle-list
-draws that use `[[color(n)]]` restart the render pass once before the first
-triangle. An in-pass barrier lets in-place reads see earlier triangles' writes.
+draws that use `[[color(n)]]`, or whose extended-range blend is computed in the
+shader, restart the render pass once before the first triangle. An in-pass barrier
+lets in-place reads see earlier triangles' writes.
+The restart is left out where the draw before, in the same rendering instance,
+was itself such a split draw: the in-pass barrier orders it as it orders the
+split's own triangles. On an Adreno 750 this removed 40 to 50% of the restarts
+Core Animation's material layers cause; the `reims-vgpu: passes over` line in the
+GPU host's log counts them.
 The workaround skips draws with visibility results and
 non-indexed draws whose vertex shader reads draw bases.
+
+## Two-plane textures and buffer copies
+
+The runtime renders into `RGB8_444_2P` and `RGB8_420_2P` through an `RGBA16Float`
+image allocated on first use. For [4:2:0](https://github.com/steelbrain/metal2vulkan/pull/57),
+the store writes the green plane at full size and averages blue and red over each
+2 × 2 group for the other plane. The converted `YCBCR8_420_2P` and `YCBCR8_444_2P`
+formats support reading and sampling. On Adreno 840 the [integer conversion
+fix](https://github.com/steelbrain/metal2vulkan/pull/55) covers reads, nearest samples
+and gathers. Linear filtering uses the device's plane samples.
+
+Photos requests `ShaderRead | ShaderWrite | RenderTarget` on a two-plane photo.
+Camera requests `ShaderWrite | RenderTarget | PixelFormatView` on an `RGB8_420_2P`
+target. The [texture keeps the declared usage](https://github.com/steelbrain/metal2vulkan/pull/60).
+Its planes support reads, and the two RGB formats support rendering. A shader
+write through a slot still lacks a storage element. A converted format can be read
+with render usage declared, but a pass into it fails.
+
+For a WebKit mask that multiplies an `RGB10A8_2P_XR10` destination, the
+[fixed-function blend](https://github.com/steelbrain/metal2vulkan/pull/58)
+clips the mask to `[0, 1]`. Where the device orders colour attachment reads,
+iDroid multiplies in the fragment shader to preserve the wider range.
+With destination codes `(512, 256, 984, 191)` and a mask of
+`(1.25, 0.25, -0.25, 0.5)`, that path on Adreno 840 and native Metal on M4 Pro
+both produced `(544, 352, 234, 96)`. The alpha plane blends separately.
+
+A `set_bytes` copy read as a 64-bit integer exposed a separate compiler issue on
+Adreno 840. See [splitting a 64-bit integer on Adreno 840](../docs/gpu/adreno-integer-words.md)
+for the two Vulkan operations that separate the words without losing bits.
 
 ## What does not work yet
 
@@ -373,8 +453,14 @@ non-indexed draws whose vertex shader reads draw bases.
   threadgroup memory and barriers). Its blurs are switched to render passes for that; the
   backdrop's capture and the variable blur still run as kernels.
   `tests/guest/metalblur.m` times one of the kernels by itself.
-- Video: a YCbCr `444f` plane texture samples a wrong green on Adreno, and render targets
-  of the `RGB84442P` plane format are refused.
+- On Adreno 840, linear sampling of `YCBCR8_444_2P` at 3840 × 2160 can exceed the
+  runtime test's tolerance of 1.5/2048 at a texel centre. At (31, 0), a standalone Vulkan
+  sample of the luma plane gives code 135.375 where a direct read gives 135. This also
+  reproduces the red-channel difference after conversion (0.15916002 versus 0.15722656).
+- On the same Adreno 840 (driver `0x8034a003`), the runtime test placing an
+  `RGBA8Unorm` render target in a Shared heap fails with `Gap::HeapTexture`.
+  The image accepts memory type mask `0x1`. The heap uses a type with mask
+  `0x40`. The device also reports this mismatch on unpatched metal2vulkan.
 - In `gpu-host`: surface seeds and refills, dormant blocks and the copying form of the
   surface block call are not offered.
 - The library's own tests on the Adreno 840: 2850 of 2871 passed when the port was made
@@ -392,32 +478,37 @@ has them).
 
 ## The patches
 
-`gpu/patches/NAME/` is this tree's changes to one upstream source as a series:
-`NNNN-subject.patch`, each one change with its reason (`git format-patch`'s, applied in order by
-`git am`). In `work/src/NAME` the series is the branch `idroid`: the pinned commit, then what
-`prepare.sh` does to it where there is one, then a commit for each patch.
-`refs/idroid/base` names the commit the series starts after.
+`gpu/patches/NAME/` is this tree's changes to one upstream source as a series: unnumbered
+`<slug>.patch` files (each one change with its reason, written by `git format-patch` without a
+numeric prefix; duplicate slugs in the same series are disambiguated as `<slug>-2.patch`,
+`<slug>-3.patch`, …) listed in apply order in `gpu/patches/NAME/series` (one filename per line,
+blank lines and `#` comments ignored, applied by `git am`). In `work/src/NAME` the series is the
+branch `idroid`: the pinned commit, then what `prepare.sh` does to it where there is one, then a
+commit for each patch. `refs/idroid/base` names the commit the series starts after.
 
 ```sh
 scripts/gpu-sources.sh          # says whether each working copy matches its patches; applies them
                                 # anew where they or the pin changed and the copy holds no work
-scripts/gpu-sources.sh save     # the working copy's commits -> gpu/patches/NAME (commit those)
+scripts/gpu-sources.sh save     # the working copy's commits -> gpu/patches/NAME/*.patch + series
 ```
 
 - **A new change** is a new commit on `idroid`, its message saying what and why, with a
   `Signed-off-by:` and an `Upstream-Status:` line (below). Then `save`.
 - **A change to an existing patch** goes into that patch's commit:
   `git commit --fixup=<its commit>`, then `git rebase -i --autosquash refs/idroid/base`. Then
-  `save`; only the patches that changed are written again.
+  `save`; only the patches that changed (and `series` if the order or filenames changed) are
+  written again. Inserting, reordering, or dropping a patch no longer renumbers other patch files.
 - **A newer upstream commit:** change the source's line in `gpu/sources.lock` and run
   `scripts/gpu-sources.sh`. It fetches
   the commit, prepares it and applies the series three-way. Where a patch no longer applies,
   `git am` stops at that patch with the conflict in the files: resolve it, `git am --continue`,
   and `save` once the series is through. A patch upstream has taken whole is left out, and the
-  script says so: `save` then drops it from `gpu/patches`.
+  script says so: `save` then drops it from `gpu/patches` and `series` (and removes `series` if
+  no patches remain).
 - **A patch sent upstream:** each patch's message ends with `Upstream-Status:` `Pending` (not
   sent), `Submitted <url>`, or `Inappropriate [why]` (iDroid's alone, as the first of
-  `reims-vgpu`'s). Once upstream has it, delete the patch and move the pin past it.
+  `reims-vgpu`'s). Once upstream has it, delete the patch and its `series` entry (or drop its
+  commit and run `save`) and move the pin past it.
 
 The patches of a source apply in order, and a later one may build on an earlier one's lines:
 `iDroid:` in a message names the commit of this repository (and its pull request) the change came
@@ -429,6 +520,12 @@ where its commit does.
 compiles by itself (`cargo check` of metal2vulkan's translator and runtime and of reims-vgpu's
 Vulkan and graphics crates, on a Linux host). The `GPU patches` workflow runs it where the
 patches, the pins or these scripts change.
+
+The runtime's `one_path` source check also runs under `cargo test`. In this series
+it reports the existing Qualcomm and ARM driver checks and the `M2V_DUMP_SPIRV`
+diagnostic in pipeline creation. Upstream requires a single path selected by
+Vulkan capabilities. Keep the driver workarounds separate from changes submitted
+upstream. The device-specific reasons are recorded in [GPU notes](../docs/gpu/README.md).
 
 ## Licenses
 

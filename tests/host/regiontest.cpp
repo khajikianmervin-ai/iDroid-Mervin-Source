@@ -53,6 +53,27 @@ Region plain(const std::vector<std::string>& lines, uint64_t at) {
   return {};
 }
 
+std::vector<Region> snap_in_pieces(const std::string& text, std::mt19937& g, size_t piece) {
+  std::vector<Region> out;
+  MapsReader m(0, kLo, kHi);
+  for (size_t i = 0; i < text.size();) {
+    size_t n = text.size() - i;
+    if (piece && n > piece) n = 1 + g() % piece;
+    if (m.take_all(text.data() + i, n, [&](uint64_t lo, uint64_t hi, uint64_t off, int prot, bool sh) {
+          out.push_back({true, lo, hi, off, prot, sh});
+        }))
+      break;
+    i += n;
+  }
+  return out;
+}
+
+Region lookup_snap(const std::vector<Region>& snap, uint64_t at) {
+  auto it = std::upper_bound(snap.begin(), snap.end(), at,
+                             [](uint64_t addr, const Region& r) { return addr < r.hi; });
+  return it == snap.end() ? Region{} : *it;
+}
+
 // Through the reader, in pieces of 1 to `piece` bytes (0: all at once).
 Region read_in_pieces(const std::string& text, uint64_t at, std::mt19937& g, size_t piece) {
   MapsReader m(at, kLo, kHi);
@@ -88,11 +109,15 @@ void test_reader() {
       at.insert(at.end(), {a, b - 1, b});
       a = b;
     }
-    for (uint64_t w : at)
-      for (size_t piece : {size_t{0}, size_t{4096}, size_t{97}, size_t{3}})
-        same = same && plain(lines, w) == read_in_pieces(text, w, g, piece);
+    for (size_t piece : {size_t{0}, size_t{4096}, size_t{97}, size_t{3}}) {
+      std::vector<Region> snap = snap_in_pieces(text, g, piece);
+      for (uint64_t w : at) {
+        Region want = plain(lines, w);
+        same = same && want == read_in_pieces(text, w, g, piece) && want == lookup_snap(snap, w);
+      }
+    }
   }
-  check(same, "the reader finds what sscanf of each line finds");
+  check(same, "the reader and full-snapshot binary search match sscanf");
 }
 
 void test_entry_maps() {
