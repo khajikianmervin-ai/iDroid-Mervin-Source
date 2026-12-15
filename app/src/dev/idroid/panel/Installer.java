@@ -28,10 +28,8 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
-import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.zip.ZipEntry;
@@ -288,7 +286,7 @@ final class Installer {
                     && (asset.getDeclaredLength() < 0 || asset.getDeclaredLength() == length);
             File fd = new File("/proc/self/fd/" + asset.getParcelFileDescriptor().getFd());
             space.check(whole ? IpaSpace.payloadBytes(fd) : 0);
-            Set<String> symlinks = whole ? IpaPayload.readSymlinkEntries(fd) : Collections.emptySet();
+            IpaPayload.Symlinks symlinks = whole ? IpaPayload.readSymlinks(fd) : IpaPayload.Symlinks.EMPTY;
             try (ZipInputStream zip = new ZipInputStream(new BufferedInputStream(asset.createInputStream(), 1 << 16))) {
                 return extract(to, store, job, zip, space, symlinks);
             }
@@ -296,7 +294,7 @@ final class Installer {
     }
 
     private static int extract(File to, InstallJobs store, InstallJobs.Job job,
-                               ZipInputStream zip, IpaSpace space, Set<String> symlinks) throws IOException {
+                               ZipInputStream zip, IpaSpace space, IpaPayload.Symlinks symlinks) throws IOException {
         boolean any = false, payload = false;
         InstallJobs.Payload entries = new InstallJobs.Payload();
         File payloadRoot = new File(to.getCanonicalFile(), "Payload");
@@ -305,25 +303,28 @@ final class Installer {
         byte[] buf = new byte[1 << 16];
         for (ZipEntry e; (e = zip.getNextEntry()) != null; ) {
             any = true;
+            boolean isSymlink = symlinks.nextIsSymlink(e.getName());
             // macOS stores a file's extended attributes as ._NAME beside it, and the daemon counts
             // Payload/._Name.app as a second app: leave them out, as scripts/install-ipa.sh does.
             if (IpaPayload.sidecar(e.getName())) continue;
             File f = entries.entry(to, e.getName());
             if (f == null) continue;
             payload = true;
-            space.entry();
             if (e.isDirectory()) {
+                pendingSymlinks.remove(f);
+                space.entry();
                 f.mkdirs();
                 continue;
             }
-            if (symlinks.contains(e.getName())) {
+            if (isSymlink) {
                 String target = readSymlinkTarget(zip);
-                if (target != null && IpaPayload.symlinkTargetSafe(payloadRoot, f, target)
-                        && !pendingSymlinks.containsKey(f)) {
+                if (target != null && IpaPayload.symlinkTargetSafe(payloadRoot, f, target)) {
                     pendingSymlinks.put(f, target);
                 }
                 continue;
             }
+            pendingSymlinks.remove(f);
+            space.entry();
             f.getParentFile().mkdirs();
             try (OutputStream out = new FileOutputStream(f)) {
                 for (int n; (n = zip.read(buf)) > 0; ) {
@@ -338,7 +339,7 @@ final class Installer {
                 }
             }
         }
-        createSymlinks(payloadRoot, pendingSymlinks);
+        createSymlinks(payloadRoot, pendingSymlinks, space);
         space.check(0);
         return !any ? -1 : payload ? 0 : 1;
     }
@@ -353,7 +354,8 @@ final class Installer {
         return new String(buf, 0, total, StandardCharsets.UTF_8);
     }
 
-    private static void createSymlinks(File payloadRoot, Map<File, String> pending) throws IOException {
+    private static void createSymlinks(File payloadRoot, Map<File, String> pending,
+                                      IpaSpace space) throws IOException {
         if (pending.isEmpty()) return;
         Path root = payloadRoot.toPath().toAbsolutePath().normalize();
         // Defer symlink creation until regular entries finish so extracted writes cannot traverse them.
@@ -361,9 +363,11 @@ final class Installer {
             File linkFile = entry.getKey();
             File parent = linkFile.getParentFile();
             if (parent == null) continue;
-            parent.mkdirs();
-            if (hasSymlinkAncestor(parent.toPath().toAbsolutePath().normalize(), root)) continue;
+            Path parentPath = parent.toPath().toAbsolutePath().normalize();
+            if (hasSymlinkAncestor(parentPath, root)) continue;
             if (Files.exists(linkFile.toPath(), LinkOption.NOFOLLOW_LINKS)) continue;
+            space.entry();
+            parent.mkdirs();
             try {
                 Os.symlink(entry.getValue(), linkFile.getPath());
             } catch (ErrnoException x) {
