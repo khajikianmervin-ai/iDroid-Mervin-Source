@@ -98,15 +98,28 @@ public final class InstallJobsTest {
         }
     }
 
+    private static void handoff(File home) {
+        InstallJobs store = new InstallJobs(home);
+        String id = InstallJobs.newId();
+        File pending = new File(store.inbox, id);
+        File claim = new File(home, "root/private/var/mobile/Library/iDroidInstallTransactions/" + id);
+        check(!store.guestBusy());
+        check(pending.mkdirs() && store.guestBusy());
+        check(claim.mkdirs() && pending.renameTo(new File(claim, "input")));
+        check(store.guestBusy());
+        InstallJobs.deletePart(claim);
+        check(!store.guestBusy());
+    }
+
     public static void main(String[] args) throws Exception {
         File home = Files.createTempDirectory("ipa-job-test").toFile();
         try {
+            handoff(new File(home, "handoff"));
             clipboard(home);
             helper(home);
             metadata(new File(home, "metadata"));
             shares(new File(home, "shares"));
             InstallJobs store = new InstallJobs(home);
-            check(!store.guestBusy());
             File staged = new File(store.inbox, "malformed.part");
             check(InstallJobs.payloadFile(staged, "iTunesMetadata.plist") == null);
             check(InstallJobs.payloadFile(staged, "Payload/Reader.app/Info.plist")
@@ -145,7 +158,6 @@ public final class InstallJobsTest {
             write(source, "original");
             write(new File(part, "Payload/tmp"), "partial");
             write(new File(pending, "Payload/Reader.app/Info.plist"), "app");
-            check(store.guestBusy());
             a.bytes = 32768;
             store.save(a, "unpacking", "");
             store.save(b, "waiting", "");
@@ -182,7 +194,6 @@ public final class InstallJobsTest {
             check(claim.mkdirs() && pending.renameTo(new File(claim, "input")));
             store.recover();
             check(store.list().get(0).stage.equals("waiting"));
-            check(store.guestBusy());
             write(rollback, "keep");
             for (String stage : new String[]{"checking","moving","registering","restoring","recovery","restored"}) {
                 write(receipt, stage + "\nmessage");
