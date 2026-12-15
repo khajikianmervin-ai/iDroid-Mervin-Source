@@ -259,6 +259,25 @@ uint32_t default_owner(const char* host_path, int fd) {
   return 0;
 }
 
+// An app runs as mobile and does not own its bundle, so iOS refuses it changes there. Only
+// mobile and only the apps' directory are asked: elsewhere a file recorded as root's here is
+// often a service's own on a device, and the full check would refuse that service.
+int app_bundle_denies(const char* host_path, uint32_t euid, uint32_t egid, bool existing) {
+  constexpr uint32_t kMobile = 501;
+  if (euid != kMobile || !strstr(host_path, "/private/var/containers/Bundle/Application/")) return 0;
+  struct ::stat st;
+  if (existing && lstat(host_path, &st) != 0) return 0;  // the call itself says what is missing
+  char parent[path::kMax];
+  const size_t length = static_cast<size_t>(strrchr(host_path, '/') - host_path);
+  if (length >= sizeof parent) return 0;
+  memcpy(parent, host_path, length);
+  parent[length] = 0;
+  if (stat(parent, &st) != 0) return 0;
+  apply_guest_mode(st, parent, -1);
+  const int shift = st.st_uid == euid ? 6 : st.st_gid == egid ? 3 : 0;
+  return ((st.st_mode >> shift) & 3) == 3 ? 0 : EACCES_;  // write and search
+}
+
 int set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool follow, bool is_new) {
   if (host_path ? is_macos_sealed_host_path(host_path) : is_macos_sealed_fd(fd)) return EROFS_;
   uint32_t v[2] = {uid, gid};
