@@ -323,13 +323,15 @@ public final class SettingsActivity extends Activity {
         }
         Gpu.RefreshMode refresh = Gpu.RefreshMode.current(this);
         LinearLayout rate = group(null);
-        row(rate, getString(R.string.settings_refresh), getString(refresh.detail), v -> chooseRefreshMode(refresh));
+        ui.row(rate, getString(R.string.settings_refresh), getString(refresh.detail),
+                R.string.settings_refresh_help, v -> chooseRefreshMode(refresh));
         ui.footer(rate, Device.current(this).words(getString(R.string.display_next_boot)));
         if (Gpu.carriesTurnip(this)) {
             Gpu.TurnipMode mode = Gpu.TurnipMode.current(this);
-            LinearLayout gpu = group(null);
-            row(gpu, getString(R.string.settings_turnip_mode),
-                    getString(R.string.settings_turnip_detail, getString(mode.label)), v -> chooseTurnipMode(mode));
+            LinearLayout gpu = group(getString(R.string.settings_advanced_graphics));
+            ui.row(gpu, getString(R.string.settings_turnip_mode),
+                    getString(R.string.settings_turnip_detail, getString(mode.label)),
+                    R.string.settings_turnip_help, v -> chooseTurnipMode(mode));
             ui.footer(gpu, Device.current(this).words(getString(R.string.display_next_boot)));
         }
         if (Device.current(this) == Device.PHONE) {
@@ -353,8 +355,10 @@ public final class SettingsActivity extends Activity {
         }
         g = group(null);
         row(g, getString(R.string.settings_feedback), getString(R.string.settings_feedback_detail), v -> feedback());
-        logsDetail = row(g, getString(R.string.settings_logs), getString(R.string.settings_logs_detail), v -> shareLogs());
+        logsDetail = ui.row(g, getString(R.string.settings_logs), getString(R.string.settings_logs_detail),
+                R.string.settings_logs_help, v -> shareLogs());
         if (collecting) logsDetail.setText(R.string.logs_collecting);
+        g = group(getString(R.string.settings_developer_diagnostics));
         row(g, getString(R.string.diag_title), null, v -> diagnostics.show(this));
         row(g, getString(R.string.exit_title), getString(R.string.exit_detail), v -> ExitReport.preview(this));
         if (Device.current(this).ios())
@@ -427,6 +431,10 @@ public final class SettingsActivity extends Activity {
             android.widget.Toast.makeText(this, R.string.settings_device_busy, android.widget.Toast.LENGTH_LONG).show();
             return;
         }
+        if (Installer.busy()) {  // an IPA unpacked into a root: the deletion would wait for it
+            android.widget.Toast.makeText(this, R.string.settings_delete_system_installing, android.widget.Toast.LENGTH_LONG).show();
+            return;
+        }
         java.util.List<Device> installed = new java.util.ArrayList<>();
         for (Device d : Device.listed()) if (d.installed(this)) installed.add(d);
         String[] names = new String[installed.size()];
@@ -450,22 +458,39 @@ public final class SettingsActivity extends Activity {
                 .setNegativeButton(android.R.string.cancel, null)
                 .setPositiveButton(R.string.settings_delete_system_delete, (dialog, which) -> {
                     if (DownloadService.running() || deleting) return;
+                    if (Installer.busy()) {  // an IPA came while the dialog was open
+                        android.widget.Toast.makeText(this, R.string.settings_delete_system_installing, android.widget.Toast.LENGTH_LONG).show();
+                        return;
+                    }
                     deleting = true;
                     final android.content.Context app = getApplicationContext();
                     new Thread(() -> {
-                        boolean moved = Kernel.deleteSystem(app, d);
+                        // Between the IPA worker's tasks: none is unpacking into this root as it
+                        // goes, and the ones after leave it alone.
+                        boolean moved;
+                        try {
+                            moved = Installer.between(() -> Kernel.deleteSystem(app, d));
+                        } catch (Exception e) {
+                            android.util.Log.e("iDroid", "cannot delete the system of " + d.name, e);
+                            moved = false;
+                        }
+                        final boolean all = moved;
                         runOnUiThread(() -> {
                             if (now) {
-                                // As after a switch: the app opens again, at the guide's firmware step.
-                                startActivity(new android.content.Intent(app, MainActivity.class)
-                                        .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
-                                                | android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK));
+                                // The app opens again at the guide's firmware step: this device went
+                                // through the steps before it already. A root that could not be moved
+                                // is still there to boot, as after a switch.
+                                android.content.Intent open = d.installed(app)
+                                        ? new android.content.Intent(app, MainActivity.class)
+                                        : new android.content.Intent(app, SetupActivity.class).putExtra(SetupActivity.FIRMWARE_STEP, true);
+                                startActivity(open.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
+                                        | android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK));
                                 finish();
                             } else if (!isFinishing() && !isDestroyed()) {
                                 render();
                             }
                             deleting = false;
-                            finishDeleting(moved ? null : app.getString(R.string.settings_delete_system_failed));
+                            finishDeleting(all ? null : app.getString(R.string.settings_delete_system_failed));
                         });
                     }, "delete system").start();
                 })
@@ -494,9 +519,11 @@ public final class SettingsActivity extends Activity {
         }, "delete system files").start();
     }
 
+    /** A backing scale and its pixels; at 2× iOS has no status-bar layout, so the clock is not shown. */
     private String qualityLabel(PhoneDisplay mode) {
-        return mode.quality == PhoneDisplay.AUTO ? getString(R.string.phone_quality_auto)
-                : mode.scale + "× · " + mode.mode();
+        if (mode.quality == PhoneDisplay.AUTO) return getString(R.string.phone_quality_auto);
+        String label = mode.scale + "× · " + mode.mode();
+        return mode.scale == 2 ? label + " · " + getString(R.string.phone_quality_no_clock) : label;
     }
 
     private void chooseDisplay(android.content.SharedPreferences prefs, PhoneDisplay current, boolean zoom) {

@@ -5,8 +5,8 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <fcntl.h>
+#include <linux/tcp.h>
 #include <net/if.h>
-#include <netinet/tcp.h>
 #include <sys/eventfd.h>
 #include <sys/inotify.h>
 #include <sys/ioctl.h>
@@ -1243,6 +1243,136 @@ Sys connect_socket(int fd, Address& dst) {
   return result;
 }
 
+// XNU truncates a socket option to the caller's buffer, including a zero-length
+// request. Use copyout for both objects: neither pointer need be aligned or writable.
+template <typename T>
+Sys option_result(const uint64_t* a, const T& value) {
+  socklen_t n = 0;
+  if (a[3] && !copy_in(&n, a[4], sizeof n)) return Sys::fail(d::EFAULT_);
+  n = std::min<socklen_t>(n, sizeof value);
+  if ((n && !copy_out(a[3], &value, n)) || !copy_out(a[4], &n, sizeof n)) return Sys::fail(d::EFAULT_);
+  return Sys::ok();
+}
+
+// SO_NREAD counts the first datagram or all readable stream bytes. Like SO_NWRITE
+// it must leave both the data and any pending connection error in place.
+Sys queued_bytes(int fd, const uint64_t* a, bool read) {
+  int bytes = 0;
+  if (ioctl(fd, read ? FIONREAD : TIOCOUTQ, &bytes) < 0) {
+    // Linux refuses both queries on a TCP listener, whose byte queues are empty.
+    int error = errno, listening = 0;
+    socklen_t n = sizeof listening;
+    if (error != EINVAL || getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &n) || !listening)
+      return Sys::fail(d::err(error));
+    bytes = 0;
+  }
+  return option_result(a, bytes);
+}
+
+// Darwin sys/socket.h: SO_LINGER uses hundredths of a second, SO_LINGER_SEC
+// and Linux SO_LINGER use seconds. Round positive fractions up on Linux: zero
+// would turn a graceful close into a reset. XNU stores a signed 16-bit tick count.
+Sys socket_linger(int fd, const uint64_t* a, bool get, bool ticks) {
+  linger value{};
+  if (get) {
+    socklen_t n = sizeof value;
+    if (getsockopt(fd, SOL_SOCKET, SO_LINGER, &value, &n)) return Sys::fail(d::err(errno));
+    if (ticks) value.l_linger *= 100;
+    return option_result(a, value);
+  }
+  if (a[4] < sizeof value) return Sys::fail(d::EINVAL_);
+  if (!copy_in(&value, a[3], sizeof value)) return Sys::fail(d::EFAULT_);
+  if (value.l_linger < 0 || value.l_linger > (ticks ? INT16_MAX : INT16_MAX / 100))
+    return Sys::fail(d::err(EDOM));
+  if (ticks) value.l_linger = (value.l_linger + 99) / 100;
+  return host(setsockopt(fd, SOL_SOCKET, SO_LINGER, &value, sizeof value));
+}
+
+// Network.framework asks for both Darwin TCP_CONNECTION_INFO and TCP_INFO. They
+// describe the same connection, but even their first four bytes differ. Layouts:
+// XNU bsd/netinet/{tcp.h,tcp_private.h} (Darwin 27). Leave unavailable counters
+// zero. The private ABI packs 64-bit counters on four-byte boundaries.
+struct ConnectionInfo {
+  uint8_t state, send_scale, receive_scale, pad;
+  uint32_t options, flags, rto, mss, threshold, cwnd, send_window, queued, receive_window;
+  uint32_t last_rtt, srtt, rtt_var, fast_open;
+  uint64_t sent_packets, sent_bytes, resent_bytes, received_packets, received_bytes, reordered_bytes, resent_packets;
+};
+static_assert(sizeof(ConnectionInfo) == 112);
+
+#pragma pack(push, 4)
+struct TcpInfo {
+  uint8_t state, options, send_scale, receive_scale;
+  uint32_t flags, rto, send_mss, receive_mss, last_rtt, srtt, rtt_var, min_rtt;
+  uint32_t threshold, cwnd, receive_window, send_window, send_next, receive_next, last_interface, queued;
+  uint64_t sent_packets, sent_bytes, resent_bytes, unacked_bytes, received_packets, received_bytes;
+  uint8_t reserved[168];
+  uint64_t resent_packets;
+  uint8_t tail[132];
+};
+#pragma pack(pop)
+static_assert(offsetof(TcpInfo, sent_packets) == 68 && offsetof(TcpInfo, resent_packets) == 284);
+static_assert(sizeof(TcpInfo) == 424);
+
+// Linux include/net/tcp_states.h -> Darwin netinet/tcp_fsm.h.
+uint8_t tcp_state(uint8_t state) {
+  constexpr uint8_t states[] = {0, 4, 2, 3, 6, 9, 10, 0, 5, 8, 1, 7, 3};
+  return state < std::size(states) ? states[state] : 0;
+}
+
+Sys tcp_info_option(int fd, const uint64_t* a, bool public_info) {
+  // Linux appends fields to tcp_info. On older kernels the unreturned tail
+  // stays zero. The receive window is newer than some build hosts' headers.
+  tcp_info t{};
+  socklen_t len = sizeof t;
+  if (getsockopt(fd, IPPROTO_TCP, TCP_INFO, &t, &len)) return Sys::fail(d::err(errno));
+  auto ms = [](uint32_t us) { return us / 1000 + (us % 1000 != 0); };
+  auto bytes = [&](uint32_t segments) {
+    return static_cast<uint32_t>(std::min<uint64_t>(uint64_t{segments} * t.tcpi_snd_mss, UINT32_MAX));
+  };
+  TcpInfo info{};
+  info.state = tcp_state(t.tcpi_state);
+  info.options = t.tcpi_options & 0xf;  // timestamps, SACK, window scaling, ECN
+  info.send_scale = t.tcpi_snd_wscale;
+  info.receive_scale = t.tcpi_rcv_wscale;
+  info.flags = t.tcpi_ca_state == TCP_CA_Recovery || t.tcpi_ca_state == TCP_CA_Loss;
+  info.rto = ms(t.tcpi_rto);
+  info.send_mss = t.tcpi_snd_mss;
+  info.receive_mss = t.tcpi_rcv_mss;
+  info.srtt = ms(t.tcpi_rtt);
+  info.rtt_var = ms(t.tcpi_rttvar);
+  info.min_rtt = ms(t.tcpi_min_rtt);
+  info.threshold = bytes(t.tcpi_snd_ssthresh);
+  info.cwnd = bytes(t.tcpi_snd_cwnd);
+  auto windows = [&]<typename T>(const T& tcp) {
+    if constexpr (requires { tcp.tcpi_snd_wnd; }) info.send_window = tcp.tcpi_snd_wnd;
+    if constexpr (requires { tcp.tcpi_rcv_wnd; }) info.receive_window = tcp.tcpi_rcv_wnd;
+  };
+  windows(t);
+  int queued = 0;
+  if (info.state >= 4 && !ioctl(fd, TIOCOUTQ, &queued) && queued > 0) info.queued = queued;
+  if (info.queued > t.tcpi_notsent_bytes) info.unacked_bytes = info.queued - t.tcpi_notsent_bytes;
+  info.sent_packets = t.tcpi_data_segs_out;
+  info.sent_bytes = t.tcpi_bytes_sent;
+  info.resent_bytes = t.tcpi_bytes_retrans;
+  info.resent_packets = t.tcpi_total_retrans;
+  info.received_packets = t.tcpi_data_segs_in;
+  info.received_bytes = t.tcpi_bytes_received;
+  if (public_info) {
+    ConnectionInfo result{info.state, info.send_scale, info.receive_scale, 0,
+                          info.options, info.flags, info.rto, info.send_mss, info.threshold, info.cwnd,
+                          info.send_window, info.queued, info.receive_window, info.last_rtt, info.srtt,
+                          info.rtt_var, 0, info.sent_packets, info.sent_bytes, info.resent_bytes,
+                          info.received_packets, info.received_bytes, 0, info.resent_packets};
+    return option_result(a, result);
+  }
+  sockaddr_storage peer{};
+  len = sizeof peer;
+  if (!getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &len))
+    info.last_interface = loopback(peer) ? 1 : kInterfaceIndex;
+  return option_result(a, info);
+}
+
 Sys socket_option(int fd, const uint64_t* a, bool get) {
   int level = a[1], opt = a[2];
   int domain;
@@ -1275,9 +1405,6 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
   bool uuid_policy = false;  // NECP / delegation uuid_t (16-byte) options
   bool bytes_policy = false; // variable-length NECP attributes option
   bool is_timeval = false;
-  bool is_linger_ticks = false;  // Darwin SO_LINGER (0x80): 1/100 s ticks <-> Linux seconds
-  bool is_linger_sec = false;    // Darwin SO_LINGER_SEC (0x1080): seconds
-  unsigned long ioctl_q = 0;  // FIONREAD / TIOCOUTQ for SO_NREAD / SO_NWRITE
   if (level == 0xffff) {
     // Darwin SOL_SOCKET option numbers (XNU bsd/sys/socket.h & bsd/sys/socket_private.h).
     constexpr int kSoReuseAddr = 0x0004;
@@ -1320,8 +1447,7 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       case kSoReuseAddr: opt = SO_REUSEADDR; break;
       case kSoKeepAlive: opt = SO_KEEPALIVE; break;
       case kSoBroadcast: opt = SO_BROADCAST; break;
-      case kSoLinger: opt = SO_LINGER; is_linger_ticks = true; break;
-      case kSoLingerSec: opt = SO_LINGER; is_linger_sec = true; break;
+      case kSoLinger: case kSoLingerSec: return socket_linger(fd, a, get, opt == kSoLinger);
       case kSoOobInline: opt = SO_OOBINLINE; break;
       case kSoReusePort: opt = SO_REUSEPORT; break;
       case kSoSndBuf: opt = SO_SNDBUF; break;
@@ -1333,16 +1459,12 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       case kSoError: opt = SO_ERROR; break;
       case kSoType: opt = SO_TYPE; break;
       case kSoNread:
+      case kSoNwrite:
         if (!get) return Sys::fail(d::ENOPROTOOPT_);
-        ioctl_q = FIONREAD;
-        break;
+        return queued_bytes(fd, a, opt == kSoNread);
       case kSoNoSigPipe:
         if (!get) return Sys::ok();  // send uses MSG_NOSIGNAL
         nosigpipe = true;
-        break;
-      case kSoNwrite:
-        if (!get) return Sys::fail(d::ENOPROTOOPT_);
-        ioctl_q = TIOCOUTQ;
         break;
       case kSoNoAddrErr:
       case kSoRestrictions:
@@ -1372,42 +1494,33 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     }
   } else if (level == IPPROTO_IP && opt == 3) {
     opt = IP_TOS;
-  } else if (level == IPPROTO_TCP && opt == 1) {
-    opt = TCP_NODELAY;
+  } else if (level == IPPROTO_TCP) {
+    if (opt == 1) opt = TCP_NODELAY;
+    else if (opt == 0x106 || opt == 0x200 || opt == 0x201) {
+      int type;
+      socklen_t size = sizeof type;
+      if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &size)) return Sys::fail(d::err(errno));
+      if (type != SOCK_STREAM) return Sys::fail(d::EINVAL_);
+      if (opt != 0x201) {
+        if (!get) return Sys::fail(d::ENOPROTOOPT_);
+        return tcp_info_option(fd, a, opt == 0x106);
+      }
+      // TCP_NOTSENT_LOWAT is in bytes on both hosts. Darwin rejects a negative threshold.
+      int value;
+      if (!get) {
+        if (a[4] < sizeof value) return Sys::fail(d::EINVAL_);
+        if (!copy_in(&value, a[3], sizeof value)) return Sys::fail(d::EFAULT_);
+        if (value < 0) return Sys::fail(d::EINVAL_);
+        return host(setsockopt(fd, level, TCP_NOTSENT_LOWAT, &value, sizeof value));
+      }
+      size = sizeof value;
+      if (getsockopt(fd, level, TCP_NOTSENT_LOWAT, &value, &size)) return Sys::fail(d::err(errno));
+      return option_result(a, value);
+    } else return Sys::fail(d::ENOPROTOOPT_);
   } else if (level == IPPROTO_IPV6 && opt == 27) {
     opt = IPV6_V6ONLY;
   } else if (!out_if) {
     return Sys::fail(d::ENOPROTOOPT_);
-  }
-  if (is_linger_ticks || is_linger_sec) {
-    if (!get) {
-      if (a[4] != sizeof(linger)) return Sys::fail(d::EINVAL_);
-      if (!vm::range_in_guest(a[3], sizeof(linger))) return Sys::fail(d::EFAULT_);
-      linger l{};
-      memcpy(&l, gp<void>(a[3]), sizeof l);
-      if (l.l_onoff) {
-        if (l.l_linger < 0) return Sys::fail(d::EINVAL_);
-        if (is_linger_ticks && l.l_linger > 0) {
-          l.l_linger = (l.l_linger / 100) + ((l.l_linger % 100) ? 1 : 0);
-        }
-      } else {
-        l.l_linger = 0;
-      }
-      return host(setsockopt(fd, level, opt, &l, sizeof l));
-    }
-    if (!vm::range_in_guest(a[4], sizeof(socklen_t))) return Sys::fail(d::EFAULT_);
-    auto* len = gp<socklen_t>(a[4]);
-    if (*len < sizeof(linger)) return Sys::fail(d::EINVAL_);
-    if (!vm::range_in_guest(a[3], sizeof(linger))) return Sys::fail(d::EFAULT_);
-    linger l{};
-    socklen_t llen = sizeof l;
-    if (getsockopt(fd, level, opt, &l, &llen) < 0) return Sys::fail(d::err(errno));
-    if (is_linger_ticks && l.l_linger > 0) {
-      l.l_linger = l.l_linger > INT_MAX / 100 ? INT_MAX : l.l_linger * 100;
-    }
-    memcpy(gp<void>(a[3]), &l, sizeof l);
-    *len = sizeof l;
-    return Sys::ok();
   }
   if (uuid_policy) {
     constexpr socklen_t kUuidSize = 16;
@@ -1463,14 +1576,12 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
   }
   if (!vm::range_in_guest(a[4], sizeof(socklen_t))) return Sys::fail(d::EFAULT_);
   auto* len = gp<socklen_t>(a[4]);
-  if (out_if || nosigpipe || policy || ioctl_q || (level == SOL_SOCKET && opt == SO_ERROR)) {
+  if (out_if || nosigpipe || policy || (level == SOL_SOCKET && opt == SO_ERROR)) {
     if (!vm::range_in_guest(a[3], sizeof(int))) return Sys::fail(d::EFAULT_);
     if (*len < sizeof(int)) return Sys::fail(d::EINVAL_);
     int value = 0;
     *len = sizeof value;
-    if (ioctl_q) {
-      if (ioctl(fd, ioctl_q, &value) < 0) return Sys::fail(d::err(errno));
-    } else if (nosigpipe) {
+    if (nosigpipe) {
       value = 1;
     } else if (policy) {
       value = 0;

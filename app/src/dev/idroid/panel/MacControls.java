@@ -25,13 +25,12 @@ import java.util.function.Supplier;
 
 /**
  * Minimal desktop input overlay for macOS (Device.MAC): a floating keyboard toggle that opens
- * Android's soft keyboard (IME) and a compact Mac modifier bar (Esc, Tab, Ctrl, Opt, Cmd,
- * arrows, Spotlight), translating IME text and physical USB/Bluetooth KeyEvents into USB HID
- * keyboard usage page (0x07) packets over PanelLink.
+ * Android's soft keyboard (IME) and a compact Mac key bar, translating IME text and physical
+ * USB/Bluetooth KeyEvents into USB HID keyboard usage page (0x07) packets over PanelLink.
  */
 final class MacControls extends FrameLayout {
     // USB HID Keyboard/Keypad usage codes (page 0x07).
-    private static final int HID_RETURN = 0x28;
+    private static final int HID_RETURN = PanelLink.USAGE_RETURN;
     private static final int HID_ESCAPE = 0x29;
     private static final int HID_BACKSPACE = 0x2A;
     private static final int HID_TAB = 0x2B;
@@ -51,9 +50,6 @@ final class MacControls extends FrameLayout {
     private static final int HID_LGUI = MacKeyMap.HID_LGUI;
     private static final int HID_RALT = MacKeyMap.HID_RALT;
     private static final int HID_RGUI = MacKeyMap.HID_RGUI;
-    private static final int ALT_GUI_MASK =
-            (1 << (HID_LALT - HID_LCTRL)) | (1 << (HID_LGUI - HID_LCTRL))
-            | (1 << (HID_RALT - HID_LCTRL)) | (1 << (HID_RGUI - HID_LCTRL));
     static final String PREFS = "mac-controls", PREF_SWAP_ALT_CMD = "swap-alt-cmd";
 
     private final Supplier<PanelLink> linkSupplier;
@@ -64,7 +60,7 @@ final class MacControls extends FrameLayout {
     private TextView ctrlBtn, altBtn, cmdBtn, swapAltCmdBtn;
     private boolean ctrlLatched, altLatched, cmdLatched, swapAltCmd;
     private boolean keyboardOpen;
-    private int pressedModifiers;
+    private final java.util.BitSet pressedKeys = new java.util.BitSet();
     private boolean hideOverlay, hardwareKeyboard;
     private Runnable onExternalToggle;
 
@@ -78,7 +74,7 @@ final class MacControls extends FrameLayout {
         inputSink = new InputSink(context);
         addView(inputSink, new LayoutParams(1, 1, Gravity.TOP | Gravity.START));
 
-        // Compact Mac modifier strip shown at top-center only while soft keyboard is open.
+        // The Mac key bar is visible at the top while the soft keyboard is open.
         HorizontalScrollView barScroll = new HorizontalScrollView(context);
         barScroll.setHorizontalScrollBarEnabled(false);
         LinearLayout bar = new LinearLayout(context);
@@ -89,6 +85,7 @@ final class MacControls extends FrameLayout {
 
         bar.addView(keyChip("Esc", v -> tapHid(HID_ESCAPE, false)));
         bar.addView(keyChip("Tab", v -> tapHid(HID_TAB, false)));
+        bar.addView(keyChip("Caps Lock", v -> tapHid(MacKeyMap.HID_CAPS_LOCK, false)));
         ctrlBtn = keyChip("⌃", v -> toggleModifier(HID_LCTRL));
         altBtn = keyChip("⌥", v -> toggleModifier(HID_LALT));
         cmdBtn = keyChip("⌘", v -> toggleModifier(HID_LGUI));
@@ -187,14 +184,12 @@ final class MacControls extends FrameLayout {
         }
     }
 
-    /** Releases all latched and physically held modifier keys (e.g. on focus loss). */
-    void releaseAllModifiers() {
+    /** Android may deliver the matching key-up to a different window after focus moves. */
+    void releaseAllKeys() {
+        for (int key = pressedKeys.nextSetBit(0); key >= 0; key = pressedKeys.nextSetBit(key + 1))
+            sendHid(key, false);
+        pressedKeys.clear();
         releaseLatchedModifiers();
-        int mask = pressedModifiers;
-        pressedModifiers = 0;
-        for (int i = 0; i < 8; i++) {
-            if ((mask & (1 << i)) != 0) sendHid(HID_LCTRL + i, false);
-        }
     }
 
     void reloadPrefs() {
@@ -241,11 +236,7 @@ final class MacControls extends FrameLayout {
             if (swapAltCmd) usage = MacKeyMap.swapAltCmdUsage(usage);
             boolean mod = MacKeyMap.isModifier(usage);
             if (down && e.getRepeatCount() > 0 && mod) return true;
-            if (mod) {
-                int bit = 1 << (usage - HID_LCTRL);
-                if (down) pressedModifiers |= bit;
-                else pressedModifiers &= ~bit;
-            }
+            pressedKeys.set(usage, down);
             sendHid(usage, down);
             if (!down && !mod) releaseLatchedModifiers();
             return true;
@@ -278,11 +269,10 @@ final class MacControls extends FrameLayout {
 
     private void toggleSwapAltCmd() {
         releaseLatchedModifiers();
-        pressedModifiers &= ~ALT_GUI_MASK;
-        sendHid(HID_LALT, false);
-        sendHid(HID_LGUI, false);
-        sendHid(HID_RALT, false);
-        sendHid(HID_RGUI, false);
+        for (int key : new int[]{HID_LALT, HID_LGUI, HID_RALT, HID_RGUI}) {
+            pressedKeys.clear(key);
+            sendHid(key, false);
+        }
         swapAltCmd = !swapAltCmd;
         getContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                 .edit().putBoolean(PREF_SWAP_ALT_CMD, swapAltCmd).apply();

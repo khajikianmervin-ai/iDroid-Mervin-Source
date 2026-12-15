@@ -67,8 +67,9 @@ final class HomeReady {
 
     private synchronized void check() {
         if (observer == null) return;
-        boolean ready = new File(dir, NAME).exists();
-        panel.onReady(ready);
+        File f = new File(dir, NAME);
+        boolean ready = f.exists();
+        panel.onReady(ready, ready ? f.lastModified() : 0L);
         if (ready) share.start();
     }
 }

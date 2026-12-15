@@ -8,6 +8,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -24,6 +25,7 @@
 #include "../../kernel/iokit.h"
 #include "../../kernel/ipc.h"
 #include "../../kernel/iosurface.h"
+#include "../../kernel/log.h"
 #include "../../kernel/mig.h"
 #include "../../kernel/path.h"
 #include "../../kernel/proc.h"
@@ -65,7 +67,8 @@ Transfers& transfers() {
 }  // namespace proc
 
 namespace commpage {
-uint64_t absolute_time() { return 0; }
+static int time_reads;
+uint64_t absolute_time() { ++time_reads; return 0; }
 }  // namespace commpage
 
 namespace gpu {
@@ -96,8 +99,14 @@ void changed(bool) {}
 }  // namespace hostlink
 
 namespace battery {
+bool g_enabled = false;
+int g_interest_calls = 0;
+bool enabled() { return g_enabled; }
 bool current(Report*, int64_t*) { return false; }
-uint64_t add_interest(uint32_t, const uint64_t[8], uint64_t) { return 0; }
+uint64_t add_interest(uint32_t, const uint64_t[8], uint64_t) {
+  ++g_interest_calls;
+  return 0xBEEF;
+}
 }  // namespace battery
 
 namespace wifi {
@@ -331,6 +340,48 @@ static void test_touch_startup() {
   send(Input::kTouch, 1, 0, 2);
   expect("ready touchscreen receives both down and up", touch_down_tail != 0 && touch[2] > touch_down_tail, 1);
   expect("ready direct touch does not move the trackpad queue", pointer[2], pointer_tail);
+
+  const uint32_t saved = g_log_mask;
+  for (bool trace : {false, true}) {
+    g_log_mask = trace ? static_cast<uint32_t>(Log::kFrames) : 0;
+    commpage::time_reads = 0;
+    for (uint32_t phase : {0u, 1u, 2u}) send(Input::kTouch, 1, 0, phase);
+    expect(trace ? "only a move samples arrival time" : "one timestamp per touch event",
+           commpage::time_reads, trace ? 4 : 3);
+  }
+  g_log_mask = saved;
+}
+
+// A request that answers with one port: what it names.
+static uint64_t ask_port(uint32_t id, mig::Kobj kind, uint64_t kobj_data, const std::string& data = {}) {
+  mig::Request rq{};
+  rq.id = id;
+  rq.kobj_data = kobj_data;
+  rq.data = reinterpret_cast<const uint8_t*>(data.data());
+  rq.data_size = static_cast<uint32_t>(data.size());
+  mig::ReplySpec out;
+  if (!iokit::serve(kind, rq, out) || out.ret || out.ports.size() != 1 || out.ports[0] < 0x4000) return ~0ull;
+  return out.ports[0] - 0x4000;
+}
+
+// Threads that look services up and open them all at once, from the process's first call on, which
+// loads the registry: each gets its own iterator and its own connection, to the service it asked for.
+static constexpr int kThreads = 8, kRounds = 4000;
+static std::atomic<int> g_ready{0}, g_wrong_match{0}, g_wrong_connection{0};
+static void* use_services(void* arg) {
+  const uint64_t node = reinterpret_cast<uintptr_t>(arg) & 1;  // the root or the service
+  std::string match, type;
+  putCStr(match, "<dict><key>IOProviderClass</key><string>TestService</string></dict>");
+  put32(type, 0);
+  g_ready.fetch_add(1);
+  while (g_ready.load() < kThreads) {}
+  for (int i = 0; i < kRounds; ++i) {
+    const uint64_t iter = ask_port(2804, mig::Kobj::kIoObject, 0, match);  // io_service_get_matching_services
+    if (ask_port(2802, mig::Kobj::kIoIterator, iter) != 1) ++g_wrong_match;  // io_iterator_next
+    const uint64_t conn = ask_port(2862, mig::Kobj::kIoObject, node, type);  // io_service_open_extended
+    if (ask_port(2817, mig::Kobj::kIoConnect, conn) != node) ++g_wrong_connection;  // io_connect_get_service
+  }
+  return nullptr;
 }
 
 int main() {
@@ -371,6 +422,13 @@ int main() {
       {"name", Val("iDroidCamera")}, {"class", Val("AppleCamera")}, {"id", Val(5)},
       {"chain", Val::arrOf({Val("AppleCamera"), Val("IOService")})},
   });
+  Val powerSource = Val::dictOf({
+      {"name", Val("AppleSmartBattery")}, {"class", Val("AppleSmartBattery")}, {"id", Val(6)},
+      {"planes", Val(1)},
+      {"chain", Val::arrOf({Val("AppleSmartBattery"), Val("IOPMPowerSource"), Val("IOService")})},
+      {"props", Val::dictOf({})},
+      {"children", Val::arrOf({})},
+  });
   Val rootVal = Val::dictOf({
       {"name", Val("Root")},
       {"class", Val("IORegistryEntry")},
@@ -378,7 +436,7 @@ int main() {
       {"id", Val(1)},
       {"planes", Val(3)},
       {"props", Val::dictOf({})},
-      {"children", Val::arrOf({service, hid_node("pointer", 3, 1, 2), hid_node("touchscreen", 4, 0xD, 4), camera})},
+      {"children", Val::arrOf({service, hid_node("pointer", 3, 1, 2), hid_node("touchscreen", 4, 0xD, 4), camera, powerSource})},
   });
   std::string registry = std::string("\xd3\x00\x00\x00", 4);
   encode(rootVal, true, registry);
@@ -410,6 +468,15 @@ int main() {
     expect(excluded ? "camera excluded" : "camera accelerated",
            child > 0 && waitpid(child, &status, 0) == child && status == 0, 1);
   }
+
+  // Run before the parent's first IOKit call so these threads race on load().
+  pthread_t threads[kThreads];
+  for (int i = 0; i < kThreads; ++i)
+    pthread_create(&threads[i], nullptr, use_services, reinterpret_cast<void*>(static_cast<uintptr_t>(i)));
+  for (pthread_t t : threads) pthread_join(t, nullptr);
+  expect("threads at once: matches of another's iterator", g_wrong_match.load(), 0);
+  expect("threads at once: connections to another's service", g_wrong_connection.load(), 0);
+
   expect("camera without GPU", ask(2860, 0, cameraClass), notFound);
 
   std::string payload;
@@ -442,6 +509,50 @@ int main() {
   expect("get_property_bytes short buffer", ask(2812, 1, text), kIOReturnIPCError);
 
   test_touch_startup();
+
+  // Battery interest registration must succeed when the battery link is enabled even
+  // before the first reading arrives (late host connection after wait_for_report timeout).
+  {
+    std::string interest;
+    const char kType[] = "IOGeneralInterest";
+    const uint32_t size = sizeof(kType);  // includes NUL
+    const uint32_t padded = (size + 3) & ~3u;
+    put32(interest, 0);
+    put32(interest, size);
+    interest.append(kType, size);
+    interest.append(padded - size, '\0');
+    put32(interest, 1);  // ref count
+    put32(interest, 0x12345678);
+    put32(interest, 0);
+
+    std::string matchBattery;
+    putCStr(matchBattery, "<dict><key>IOProviderClass</key><string>IOPMPowerSource</string></dict>");
+    const uint64_t biter = ask_port(2804, mig::Kobj::kIoObject, 0, matchBattery);
+    const uint64_t bnode = ask_port(2802, mig::Kobj::kIoIterator, biter);
+    expect("battery node found", bnode != ~0ull, 1);
+
+    mig::Request rq{};
+    rq.id = 2869;  // io_service_add_interest_notification_64
+    rq.kobj_data = bnode;
+    rq.nports = 1;
+    rq.ports[0] = 0x100;
+    rq.data = reinterpret_cast<const uint8_t*>(interest.data());
+    rq.data_size = static_cast<uint32_t>(interest.size());
+
+    battery::g_enabled = false;
+    battery::g_interest_calls = 0;
+    mig::ReplySpec outDisabled;
+    expect("battery interest disabled without report",
+           iokit::serve(mig::Kobj::kIoObject, rq, outDisabled) && outDisabled.ret == 0 &&
+               outDisabled.reply_notifier == 0 && battery::g_interest_calls == 0, 1);
+
+    battery::g_enabled = true;
+    battery::g_interest_calls = 0;
+    mig::ReplySpec outEnabled;
+    expect("battery interest enabled before first report",
+           iokit::serve(mig::Kobj::kIoObject, rq, outEnabled) && outEnabled.ret == 0 &&
+               outEnabled.reply_notifier == 0xBEEF && battery::g_interest_calls == 1, 1);
+  }
 
   std::string rm = std::string("rm -rf ") + root;
   system(rm.c_str());

@@ -8,6 +8,7 @@
 #include <mach/mach.h>
 #include <sys/fileport.h>
 #include <net/if.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/sysctl.h>
@@ -142,12 +143,16 @@ static int refused(void) {
   socklen_t size = sizeof addr;
   struct pollfd ready = {fd, POLLOUT, 0};
   struct ConnInfo info = {};
-  int error = 0;
-  socklen_t len = sizeof error;
+  // Queue lengths and TCP statistics are observations, not a read of SO_ERROR.
+  int error = 0, queued = 0;
+  uint8_t state;
+  socklen_t len = sizeof error, bytes = sizeof queued, n = sizeof state;
   int bad = server < 0 || fd < 0 || bind(server, (struct sockaddr*)&addr, size) ||
             getsockname(server, (struct sockaddr*)&addr, &size) || fcntl(fd, F_SETFL, O_NONBLOCK) ||
             connect(fd, (struct sockaddr*)&addr, size) != -1 || errno != EINPROGRESS ||
             poll(&ready, 1, 3000) != 1 || ioctl(fd, 0xc0407398ul, &info) != -1 ||
+            getsockopt(fd, SOL_SOCKET, SO_NREAD, &queued, &bytes) ||
+            getsockopt(fd, IPPROTO_TCP, TCP_CONNECTION_INFO, &state, &n) ||
             getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) || error != ECONNREFUSED ||
             getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) || error;
   if (server >= 0) close(server);
@@ -244,7 +249,7 @@ static int listener(void) {
   socklen_t len = sizeof from;
   if (accept(ls, (struct sockaddr*)&from, &len) != -1 || errno != EWOULDBLOCK) { perror("accept, nothing waiting"); return 1; }
   int kq = kqueue();
-  struct kevent64_s ev = {.ident = ls, .filter = EVFILT_READ, .flags = EV_ADD};
+  struct kevent64_s ev = {.ident = ls, .filter = EVFILT_READ, .flags = EV_ADD | EV_ONESHOT};
   struct timespec none = {0, 50000000}, wait = {3, 0};
   if (kevent64(kq, &ev, 1, &ev, 1, 0, &none) != 0) { printf("TCP listen: readable with nothing waiting\n"); return 1; }
   int c = socket(AF_INET, SOCK_STREAM, 0);
@@ -270,9 +275,20 @@ static int listener(void) {
   bad |= ioctl(c, 0xc0407398ul, &info) || info.index != 1 || info.error || !(info.flags & 2) ||
          info.src_len != sizeof dst || info.dst_len != sizeof dst || dst.sin_family != AF_INET ||
          dst.sin_port != addr.sin_port || dst.sin_addr.s_addr != addr.sin_addr.s_addr;
+  // An accepted socket has no local connect. A reset while the dispatch
+  // filter is disabled must still be delivered when the guest enables it.
+  enum { sock_filter = -13, connected = 0x800, disconnected = 0x1000 };
+  struct kevent64_s watch = {.ident = s, .filter = sock_filter, .flags = EV_ADD | EV_DISPATCH,
+                             .fflags = connected | disconnected};
+  bad |= kevent64(kq, &watch, 1, &ev, 1, 0, &wait) != 1 || ev.filter != sock_filter || ev.fflags != connected;
+  struct linger reset = {.l_onoff = 1, .l_linger = 0};
+  bad |= setsockopt(c, SOL_SOCKET, SO_LINGER, &reset, sizeof reset) != 0;
+  close(c);
+  bad |= poll(&p, 1, 2000) != 1;
+  watch.flags = EV_ENABLE;
+  bad |= kevent64(kq, &watch, 1, &ev, 1, 0, &wait) != 1 || ev.filter != sock_filter || ev.fflags != disconnected;
   printf("TCP listen: %s\n", bad ? "failed" : "ok");
   close(s);
-  close(c);
   close(ls);
   close(kq);
   return bad;

@@ -66,6 +66,10 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0   # the base's commit, built beside this one
+      - name: Android translations
+        run: |
+          python3 tests/android/test_translations.py
+          python3 scripts/check-translations.py
       - name: NDK
         run: |
           NDK="$ANDROID_HOME/ndk/$NDK_VERSION"
@@ -115,7 +119,7 @@ jobs:
             app/src/dev/idroid/panel/FirmwareChunkLog.java tests/host/FirmwareChunkLogTest.java
           java -cp build/host/java-classes dev.idroid.panel.FirmwareChunkLogTest
           javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
-            app/src/dev/idroid/panel/IpaSpace.java tests/host/IpaSpaceTest.java
+            app/src/dev/idroid/panel/IpaPayload.java app/src/dev/idroid/panel/IpaSpace.java tests/host/IpaSpaceTest.java
           java -cp build/host/java-classes dev.idroid.panel.IpaSpaceTest
           javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
             app/src/dev/idroid/panel/IpaPayload.java tests/host/IpaPayloadTest.java
@@ -132,6 +136,9 @@ jobs:
           javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
             app/src/dev/idroid/panel/FirmwareRange.java tests/host/FirmwareRangeTest.java
           java -cp build/host/java-classes dev.idroid.panel.FirmwareRangeTest
+          javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
+            app/src/dev/idroid/panel/PanelOutbox.java tests/host/PanelOutboxTest.java
+          java -cp build/host/java-classes dev.idroid.panel.PanelOutboxTest
       # The base's ikernel, for the comparison of the two (the guest job). A pull request is
       # checked out merged into its target branch, whose commit is the merge's first parent.
       - name: ikernel of the base
@@ -170,6 +177,8 @@ jobs:
             build/host/stattest
             build/host/torchtest
             build/host/iokittest
+            build/host/threadinfotest
+            build/host/vulkanadapttest
           if-no-files-found: error
 
   scripts:
@@ -214,7 +223,7 @@ jobs:
           getconf PAGESIZE
           grep -m1 -E '^Features' /proc/cpuinfo
           grep -m1 -E '^CPU part' /proc/cpuinfo
-          file build/android/ikernel build/host/locktest build/host/pathtest build/host/waittest build/host/torchtest build/host/iokittest || true
+          file build/android/ikernel build/host/locktest build/host/pathtest build/host/waittest build/host/torchtest build/host/iokittest build/host/threadinfotest || true
       - name: Host tests
         run: |
           scripts/test-host.sh 2>&1 | tee locktest.log
@@ -333,7 +342,7 @@ jobs:
           [ "$(df --output=avail -BG "$IDROID_LOCAL_DIR" | tail -1 | tr -dc 0-9)" -ge 40 ]
       - name: fwprep
         run: |
-          chmod 755 build/android/ikernel build/host/locktest build/host/pathtest build/host/waittest build/host/iokittest build/guest/*
+          chmod 755 build/android/ikernel build/host/locktest build/host/pathtest build/host/waittest build/host/iokittest build/host/threadinfotest build/guest/*
           [ ! -e build/android/ikernel-base ] || chmod 755 build/android/ikernel-base
           scripts/build-fwprep.sh host
       - name: IPSW

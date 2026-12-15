@@ -17,6 +17,7 @@ add_executable(ikernel
   kernel/vm.cpp
   kernel/loader.cpp
   kernel/commpage.cpp
+  kernel/counter.cpp
   kernel/path.cpp
   kernel/identity.cpp
   kernel/signals.cpp
@@ -45,6 +46,7 @@ add_executable(ikernel
   kernel/memobj.cpp
   kernel/iokit.cpp
   kernel/battery.cpp
+  kernel/sensors.cpp
   kernel/torch.cpp
   kernel/wifi.cpp
   kernel/hostlink.cpp
