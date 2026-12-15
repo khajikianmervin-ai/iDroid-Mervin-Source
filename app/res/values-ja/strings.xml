@@ -178,6 +178,9 @@
 
     <string name="pad_zoom_guest">iPadOS 内で 2 本指操作を使用</string>
     <string name="pad_zoom_panel">2 本指で iPad 画面を拡大・縮小</string>
+    <string name="settings_pad_zoom">パネルのズーム</string>
+    <string name="settings_pad_zoom_on">2 本指で iPad 画面を拡大・縮小・移動します。オフにするとピンチは iPadOS へ送られます</string>
+    <string name="settings_pad_zoom_off">2 本指はピンチとして iPadOS へ送られます。オンにすると iPad 画面を拡大・縮小・移動できます</string>
 
     <string name="local_open">ローカルの IPSW を開く</string>
     <string name="local_install">ローカルの IPSW から準備中</string>

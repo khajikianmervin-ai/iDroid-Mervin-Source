@@ -178,6 +178,9 @@
 
     <string name="pad_zoom_guest">Gunakan dua jari di iPadOS</string>
     <string name="pad_zoom_panel">Gunakan dua jari untuk memperbesar layar iPad</string>
+    <string name="settings_pad_zoom">Zoom panel</string>
+    <string name="settings_pad_zoom_on">Dua jari memperbesar dan menggeser layar iPad. Matikan untuk memberikan cubit ke iPadOS</string>
+    <string name="settings_pad_zoom_off">Dua jari diteruskan ke iPadOS sebagai cubit. Nyalakan untuk memperbesar dan menggeser layar iPad</string>
 
     <string name="local_open">Buka IPSW lokal</string>
     <string name="local_install">Menyiapkan dari IPSW lokal</string>
