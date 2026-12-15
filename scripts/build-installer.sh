@@ -21,6 +21,12 @@ xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=27.0 -Os -fobjc-ar
   guest/maps/MapSnapshot.m -o "$O/idroid-map-snapshot.dylib"
 codesign -f -s - "$O/idroid-map-snapshot.dylib"
 
+# Native third-party scenes on custom phone displays.
+xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=27.0 -Os -fobjc-arc -Wall -Werror \
+  -dynamiclib -install_name /usr/libexec/idroid-phone-canvas.dylib -framework Foundation \
+  guest/panel/PhoneCanvas.m -o "$O/idroid-phone-canvas.dylib"
+codesign -f -s - "$O/idroid-phone-canvas.dylib"
+
 app="$O/share/Payload/Install.app"
 ext="$app/PlugIns/Share.appex"
 mkdir -p "$ext"

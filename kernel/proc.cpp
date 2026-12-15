@@ -271,15 +271,24 @@ int guest_env(const char* gpath, const char** out) {
     if (!replaced) out[n++] = g_guest_env[i];
   }
   if (g_panel_env) out[n++] = g_panel_env;
-  // The Maps widget can request a snapshot before loading Metal. Load its MapKit
-  // adapter at exec, only where installed and without replacing a developer's override.
-  if (identity::phone() &&
-      std::string_view(gpath).ends_with("/Maps.app/PlugIns/GeneralMapsWidget.appex/GeneralMapsWidget")) {
+  // These adapters must be present at exec, before the first scene or widget
+  // snapshot request. Respect explicit developer overrides.
+  if (!identity::phone()) return n;
+  const char* adapter = nullptr;
+  std::string_view program(gpath);
+  const auto& id = identity::get();
+  const unsigned scale = identity::display_scale();
+  if (program.ends_with("/SpringBoard.app/SpringBoard") &&
+      (id.panel_width != 390 * scale || id.panel_height != 844 * scale))
+    adapter = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-phone-canvas.dylib";
+  else if (program.ends_with("/Maps.app/PlugIns/GeneralMapsWidget.appex/GeneralMapsWidget"))
+    adapter = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-map-snapshot.dylib";
+  if (adapter) {
     for (int i = 0; i < n; ++i)
       if (std::string_view(out[i]).starts_with("DYLD_INSERT_LIBRARIES=")) return n;
     char host[path::kMax];
-    if (path::resolve("/usr/libexec/idroid-map-snapshot.dylib", true, host) == 0 && access(host, R_OK) == 0)
-      out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-map-snapshot.dylib";
+    if (path::resolve(strchr(adapter, '=') + 1, true, host) == 0 && access(host, R_OK) == 0)
+      out[n++] = adapter;
   }
   return n;
 }
