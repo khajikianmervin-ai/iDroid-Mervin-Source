@@ -185,6 +185,16 @@ public final class IpaPayloadTest {
                 check(IpaPayload.BAD_INFO.equals(IpaPayload.check(malformed)));
             }
 
+            File multiple = new File(home, "multiple-roots");
+            File reader = app(multiple, "Reader.app");
+            write(new File(reader, "Reader"), "Mach-O");
+            File info = new File(reader, "Info.plist");
+            String valid = xml("com.example.reader", "Reader");
+            write(info, valid.replace("</plist>", "<!-- end --></plist>"));
+            check(IpaPayload.check(multiple) == null);
+            write(info, valid.replace("</plist>", "<dict/></plist>"));
+            check(IpaPayload.BAD_INFO.equals(IpaPayload.check(multiple)));
+
             // The offset table of a binary property list stops before the trailer, so a count
             // larger than the table holds, or a reference past the last object, is not readable.
             File shortTable = new File(home, "short-table");

@@ -136,13 +136,15 @@ final class IpaPayload {
 
     private static Element dictionary(Element root) {
         if (root == null) return null;
-        Element top = root;
-        if (root.getTagName().equals("plist")) {
-            for (Node n = root.getFirstChild(); n != null; n = n.getNextSibling()) {
-                if (n.getNodeType() == Node.ELEMENT_NODE) { top = (Element) n; break; }
-            }
+        if (root.getTagName().equals("dict")) return root;
+        if (!root.getTagName().equals("plist")) return null;
+        Element top = null;
+        for (Node n = root.getFirstChild(); n != null; n = n.getNextSibling()) {
+            if (n.getNodeType() != Node.ELEMENT_NODE) continue;
+            if (top != null || !n.getNodeName().equals("dict")) return null;
+            top = (Element) n;
         }
-        return top.getTagName().equals("dict") ? top : null;
+        return top;
     }
 
     /** bplist00: an offset table in the trailer, then objects by reference. */
