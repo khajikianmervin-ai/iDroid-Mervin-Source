@@ -30,9 +30,9 @@ on:
   push:
     branches: [main]
     tags: ['v*']
-    paths-ignore: ['site/**', '**/*.md', '.github/workflows/site.yml', '.github/workflows/issues.yml', '.github/workflows/pr-review.yml', '.github/workflows/docker.yml', '.github/ISSUE_TEMPLATE/**', '.github/scripts/**', '.github/prompts/**']
+    paths-ignore: ['site/**', '**/*.md', '.github/workflows/site.yml', '.github/workflows/issues.yml', '.github/workflows/pr-review.yml', '.github/workflows/docker.yml', '.github/workflows/cache-prune.yml', '.github/ISSUE_TEMPLATE/**', '.github/scripts/**', '.github/prompts/**']
   pull_request:
-    paths-ignore: ['site/**', '**/*.md', '.github/workflows/site.yml', '.github/workflows/issues.yml', '.github/workflows/pr-review.yml', '.github/workflows/docker.yml', '.github/ISSUE_TEMPLATE/**', '.github/scripts/**', '.github/prompts/**']
+    paths-ignore: ['site/**', '**/*.md', '.github/workflows/site.yml', '.github/workflows/issues.yml', '.github/workflows/pr-review.yml', '.github/workflows/docker.yml', '.github/workflows/cache-prune.yml', '.github/ISSUE_TEMPLATE/**', '.github/scripts/**', '.github/prompts/**']
   workflow_dispatch:
 
 # A pull request's newer push ends its older run. A run on main or a tag goes to its end: it is
@@ -51,6 +51,8 @@ permissions:
 # paths and times differ from runner to runner (gpu/README.md).
 env:
   RVG_COMMITTED_METALLIBS: 1
+  NDK_VERSION: 29.0.14206865
+  XCODE_VERSION: "27.2"
 
 jobs:
   ios-kept:
@@ -68,10 +70,9 @@ jobs:
           INPUTS=$(git ls-files -s -- guest site/idroid-logo.svg scripts/build-camera.sh \
             scripts/build-audio.sh scripts/build-installer.sh scripts/build-dns.sh \
             scripts/build-location.sh \
-            scripts/build-gpu.sh gpu/env.sh gpu/sources.lock gpu/patches/reims-vgpu gpu/bundle \
-            .github/workflows/apk.yml)
+            scripts/build-gpu.sh gpu/env.sh gpu/sources.lock gpu/patches/reims-vgpu gpu/bundle)
           [ -n "$INPUTS" ]
-          echo "key=ios-$(echo "$INPUTS" | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "key=ios-xcode-${XCODE_VERSION}-$(printf '%s\n' "$INPUTS" | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v6
         id: kept
         with:
@@ -84,12 +85,13 @@ jobs:
     if: needs.ios-kept.outputs.hit != 'true'
     runs-on: xcode-27
     timeout-minutes: 30
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
     steps:
       - uses: actions/checkout@v7
       - name: Xcode
-        run: xcrun --sdk iphoneos --show-sdk-version
+        run: |
+          DEVELOPER_DIR="/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer"
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$DEVELOPER_DIR" xcrun --sdk iphoneos --show-sdk-version
 
       # The Metal bundles are built from reims-vgpu's guest sources and gpu/bundle alone: kept by
       # themselves as well, so that a change to guest/ does not build them again.
@@ -100,7 +102,7 @@ jobs:
             build/gpu/bundle/reims-graphics.bundle
             build/gpu/bundle-watch/reims-graphics.bundle
             build/gpu/bundle-mac/reims-graphics.bundle
-          key: bundle-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**', 'gpu/bundle/**', 'gpu/env.sh', 'scripts/build-gpu.sh', '.github/workflows/apk.yml') }}
+          key: bundle-xcode-${{ env.XCODE_VERSION }}-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**', 'gpu/bundle/**', 'gpu/env.sh', 'scripts/build-gpu.sh') }}
 
       - name: Camera provider, speaker driver, IPA installer, DNS bridge and location daemon
         run: |
@@ -142,8 +144,6 @@ jobs:
     outputs:
       signed: ${{ steps.key.outputs.signed }}
       version: ${{ steps.apk.outputs.version }}
-    env:
-      NDK_VERSION: 29.0.14206865
     steps:
       - uses: actions/checkout@v7
         with:
@@ -199,12 +199,12 @@ jobs:
 
       # Turnip and what loads it (scripts/build-gpu.sh driver), built from the pinned Mesa and
       # libadrenotools: kept, and not built again where neither the pins, the shim nor what writes
-      # its notices changed.
-      - uses: actions/cache@v6
+      # its notices changed. Only non-PR runs save it (below).
+      - uses: actions/cache/restore@v6
         id: driver
         with:
           path: build/gpu/driver
-          key: driver-${{ hashFiles('gpu/sources.lock', 'gpu/patches/mesa/**', 'scripts/build-gpu.sh', 'scripts/source-terms.py', 'gpu/host/vulkan_shim.*', 'gpu/host/vulkan_adapt*', 'gpu/env.sh', '.github/workflows/apk.yml') }}
+          key: driver-${{ env.NDK_VERSION }}-${{ hashFiles('gpu/sources.lock', 'gpu/patches/mesa/**', 'scripts/build-gpu.sh', 'scripts/source-terms.py', 'gpu/host/vulkan_shim.*', 'gpu/host/vulkan_adapt*', 'gpu/env.sh') }}
 
       - name: GPU sources
         if: steps.gpu-dist.outputs.cache-hit != 'true'
@@ -272,7 +272,7 @@ jobs:
           STRIP=$(echo "$ANDROID_NDK"/toolchains/llvm/prebuilt/*/bin/llvm-strip)
           "$STRIP" --strip-debug build/gpu/dist/lib/libreims_vgpu.so build/gpu/dist/bin/reims-vgpu-compile
       - uses: actions/cache/save@v6
-        if: steps.gpu-dist.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request' && steps.gpu-dist.outputs.cache-hit != 'true'
         with:
           path: build/gpu/dist
           key: ${{ steps.gpu-dist.outputs.cache-primary-key }}
@@ -297,6 +297,11 @@ jobs:
           # Ubuntu's Meson is older than the one Mesa's meson.build asks for.
           python3 -m pip install --user --break-system-packages meson mako packaging pyyaml
           PATH="$HOME/.local/bin:$PATH" scripts/build-gpu.sh driver
+      - uses: actions/cache/save@v6
+        if: github.event_name != 'pull_request' && steps.driver.outputs.cache-hit != 'true'
+        with:
+          path: build/gpu/driver
+          key: ${{ steps.driver.outputs.cache-primary-key }}
 
       - name: Signing key
         id: key

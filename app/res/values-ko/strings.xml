@@ -270,7 +270,7 @@
     <string name="diag_none">이번 앱 세션에 기록된 로컬 부팅이 없습니다.</string>
     <string name="diag_ended">종료됨</string>
     <string name="diag_host">사용 가능한 RAM  %1$d / %2$d MiB\nAndroid 발열 상태  %3$s</string>
-    <string name="diag_boot">부팅 경과  %1$s\n프로세스 시작  %2$s\n패널 연결  %3$s\n첫 프레임 확인  %4$s\n홈 준비 신호  %5$s\n요청한 렌더링  %9$s\n\n마지막 프레임 이후  %6$s\n마지막 측정  %7$s fps (%8$s 전)\n\n패널이 보이는 동안 측정합니다. 정지 화면은 갱신이 0회일 수 있습니다.</string>
+    <string name="diag_boot">부팅 경과  %1$s\n프로세스 시작  %2$s\n패널 연결  %3$s\n첫 프레임 확인  %4$s\n홈 준비 신호  %5$s\n요청한 렌더링  %9$s\n\n마지막 프레임 이후  %6$s\n마지막 측정  %7$s fps (%8$s 전)\nAndroid 화면 주사율  %10$s Hz\n\n패널이 보이는 동안 측정합니다. 정지 화면은 갱신이 0회일 수 있습니다.</string>
     <string-array name="diag_heat"><item>없음</item><item>약간</item><item>보통</item><item>심함</item><item>위험</item><item>긴급</item><item>종료</item></string-array>
     <string name="exit_title">마지막 게스트 오류</string>
     <string name="crashes_title">앱 및 확장 충돌</string>
@@ -291,4 +291,25 @@
     <string name="running_channel">시스템 실행 중</string>
     <string name="running_title">iOS가 실행 중입니다</string>
     <string name="running_text">알림과 타이머가 계속 작동하도록 백그라운드에서 실행합니다.</string>
+    <string name="folder_choose">폴더 선택</string>
+    <string name="folder_detail">iOS 앱이 읽기 전용으로 접근할 폴더를 선택한 다음, iOS의 iDroid Assistant에서 연결하세요. 다운로드한 사본은 iOS에 남습니다.</string>
+    <string name="folder_failed">이 폴더에 대한 읽기 권한을 유지할 수 없습니다</string>
+    <string name="folder_ready">폴더가 승인되었습니다. iOS의 iDroid Assistant에서 연결하세요.</string>
+    <string name="folder_selected">%1$s 공유 중. 공유를 중지하면 다운로드한 사본은 iOS에 남습니다.</string>
+    <string name="folder_stop">공유 중지</string>
+    <string name="folder_title">공유된 Android 폴더</string>
+    <string name="gpu_pad_services">CPU가 iPadOS를 그립니다. GPU는 내장 배경화면을 가속할 수 있습니다.</string>
+    <string name="mac_bar_handle_desc">Mac 제어 막대 열기</string>
+    <string name="settings_delete_system_installing">앱을 설치하는 중입니다. 완료된 후 다시 시도하세요.</string>
+    <string name="settings_gpu_driver">GPU 드라이버</string>
+    <string name="settings_gpu_driver_auto">자동</string>
+    <string name="settings_gpu_driver_system">시스템</string>
+    <string name="settings_gpu_driver_turnip">Turnip</string>
+    <string name="settings_mac_keyboard_button">떠 있는 키보드 버튼</string>
+    <string name="settings_mac_keyboard_button_detail">오른쪽 아래 모서리에 ⌨ 버튼을 표시합니다. 상단 막대에서도 키보드를 계속 열 수 있습니다.</string>
+    <string name="settings_shutdown_all">모든 인스턴스 끄기</string>
+    <string name="settings_shutdown_all_action">끄기</string>
+    <string name="settings_shutdown_all_confirm">모든 인스턴스를 끌까요?</string>
+    <string name="settings_shutdown_all_confirm_detail">실행 중인 모든 iDroid 시스템이 멈추고 앱이 닫힙니다. 설치된 앱과 데이터는 유지됩니다.</string>
+    <string name="settings_shutdown_all_detail">실행 중인 모든 iDroid 시스템을 멈추고 앱을 닫아 메모리를 확보합니다</string>
 </resources>

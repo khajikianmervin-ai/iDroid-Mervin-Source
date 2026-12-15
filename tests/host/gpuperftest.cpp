@@ -410,6 +410,16 @@ void test_frame_thread_names() {
         "the submissions and their completions");
   check(GpuPerf::is_frame_thread("gpu-service") && GpuPerf::is_frame_thread("display-link"),
         "the host's service thread and the display relay's");
+  for (const char* comm : {"rvg-control", "rvg-refresh", "rvg-ring0-0", "rvg-surfaces-0",
+                           "rvg-lane-0", "rvg-queue-0", "rvg-lane", "rvg-queue\n"}) {
+    check(FrameHint::classify_comm(comm) == FrameHint::ThreadKind::kVgpu, comm);
+    check(GpuPerf::is_frame_thread(comm), comm);
+  }
+  for (const char* comm : {"rvg-compile-0", "rvg-views-age", "rvg-shape-age", "rvg-queuer"}) {
+    check(FrameHint::classify_comm(comm) == FrameHint::ThreadKind::kLibrary, comm);
+    check(!GpuPerf::is_frame_thread(comm), comm);
+  }
+  check(GpuPerf::is_frame_thread("gpu-client-0"), "guest requests are placed");
   check(!GpuPerf::is_frame_thread("gpu-host") && !GpuPerf::is_frame_thread(""), "and nothing else");
 }
 

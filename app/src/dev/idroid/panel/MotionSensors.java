@@ -140,7 +140,7 @@ final class MotionSensors implements SensorEventListener {
         thread.quitSafely();
     }
 
-    private Display currentDisplay() {
+    static Display currentDisplay(Context context) {
         Display d = null;
         if (Build.VERSION.SDK_INT >= 30) {
             try {
@@ -163,14 +163,13 @@ final class MotionSensors implements SensorEventListener {
      * tablets/foldables where natural landscape is guest LandscapeLeft: ROTATION_270).
      */
     private int readPortraitSensorRotation() {
-        Display d = currentDisplay();
-        if (d != null) {
-            Display.Mode mode = d.getMode();
-            if (mode != null && mode.getPhysicalWidth() > mode.getPhysicalHeight()) {
-                return Surface.ROTATION_270;
-            }
-        }
-        return Surface.ROTATION_0;
+        return portraitSensorRotation(currentDisplay(context));
+    }
+
+    static int portraitSensorRotation(Display display) {
+        Display.Mode mode = display == null ? null : display.getMode();
+        return mode == null ? Surface.ROTATION_0 :
+                MotionAxes.portraitRotation(mode.getPhysicalWidth(), mode.getPhysicalHeight());
     }
 
     @Override

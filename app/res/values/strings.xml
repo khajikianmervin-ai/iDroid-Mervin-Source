@@ -118,6 +118,13 @@
     <string name="time_left">about %1$s left</string>
     <string name="notification_title_install">Preparing the iOS firmware</string>
     <string name="firmware_delete">Delete the download</string>
+    <string name="staging_clean">Clear unfinished installation</string>
+    <string name="staging_title">Clear unfinished installation for %1$s?</string>
+    <string name="staging_detail">This deletes only the unpacked temporary files. You can resume the download or use your local IPSW again. Installed systems and their data are kept.</string>
+    <string name="staging_working">Clearing temporary installation files…</string>
+    <string name="staging_cleared">Temporary installation files cleared.</string>
+    <string name="staging_changed">The selected device or its installation changed. Nothing was deleted.</string>
+    <string name="staging_failed">Some temporary files remain. Try clearing them again.</string>
 
     <string name="notice_title">Expect a slow iPhone</string>
     <string name="notice_banner_title">This device is below what iDroid recommends</string>
@@ -143,6 +150,13 @@
     <string name="ipa_pick">Install IPA</string>
     <string name="ipa_pick_detail">Choose a local .ipa or .tipa file to install in %1$s</string>
     <string name="share_install">iDroid Assistant</string>
+    <string name="folder_title">Shared Android folder</string>
+    <string name="folder_detail">Choose a folder for read-only access by iOS apps, then connect in iDroid Assistant. Downloaded copies stay in iOS.</string>
+    <string name="folder_selected">Sharing %1$s. Downloaded copies stay in iOS when sharing stops.</string>
+    <string name="folder_choose">Choose folder</string>
+    <string name="folder_stop">Stop sharing</string>
+    <string name="folder_ready">Folder approved. Connect in iDroid Assistant in iOS.</string>
+    <string name="folder_failed">Cannot retain read access to this folder</string>
     <string name="share_detail">Manage the iOS app for shared IPA and TIPA files and clipboard transfers</string>
     <string name="share_detail_pad">Manage the iPad app for installing shared IPA and TIPA files</string>
     <string name="helper_install_pad">Install iDroid Assistant to open shared IPA and TIPA files on iPad?</string>
@@ -199,6 +213,16 @@
     <string name="settings_watch_charger">Watch on its charger</string>
     <string name="settings_watch_charger_on">Charges with this phone, and shows Nightstand mode when left alone</string>
     <string name="settings_watch_charger_off">On the wrist, running on its battery</string>
+    <string name="settings_serial">Serial number</string>
+    <string name="settings_serial_default">%1$s (default)</string>
+    <string name="settings_serial_detail">Reported to %1$s (Settings › General › About). Letters and digits only; leave blank for the default (%2$s). Takes effect after restarting %1$s.</string>
+    <string name="settings_serial_random">Random</string>
+    <string name="settings_serial_invalid">Use 1–32 ASCII letters or digits.</string>
+    <string name="settings_serial_saved">Serial number saved. Restart %1$s to apply.</string>
+    <string name="settings_serial_failed">Could not save the serial number: %1$s</string>
+    <string name="settings_serial_restart">Restart %1$s now?</string>
+    <string name="settings_serial_restart_detail">The new serial number takes effect on the next boot. Restarting %1$s powers off the running session.</string>
+    <string name="settings_serial_restart_now">Restart</string>
     <string name="settings_device_busy">A firmware is being downloaded or installed. Pause it or let it finish first.</string>
     <string name="settings_delete_system">Delete a system</string>
     <string name="settings_delete_system_detail">Free the storage an installed system takes</string>
@@ -229,12 +253,18 @@
     <string name="settings_refresh_60_detail">60 Hz: steadier motion and less battery use</string>
     <string name="settings_refresh_30">30 Hz (low-end devices)</string>
     <string name="settings_refresh_30_detail">30 Hz: the least work for a slow processor</string>
+    <string name="settings_gpu_driver">GPU Driver</string>
+    <string name="settings_gpu_driver_auto">Auto</string>
+    <string name="settings_gpu_driver_turnip">Turnip</string>
+    <string name="settings_gpu_driver_system">System</string>
     <string name="settings_turnip_mode">Turnip GPU Mode</string>
     <string name="settings_turnip_detail">%1$s</string>
     <string name="settings_turnip_safe">Safe (No UBWC)</string>
     <string name="settings_turnip_ubwc_hint">UBWC On + Flag Hint</string>
     <string name="settings_turnip_ubwc">UBWC On</string>
     <string name="settings_turnip_sysmem">Sysmem Fallback</string>
+    <string name="settings_performance">Performance overlay</string>
+    <string name="settings_performance_detail">Delivered frame rate, screen refresh and guest target</string>
     <string name="settings_feedback">Report a problem</string>
     <string name="settings_feedback_detail">On GitHub: a bug report, a question or an idea</string>
     <string name="settings_logs">Share logs</string>
@@ -270,10 +300,20 @@
     <string name="update_failed">Could not check: %1$s</string>
 
     <string name="diag_title">Boot and display diagnostics</string>
+    <string name="boot_preparing">Preparing iOS · %1$d s</string>
+    <string name="boot_panel">Waiting for the panel · %1$d s</string>
+    <string name="boot_frame">Waiting for a picture · %1$d s</string>
+    <string name="boot_home">Waiting for the Home signal · %1$d s</string>
+    <string name="boot_help">%1$s\nView diagnostics</string>
+    <string name="boot_wait">Keep waiting</string>
+    <string name="boot_hide">Hide tip</string>
+    <string name="boot_restart">Restart iOS</string>
+    <string name="boot_confirm">The first start can take several minutes. A forced restart can lose unsaved work. A summary of this boot will be kept locally in Boot and display diagnostics.</string>
+    <string name="boot_previous">Before the last restart</string>
     <string name="diag_none">No local boot recorded in this app session.</string>
     <string name="diag_ended">Ended</string>
     <string name="diag_host">Available RAM  %1$d / %2$d MiB\nAndroid thermal status  %3$s</string>
-    <string name="diag_boot">Boot elapsed  %1$s\nProcess started  %2$s\nPanel connected  %3$s\nFirst frame observed  %4$s\nHome ready signal  %5$s\nRendering requested  %9$s\n\nTime since last frame  %6$s\nLast sample  %7$s fps (%8$s ago)\n\nSampled while the panel is visible. Static content can have zero updates.</string>
+    <string name="diag_boot">Boot elapsed  %1$s\nProcess started  %2$s\nPanel connected  %3$s\nFirst frame observed  %4$s\nHome ready signal  %5$s\nRendering requested  %9$s\n\nTime since last frame  %6$s\nLast sample  %7$s fps (%8$s ago)\nAndroid display  %10$s Hz\n\nSampled while the panel is visible. Static content can have zero updates.</string>
     <string-array name="diag_heat"><item>None</item><item>Light</item><item>Moderate</item><item>Severe</item><item>Critical</item><item>Emergency</item><item>Shutdown</item></string-array>
 
     <string name="exit_title">Last guest failure</string>

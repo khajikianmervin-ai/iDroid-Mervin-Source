@@ -21,17 +21,16 @@
 //   two syscalls a thread and a mask that goes stale as the CPU goes offline. A symmetric CPU has
 //   no P set at all, and neither has a CPU whose one faster cluster is offline.
 //
-// The frame threads' names are the library's and the display relay's: its window draw
-// ("reims-vgpu.wind", 15 bytes for Linux's truncation of the comm), its submissions and their
-// completions ("m2v-submit", "m2v-complete"), this host's service thread ("gpu-service") and the
-// display relay's ("display-link"). The background shader compile pool shares the window
-// thread's prefix and is no part of a frame.
+// FrameHint classifies the library, translator and display threads by their kernel names.
+// The host also places its client threads, which carry requests from guest processes.
 //
 // A Snapdragon 8s Gen 4 (SM8735: 1x Cortex-X4 at 3.21 GHz, 3x A720 at 3.0, 2x A720 at 2.8, 2x
 // A720 at 2.02) has four policies, 2.02 to 3.21 GHz, so its P set is six of its eight cores: the
 // two slowest A720s are left to the guest's own work. This is the layout the phone in
 // docs/gpu/soc-cpu-placement.md has, where the numbers a run prints are read from.
 #pragma once
+#include "frame_hint.hpp"
+
 #include <dirent.h>
 #include <fcntl.h>
 #include <sched.h>
@@ -283,9 +282,9 @@ class GpuPerf {
   // Whether `comm` is a thread whose work is a frame's: listed by name, because Linux truncates a
   // thread's comm to 15 bytes, and the background compile pool shares the window thread's prefix.
   static bool is_frame_thread(const std::string& comm) {
-    return comm.compare(0, 15, "reims-vgpu.wind") == 0 || comm.compare(0, 10, "m2v-submit") == 0 ||
-           comm.compare(0, 12, "m2v-complete") == 0 || comm.compare(0, 11, "gpu-service") == 0 ||
-           comm.compare(0, 12, "display-link") == 0;
+    const auto kind = FrameHint::classify_comm(comm.c_str());
+    return kind == FrameHint::ThreadKind::kWindow || kind == FrameHint::ThreadKind::kFrame ||
+           kind == FrameHint::ThreadKind::kVgpu || comm.compare(0, 11, "gpu-client-") == 0;
   }
 
   const GpuPlan& plan() const { return plan_; }

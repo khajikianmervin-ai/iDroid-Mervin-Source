@@ -17,9 +17,10 @@
 // decrypt them. Unsigned arm64 Mach-O binaries in the bundle are given an ad-hoc code
 // signature (LC_CODE_SIGNATURE), because dyld refuses unsigned code even though ikernel
 // accepts any signature. The main executables among them (the app's, its extensions') are
-// signed as a development signature would sign them, with a team and the entitlements
-// that make TEAM.BUNDLE_ID their keychain access group: securityd refuses keychain calls
-// from a client whose entitlements name no access group (errSecMissingEntitlement).
+// signed—or re-signed if their existing signature lacks keychain entitlements—with a team
+// and the entitlements that make TEAM.BUNDLE_ID their keychain access group: securityd
+// refuses keychain calls from a client whose entitlements name no access group
+// (errSecMissingEntitlement).
 //
 // It also tells the app when the Home Screen is up (SpringBoard has finished starting, its
 // Apple logo boot screen gone): it writes kHomeReady, which the app watches (HomeReady.java)
@@ -261,6 +262,40 @@ static NSURL* container(NSString* cls, NSString* bundleID, NSError** err) {
   return [[NSClassFromString(cls) containerWithIdentifier:bundleID createIfNecessary:YES existed:&existed error:err] url];
 }
 
+// Register a bundle's app-group entitlement with containermanagerd so LaunchServices
+// rebuilds populate LSBundleRecord.groupContainerURLs (required by FileProvider).
+static BOOL registerAppGroup(NSString* ident, uint64_t dataClass, NSString* parentID, NSString* groupID) {
+  static uint64_t (*setCS)(const char*, void*, void*);
+  static void* (*cfToXpc)(CFTypeRef);
+  static void (*xpcRel)(void*);
+  if (!setCS) {
+    setCS = dlsym(RTLD_DEFAULT, "container_set_code_signing_info_for_identifier");
+    cfToXpc = dlsym(RTLD_DEFAULT, "_CFXPCCreateXPCObjectFromCFObject");
+    xpcRel = dlsym(RTLD_DEFAULT, "xpc_release");
+  }
+  if (!setCS || !cfToXpc || !xpcRel) return NO;
+  NSDictionary* csInfo = @{
+    @"com.apple.MobileContainerManager.Entitlements": @{
+      @"com.apple.security.application-groups": @[groupID],
+    },
+  };
+  NSMutableDictionary* opts = [NSMutableDictionary dictionaryWithObject:@(dataClass)
+                                                                 forKey:@"com.apple.MobileContainerManager.DataContainerClass"];
+  if (parentID) opts[@"com.apple.MobileContainerManager.ParentBundleID"] = parentID;
+  void* xInfo = cfToXpc((__bridge CFTypeRef)csInfo);
+  void* xOpts = cfToXpc((__bridge CFTypeRef)opts);
+  if (!xInfo || !xOpts) {
+    if (xInfo) xpcRel(xInfo);
+    if (xOpts) xpcRel(xOpts);
+    return NO;
+  }
+  uint64_t status = setCS(ident.UTF8String, xInfo, xOpts);
+  xpcRel(xInfo);
+  xpcRel(xOpts);
+  if (status != 1) NSLog(@"container_set_code_signing_info_for_identifier(%@) failed: %llu", ident, status);
+  return status == 1;
+}
+
 // Android stores a job record before publishing the payload. Preserve alerts for
 // older hosts and for files put into the inbox directly.
 static BOOL trackedInstall(NSString* entry) {
@@ -312,17 +347,20 @@ static NSDictionary* bundleInfo(NSString* dir, NSMutableDictionary<NSString*, id
   return ok ? info : nil;
 }
 
-// Ad-hoc signs the Mach-O at `path` if it is unsigned. Its signing identifier is its parent
-// bundle's CFBundleIdentifier if an Info.plist sits beside it, otherwise its own name. The
-// main executable of an app or app extension bundle also gets the team and entitlements.
-static enum AdhocSignResult signBinary(NSString* path, NSMutableDictionary<NSString*, id>* cache) {
+// Ad-hoc signs the Mach-O at `path` if it is unsigned, or re-signs an app/appex main
+// executable whose existing signature lacks keychain entitlements. Its signing identifier
+// is its parent bundle's CFBundleIdentifier if an Info.plist sits beside it, otherwise its
+// own name. The main executable of an app or app extension bundle gets the team and
+// keychain entitlements.
+static enum AdhocSignResult signBinary(NSString* path, NSMutableDictionary<NSString*, id>* cache,
+                                         BOOL allowResign) {
   NSString* dir = path.stringByDeletingLastPathComponent;
   NSDictionary* info = bundleInfo(dir, cache);
   NSString* ident = info ? info[@"CFBundleIdentifier"] : path.lastPathComponent;
   id exe = info[@"CFBundleExecutable"];
   BOOL main = [exe isKindOfClass:NSString.class] && [exe isEqualToString:path.lastPathComponent] &&
               ([dir.pathExtension isEqualToString:@"app"] || [dir.pathExtension isEqualToString:@"appex"]);
-  struct AdhocSignInfo sign = {ident.UTF8String, kSideloadTeam, NULL, 0, NULL, 0};
+  struct AdhocSignInfo sign = {ident.UTF8String, kSideloadTeam, NULL, 0, NULL, 0, !allowResign};
   uint8_t *xml = NULL, *der = NULL;
   if (main && !adhoc_app_entitlements(kSideloadTeam, ident.UTF8String, &xml, &sign.ents_xml_len, &der,
                                       &sign.ents_der_len))
@@ -485,11 +523,14 @@ static NSString* installEntry(NSString* entry, NSString** name, NSString** insta
   infoCache[app] = info;
   unsigned signedCount = 0;
   NSString* signError = nil;
+  // kernel/bsd.cpp's folder_provider() and GuestFiles.differs() compare the bundled Assistant's
+  // binaries byte-for-byte with the APK copy, so keep existing signatures intact for it.
+  BOOL allowResign = ![bundleID isEqual:@"dev.idroid.install"];
   for (NSString* rel in entries) {
     @autoreleasepool {
       NSString* full = [app stringByAppendingPathComponent:rel];
       chmod(full.fileSystemRepresentation, 0755);
-      enum AdhocSignResult sr = signBinary(full, infoCache);
+      enum AdhocSignResult sr = signBinary(full, infoCache, allowResign);
       if (sr == ADHOC_SIGN_SIGNED) {
         ++signedCount;
       } else if (sr == ADHOC_SIGN_ERROR) {
@@ -507,6 +548,19 @@ static NSString* installEntry(NSString* entry, NSString** name, NSString** insta
   NSURL* bundle = container(@"MCMAppContainer", bundleID, &err);
   if (!bundle || !container(@"MCMAppDataContainer", bundleID, &err))
     return [NSString stringWithFormat:@"No container for it: %@", err.localizedDescription];
+  // Our install path skips MobileInstallation's provisioning of the document group.
+  if ([bundleID isEqual:@"dev.idroid.install"]) {
+    NSString* groupID = @"group.dev.idroid.install.folder";
+    NSString* extID = @"dev.idroid.install.folder";
+    NSURL* groupURL = container(@"MCMSharedDataContainer", groupID, &err);
+    if (!groupURL)
+      NSLog(@"Cannot create the Android folder group: %@", err.localizedDescription);
+    else if (!container(@"MCMPluginKitPluginDataContainer", extID, &err))
+      NSLog(@"Cannot create the Android folder container: %@", err.localizedDescription);
+    else if (!registerAppGroup(bundleID, 2 /* app data */, nil, groupID) ||
+             !registerAppGroup(extID, 4 /* plugin data */, bundleID, groupID))
+      NSLog(@"Cannot register the Android folder group with ContainerManager.");
+  }
   LSApplicationWorkspace* ws = [NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace];
   NSString* failure = replaceInstall(entry, bundle.path, bundleID, apps[0], [ws applicationIsInstalled:bundleID],
                                      info, rebuildRegistration, report);
