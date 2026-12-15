@@ -12,6 +12,7 @@
 #include <string>
 
 #include "../../kernel/darwin.h"
+#include "../../kernel/path.h"
 
 namespace d = idroid::darwin;
 
@@ -34,9 +35,16 @@ int main() {
     perror("mkdtemp");
     return 2;
   }
+  if (system(("mkdir -p " + root).c_str()) != 0) return 2;
+  idroid::path::set_root(root.c_str());
+  root = idroid::path::root();  // resolved, as the paths the kernel asks about are
   const std::string app = root + "/private/var/containers/Bundle/Application/ID/A.app";
   const std::string data = root + "/private/var/mobile/Documents";
-  if (system(("mkdir -p " + app + "/dir " + data).c_str()) != 0) return 2;
+  // The same names further down, as in a staging tree: no installed app's.
+  const std::string copy = root + "/private/var/tmp/restore/private/var/containers/Bundle/Application/ID/A.app";
+  if (system(("mkdir -p " + app + "/dir " + data + " " + copy).c_str()) != 0) return 2;
+  close(open((copy + "/resource").c_str(), O_CREAT | O_WRONLY, 0644));
+  chmod(copy.c_str(), 0755);
   const std::string file = app + "/resource", missing = app + "/none";
   close(open(file.c_str(), O_CREAT | O_WRONLY, 0644));
   chmod(app.c_str(), 0755);
@@ -48,6 +56,15 @@ int main() {
   expect("root may", d::app_bundle_denies(file.c_str(), 0, 0, true), 0);
   expect("installd may", d::app_bundle_denies(file.c_str(), 33, 33, true), 0);
   expect("mobile's own data is not asked", d::app_bundle_denies((data + "/x").c_str(), 501, 501, false), 0);
+
+  expect("a tree of the same names elsewhere is not asked",
+         d::app_bundle_denies((copy + "/resource").c_str(), 501, 501, true), 0);
+  expect("a rename of a file there is refused",
+         d::app_bundle_denies_rename(file.c_str(), missing.c_str(), 501, 501), d::EACCES_);
+  expect("a rename of a missing one is left to the call",
+         d::app_bundle_denies_rename(missing.c_str(), (app + "/other").c_str(), 501, 501), 0);
+  expect("a rename into the bundle is refused",
+         d::app_bundle_denies_rename((data + "/.").c_str(), missing.c_str(), 501, 501), d::EACCES_);
 
   // A directory recorded as mobile's is mobile's to change. A file system without extended
   // attributes records no owner.

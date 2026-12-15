@@ -264,7 +264,12 @@ uint32_t default_owner(const char* host_path, int fd) {
 // often a service's own on a device, and the full check would refuse that service.
 int app_bundle_denies(const char* host_path, uint32_t euid, uint32_t egid, bool existing) {
   constexpr uint32_t kMobile = 501;
-  if (euid != kMobile || !strstr(host_path, "/private/var/containers/Bundle/Application/")) return 0;
+  static constexpr char kApps[] = "/private/var/containers/Bundle/Application/";
+  // At the start of the guest's path: a tree of the same names deeper down is no installed app's.
+  const size_t root = path::root_len() > 1 ? path::root_len() : 0;
+  if (euid != kMobile || strncmp(host_path, path::root(), root) != 0 ||
+      strncmp(host_path + root, kApps, sizeof kApps - 1) != 0)
+    return 0;
   struct ::stat st;
   if (existing && lstat(host_path, &st) != 0) return 0;  // the call itself says what is missing
   char parent[path::kMax];
@@ -276,6 +281,14 @@ int app_bundle_denies(const char* host_path, uint32_t euid, uint32_t egid, bool 
   apply_guest_mode(st, parent, -1);
   const int shift = st.st_uid == euid ? 6 : st.st_gid == egid ? 3 : 0;
   return ((st.st_mode >> shift) & 3) == 3 ? 0 : EACCES_;  // write and search
+}
+
+int app_bundle_denies_rename(const char* from, const char* to, uint32_t euid, uint32_t egid) {
+  struct ::stat st;
+  // A missing source is the rename's ENOENT, whatever the destination's directory allows.
+  if (lstat(from, &st) != 0) return 0;
+  if (int e = app_bundle_denies(from, euid, egid, true)) return e;
+  return app_bundle_denies(to, euid, egid, false);
 }
 
 int set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool follow, bool is_new) {
