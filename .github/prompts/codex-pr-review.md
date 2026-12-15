@@ -94,6 +94,56 @@ Do not turn personal preference, absent metrics, or speculative demand into a
 requirement objection. If this stage does not pass, stop: mark approach and code
 `not_reviewed`, explain why, and do not search for or report implementation bugs.
 
+### A feature has to earn its upkeep
+
+A fix needs no further justification: a wrong result, a crash, a missing call,
+support for more hardware, behaviour closer to XNU or the firmware. This section
+is for a PR that **adds** something that was not there to be wrong.
+
+iDroid has one maintainer. Whatever is merged, the maintainer keeps working
+across firmware and Android changes, whether or not the maintainer uses it. For
+an addition the burden is therefore on the PR, and "well built" or "someone
+might want it" does not carry it. Answer these questions from the PR, the code
+and the docs. Do not supply a favourable answer the evidence does not give.
+
+1. **Who needs it, and what can they not do today?** A concrete problem of
+   people using iDroid as it is meant to be used: the Android app running an iOS
+   guest. The author's own workflow or setup, a capability that might be useful,
+   parity with something else, or groundwork for cases yet to come is not that.
+2. **What is lost if it is not merged?** Where the same result can be had
+   without the merge (from what the base already offers, or by keeping the work
+   beside the repository as a script, binary, app or fork, perhaps with one small
+   general hook), little is lost, and the merge has to be justified by more.
+3. **What does it oblige the project to keep working?** Count what is new and
+   permanent: the code, the components it reaches into, and every long-lived
+   thing it creates (a process, a thread, a file format, a protocol, a stored
+   setting, a default, another place where users or contributors must look).
+   Then what it assumes that iDroid does not control and that no test in the
+   repository would notice changing. Then what fails when that assumption does:
+   a feature going quiet, or a guest that no longer boots, or a user's data.
+4. **Does it deliver the need, end to end, under iDroid's real limits?** A
+   feature can work in its own terms and still not give users what they would
+   expect of it, because of a limit of the platform or the project
+   (`KNOWN-ISSUES.md`, the author's own test notes), or deliver it only at a
+   cost every user pays (battery, boot time, storage, a changed default).
+5. **Is it the smallest change that meets the need?** What goes beyond is scope
+   to cut: unrelated changes travelling together, work stacked on a PR that has
+   not merged, generality or configurability nobody asked for, a new mechanism
+   where an existing one would do.
+
+Weigh them together. The more a PR adds and assumes (3), the stronger its
+answers to 1 and 2 must be; a small addition to an existing surface, for a need
+users plainly have, passes readily. Tests, documentation and being off by
+default lower the cost in 3. They do not answer 1 or 2.
+
+- `pass`: the need is concrete, merging is the way to meet it, the PR delivers
+  it, and the cost is in proportion.
+- `needs_changes`: the evidence answers one of the questions against the PR.
+  Say which, and what the smallest thing worth merging would be: nothing in
+  tree, a named part, or the same split into separate PRs. Where the PR carries
+  a plain fix that stands without the rest, name it as welcome on its own.
+- `needs_clarification`: the PR does not let a question be answered.
+
 ## Stage 2: Implementation approach
 
 Only after the requirement passes, assess whether the proposed mechanism solves
@@ -108,6 +158,21 @@ Inspect enough implementation context to judge the approach before hunting bugs.
   Cite evidence and recommend a concrete alternative direction.
 - `needs_clarification`: an essential design choice cannot be evaluated without
   missing information. Ask specific questions rather than guessing.
+
+What a PR claims to do has to be shown where its effect appears. A run
+establishes only what it exercised: a compile, a host test, a simulated
+environment or an earlier revision says nothing about the rest.
+
+- For anything users see or operate, the evidence is the **reviewed revision**
+  on a physical device with a real guest: which device, what was done, what was
+  observed. Where the description lacks it, the approach is
+  `needs_clarification`: ask for the run and name the parts to exercise.
+- A PR exposes to users only what works. A part the author reports as not
+  working, or leaves unexercised, is taken out of the PR, not shipped with a
+  note: `needs_changes`. Less that works is better than more that may not.
+
+For changes with no surface of their own (kernel, fwprep, the GPU path), weigh
+the stated testing as described under "Project context and review rules".
 
 Separate a structural design problem from an ordinary implementation defect that
 can be fixed within a sound approach. The latter belongs in stage 3. If this stage
@@ -215,6 +280,13 @@ These illustrate the threshold, not findings to copy into unrelated reviews:
   finding, and only if the current diff actually establishes it.
 - A feature whose essential intended behaviour remains unknown needs
   clarification; do not invent a requirement and continue.
+- A careful, documented, opt-in addition that nothing in the project would run
+  and that works as well from a repository of its own fails questions 1 and 2,
+  whatever its quality: requirement `needs_changes`, keep it out of tree.
+- An addition that meets a real need of the app's users through an existing
+  mechanism, in proportion to its size, passes even without an issue behind it.
+- A PR whose own description reports a part as not working, or whose final
+  revision was not run where users would run it, stops at the approach.
 - A change that commits firmware-derived data, or code copied from XNU, needs an
   approach adjustment before a line-by-line bug review.
 - A PR adds a handler beside existing ones and builds on the helper they all
