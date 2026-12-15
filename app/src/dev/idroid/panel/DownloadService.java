@@ -101,9 +101,9 @@ public final class DownloadService extends Service {
                 } else {
                     if (!FirmwareDownload.downloaded(this)) d.run();
                     else FirmwareDownload.status.phase = FirmwareDownload.Phase.DONE;
-                    if (FirmwareDownload.status.phase == FirmwareDownload.Phase.DONE && !Kernel.hasFirmware(this)) {
+                    if (!cancelled && FirmwareDownload.status.phase == FirmwareDownload.Phase.DONE && !Kernel.hasFirmware(this)) {
                         installing = new FirmwareInstall(this);
-                        installing.run();
+                        if (!cancelled) installing.run();
                     }
                 }
             } finally {
@@ -122,6 +122,20 @@ public final class DownloadService extends Service {
         }, "firmware download").start();
         main.postDelayed(update, 1000);
         return START_NOT_STICKY;
+    }
+
+    // Android 15+ limits background dataSync time. End the service promptly;
+    // the worker retains completed download chunks and releases its locks in finally.
+    @Override
+    public void onTimeout(int startId, int fgsType) {
+        cancelled = true;
+        FirmwareDownload download = running;
+        FirmwareInstall install = installing;
+        main.removeCallbacks(update);
+        stopForeground(STOP_FOREGROUND_REMOVE);
+        stopSelf();
+        if (install != null) install.stop();
+        if (download != null) download.stop();
     }
 
     private final Runnable update = new Runnable() {
