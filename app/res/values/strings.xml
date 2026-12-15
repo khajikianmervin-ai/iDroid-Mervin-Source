@@ -207,6 +207,9 @@
     <string name="settings_nav_bar_off">Hidden; a swipe from the bottom edge can bring it back</string>
     <string name="settings_camera">iPhone camera</string>
     <string name="settings_camera_detail">Turn off to reduce memory and GPU use when you don’t need the camera. Takes effect the next time iOS starts.</string>
+    <string name="location_access">Android location permission</string>
+    <string name="location_allowed">Allowed. Each app also needs permission in the guest.</string>
+    <string name="location_denied">Off. To use your location in Maps, open Permissions → Location and allow access while using iDroid.</string>
     <string name="settings_pip">Picture-in-picture</string>
     <string name="settings_pip_on">Show the %1$s in a small window when you go Home on Android</string>
     <string name="settings_pip_off">Send the %1$s to the background when you go Home on Android</string>
