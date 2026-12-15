@@ -64,6 +64,9 @@ public final class SettingsActivity extends Activity {
     private TextView updateDetail, logsDetail, desktopDetail;
     private final BootDiagnostics diagnostics = new BootDiagnostics();
     private AlertDialog crashes;
+    private static final int REQUEST_LAN = 37;
+    private static final String LAN = android.Manifest.permission.ACCESS_LOCAL_NETWORK;
+    private TextView lanDetail;
     private DisplayManager displayManager;
     private final DisplayManager.DisplayListener desktopDisplayListener = new DisplayManager.DisplayListener() {
         @Override public void onDisplayAdded(int displayId) { refreshDesktopIfVisible(); }
@@ -100,6 +103,7 @@ public final class SettingsActivity extends Activity {
             if (page == Page.MAIN && desktopDetail != null) desktopDetail.setText(desktopSummary());
             else if (page == Page.MAC_DESKTOP && !isFinishing() && !isDestroyed()) render();
         }
+        if (lanDetail != null) lanDetail.setText(lanSummary());
         resumedOnce = true;
     }
 
@@ -255,6 +259,9 @@ public final class SettingsActivity extends Activity {
                     v -> { Installer.recover(this); InstallHistory.show(this); });
             row(g, getString(R.string.net_check), getString(R.string.net_check_detail),
                     v -> NetworkCheck.show(this, current));
+        }
+        if (Build.VERSION.SDK_INT >= 37) {
+            lanDetail = row(g, getString(R.string.net_lan), getString(lanSummary()), v -> manageLan());
         }
         if (current == Device.PHONE && MainActivity.hasPip(this)) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
@@ -1086,6 +1093,37 @@ public final class SettingsActivity extends Activity {
         startActivity(new Intent(this, MainActivity.class)
                 .setAction(MainActivity.ACTION_MAC_RESTARTED)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK));
+    }
+
+    private boolean lanAllowed() {
+        return checkSelfPermission(LAN) == android.content.pm.PackageManager.PERMISSION_GRANTED;
+    }
+
+    private int lanSummary() {
+        return lanAllowed() ? R.string.net_lan_on : R.string.net_lan_off;
+    }
+
+    private void manageLan() {
+        if (!lanAllowed() && (shouldShowRequestPermissionRationale(LAN)
+                || !getSharedPreferences("panel", MODE_PRIVATE).getBoolean("lanAsked", false))) {
+            requestPermissions(new String[]{LAN}, REQUEST_LAN);
+            return;
+        }
+        // Users can revoke access here, or enable it after Android stops prompting.
+        try {
+            startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    android.net.Uri.fromParts("package", getPackageName(), null)));
+        } catch (ActivityNotFoundException e) {
+            openSettingsAction(Settings.ACTION_SETTINGS);
+        }
+    }
+
+    @Override public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(code, permissions, results);
+        if (code == REQUEST_LAN && results.length > 0) {
+            getSharedPreferences("panel", MODE_PRIVATE).edit().putBoolean("lanAsked", true).apply();
+            if (lanDetail != null) lanDetail.setText(lanSummary());
+        }
     }
 
     private void openSettingsAction(String action) {

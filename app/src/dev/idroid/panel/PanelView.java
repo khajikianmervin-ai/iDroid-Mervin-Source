@@ -140,6 +140,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private final Object lock = new Object();
     private Bitmap frame;              // guarded by lock
     private final Matrix frameMatrix = new Matrix();
+    private boolean portraitLocked;   // UI thread
     private int quarterTurns;          // guarded by lock: 0=portrait, 1=90deg CCW, 2=180deg, 3=90deg CW
     private boolean surfaceReady;      // guarded by lock
     private SurfaceHolder externalHolder;  // guarded by lock; macOS external display when connected
@@ -382,9 +383,18 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
     }
 
+    // Large displays can ignore the activity orientation request. Keep frames, touch
+    // coordinates and sensor reports in the same orientation even in a wide window.
+    void setPortraitLocked(boolean locked) {
+        if (portraitLocked == locked) return;
+        cancelTouches();
+        portraitLocked = locked;
+        syncRotation();
+    }
+
     private int updateQuarterTurns(int width, int height) {
         int q = 0;
-        if (!watch && !mac) {
+        if (!watch && !mac && !portraitLocked) {
             Display d = getDisplay();
             int rot = d != null ? d.getRotation() : Surface.ROTATION_0;
             q = rot & 3;

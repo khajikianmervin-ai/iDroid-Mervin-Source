@@ -195,10 +195,12 @@ public final class MainActivity extends Activity {
             orientationLock = new OrientationLockSync(this, device, this::syncRequestedOrientation,
                     () -> panel != null && panel.orientationSettled(),
                     () -> { if (panel != null) panel.resyncOrientation(); });
-            applyRequestedOrientation(orientationLock.initialRequestedOrientation());
         }
         panel = new PanelView(this);
-        if (orientationLock != null) panel.onOrientationResynced(orientationLock::onOrientationSettled);
+        if (orientationLock != null) {
+            panel.onOrientationResynced(orientationLock::onOrientationSettled);
+            applyRequestedOrientation(orientationLock.initialRequestedOrientation());
+        }
         link = new PanelLink(panel, this);
         panel.setLink(link);
         if (device.ios()) LocationLink.ask(this);  // where it is, for iOS's Location Services (asked once)
@@ -590,6 +592,7 @@ public final class MainActivity extends Activity {
         if (watch || mac || isFinishing() || isDestroyed() || isInPictureInPictureMode()) return;
         if (orientation != appliedOrientation) {
             appliedOrientation = orientation;
+            panel.setPortraitLocked(orientation == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
             setRequestedOrientation(orientation);
         }
     }

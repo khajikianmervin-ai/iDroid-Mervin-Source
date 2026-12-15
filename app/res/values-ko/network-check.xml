@@ -1,6 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <resources>
+    <string name="net_lan">로컬 네트워크</string>
+    <string name="net_lan_on">허용됨 · Android 설정에서 권한 관리</string>
+    <string name="net_lan_off">게스트 앱이 로컬 네트워크의 기기에 연결하도록 허용</string>
     <string name="net_check">네트워크 진단</string>
     <string name="net_check_detail">Android 연결, 게스트 DNS 및 HTTPS 확인</string>
     <string name="net_host">Android · %s</string>
