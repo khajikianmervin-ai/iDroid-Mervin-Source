@@ -299,6 +299,9 @@ public final class SettingsActivity extends Activity {
                     v -> deleteSystem());
         if (!deleting && Kernel.trash(this).exists())
             finishDeleting(null);  // what a deletion the app was ended in left
+        if (current == Device.PHONE)
+            row(g, getString(R.string.backup_title), getString(R.string.backup_detail), v ->
+                    startActivity(new android.content.Intent(this, BackupActivity.class)));
         if (current.ios()) {
             row(g, getString(R.string.ipa_pick), getString(R.string.ipa_pick_detail, current.system),
                     v -> InstallActivity.pick(this));
@@ -505,8 +508,9 @@ public final class SettingsActivity extends Activity {
      * firmware is downloaded or installed: that is the current device's.
      */
     private void switchTo(Device d) {
-        if (DownloadService.running()) {
-            android.widget.Toast.makeText(this, R.string.settings_device_busy, android.widget.Toast.LENGTH_LONG).show();
+        if (DownloadService.running() || BackupActivity.busy) {
+            android.widget.Toast.makeText(this, BackupActivity.busy ? R.string.backup_busy
+                    : R.string.settings_device_busy, android.widget.Toast.LENGTH_LONG).show();
             return;
         }
         new android.app.AlertDialog.Builder(this)
@@ -529,7 +533,7 @@ public final class SettingsActivity extends Activity {
     }
 
     /** Whether a system is being deleted (deleteSystem), on the main thread. */
-    private static boolean deleting;
+    static volatile boolean deleting;
 
     /**
      * A device's system deleted, to free its storage (tiann/iDroid#1291): one of those
@@ -568,7 +572,7 @@ public final class SettingsActivity extends Activity {
                         + (now ? "\n\n" + getString(R.string.settings_delete_system_running, d.name) : ""))
                 .setNegativeButton(android.R.string.cancel, null)
                 .setPositiveButton(R.string.settings_delete_system_delete, (dialog, which) -> {
-                    if (DownloadService.running() || deleting) return;
+                    if (BackupActivity.busy || DownloadService.running() || deleting) return;
                     if (Installer.busy()) {  // an IPA came while the dialog was open
                         android.widget.Toast.makeText(this, R.string.settings_delete_system_installing, android.widget.Toast.LENGTH_LONG).show();
                         return;

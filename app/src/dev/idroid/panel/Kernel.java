@@ -45,6 +45,10 @@ final class Kernel {
         if (!hasFirmware(c)) return State.NO_FIRMWARE;
         if (process != null && process.isAlive()) return State.RUNNING;
         ExitReport.finish();
+        if (Device.current(c) == Device.PHONE) {
+            try { Volumes.recover(home(c)); }
+            catch (IOException e) { Log.e(TAG, "Data volume unavailable", e); return State.FAILED; }
+        }
         NetworkLink.start(c, home(c));
         if (panelAnswers(c)) {
             if (Device.current(c) == Device.MAC) activeMacPanelSpec = savedMacPanelSpec(c);
@@ -326,6 +330,29 @@ final class Kernel {
     /** Deletes what deleteSystem moved aside, a deletion an ended app left too; returns whether all is gone. */
     static boolean finishDeleting(Context c) {
         return FirmwareInstall.deleteTree(trash(c));
+    }
+
+    static synchronized void offline(Context c) throws IOException {
+        synchronized (bootLock) { ++generation; }
+        switchTo(c, Device.PHONE);
+        if (panelAnswers(c)) throw new IOException("iOS is still running");
+        for (int i = 0; i < 30; ++i) {
+            File[] all = new File("/proc").listFiles();
+            if (all == null) throw new IOException("Cannot check iOS processes");
+            boolean alive = false;
+            for (File f : all) {
+                try {
+                    if (Os.stat(f.getPath()).st_uid == android.os.Process.myUid()
+                            && Os.readlink(f + "/exe").endsWith("/libikernel.so")) {
+                        alive = true;
+                        break;
+                    }
+                } catch (ErrnoException ignored) { }
+            }
+            if (!alive) return;
+            android.os.SystemClock.sleep(100);
+        }
+        throw new IOException("iOS processes are still running");
     }
 
     /** Finish a requested restart even if its activity goes away while the guest stops. */

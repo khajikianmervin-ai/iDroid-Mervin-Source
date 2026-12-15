@@ -27,7 +27,6 @@ import java.io.OutputStream;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
@@ -42,7 +41,7 @@ import java.util.zip.ZipInputStream;
 final class Installer {
     private static final String TAG = "iDroid";
     static final String ACTION = "dev.idroid.panel.INSTALL";
-    private static final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private static final ExecutorService worker = Volumes.transfers;
 
     /** The worker's tasks queued or under way (busy). */
     private static final java.util.concurrent.atomic.AtomicInteger pending = new java.util.concurrent.atomic.AtomicInteger();
@@ -55,11 +54,15 @@ final class Installer {
      * root again.
      */
     private static void run(File home, Runnable task) {
+        if (BackupActivity.busy) return;
         pending.incrementAndGet();
         worker.execute(() -> {
             try {
+                Volumes.recover(home);
                 if (new File(home, "root/sbin/launchd").exists()) task.run();
                 else Log.w(TAG, "IPA work for " + home + " dropped: its system is deleted");
+            } catch (IOException e) {
+                Log.e(TAG, "Cannot recover data volume", e);
             } finally {
                 pending.decrementAndGet();
             }
