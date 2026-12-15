@@ -112,6 +112,7 @@ static InputSink deliver_input;
 void start() {}
 void set_input_sink(InputSink sink) { deliver_input = sink; }
 void power(bool) {}
+void brightness(uint32_t) {}
 void sensor_interval(Sensor, uint32_t) {}
 void set_scanout(bool (*)(Picture*), void (*)()) {}
 void changed(bool) { ++g_changed_calls; }
