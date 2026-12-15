@@ -82,7 +82,13 @@ pid_t fork_guest() {
   return child;
 }
 
+struct DyldInfo {
+  uint64_t addr, size;
+  bool finalized;
+};
+
 struct Proc {
+  DyldInfo dyld;
   bool used;
   bool exited;
   int32_t pid;
@@ -203,6 +209,7 @@ void set_comm(Proc& p, const char* full_path) {
 void note_exec() {
   {
     shm::Hold h(g->lock);
+    self().dyld = {};  // Never report the old image after NOTE_EXEC.
     self().execs++;
   }
   shm::wake_all(&g->events);
@@ -428,6 +435,11 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   uint64_t sp = loader::build_stack(exe, path_buf, argc, argv, envp, &lo, &hi, th->thread_port);
   loader::Image dyld;
   if (int e = loader::map_dylinker("/usr/lib/dyld", &dyld)) fatal("cannot load dyld: errno %d", e);
+
+  {
+    shm::Hold h(g->lock);
+    self().dyld = {dyld.all_image_info_addr, dyld.all_image_info_size, false};
+  }
 
   // posix_spawn with START_SUSPENDED: hold until task_resume/pid_resume.
   while (true) {
@@ -1100,6 +1112,7 @@ trap::Sys fork() {
     memcpy(p.container, self().container, sizeof p.container);
     p.task = slot;
     snprintf(p.path, sizeof p.path, "%s", self().path);
+    p.dyld = self().dyld;
     p.image = self().image;  // the same image, and the descriptor on it is inherited
     memcpy(p.comm, self().comm, sizeof p.comm);
     self().forks++;
@@ -1644,6 +1657,24 @@ bool image_of(int32_t pid, char* path, size_t cap, ExecImage* out) {
 }
 
 bool is_image_fd(int fd) { return fd >= 0 && fd == g_image_fd; }
+
+bool update_dyld_info(uint64_t addr, uint64_t size) {
+  shm::Hold h(g->lock);
+  DyldInfo& info = self().dyld;
+  // XNU task.c allows one nonzero-to-nonzero transition (dyld moving into the cache).
+  if (info.finalized) return false;
+  info = {addr, size, info.addr != 0 && addr != 0};
+  return true;
+}
+
+bool dyld_info_of_pid(int32_t pid, uint64_t* addr, uint64_t* size) {
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  if (!p || p->exited || p->task_gone) return false;
+  *addr = p->dyld.addr;
+  *size = p->dyld.size;
+  return true;
+}
 
 int32_t ppid_of(int32_t pid) {
   shm::Hold h(g->lock);

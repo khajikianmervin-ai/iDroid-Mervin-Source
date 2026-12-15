@@ -16,6 +16,7 @@ TESTS="${*:-foundation installtxn spawn fork appfork xpcreply xpcburst manyports
 # local targets run this by default. A shell with permission can request it explicitly.
 if [ -z "$*" ] && [ "${IDROID_TARGET:-shell}" != shell ]; then TESTS="$TESTS loopdgram"; fi
 if [ -z "$*" ]; then TESTS="$TESTS micaccess"; fi
+if [ -z "$*" ]; then TESTS="$TESTS taskdyld"; fi
 if [ "${IDROID_PREPARE:-}" != skip ]; then
   IDROID_PREPARE=only scripts/run.sh || exit 1
 fi

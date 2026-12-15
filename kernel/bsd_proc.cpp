@@ -229,8 +229,12 @@ Sys proc_info(Ctx&, const uint64_t* a) {
     }
     case 5:   // SETCONTROL
     case 8:   // DIRTYCONTROL
-    case 0xf: // SET_DYLD_IMAGES
     case 0xe: // UDATA_INFO
+      return Sys::ok();
+    case 0xf:  // PROC_INFO_CALL_SET_DYLD_IMAGES (XNU bsd/kern/proc_info.c)
+      // Record the caller's address as an opaque value, including NULL. No copyin.
+      if (pid != self || !proc::update_dyld_info(buf, static_cast<uint32_t>(cap)))
+        return Sys::fail(d::EINVAL_);
       return Sys::ok();
     default:
       ILOG(kMissing, "proc_info call %d flavor %d", call, flavor);
