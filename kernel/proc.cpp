@@ -2355,24 +2355,20 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
     shm::Hold h(g->lock);
     Proc* p = by_pid(gpid);
     if (!p) return trap::Sys::fail(d::ESRCH_);
+    if (sig == 0) return trap::Sys::ok();
+    // A fork/spawn reservation has a guest PID before it has a host PID.
+    // Passing zero to Linux kill would signal the caller's entire process group.
     hpid = p->host_pid;
-  }
-  if (sig == 0) return trap::Sys::ok();
-  // Posted whether or not it reaches a handler: a masked or ignored signal still fires the
-  // EVFILT_SIGNAL watch (XNU posts the note from psignal_internal).
-  post_signal(gpid, dsig);
-  if (sig == SIGCONT) {
-    // Also releases a child held by POSIX_SPAWN_START_SUSPENDED.
-    Proc* p;
-    {
-      shm::Hold h(g->lock);
-      p = by_pid(gpid);
-    }
-    if (p && p->suspend_count > 0) {
+    if (hpid <= 0) return trap::Sys::fail(d::ESRCH_);
+    if (sig == SIGCONT && p->suspend_count > 0) {
+      // Also releases a child held by POSIX_SPAWN_START_SUSPENDED.
       __atomic_store_n(&p->suspend_count, 0, __ATOMIC_RELEASE);
       shm::wake_all(&p->suspend_seq);
     }
   }
+  // Posted whether or not it reaches a handler: a masked or ignored signal still fires the
+  // EVFILT_SIGNAL watch (XNU posts the note from psignal_internal).
+  post_signal(gpid, dsig);
   if (gpid == self().pid && sig != SIGKILL && sig != SIGSTOP && sig != SIGCONT &&
       !guest_signal_is_caught(static_cast<int>(a[1]))) {
     ILOG(kMissing, "kill(self, %d): guest signal has no handler", static_cast<int>(a[1]));
