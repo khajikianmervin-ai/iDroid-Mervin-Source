@@ -6,10 +6,13 @@
 // but iOS's dyld refuses to load Mach-O binaries that lack an LC_CODE_SIGNATURE command.
 // This header appends a minimal ad-hoc LC_CODE_SIGNATURE (CodeDirectory v0x20400 with
 // CS_ADHOC and 16 KiB SHA-256 page hashes) to unsigned arm64 thin or fat Mach-O files,
-// leaving already-signed binaries and non-Mach-O files untouched. An app's main executable
-// can also be given a team ID and entitlements (an empty requirements set, then the
-// entitlements as an XML plist and as DER, each hashed into its special slot), the way a
-// development signature carries them: securityd answers keychain calls only for a client
+// leaving non-Mach-O files and already-signed binaries untouched—except when the caller
+// supplies entitlements and an already-signed binary's embedded signature carries neither
+// application-identifier nor keychain-access-groups (common on ad-hoc/re-signed decrypted
+// IPAs), in which case its trailing LC_CODE_SIGNATURE is replaced in place. An app's main
+// executable can also be given a team ID and entitlements (an empty requirements set, then
+// the entitlements as an XML plist and as DER, each hashed into its special slot), the way
+// a development signature carries them: securityd answers keychain calls only for a client
 // whose entitlements name its access groups.
 //
 // Interface references (constants and wire/file record layouts only, no copied code):
@@ -223,6 +226,65 @@ static inline void adhoc_track_end(uint64_t* max_end, uint64_t off, uint64_t sz)
   if (off + sz > *max_end) *max_end = off + sz;
 }
 
+static inline bool adhoc_memmem(const uint8_t* hay, size_t hay_len, const uint8_t* needle,
+                                size_t needle_len) {
+  if (needle_len == 0) return true;
+  if (!hay || hay_len < needle_len) return false;
+  for (size_t i = 0; i <= hay_len - needle_len; ++i) {
+    if (hay[i] == needle[0] && memcmp(hay + i, needle, needle_len) == 0) return true;
+  }
+  return false;
+}
+
+// Returns true if the SuperBlob at [cs_off, cs_off + cs_size) already declares either
+// application-identifier or keychain-access-groups in its XML or DER entitlement slots.
+static inline bool adhoc_sig_has_keychain_entitlements(const uint8_t* slice, size_t slice_len,
+                                                       uint32_t cs_off, uint32_t cs_size) {
+  if (cs_off > slice_len || cs_size > slice_len - cs_off || cs_size < 12u) return false;
+  const uint8_t* sb = slice + cs_off;
+  if (adhoc_be32(sb) != ADHOC_CSMAGIC_EMBEDDED_SIGNATURE) return false;
+  uint32_t sb_len = adhoc_be32(sb + 4);
+  uint32_t count = adhoc_be32(sb + 8);
+  if (sb_len < 12u || sb_len > cs_size || count > 64u) return false;
+  if (12u + (uint64_t)count * 8u > sb_len) return false;
+
+  static const char kXmlAppId[] = "<key>application-identifier</key>";
+  static const char kXmlKag[] = "<key>keychain-access-groups</key>";
+  // DER UTF8String (tag 0x0C, len 0x16 = 22) for both keys.
+  static const uint8_t kDerAppId[24] = {
+      0x0Cu, 0x16u, 'a', 'p', 'p', 'l', 'i', 'c', 'a', 't', 'i', 'o',
+      'n',   '-',   'i', 'd', 'e', 'n', 't', 'i', 'f', 'i', 'e', 'r',
+  };
+  static const uint8_t kDerKag[24] = {
+      0x0Cu, 0x16u, 'k', 'e', 'y', 'c', 'h', 'a', 'i', 'n', '-', 'a',
+      'c',   'c',   'e', 's', 's', '-', 'g', 'r', 'o', 'u', 'p', 's',
+  };
+
+  for (uint32_t i = 0; i < count; ++i) {
+    uint32_t type = adhoc_be32(sb + 12u + (size_t)i * 8u);
+    uint32_t boff = adhoc_be32(sb + 16u + (size_t)i * 8u);
+    if (boff > sb_len || sb_len - boff < ADHOC_BLOB_HEADER_SIZE) continue;
+    uint32_t bmagic = adhoc_be32(sb + boff);
+    uint32_t blen = adhoc_be32(sb + boff + 4);
+    if (blen < ADHOC_BLOB_HEADER_SIZE || blen > sb_len - boff) continue;
+    const uint8_t* payload = sb + boff + ADHOC_BLOB_HEADER_SIZE;
+    size_t plen = (size_t)(blen - ADHOC_BLOB_HEADER_SIZE);
+    if (type == ADHOC_CSSLOT_ENTITLEMENTS && bmagic == ADHOC_CSMAGIC_EMBEDDED_ENTITLEMENTS) {
+      if (adhoc_memmem(payload, plen, (const uint8_t*)kXmlAppId, sizeof(kXmlAppId) - 1u) ||
+          adhoc_memmem(payload, plen, (const uint8_t*)kXmlKag, sizeof(kXmlKag) - 1u)) {
+        return true;
+      }
+    } else if (type == ADHOC_CSSLOT_DER_ENTITLEMENTS &&
+               bmagic == ADHOC_CSMAGIC_EMBEDDED_DER_ENTITLEMENTS) {
+      if (adhoc_memmem(payload, plen, kDerAppId, sizeof(kDerAppId)) ||
+          adhoc_memmem(payload, plen, kDerKag, sizeof(kDerKag))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 // Signs one thin 64-bit arm64 Mach-O slice. On ADHOC_SIGN_SIGNED, *out_buf is malloc'd.
 static inline enum AdhocSignResult adhoc_sign_slice(const uint8_t* slice, size_t slice_len,
                                                     const struct AdhocSignInfo* info,
@@ -254,7 +316,12 @@ static inline enum AdhocSignResult adhoc_sign_slice(const uint8_t* slice, size_t
   uint64_t max_vm_end_other = 0;
   uint64_t min_sect_off = UINT64_MAX;
   uint64_t max_le_end = 0;
-  uint64_t empty_cs_off = 0;
+  bool has_cs_cmd = false;
+  uint64_t cs_cmd_off = 0;
+  uint32_t old_cs_off = 0;
+  uint32_t old_cs_size = 0;
+  bool want_ents = info && ((info->ents_xml && info->ents_xml_len > 0) ||
+                            (info->ents_der && info->ents_der_len > 0));
 
   uint64_t off = 32u;
   for (uint32_t i = 0; i < ncmds; ++i) {
@@ -264,10 +331,17 @@ static inline enum AdhocSignResult adhoc_sign_slice(const uint8_t* slice, size_t
     if (cmdsize < 8u || (cmdsize & 3u) != 0 || off + cmdsize > cmds_end) return ADHOC_SIGN_ERROR;
 
     if (cmd == ADHOC_LC_CODE_SIGNATURE) {
-      if (cmdsize < 16u) return ADHOC_SIGN_ERROR;
-      uint32_t dsz = adhoc_le32(slice + off + 12);
-      if (dsz > 0) return ADHOC_SIGN_SKIPPED;  // already signed
-      empty_cs_off = off;
+      if (cmdsize < 16u || has_cs_cmd) return ADHOC_SIGN_ERROR;
+      has_cs_cmd = true;
+      cs_cmd_off = off;
+      old_cs_off = adhoc_le32(slice + off + 8);
+      old_cs_size = adhoc_le32(slice + off + 12);
+      if (old_cs_size > 0) {
+        if (!want_ents) return ADHOC_SIGN_SKIPPED;  // already signed, no entitlements requested
+        if (adhoc_sig_has_keychain_entitlements(slice, slice_len, old_cs_off, old_cs_size)) {
+          return ADHOC_SIGN_SKIPPED;
+        }
+      }
     } else if (cmd == ADHOC_LC_SEGMENT_64) {
       if (cmdsize < 72u) return ADHOC_SIGN_ERROR;
       const char* segname = (const char*)(slice + off + 8);
@@ -336,14 +410,27 @@ static inline enum AdhocSignResult adhoc_sign_slice(const uint8_t* slice, size_t
   }
   if (le_vmaddr < max_vm_end_other) return ADHOC_SIGN_ERROR;
 
-  if (empty_cs_off == 0) {
-    if (cmds_end + 16u > slice_len || cmds_end + 16u > min_sect_off) return ADHOC_SIGN_ERROR;
+  uint64_t copy_len = slice_len;
+  if (has_cs_cmd && old_cs_size > 0) {
+    // Only replace an existing signature cleanly sitting at the tail of __LINKEDIT.
+    if (old_cs_off < le_fileoff || old_cs_off < max_le_end || old_cs_off > slice_len ||
+        old_cs_size > slice_len - old_cs_off) {
+      return ADHOC_SIGN_SKIPPED;
+    }
+    for (uint64_t i = (uint64_t)old_cs_off + old_cs_size; i < slice_len; ++i) {
+      if (slice[i] != 0) return ADHOC_SIGN_SKIPPED;
+    }
+    copy_len = old_cs_off;
+  }
+
+  if (!has_cs_cmd) {
+    if (cmds_end + 16u > copy_len || cmds_end + 16u > min_sect_off) return ADHOC_SIGN_ERROR;
     for (uint64_t i = 0; i < 16u; ++i) {
       if (slice[cmds_end + i] != 0) return ADHOC_SIGN_ERROR;
     }
   }
 
-  uint64_t dataoff = adhoc_align_up(slice_len, 16u);
+  uint64_t dataoff = adhoc_align_up(copy_len, 16u);
   if (dataoff > UINT32_MAX || dataoff < max_le_end) return ADHOC_SIGN_ERROR;
 
   const char* identifier = info ? info->identifier : NULL;
@@ -389,12 +476,12 @@ static inline enum AdhocSignResult adhoc_sign_slice(const uint8_t* slice, size_t
 
   uint8_t* buf = (uint8_t*)calloc(1, (size_t)new_slice_len);
   if (!buf) return ADHOC_SIGN_ERROR;
-  memcpy(buf, slice, slice_len);
+  memcpy(buf, slice, (size_t)copy_len);
 
   // Update Mach-O header, LC_CODE_SIGNATURE, and __LINKEDIT before hashing pages.
-  if (empty_cs_off != 0) {
-    adhoc_put_le32(buf + empty_cs_off + 8, (uint32_t)dataoff);
-    adhoc_put_le32(buf + empty_cs_off + 12, datasize);
+  if (has_cs_cmd) {
+    adhoc_put_le32(buf + cs_cmd_off + 8, (uint32_t)dataoff);
+    adhoc_put_le32(buf + cs_cmd_off + 12, datasize);
   } else {
     adhoc_put_le32(buf + 16, ncmds + 1u);
     adhoc_put_le32(buf + 20, sizeofcmds + 16u);
@@ -637,8 +724,9 @@ static inline bool adhoc_read_all(int fd, uint8_t* buf, size_t len) {
 }
 
 // Ad-hoc signs `path` in place (via atomic temp file + rename) if it is an unsigned arm64
-// thin or fat Mach-O regular file, with what `info` gives. Non-Mach-O files, symlinks, and
-// already-signed binaries return ADHOC_SIGN_SKIPPED without modifying the file.
+// thin or fat Mach-O regular file (or already-signed without keychain entitlements when
+// `info` supplies entitlements), with what `info` gives. Non-Mach-O files, symlinks, and
+// already-satisfied binaries return ADHOC_SIGN_SKIPPED without modifying the file.
 static inline enum AdhocSignResult adhoc_sign_file_info(const char* path, const struct AdhocSignInfo* info) {
   struct stat st;
   if (lstat(path, &st) != 0) return ADHOC_SIGN_ERROR;
