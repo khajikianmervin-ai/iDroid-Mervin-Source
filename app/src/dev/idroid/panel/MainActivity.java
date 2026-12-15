@@ -678,6 +678,11 @@ public final class MainActivity extends Activity {
         if (panel != null && !mac && !watch) panel.syncRotation();
     }
 
+    private void applyPanelBrightness() {
+        if (panel != null) panel.applyBrightness(this);
+        else WindowBrightness.apply(this);
+    }
+
     @Override
     protected void onResume() {
         super.onResume();
@@ -692,7 +697,7 @@ public final class MainActivity extends Activity {
         }
         if (panel != null && !isInPictureInPictureMode()) openCameraLink();
         updatePip();
-        WindowBrightness.apply(this);
+        applyPanelBrightness();
         applyImmersiveMode();
         syncPerformanceOverlay(isInPictureInPictureMode());
     }
@@ -750,7 +755,7 @@ public final class MainActivity extends Activity {
         if (hasFocus) GuestClipboard.onPanelFocus(this);
         if (hasFocus) {
             if (decor != null) decor.removeCallbacks(releaseKeysIfUnfocused);
-            WindowBrightness.apply(this);
+            applyPanelBrightness();
             if (pendingQuickActions) {
                 pendingQuickActions = false;
                 quickActions.show();

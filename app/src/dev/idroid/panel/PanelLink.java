@@ -56,6 +56,7 @@ final class PanelLink {
         boolean onFrame(int width, int height, ByteBuffer pixels);
         /** Power and maximum refresh rate from the same display notification. */
         void onPower(PanelLink source, boolean on, int hz);
+        void onBrightness(PanelLink source, int percent);
         void onConnection(PanelLink source, boolean connected);
         default void onCursorImage(int width, int height, ByteBuffer pixels) {}
         default void onCursorPos(int x, int y, int w, int h, int panelW, int panelH, boolean visible) {}
@@ -313,12 +314,22 @@ final class PanelLink {
                 listener.onConnection(this, true);
                 notified = true;
                 DataInputStream in = new DataInputStream(s.getInputStream());
+                int power = -1, rate = -1, percent = -1;
                 while (running) {
                     in.readFully(header);
                     ByteBuffer h = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN);
                     int magic = h.getInt(), a = h.getInt(), b = h.getInt(), c = h.getInt();
                     if (magic == POWER) {
-                        listener.onPower(this, a != 0, b);
+                        if (a != power || b != rate) {
+                            power = a;
+                            rate = b;
+                            listener.onPower(this, a != 0, b);
+                        }
+                        int level = c > 0 && c <= 65537 ? ((c - 1) * 100 + 32768) / 65536 : -1;
+                        if (level != percent) {
+                            percent = level;
+                            listener.onBrightness(this, level);
+                        }
                     } else if (magic == SENSOR_RATE) {
                         sensors.rate(a, b);
                     } else if (magic == FRAME && a > 0 && b > 0 && a <= 8192 && b <= 8192) {

@@ -137,8 +137,10 @@ and the phone's code patches (chosen by the cache's UUID; the functions are the 
   server at every change of the display's state and SpringBoard's backlight watchdog ends
   SpringBoard every 100 seconds. `fwprep registry` adds an `AppleARMBacklight` under the
   tree's `backlight` node where the node has an LCD's current table, with the brightness
-  range and calibration from the tree's own product values. The brightness the guest sets
-  goes nowhere: the host's screen has its own.
+  range and calibration from the tree's own product values. The phone publishes the same
+  virtual control on its OLED panel so CoreBrightness can track the slider. The last word
+  of IDPW carries its 16.16 position plus one (zero means unavailable). An opt-in setting
+  applies it to the iDroid window only, leaving Android system brightness alone.
 
 From the shell, boot an iPad's root with `ikernel` itself, as the app does:
 
