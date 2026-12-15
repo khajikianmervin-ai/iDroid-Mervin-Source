@@ -39,3 +39,4 @@ Runtime-omit-final-stores-of-memoryless-multisample-.patch
 Runtime-cache-VkFramebuffer-objects-across-passes-wi.patch
 Blend-extended-range-targets-through-coherent-tile-i.patch
 Runtime-cache-Vulkan-format-features-per-device.patch
+Blend-BGRA10_XR-through-ordered-destination-reads.patch
