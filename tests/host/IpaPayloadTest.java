@@ -12,6 +12,7 @@ import java.nio.file.Path;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
+import java.util.zip.CRC32;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
@@ -319,7 +320,10 @@ public final class IpaPayloadTest {
                         String target = new String(tb.toByteArray(), StandardCharsets.UTF_8);
                         if (IpaPayload.symlinkTargetSafe(relocPayload, dst, target)) pending.put(dst, target);
                     } else if (!ze.isDirectory()) {
-                        write(dst, "framework-bin");
+                        ByteArrayOutputStream fb = new ByteArrayOutputStream();
+                        byte[] b = new byte[256];
+                        for (int n; (n = zin.read(b)) > 0; ) fb.write(b, 0, n);
+                        write(dst, fb.toByteArray());
                     }
                 }
             }
@@ -359,6 +363,9 @@ public final class IpaPayloadTest {
             int mode = (Integer) spec[2];
             byte[] data = ((String) spec[3]).getBytes(StandardCharsets.UTF_8);
             byte[] nameBytes = name.getBytes(StandardCharsets.UTF_8);
+            CRC32 crc = new CRC32();
+            crc.update(data);
+            long crcVal = crc.getValue();
             int localOffset = out.size();
 
             // Local file header (30 bytes) + name + data
@@ -368,7 +375,7 @@ public final class IpaPayloadTest {
             put16(out, 0);
             put16(out, 0);
             put16(out, 0);
-            put32(out, 0);
+            put32(out, crcVal);
             put32(out, data.length);
             put32(out, data.length);
             put16(out, nameBytes.length);
@@ -384,7 +391,7 @@ public final class IpaPayloadTest {
             put16(cd, 0);
             put16(cd, 0);
             put16(cd, 0);
-            put32(cd, 0);
+            put32(cd, crcVal);
             put32(cd, data.length);
             put32(cd, data.length);
             put16(cd, nameBytes.length);
