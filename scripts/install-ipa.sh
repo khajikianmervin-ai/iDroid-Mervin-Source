@@ -82,7 +82,7 @@ out_real = os.path.realpath(out_dir)
 
 with zipfile.ZipFile(ipa_path) as zf:
     for info in zf.infolist():
-        name = re.sub(r"^(?:\./)+|^\./+", "", info.filename)
+        name = re.sub(r"^(?:\./)+", "", info.filename)
         if not name.startswith("Payload/"):
             continue
         found_payload = True
@@ -170,4 +170,4 @@ else
 fi
 
 echo "Done! $APP_NAME queued in iDroidInbox ($ENTRY)."
- echo "If iOS is running, it will appear on the Home Screen shortly; otherwise on next boot." 
+echo "If iOS is running, it will appear on the Home Screen shortly; otherwise on next boot."
