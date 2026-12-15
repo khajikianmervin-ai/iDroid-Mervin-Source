@@ -75,16 +75,13 @@ final class CameraLink implements Closeable {
     private Client activeClient;
     /** Camera handler only. Counts the opens and releases: a callback of an earlier one is stale. */
     private int generation;
-    /** The id of the camera the last open asked for. */
-    private String wanted;
     /** Timed retries, and hardware errors, since the last frame or resume. */
     private volatile int retries, errors;
     private static final int LIMIT = 5;
     private final Runnable retry = this::recover;
     private final CameraManager.AvailabilityCallback availability = new CameraManager.AvailabilityCallback() {
-        @Override public void onCameraAvailable(String id) {
-            if (wanted == null || wanted.equals(id)) recover();
-        }
+        // Any camera: with no concurrent cameras, letting another one go frees ours too.
+        @Override public void onCameraAvailable(String id) { recover(); }
         @Override public void onCameraAccessPrioritiesChanged() { recover(); }
     };
     private CameraDevice camera;
@@ -186,7 +183,6 @@ final class CameraLink implements Closeable {
         releaseCamera();
         lost = false;
         handler.removeCallbacks(retry);
-        wanted = null;
         final int opened = generation;
         activeClient = client;
         CameraManager manager = activity.getSystemService(CameraManager.class);
@@ -205,7 +201,6 @@ final class CameraLink implements Closeable {
                 Integer rotation = scalerRotation(info, degrees);
                 int softwareRotation = rotation != null && rotation != CaptureRequest.SCALER_ROTATE_AND_CROP_NONE
                         ? 0 : degrees;
-                wanted = id;
                 manager.openCamera(id, new CameraDevice.StateCallback() {
                     @Override public void onOpened(CameraDevice device) {
                         if (opened != generation || current != client || closed || paused) {
