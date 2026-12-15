@@ -295,6 +295,43 @@ final class FirmwareDownload {
         long data;        // the data's offset, from the local header
     }
 
+    static Member readMember(ByteBuffer cd) throws Failed {
+        int p = cd.position();
+        Member m = new Member();
+        m.method = cd.getShort(p + 10) & 0xffff;
+        m.crc = cd.getInt(p + 16) & 0xffffffffL;
+        m.compressedSize = cd.getInt(p + 20) & 0xffffffffL;
+        m.size = cd.getInt(p + 24) & 0xffffffffL;
+        int nameLen = cd.getShort(p + 28) & 0xffff, extraLen = cd.getShort(p + 30) & 0xffff,
+                commentLen = cd.getShort(p + 32) & 0xffff;
+        m.header = cd.getInt(p + 42) & 0xffffffffL;
+        int end = p + 46 + nameLen + extraLen + commentLen;
+        if (end > cd.limit()) throw new Failed("truncated central directory entry", false);
+        m.name = new String(cd.array(), p + 46, nameLen, StandardCharsets.UTF_8);
+        // The ZIP64 extra field holds, in this order, those of the three that did not fit.
+        boolean zip64 = false;
+        int extraEnd = end - commentLen;
+        for (int e = p + 46 + nameLen; e + 4 <= extraEnd; ) {
+            int id = cd.getShort(e) & 0xffff, len = cd.getShort(e + 2) & 0xffff;
+            if (e + 4 + len > extraEnd) throw new Failed("truncated ZIP extra field", false);
+            if (id == 1 && !zip64) {
+                zip64 = true;
+                int needed = (m.size == 0xffffffffL ? 8 : 0) + (m.compressedSize == 0xffffffffL ? 8 : 0)
+                        + (m.header == 0xffffffffL ? 8 : 0);
+                if (len < needed) throw new Failed("short ZIP64 extra field", false);
+                int f = e + 4;
+                if (m.size == 0xffffffffL) { m.size = cd.getLong(f); f += 8; }
+                if (m.compressedSize == 0xffffffffL) { m.compressedSize = cd.getLong(f); f += 8; }
+                if (m.header == 0xffffffffL) m.header = cd.getLong(f);
+            }
+            e += 4 + len;
+        }
+        if ((m.size == 0xffffffffL || m.compressedSize == 0xffffffffL || m.header == 0xffffffffL) && !zip64)
+            throw new Failed("missing ZIP64 extra field", false);
+        cd.position(end);
+        return m;
+    }
+
     /** The members to fetch, where they are in the archive, from its end (the central directory). */
     private List<Member> plan() throws IOException {
         etag = null;
@@ -323,34 +360,14 @@ final class FirmwareDownload {
         if (cdSize <= 0 || cdSize > (16 << 20)) throw new Failed("central directory of " + cdSize + " bytes", false);
         ByteBuffer cd = ByteBuffer.wrap(get(cdOffset, (int) cdSize)).order(ByteOrder.LITTLE_ENDIAN);
         List<Member> plan = new ArrayList<>();
-        for (int p = 0; p + 46 <= cd.limit() && cd.getInt(p) == 0x02014b50; ) {
-            Member m = new Member();
-            m.method = cd.getShort(p + 10) & 0xffff;
-            m.crc = cd.getInt(p + 16) & 0xffffffffL;
-            m.compressedSize = cd.getInt(p + 20) & 0xffffffffL;
-            m.size = cd.getInt(p + 24) & 0xffffffffL;
-            int nameLen = cd.getShort(p + 28) & 0xffff, extraLen = cd.getShort(p + 30) & 0xffff,
-                    commentLen = cd.getShort(p + 32) & 0xffff;
-            m.header = cd.getInt(p + 42) & 0xffffffffL;
-            m.name = new String(cd.array(), p + 46, nameLen, StandardCharsets.UTF_8);
-            // The ZIP64 extra field holds, in this order, those of the three that did not fit.
-            for (int e = p + 46 + nameLen; e + 4 <= p + 46 + nameLen + extraLen; ) {
-                int id = cd.getShort(e) & 0xffff, len = cd.getShort(e + 2) & 0xffff;
-                if (id == 1) {
-                    int f = e + 4;
-                    if (m.size == 0xffffffffL) { m.size = cd.getLong(f); f += 8; }
-                    if (m.compressedSize == 0xffffffffL) { m.compressedSize = cd.getLong(f); f += 8; }
-                    if (m.header == 0xffffffffL) m.header = cd.getLong(f);
-                }
-                e += 4 + len;
-            }
+        while (cd.remaining() >= 46 && cd.getInt(cd.position()) == 0x02014b50) {
+            Member m = readMember(cd);
             for (int i = 0; i < device.members.length; i++)
                 if (device.members[i].equals(m.name)) {
                     if (m.compressedSize != device.sizes[i] || (m.method != 0 && m.method != 8))
                         throw new Failed(m.name + " is not as expected", false);
                     plan.add(m);
                 }
-            p += 46 + nameLen + extraLen + commentLen;
         }
         if (plan.size() != device.members.length) throw new Failed("the archive lacks members iDroid needs", false);
         // The smallest first: what goes wrong with the archive shows in seconds, not after gigabytes.
