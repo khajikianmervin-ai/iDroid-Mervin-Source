@@ -29,6 +29,7 @@
 #include <utility>
 #include <vector>
 
+#include "aks.h"
 #include "battery.h"
 #include "commpage.h"
 #include "gpu.h"
@@ -3582,8 +3583,17 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       std::vector<uint64_t> scalars = rd.scalars();
       std::string inband = rd.inband();
       uint64_t ool_in = rd.u64(), ool_in_size = rd.u64();
-      if (ool_in && ool_in_size && ool_in_size <= (64u << 20))
-        inband.assign(reinterpret_cast<const char*>(ool_in), ool_in_size);
+      if (ool_in_size) {
+        if (!ool_in || ool_in_size > (64u << 20)) {
+          out.ret = kIOReturnBadArgument;
+          return true;
+        }
+        inband.resize(ool_in_size);
+        if (!trap::copy_in(inband.data(), ool_in, ool_in_size)) {
+          out.ret = kIOReturnBadArgument;
+          return true;
+        }
+      }
       uint32_t inband_out = rd.u32(), scalar_out = rd.u32();
       // A struct output of more than 4096 bytes is written at ool_output, in the caller.
       uint64_t ool_addr = rd.u64();
@@ -3620,11 +3630,17 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       const bool frame_call = !log_on(Log::kTrap) &&
                               ((cls == "IOMobileFramebufferShim" && selector >= 4 && selector <= 6) ||
                                (cls == "IOSurfaceRoot" && selector == 58));
+      // Exclude sensitive AppleKeyStore key/plaintext payloads from the raw 120-byte body hex
+      // dump so keychain secrets never enter diagnostic logs.
+      const bool redact_body = cls == "AppleKeyStore" &&
+                               (selector == 10 || selector == 11 || selector == 43);
       if (log_on(Log::kMissing) && !gpu_call && !frame_call) {
-        char hex[400] = {};
-        uint32_t n = rq.size > 24 + 120 ? 120 : rq.size - 24;
-        for (uint32_t k = 0; k < n; ++k) snprintf(hex + 3 * k, 4, "%02x ", rq.body[k]);
-        logf("  io_connect_method body(%u): %s", rq.size, hex);
+        if (!redact_body) {
+          char hex[400] = {};
+          uint32_t n = rq.size > 24 + 120 ? 120 : rq.size - 24;
+          for (uint32_t k = 0; k < n; ++k) snprintf(hex + 3 * k, 4, "%02x ", rq.body[k]);
+          logf("  io_connect_method body(%u): %s", rq.size, hex);
+        }
         logf("IOConnectCall %s type %u selector %u (in %zu/%zu, out %u/%u/%llu)", cls.c_str(), cn.type,
              selector, scalars.size(), inband.size(), scalar_out, inband_out, (unsigned long long)ool_out);
       }
@@ -3932,11 +3948,47 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         inband_out = sizeof state;
         memcpy(obytes.data(), state, sizeof state);
       } else if (cls == "AppleKeyStore" && selector == 43) {
-        // aks_ref_key_create(handle, params): a key kept in the SEP (CryptoTokenKit's
-        // TKLocalSEPRefKey, a Secure Enclave key). There is no SEP here. Saying "done" with an
-        // empty blob made the guest read key type 0 and throw (TikTok); say it is unsupported.
-        out.ret = kIOReturnUnsupported;
-        return true;
+        // aks_ref_key_* multiplexer: scalar[0] is the keybag handle, input struct is a DER
+        // dictionary with operation "o", output struct (often 32 KiB OOL) is DER-encoded.
+        if (async) {
+          out.ret = kIOReturnUnsupported;
+          return true;
+        }
+        if (scalars.size() != 1 || inband.empty() || scalar_out != 0) {
+          out.ret = kIOReturnBadArgument;
+          return true;
+        }
+        std::vector<uint8_t> resp;
+        int32_t r = aks::ref_key_method(static_cast<int32_t>(scalars[0]),
+                                        reinterpret_cast<const uint8_t*>(inband.data()), inband.size(), resp);
+        if (r) {
+          ILOG(kMissing, "AppleKeyStore ref_key -> %#x (in %zu)", r, inband.size());
+          out.ret = r;
+          return true;
+        }
+        if (ool_out) {
+          if (!ool_addr) {
+            out.ret = kIOReturnBadArgument;
+            return true;
+          }
+          if (resp.size() > ool_out) {
+            out.ret = kIOReturnNoSpace;
+            return true;
+          }
+          if (!resp.empty() && !trap::copy_out(ool_addr, resp.data(), resp.size())) {
+            out.ret = kIOReturnBadArgument;
+            return true;
+          }
+          ool_written = resp.size();
+          inband_out = 0;
+        } else {
+          if (resp.size() > inband_out) {
+            out.ret = kIOReturnNoSpace;
+            return true;
+          }
+          obytes.assign(resp.begin(), resp.end());
+          inband_out = static_cast<uint32_t>(resp.size());
+        }
       } else if (cls == "IOPMrootDomain" && selector == 17 && scalar_out >= 1) {
         // kPMRequestIdleSleepRevert -> bool (1 = awake / revert succeeded).
         // powerd calls this in IOPMAssertionDeclareSystemActivityWithProperties;
