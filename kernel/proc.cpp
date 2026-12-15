@@ -66,8 +66,10 @@ pid_t fork_guest() {
   fileport::before_fork();
   trap::necp_before_fork();
   gpu::before_fork();
+  probes_before_fork();
   pid_t child = ::fork();
   const int saved_errno = errno;
+  probes_after_fork();
   if (child == 0) {
     shm::reset_after_fork();
     path::fork_child();

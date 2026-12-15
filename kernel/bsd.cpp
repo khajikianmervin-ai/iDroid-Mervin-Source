@@ -29,6 +29,7 @@
 #include <utility>
 #include <vector>
 
+#include "avc.h"
 #include "bsd_aio.h"
 #include "bsd_lock.h"
 #include "bsd_fd.h"
@@ -188,7 +189,7 @@ bool folder_provider() {
   return match;
 }
 
-Sys open_bridge(int flags, const char* name, uint8_t stream) {
+Sys open_bridge(int flags, const char* name, uint8_t stream, unsigned decoder = 0) {
   sockaddr_un address{};
   address.sun_family = AF_UNIX;
   if (snprintf(address.sun_path, sizeof(address.sun_path), "%s/../%s", path::root(), name) >=
@@ -206,11 +207,27 @@ Sys open_bridge(int flags, const char* name, uint8_t stream) {
     close(fd);
     return Sys::fail(d::EACCES_);
   }
-  const ssize_t sent = stream ? send(fd, &stream, sizeof(stream), MSG_NOSIGNAL) : 0;
-  if (stream && sent != sizeof(stream)) {
-    const int err = sent < 0 ? errno : EIO;
-    close(fd);
-    return Sys::fail(d::err(err));
+  if (stream) {
+    const ssize_t sent = send(fd, &stream, sizeof(stream), MSG_NOSIGNAL);
+    if (sent != sizeof(stream)) {
+      const int err = sent < 0 ? errno : EIO;
+      close(fd);
+      return Sys::fail(d::err(err));
+    }
+  } else if (decoder) {
+    // A missing decoder reply must not stall the guest's media daemon.
+    timeval timeout{4, 0};
+    if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) ||
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout))) {
+      const int err = errno;
+      close(fd);
+      return Sys::fail(d::err(err));
+    }
+    uint8_t admitted;
+    if (recv(fd, &admitted, 1, 0) != 1 || !avc::admitted(admitted, decoder)) {
+      close(fd);
+      return Sys::fail(d::EBUSY_);
+    }
   }
   if ((flags & O_NONBLOCK) && fcntl(fd, F_SETFL, O_NONBLOCK) != 0) {
     const int err = errno;
@@ -380,6 +397,13 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
       return Sys::fail(d::err(err));
     }
     return host(fd);
+  }
+  if (avc::requested && (!strcmp(host_path, avc::kDevice) || !strcmp(host_path, avc::kHevcDevice))) {
+    unsigned codec = !strcmp(host_path, avc::kDevice) ? avc::kAvc : avc::kHevc;
+    if (!(avc::registered.load() & codec)) return Sys::fail(d::EACCES_);
+    if (strcmp(g_exe_path, avc::kService) || (lflags & O_ACCMODE) != O_RDWR)
+      return Sys::fail(d::EACCES_);
+    return open_bridge(lflags | O_CLOEXEC, "avc.sock", 0, codec);
   }
   if (!strcmp(host_path, "/dev/idroid-folder")) {
     if ((lflags & O_ACCMODE) != O_RDWR || !folder_provider()) return Sys::fail(d::EACCES_);
