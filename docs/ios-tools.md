@@ -32,10 +32,16 @@ separate blank-instance creation workflow. Instances can be deleted from storage
 
 ## Data and lifecycle boundaries
 
-Backups, installs and storage writes share `Volumes.transfers`. Offline changes
+Backups, installs, inbound Android shares and storage writes share `Volumes.transfers`. Offline changes
 hold the kernel lock, stop the guest and check that guest processes have ended.
 The UI captures a volume identity and checks it again before mutating data.
 Volume selection uses a recoverable rename journal outside the guest root.
+
+The iOS document provider includes a stable active-volume token in phone root and document
+identifiers, rejects references to another volume, binds legacy unqualified ids to the Default
+instance, and asks Android to reload roots after switches and journal recovery. Offline volume
+work waits for open document writers and rejects new writes, renames and deletes; pending IPA
+shares are isolated per active instance.
 
 App restore imports into staging before touching live data. After authentication
 and bundle checks, it replaces the staged container metadata with an independent
@@ -112,8 +118,9 @@ remain unverified on the target firmware.
 
 Completed without compilation:
 
-- Java syntax parsing for all 24 changed/added Java files, Android XML parsing and
-  selected resource-reference checks.
+- Java syntax parsing for all 27 changed/added Java files, Android XML parsing and
+  selected resource-reference checks. `VolumesTest` is now part of the Android host test
+  workflow used by CI.
 - Go syntax parsing for all 8 changed/added Go files, including `backup.go`,
   `backup_test.go`, `snapshot/copy.go` and the snapshot archive/attribute files.
 - Objective-C syntax parsing for `host_bridge.h` and `idroid-installd.m`.

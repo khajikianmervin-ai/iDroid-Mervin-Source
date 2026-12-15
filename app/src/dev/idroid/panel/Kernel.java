@@ -52,7 +52,8 @@ final class Kernel {
 
     /** Boots iOS unless it is running already (from this or an earlier app process). */
     static synchronized State boot(Context c) {
-        if (BackupActivity.busy || SettingsActivity.deleting || DownloadService.running()) return State.FAILED;
+        if (BackupActivity.busy || DownloadService.running()
+                || (SettingsActivity.moving && SettingsActivity.deletingDevice == Device.current(c))) return State.FAILED;
         return boot(c, false);
     }
 
@@ -61,7 +62,7 @@ final class Kernel {
             throw new IOException(c.getString(R.string.safe_setup));
         if (DownloadService.running())
             throw new IOException(c.getString(R.string.settings_device_busy));
-        if (BackupActivity.busy || SettingsActivity.deleting)
+        if (BackupActivity.busy || (SettingsActivity.moving && SettingsActivity.deletingDevice == Device.PHONE))
             throw new IOException(c.getString(R.string.backup_busy));
         if (Installer.busy())
             throw new IOException(c.getString(R.string.settings_delete_system_installing));
@@ -74,7 +75,7 @@ final class Kernel {
         if (process != null && process.isAlive()) return State.RUNNING;
         ExitReport.finish();
         if (Device.current(c) == Device.PHONE) {
-            try { Volumes.recover(home(c)); }
+            try { Volumes.recover(home(c)); IosFiles.rootsChanged(c); }
             catch (IOException e) { Log.e(TAG, "Data volume unavailable", e); return State.FAILED; }
         }
         NetworkLink.start(c, home(c));
@@ -374,22 +375,28 @@ final class Kernel {
      * between the IPA worker's tasks (Installer.between), which leave a deleted system alone.
      */
     static synchronized boolean deleteSystem(Context c, Device d) {
-        AndroidFolder.stop(d);
-        if (d == Device.current(c)) switchTo(c, d);
-        File home = d.home(c), trash = trash(c);
-        trash.mkdirs();
-        boolean moved = true;
-        for (String name : new String[] {"root", "root.new", "firmware", "pending-shares", "profiles", "backup.stage",
-                "guest-events.fifo", "guest-app.request", "guest-app.request.new", "guest-app.request.bak"}) {
-            File f = new File(home, name);
-            if (!f.exists()) continue;
-            File to = new File(trash, d.model + "-" + name + "-" + System.nanoTime());
-            if (!f.renameTo(to)) {
-                Log.w(TAG, "cannot move " + f + " aside");
-                moved = false;
+        try { IosFiles.beginOffline(); }
+        catch (IOException e) { Log.w(TAG, "Cannot pause file sharing", e); return false; }
+        try {
+            AndroidFolder.stop(d);
+            if (d == Device.current(c)) switchTo(c, d);
+            File home = d.home(c), trash = trash(c);
+            trash.mkdirs();
+            boolean moved = true;
+            for (String name : new String[] {"root", "root.new", "firmware", "pending-shares", "profiles", "backup.stage",
+                    "guest-events.fifo", "guest-app.request", "guest-app.request.new", "guest-app.request.bak"}) {
+                File f = new File(home, name);
+                if (!f.exists()) continue;
+                File to = new File(trash, d.model + "-" + name + "-" + System.nanoTime());
+                if (!f.renameTo(to)) {
+                    Log.w(TAG, "cannot move " + f + " aside");
+                    moved = false;
+                }
             }
+            return moved;
+        } finally {
+            IosFiles.endOffline();
         }
-        return moved;
     }
 
     /** Deletes what deleteSystem moved aside, a deletion an ended app left too; returns whether all is gone. */

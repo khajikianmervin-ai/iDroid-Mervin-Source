@@ -27,6 +27,11 @@ final class Volumes {
         return f.exists() ? name(read(f)) : "Default";
     }
 
+    /** Active name for path selection where an unreadable journal is handled by the caller. */
+    static String activeOrNull(File home) {
+        try { return active(home); } catch (IOException e) { return null; }
+    }
+
     static final String EMPTY = "-empty-";
     static synchronized String identity(File home) {
         File root = new File(home, "root"), live = new File(root, "private/var");

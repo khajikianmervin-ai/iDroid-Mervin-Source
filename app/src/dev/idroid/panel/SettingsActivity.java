@@ -57,6 +57,7 @@ public final class SettingsActivity extends Activity {
     private boolean showDesktopSetup;
     private boolean resumedOnce;
     private boolean micEnabled;
+    private String renderedPhoneState;
     private boolean restartingMac;
     private String lastMacDisplayDesc = "";
     private TextView back, title;
@@ -117,7 +118,8 @@ public final class SettingsActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         if (resumedOnce && page == Page.MAIN && Device.current(this) == Device.PHONE
-                && micEnabled != MicLink.enabled(this)) render();
+                && (micEnabled != MicLink.enabled(this)
+                    || !java.util.Objects.equals(renderedPhoneState, phoneState()))) render();
         if (resumedOnce && Device.current(this) == Device.MAC) {
             if (page == Page.MAIN) {
                 if (desktopDetail != null) desktopDetail.setText(desktopSummary());
@@ -230,8 +232,18 @@ public final class SettingsActivity extends Activity {
         scroll.scrollTo(0, 0);
     }
 
+    private String phoneState() {
+        if (Device.current(this) != Device.PHONE) return "";
+        android.content.SharedPreferences prefs = InstancePrefs.get(this, PhoneDisplay.PREFS);
+        PhoneDisplay display = Device.phoneDisplay(this, prefs.getInt(PhoneDisplay.WIDTH, 390),
+                prefs.getInt(PhoneDisplay.SCALE, 3));
+        return Volumes.identity(Device.PHONE.home(this)) + "|" + display.spec() + "|"
+                + prefs.getBoolean(PhoneDisplay.PIXEL_PERFECT, false);
+    }
+
     private void render() {
         body.removeAllViews();
+        renderedPhoneState = page == Page.MAIN ? phoneState() : null;
         updateDetail = logsDetail = desktopDetail = macTouchDetail = null;
         switch (page) {
             case MAIN: main(); break;
@@ -366,18 +378,24 @@ public final class SettingsActivity extends Activity {
             android.content.SharedPreferences prefs = InstancePrefs.get(this, PhoneDisplay.PREFS);
             PhoneDisplay display = Device.phoneDisplay(this, prefs.getInt(PhoneDisplay.WIDTH, 390),
                     prefs.getInt(PhoneDisplay.SCALE, 3));
+            String identity = Volumes.identity(Device.PHONE.home(this));
             LinearLayout screen = group(getString(R.string.phone_display));
             row(screen, getString(R.string.tools_custom_display), display.mode(), v -> IosToolsActivity.open(this, "display"));
             row(screen, getString(R.string.phone_zoom), getString(R.string.phone_points, display.points),
-                    v -> chooseDisplay(prefs, display, true));
+                    v -> chooseDisplay(prefs, display, true, identity));
             row(screen, getString(R.string.phone_quality), qualityLabel(display),
-                    v -> chooseDisplay(prefs, display, false));
+                    v -> chooseDisplay(prefs, display, false, identity));
             // The default is worth knowing only while these still are; a choice just made says what it takes.
             ui.footer(screen, hint != null ? hint : getString(R.string.display_next_boot));
             ui.switchRow(group(null), getString(R.string.phone_pixel_perfect),
                     getString(R.string.phone_pixel_perfect_detail),
                     prefs.getBoolean(PhoneDisplay.PIXEL_PERFECT, false),
-                    (button, checked) -> prefs.edit().putBoolean(PhoneDisplay.PIXEL_PERFECT, checked).apply());
+                    (button, checked) -> {
+                        if (identity == null || !identity.equals(Volumes.identity(Device.PHONE.home(this)))) {
+                            render(); return;
+                        }
+                        prefs.edit().putBoolean(PhoneDisplay.PIXEL_PERFECT, checked).apply();
+                    });
         }
         g = group(getString(R.string.panel_brightness));
         android.widget.SeekBar brightness = new android.widget.SeekBar(this);
@@ -669,6 +687,9 @@ public final class SettingsActivity extends Activity {
 
     /** Whether a system is being deleted (deleteSystem), on the main thread. */
     static volatile boolean deleting;
+    /** The device whose system is moving aside, and whether that move is still in progress. */
+    static volatile Device deletingDevice;
+    static volatile boolean moving;
 
     /**
      * A device's system deleted, to free its storage (tiann/iDroid#1291): one of those
@@ -713,6 +734,8 @@ public final class SettingsActivity extends Activity {
                         return;
                     }
                     deleting = true;
+                    deletingDevice = d;
+                    moving = true;
                     final android.content.Context app = getApplicationContext();
                     new Thread(() -> {
                         // Between the IPA worker's tasks: none is unpacking into this root as it
@@ -723,6 +746,8 @@ public final class SettingsActivity extends Activity {
                         } catch (Exception e) {
                             android.util.Log.e("iDroid", "cannot delete the system of " + d.name, e);
                             moved = false;
+                        } finally {
+                            moving = false;
                         }
                         final boolean all = moved;
                         runOnUiThread(() -> {
@@ -761,6 +786,7 @@ public final class SettingsActivity extends Activity {
             long freed = Math.max(0, Setup.freeStorage(app) - before);
             main.post(() -> {
                 deleting = false;
+                deletingDevice = null;
                 String said = failed != null ? failed
                         : gone ? app.getString(R.string.settings_delete_system_done, Setup.bytes(freed))
                         : app.getString(R.string.settings_delete_system_failed);
@@ -776,7 +802,7 @@ public final class SettingsActivity extends Activity {
         return mode.scale == 2 ? label + " · " + getString(R.string.phone_quality_no_clock) : label;
     }
 
-    private void chooseDisplay(android.content.SharedPreferences prefs, PhoneDisplay current, boolean zoom) {
+    private void chooseDisplay(android.content.SharedPreferences prefs, PhoneDisplay current, boolean zoom, String identity) {
         int[] choices = zoom ? PhoneDisplay.WIDTHS : new int[]{2, 3, PhoneDisplay.AUTO};
         String[] labels = new String[choices.length];
         int checked = 0;
@@ -787,6 +813,9 @@ public final class SettingsActivity extends Activity {
                     : qualityLabel(Device.phoneDisplay(this, current.points, n));
         }
         ui.choose(getString(zoom ? R.string.phone_zoom : R.string.phone_quality), labels, checked, which -> {
+            if (identity == null || !identity.equals(Volumes.identity(Device.PHONE.home(this)))) {
+                render(); return;
+            }
             prefs.edit().putInt(zoom ? PhoneDisplay.WIDTH : PhoneDisplay.SCALE, choices[which]).apply();
             hint = getString(R.string.phone_next_boot);
             render();

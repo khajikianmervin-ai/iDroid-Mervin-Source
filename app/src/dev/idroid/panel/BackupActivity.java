@@ -283,26 +283,33 @@ public final class BackupActivity extends Activity {
             boolean restored = false;
             String message = getString(R.string.backup_done);
             try {
+                try { IosFiles.beginOffline(); }
+                catch (IOException e) { throw new IOException(getString(R.string.backup_busy)); }
                 // 等待先前的 IPA 任务时不持有内核锁，离线操作期间才阻止启动和切换设备。
                 synchronized (Kernel.class) {
-                    if (SettingsActivity.deleting || Device.current(this) != Device.PHONE || DownloadService.running())
-                        throw new IOException(getString(R.string.settings_device_busy));
-                    if (!expected.equals(Volumes.identity(home))) throw new IOException(getString(R.string.backup_busy));
-                    Kernel.offline(this);
-                    Volumes.recover(home);
-                    if (!expected.equals(Volumes.identity(home))) throw new IOException(getString(R.string.backup_busy));
-                    if (op == SWITCH) Volumes.select(home, id);
-                    else {
-                        transfer(op, uri, password, id);
-                        restored = op == RESTORE;
-                        if (op == LOAD || op == CLONE) {
-                            // Configure before publishing the new volume. A failed configuration
-                            // cannot leave a selectable, partially configured instance.
-                            if (op == CLONE) InstancePrefs.copy(this, Volumes.active(home), id);
-                            else InstancePrefs.clear(this, id);
-                            Volumes.add(home, id);
+                    try {
+                        if (SettingsActivity.deleting || Device.current(this) != Device.PHONE || DownloadService.running())
+                            throw new IOException(getString(R.string.settings_device_busy));
+                        if (!expected.equals(Volumes.identity(home))) throw new IOException(getString(R.string.backup_busy));
+                        Kernel.offline(this);
+                        Volumes.recover(home);
+                        IosFiles.rootsChanged(this);
+                        if (!expected.equals(Volumes.identity(home))) throw new IOException(getString(R.string.backup_busy));
+                        if (op == SWITCH) {
+                            Volumes.select(home, id);
+                            IosFiles.rootsChanged(this);
+                        } else {
+                            transfer(op, uri, password, id);
+                            restored = op == RESTORE;
+                            if (op == LOAD || op == CLONE) {
+                                // Configure before publishing the new volume. A failed configuration
+                                // cannot leave a selectable, partially configured instance.
+                                if (op == CLONE) InstancePrefs.copy(this, Volumes.active(home), id);
+                                else InstancePrefs.clear(this, id);
+                                Volumes.add(home, id);
+                            }
                         }
-                    }
+                    } finally { IosFiles.endOffline(); }
                 }
             } catch (Exception e) { message = getString(R.string.backup_error, e.getMessage()); }
             boolean success = restored;

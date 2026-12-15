@@ -57,8 +57,8 @@ final class Installer {
      * (Kernel.deleteSystem, which runs between the worker's tasks), so that nothing makes its
      * root again.
      */
-    private static void run(File home, Runnable task) {
-        if (BackupActivity.busy) return;
+    private static boolean run(File home, Runnable task) {
+        if (BackupActivity.busy) return false;
         pending.incrementAndGet();
         worker.execute(() -> {
             try {
@@ -71,6 +71,7 @@ final class Installer {
                 pending.decrementAndGet();
             }
         });
+        return true;
     }
 
     /** Whether an IPA is queued or being unpacked, or other work of the worker's is. */
@@ -113,7 +114,7 @@ final class Installer {
         if (!device.ios()) return;
         File home = device.home(app);
         ClipData clip = intent.getClipData();
-        run(home, () -> {
+        boolean queued = run(home, () -> {
             try {
                 InstallJobs store = new InstallJobs(home);
                 try { store.recover(); }
@@ -147,6 +148,10 @@ final class Installer {
                 toast(app, app.getString(R.string.ipa_status_error));
             }
         });
+        if (!queued) {
+            Toast.makeText(activity, R.string.backup_busy, Toast.LENGTH_LONG).show();
+            return;
+        }
         InstallHistory.show(activity);
     }
 

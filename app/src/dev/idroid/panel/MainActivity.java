@@ -697,6 +697,7 @@ public final class MainActivity extends Activity {
         syncMacDisplay();
         if (quickActions != null) quickActions.setActive(!isInPictureInPictureMode());
         if (mic != null) mic.focus(hasWindowFocus() && !isInPictureInPictureMode());
+        if (touchMapping != null) touchMapping.reload();
         if (mac && panel != null) panel.reloadMacPrefs();
         if (mac && macControls != null) {
             macControls.reloadPrefs();

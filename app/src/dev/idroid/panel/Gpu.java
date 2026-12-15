@@ -115,7 +115,7 @@ final class Gpu {
         }
 
         void save(Context c) {
-            InstancePrefs.get(c, "panel").edit().putString(PREF, name()).apply();
+            c.getSharedPreferences("panel", Context.MODE_PRIVATE).edit().putString(PREF, name()).apply();
         }
     }
 

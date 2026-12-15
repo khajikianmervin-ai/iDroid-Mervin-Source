@@ -177,6 +177,7 @@ jobs:
             app/src/dev/idroid/panel/IpaPayload.java app/src/dev/idroid/panel/IpaSpace.java \
             tests/host/IpaSpaceTest.java tests/host/IpaPayloadTest.java \
             app/src/dev/idroid/panel/InstallJobs.java tests/host/InstallJobsTest.java \
+            app/src/dev/idroid/panel/Volumes.java tests/android/VolumesTest.java \
             app/src/dev/idroid/panel/MotionAxes.java tests/host/MotionAxesTest.java \
             app/src/dev/idroid/panel/BundleAssets.java tests/host/BundleAssetsTest.java \
             app/src/dev/idroid/panel/FirmwareRange.java tests/host/FirmwareRangeTest.java \
@@ -186,7 +187,7 @@ jobs:
             app/src/dev/idroid/panel/FirmwareStaging.java tests/host/FirmwareStagingTest.java
           for cls in PhoneDisplayTest PosterCacheTest MacDesktopTest ScrollPacingTest MacKeyMapTest \
                      ExternalTrackpadTest TorchLinkTest FirmwareChunkLogTest IpaSpaceTest IpaPayloadTest \
-                     InstallJobsTest MotionAxesTest BundleAssetsTest FirmwareRangeTest PanelOutboxTest \
+                     InstallJobsTest VolumesTest MotionAxesTest BundleAssetsTest FirmwareRangeTest PanelOutboxTest \
                      OrientationLockSyncTest IosFileTreeTest FirmwareStagingTest; do
             java -cp build/host/java-classes "dev.idroid.panel.$cls"
           done

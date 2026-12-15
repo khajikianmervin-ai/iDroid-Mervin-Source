@@ -144,8 +144,9 @@ static IDroidBulletinLink *bulletinLink(void) {
 // Accessed only by the serial quick-action control reader.
 static NSString *hostSession;
 static NSMutableDictionary<NSString *, NSDictionary *> *hostReplies;
-static void hostReply(NSString *kind, NSString *nonce, BOOL ok) {
-  NSDictionary *reply = @{ @"kind":kind, @"nonce":nonce, @"session":hostSession, @"ok":@(ok) };
+static void hostReply(NSString *kind, NSString *nonce, BOOL ok, BOOL retryable) {
+  NSDictionary *reply = @{ @"kind":kind, @"nonce":nonce, @"session":hostSession, @"ok":@(ok),
+                           @"retryable":@(retryable) };
   if (ok) {
     if (!hostReplies) hostReplies = [NSMutableDictionary new];
     if (hostReplies.count >= 64) [hostReplies removeObjectForKey:hostReplies.allKeys.firstObject];
@@ -176,18 +177,20 @@ static void runHostRequest(void) {
   if (hostReplies[nonce]) { hostEvent(hostReplies[nonce]); return; }
   if ([kind isEqual:@"configure"]) {
     [bulletinLink() configure:[request[@"enabled"] isKindOfClass:NSNumber.class] && [request[@"enabled"] boolValue] session:session];
-    hostReply(@"ack", nonce, YES); return;
+    hostReply(@"ack", nonce, YES, NO); return;
   }
   if (!hostBundle(bundle)) return;
   if ([kind isEqual:@"launch"]) {
     dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices", RTLD_LAZY);
     LSApplicationWorkspace *workspace = [NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace];
-    BOOL ok = NO;
-    @try { ok = [workspace applicationIsInstalled:bundle] && [workspace openApplicationWithBundleID:bundle]; }
-    @catch (NSException *exception) { NSLog(@"launch unavailable: %@", exception.name); }
-    hostReply(@"launch", nonce, ok);
+    BOOL installed = NO, ok = NO;
+    @try {
+      installed = [workspace applicationIsInstalled:bundle];
+      ok = installed && [workspace openApplicationWithBundleID:bundle];
+    } @catch (NSException *exception) { NSLog(@"launch unavailable: %@", exception.name); }
+    hostReply(@"launch", nonce, ok, installed && !ok);
   } else if ([kind isEqual:@"dismiss"]) {
     NSString *bulletin = hostString(request[@"bulletin"], 256);
-    if (bulletin.length) { [bulletinLink() dismiss:bulletin bundle:bundle]; hostReply(@"ack", nonce, YES); }
+    if (bulletin.length) { [bulletinLink() dismiss:bulletin bundle:bundle]; hostReply(@"ack", nonce, YES, NO); }
   }
 }

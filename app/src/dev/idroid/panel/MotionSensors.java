@@ -84,10 +84,14 @@ final class MotionSensors implements SensorEventListener {
             if (rotation == null) return;
             if (micros[sensor] != 0) manager.unregisterListener(motion);
             micros[sensor] = us;
+            gyroForMotion = false;
+            rateTime = 0;
+            java.util.Arrays.fill(lastRate, 0f);
             if (us == 0) return;
+            gyroForMotion = InstancePrefs.get(context, "sensor-bridge").getBoolean("sensor:" + GYRO, true);
             int at = Math.max(us, FASTEST_US);
             manager.registerListener(motion, rotation, at, handler);
-            if (rate != null) manager.registerListener(motion, rate, at, handler);
+            if (gyroForMotion && rate != null) manager.registerListener(motion, rate, at, handler);
             if (userAcceleration != null) manager.registerListener(motion, userAcceleration, at, handler);
         } else if (sensor == ORIENTATION) {
             if (micros[sensor] != 0 && gravity != null) manager.unregisterListener(orientation, gravity);
@@ -129,6 +133,10 @@ final class MotionSensors implements SensorEventListener {
         manager.unregisterListener(orientation);
         handler.removeCallbacks(pulseFollowup);
         java.util.Arrays.fill(micros, 0);
+        gyroForMotion = false;
+        rateTime = 0;
+        accelerationTime = 0;
+        java.util.Arrays.fill(lastRate, 0f);
         flatOrientation = 0;
         pendingResync = false;
         reportOrientation = false;
@@ -194,6 +202,7 @@ final class MotionSensors implements SensorEventListener {
     // Device motion: a sample with each attitude, with the latest rotation rate and user
     // acceleration (none if older than a tenth of a second: that sensor is not reporting).
     private final Sensor rotation, rate, userAcceleration;
+    private boolean gyroForMotion;
     private final float[] lastRate = new float[3], lastAcceleration = new float[3];
     private long rateTime, accelerationTime;
     private final float[] quaternion = new float[4];
@@ -205,6 +214,7 @@ final class MotionSensors implements SensorEventListener {
             // remap them with the same display rotation as the attitude when emitting,
             // so a live display rotation never mixes two coordinate frames in one sample.
             if (e.sensor == rate) {
+                if (!gyroForMotion) return;
                 System.arraycopy(e.values, 0, lastRate, 0, 3);
                 rateTime = e.timestamp;
                 return;
@@ -220,7 +230,7 @@ final class MotionSensors implements SensorEventListener {
             float[] m = motionSample;
             java.util.Arrays.fill(m, 0f);
             MotionAxes.remapQuaternion(rot, quaternion, m);
-            if (Math.abs(e.timestamp - rateTime) < 100_000_000L) {
+            if (gyroForMotion && Math.abs(e.timestamp - rateTime) < 100_000_000L) {
                 m[4] = MotionAxes.remapX(rot, lastRate[0], lastRate[1]);
                 m[5] = MotionAxes.remapY(rot, lastRate[0], lastRate[1]);
                 m[6] = lastRate[2];

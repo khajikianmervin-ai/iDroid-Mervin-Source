@@ -14,6 +14,7 @@ import android.provider.DocumentsContract;
 import android.provider.DocumentsContract.Document;
 import android.provider.DocumentsContract.Root;
 import android.provider.DocumentsProvider;
+import android.util.Base64;
 import android.util.Log;
 import android.webkit.MimeTypeMap;
 
@@ -48,7 +49,7 @@ public final class IosFiles extends DocumentsProvider {
     static final String AUTHORITY = "dev.idroid.panel.files";
 
     private static final String FILES = "files", MOBILE = "mobile";
-    // Root ids: DEVICE.KIND, as "phone.files"; document ids: ROOT:PATH, as "phone.files:Notes/a.txt".
+    // Root ids: DEVICE.KIND for other devices, DEVICE.KIND.VOLUME for the phone's active volume.
     private static final String LOCAL_STORAGE = "group.com.apple.FileProvider.LocalStorage";
     private static final String METADATA = ".com.apple.mobile_container_manager.metadata.plist";
 
@@ -60,6 +61,8 @@ public final class IosFiles extends DocumentsProvider {
             Document.COLUMN_DOCUMENT_ID, Document.COLUMN_MIME_TYPE, Document.COLUMN_DISPLAY_NAME,
             Document.COLUMN_LAST_MODIFIED, Document.COLUMN_FLAGS, Document.COLUMN_SIZE,
     };
+    private static final Object FILES = new Object();
+    private static boolean offline;
 
     @Override
     public boolean onCreate() {
@@ -96,8 +99,19 @@ public final class IosFiles extends DocumentsProvider {
         return null;
     }
 
-    private static String rootId(Device d, String kind) {
-        return d.name().toLowerCase(Locale.ROOT) + "." + kind;
+    private String rootId(Context c, Device d, String kind) {
+        String id = d.name().toLowerCase(Locale.ROOT) + "." + kind;
+        if (d != Device.PHONE) return id;
+        String token = volumeToken(c, d);
+        return token == null ? null : id + "." + token;
+    }
+
+    /** A stable root token for the active data volume, so document references cannot cross volumes. */
+    private static String volumeToken(Context c, Device d) {
+        String identity = Volumes.identity(d.home(c));
+        if (identity == null || Volumes.EMPTY.equals(identity)) return null;
+        return Base64.encodeToString(identity.getBytes(StandardCharsets.UTF_8),
+                Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING);
     }
 
     /** The iOS device a root id names, if it is installed; null otherwise (never the current one instead). */
@@ -113,7 +127,24 @@ public final class IosFiles extends DocumentsProvider {
     private File base(String root) {
         Device d = device(root);
         if (d == null) return null;
-        String kind = root.substring(root.indexOf('.') + 1);
+        String rest = root.substring(root.indexOf('.') + 1);
+        int dot = rest.indexOf('.');
+        String kind = dot < 0 ? rest : rest.substring(0, dot);
+        String token = dot < 0 ? null : rest.substring(dot + 1);
+        if (d == Device.PHONE) {
+            Context c = getContext();
+            String expected = volumeToken(c, d);
+            if (expected == null) return null;
+            if (token == null) {  // older root ids belong to the original Default instance only
+                try {
+                    if (!"Default".equals(Volumes.active(d.home(c)))) return null;
+                } catch (IOException e) { return null; }
+            } else if (!token.equals(expected)) {
+                return null;
+            }
+        } else if (token != null) {
+            return null;
+        }
         if (FILES.equals(kind)) return localStorage(getContext(), d);
         if (MOBILE.equals(kind)) return mobile(getContext(), d);
         return null;
@@ -144,7 +175,11 @@ public final class IosFiles extends DocumentsProvider {
     static String rootsState(Context c) {
         StringBuilder b = new StringBuilder();
         for (Device d : Device.listed())
-            if (d.ios() && d.installed(c)) b.append(d.name()).append(localStorage(c, d) != null ? "+" : "-");
+            if (d.ios() && d.installed(c)) {
+                String token = d == Device.PHONE ? volumeToken(c, d) : "";
+                b.append(d.name()).append(token == null ? "?" : token)
+                        .append(localStorage(c, d) != null ? "+" : "-");
+            }
         return b.toString();
     }
 
@@ -169,6 +204,7 @@ public final class IosFiles extends DocumentsProvider {
         Context ctx = getContext();
         for (Device d : Device.listed()) {
             if (!d.ios() || !d.installed(ctx)) continue;
+            if (d == Device.PHONE && volumeToken(ctx, d) == null) continue;
             File files = localStorage(ctx, d);
             if (files != null) addRoot(c, d, FILES, R.string.files_root_files, R.string.files_root_files_summary, files);
             addRoot(c, d, MOBILE, R.string.files_root_mobile, R.string.files_root_mobile_summary, mobile(ctx, d));
@@ -179,7 +215,8 @@ public final class IosFiles extends DocumentsProvider {
 
     private void addRoot(MatrixCursor c, Device d, String kind, int title, int summary, File dir) {
         if (!dir.isDirectory()) return;
-        String id = rootId(d, kind);
+        String id = rootId(getContext(), d, kind);
+        if (id == null) return;
         MatrixCursor.RowBuilder row = c.newRow();
         row.add(Root.COLUMN_ROOT_ID, id);
         row.add(Root.COLUMN_DOCUMENT_ID, id + ":");
@@ -231,8 +268,11 @@ public final class IosFiles extends DocumentsProvider {
         row.add(Document.COLUMN_DOCUMENT_ID, id);
         String root = root(id);
         Device d = top ? device(root) : null;
+        String rest = root.substring(root.indexOf('.') + 1);
+        int dot = rest.indexOf('.');
+        String rootKind = dot < 0 ? rest : rest.substring(0, dot);
         row.add(Document.COLUMN_DISPLAY_NAME, top ? (d != null ? d : Device.PHONE).words(getContext().getString(
-                root.endsWith("." + FILES) ? R.string.files_root_files : R.string.files_root_mobile)).toString() : f.getName());
+                FILES.equals(rootKind) ? R.string.files_root_files : R.string.files_root_mobile)).toString() : f.getName());
         row.add(Document.COLUMN_MIME_TYPE, mime(f));
         row.add(Document.COLUMN_SIZE, f.isDirectory() ? null : f.length());
         row.add(Document.COLUMN_LAST_MODIFIED, f.lastModified());
@@ -277,30 +317,65 @@ public final class IosFiles extends DocumentsProvider {
         // Written: iOS is told when the writer closes it, so a Files window that shows the
         // folder in Android redraws too. Until then the file is being written (writing()).
         String key = identity(f);
-        if (key != null) {
-            synchronized (WRITERS) {
-                WRITERS.merge(key, 1, Integer::sum);
-            }
+        synchronized (FILES) {
+            if (offline) throw new FileNotFoundException(id + ": iOS data volume is busy");
+            if (key != null) WRITERS.merge(key, 1, Integer::sum);
         }
         try {
             return ParcelFileDescriptor.open(f, access, new android.os.Handler(android.os.Looper.getMainLooper()),
                     e -> {
-                        if (key != null) {
-                            synchronized (WRITERS) {
+                        synchronized (FILES) {
+                            if (key != null) {
                                 if (WRITERS.computeIfPresent(key, (k, n) -> n > 1 ? n - 1 : null) == null)
                                     PLACEHOLDERS.remove(key);  // saved into: no longer only made
                             }
+                            FILES.notifyAll();
                         }
                         shared(f);
                         changed(parent(id));
                     });
         } catch (IOException e) {
-            if (key != null) {
-                synchronized (WRITERS) {
-                    WRITERS.computeIfPresent(key, (k, n) -> n > 1 ? n - 1 : null);
-                }
+            synchronized (FILES) {
+                if (key != null) WRITERS.computeIfPresent(key, (k, n) -> n > 1 ? n - 1 : null);
+                FILES.notifyAll();
             }
             throw new FileNotFoundException(id + ": " + e.getMessage());
+        }
+    }
+
+    /** Waits for open document writers to close, then blocks new writes and directory changes. */
+    static void beginOffline() throws IOException {
+        synchronized (FILES) {
+            if (offline) throw new IOException("iOS files are already offline");
+            offline = true;
+            long deadline = System.nanoTime() + 30_000_000_000L;
+            while (!WRITERS.isEmpty()) {
+                long left = deadline - System.nanoTime();
+                if (left <= 0) {
+                    offline = false;
+                    throw new IOException("Android files are still being written");
+                }
+                try {
+                    FILES.wait(Math.max(1L, left / 1_000_000L));
+                } catch (InterruptedException e) {
+                    offline = false;
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Interrupted waiting for Android files");
+                }
+            }
+        }
+    }
+
+    static void endOffline() {
+        synchronized (FILES) {
+            offline = false;
+            FILES.notifyAll();
+        }
+    }
+
+    private static void requireOnline() throws FileNotFoundException {
+        synchronized (FILES) {
+            if (offline) throw new FileNotFoundException("iOS data volume is busy");
         }
     }
 
@@ -324,7 +399,7 @@ public final class IosFiles extends DocumentsProvider {
     /** Whether an Android app has f open for writing through this provider (SendToAndroid waits). */
     static boolean writing(File f) {
         String key = identity(f);
-        synchronized (WRITERS) {
+        synchronized (FILES) {
             return key != null && WRITERS.containsKey(key);
         }
     }
@@ -332,7 +407,7 @@ public final class IosFiles extends DocumentsProvider {
     /** Whether f is a document made here and not yet saved into (SendToAndroid waits). */
     static boolean placeholder(File f) {
         String key = identity(f);
-        synchronized (WRITERS) {
+        synchronized (FILES) {
             return key != null && PLACEHOLDERS.contains(key);
         }
     }
@@ -347,6 +422,7 @@ public final class IosFiles extends DocumentsProvider {
 
     @Override
     public String createDocument(String parentId, String mimeType, String displayName) throws FileNotFoundException {
+        requireOnline();
         File dir = file(parentId);
         String name = displayName.replace('/', '_');
         if (name.isEmpty() || name.equals(".") || name.equals("..")) name = "_";
@@ -363,7 +439,7 @@ public final class IosFiles extends DocumentsProvider {
             if (!made) throw new IOException("not made");
             String key = f.isFile() ? identity(f) : null;
             if (key != null) {
-                synchronized (WRITERS) {
+                synchronized (FILES) {
                     PLACEHOLDERS.add(key);
                 }
             }
@@ -377,6 +453,7 @@ public final class IosFiles extends DocumentsProvider {
 
     @Override
     public String renameDocument(String id, String displayName) throws FileNotFoundException {
+        requireOnline();
         File f = file(id);
         String name = displayName.replace('/', '_');
         String parentId = parent(id), to = id(parentId, name);
@@ -388,6 +465,7 @@ public final class IosFiles extends DocumentsProvider {
 
     @Override
     public void deleteDocument(String id) throws FileNotFoundException {
+        requireOnline();
         File f = file(id);
         if (id.endsWith(":")) throw new FileNotFoundException("a root is not deleted");
         if (!delete(f)) throw new FileNotFoundException("cannot delete " + id);

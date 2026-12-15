@@ -33,6 +33,7 @@ final class GuestBridge {
         final String nonce = UUID.randomUUID().toString();
         final long deadline = SystemClock.elapsedRealtime() + 120000;
         long last;
+        int retries;
         Request(JSONObject value) throws Exception { this.value = value.put("nonce", nonce); }
     }
     static void start(Context c) {
@@ -62,6 +63,7 @@ final class GuestBridge {
             if (context == null || !environment.equals(instance)) return;
             try {
                 requests.removeIf(r -> "launch".equals(r.value.optString("kind")));
+                if (inflight != null && "launch".equals(inflight.value.optString("kind"))) inflight = null;
                 if (requests.size() < 64) requests.addFirst(new Request(new JSONObject().put("kind", "launch").put("bundle", id)));
             } catch (Exception e) { Log.w("iDroid", "Cannot queue app launch", e); }
         });
@@ -176,7 +178,21 @@ final class GuestBridge {
         if (session == null || !session.equals(value.optString("session"))) return;
         String kind = value.optString("kind");
         if ("launch".equals(kind) || "ack".equals(kind)) {
-            if (inflight != null && inflight.nonce.equals(value.optString("nonce")) && value.optBoolean("ok")) inflight = null;
+            if (inflight == null || !inflight.nonce.equals(value.optString("nonce"))) return;
+            if (value.optBoolean("ok")) { inflight = null; return; }
+            if (value.optBoolean("retryable") && "launch".equals(kind) && inflight.retries < 2) {
+                Request retry = inflight;
+                ++retry.retries;
+                retry.last = SystemClock.elapsedRealtime();
+                inflight = null;
+                requests.addLast(retry);
+                return;
+            }
+            inflight = null;
+            if ("launch".equals(kind)) {
+                Context c = context;
+                if (c != null) main.post(() -> Toast.makeText(c, R.string.tools_launch_failed, Toast.LENGTH_LONG).show());
+            }
             return;
         }
         if ("status".equals(kind)) {

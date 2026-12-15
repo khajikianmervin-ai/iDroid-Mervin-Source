@@ -93,11 +93,15 @@ public final class IosToolsActivity extends Activity {
                     Volumes.transfers.execute(() -> {
                         Exception failure = null;
                         try {
+                            try { IosFiles.beginOffline(); }
+                            catch (IOException e) { throw new IOException(getString(R.string.backup_busy)); }
                             synchronized (Kernel.class) {
-                                if (Device.current(this) != Device.PHONE || DownloadService.running() || SettingsActivity.deleting
-                                        || !expected.equals(Volumes.identity(Device.PHONE.home(this)))) throw new IOException(getString(R.string.backup_busy));
-                                Kernel.offline(this); Volumes.recover(Device.PHONE.home(this));
-                                StorageUsage.clear(this, item, expected);
+                                try {
+                                    if (Device.current(this) != Device.PHONE || DownloadService.running() || SettingsActivity.deleting
+                                            || !expected.equals(Volumes.identity(Device.PHONE.home(this)))) throw new IOException(getString(R.string.backup_busy));
+                                    Kernel.offline(this); Volumes.recover(Device.PHONE.home(this));
+                                    StorageUsage.clear(this, item, expected);
+                                } finally { IosFiles.endOffline(); }
                             }
                         } catch (Exception e) { failure = e; }
                         Exception result = failure;

@@ -50,31 +50,44 @@ public final class SendActivity extends Activity {
             finish();
             return;
         }
-        File storage = IosFiles.localStorage(this);
-        if (storage == null) {
-            Toast.makeText(this, R.string.send_no_files_app, Toast.LENGTH_LONG).show();
+        Device device = Device.current(this);
+        File home = device.home(this);
+        String expected = Volumes.identity(home);
+        if (expected == null || Volumes.EMPTY.equals(expected)) {
+            Toast.makeText(this, R.string.backup_busy, Toast.LENGTH_LONG).show();
             finish();
             return;
         }
-        // Read while this activity lives: the permission to read the files is its.
+        // The share permission belongs to the app; keep the whole batch on the volume worker so
+        // a backup or volume switch cannot overlap the copy. Never write into another instance.
+        final android.content.Context app = getApplicationContext();
         Handler main = new Handler(Looper.getMainLooper());
-        new Thread(() -> {
-            File dir = new File(storage, getString(R.string.send_folder));
-            dir.mkdirs();
-            IosFiles.shared(dir);
+        Volumes.transfers.execute(() -> {
+            boolean same = Device.current(app) == device && expected.equals(Volumes.identity(home));
+            File storage = same ? IosFiles.localStorage(app) : null;
             int done = 0;
-            for (Uri u : files) if (copy(u, dir)) done++;
+            String failure = null;
+            if (!same || storage == null) {
+                failure = getString(same ? R.string.send_no_files_app : R.string.backup_busy);
+            } else {
+                File dir = new File(storage, getString(R.string.send_folder));
+                dir.mkdirs();
+                IosFiles.shared(dir);
+                for (Uri u : files) if (copy(app, u, dir)) done++;
+            }
             int n = done;
+            String error = failure;
             main.post(() -> {
-                Toast.makeText(this, getResources().getQuantityString(R.plurals.send_files_done, n, n, files.size()),
+                if (error != null) Toast.makeText(this, error, Toast.LENGTH_LONG).show();
+                else Toast.makeText(this, getResources().getQuantityString(R.plurals.send_files_done, n, n, files.size()),
                         Toast.LENGTH_LONG).show();
                 finish();
             });
-        }, "send").start();
+        });
     }
 
-    private boolean copy(Uri u, File dir) {
-        String name = Installer.displayName(this, u);
+    private boolean copy(android.content.Context c, Uri u, File dir) {
+        String name = Installer.displayName(c, u);
         if (name == null || name.isEmpty()) name = u.getLastPathSegment();
         if (name == null || name.isEmpty()) name = "file";
         name = name.replace('/', '_');
@@ -84,7 +97,7 @@ public final class SendActivity extends Activity {
             int dot = name.lastIndexOf('.');
             f = new File(dir, (dot > 0 ? name.substring(0, dot) : name) + " (" + k + ")" + (dot > 0 ? name.substring(dot) : ""));
         }
-        try (InputStream in = getContentResolver().openInputStream(u); OutputStream out = new FileOutputStream(f)) {
+        try (InputStream in = c.getContentResolver().openInputStream(u); OutputStream out = new FileOutputStream(f)) {
             if (in == null) throw new IOException("no stream");
             byte[] buf = new byte[1 << 16];
             for (int r; (r = in.read(buf)) > 0; ) out.write(buf, 0, r);
