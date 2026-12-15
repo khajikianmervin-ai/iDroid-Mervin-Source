@@ -167,6 +167,9 @@
 
     <string name="pad_zoom_guest">將雙指手勢交給 iPadOS</string>
     <string name="pad_zoom_panel">用雙指縮放 iPad 螢幕</string>
+    <string name="settings_pad_zoom">面板縮放</string>
+    <string name="settings_pad_zoom_on">用雙指縮放及平移 iPad 螢幕。關閉後將捏合手勢交給 iPadOS</string>
+    <string name="settings_pad_zoom_off">雙指作為捏合手勢交給 iPadOS。開啟後可縮放及平移 iPad 螢幕</string>
 
     <string name="local_open">開啟本地 IPSW</string>
     <string name="local_install">正在從本地 IPSW 準備系統</string>

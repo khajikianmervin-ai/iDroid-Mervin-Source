@@ -177,6 +177,9 @@
 
     <string name="pad_zoom_guest">Use two fingers in iPadOS</string>
     <string name="pad_zoom_panel">Use two fingers to zoom the iPad screen</string>
+    <string name="settings_pad_zoom">Panel zoom</string>
+    <string name="settings_pad_zoom_on">Two fingers zoom and pan the iPad screen. Turn off to give pinches to iPadOS instead</string>
+    <string name="settings_pad_zoom_off">Two fingers go to iPadOS as a pinch. Turn on to zoom and pan the iPad screen</string>
 
     <string name="local_open">Open local IPSW</string>
     <string name="local_install">Preparing from local IPSW</string>
