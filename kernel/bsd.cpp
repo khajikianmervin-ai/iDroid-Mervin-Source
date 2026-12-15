@@ -6,6 +6,7 @@
 #include <linux/futex.h>
 #include <netinet/in.h>
 #include <signal.h>
+#include <string>
 #include <string_view>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
