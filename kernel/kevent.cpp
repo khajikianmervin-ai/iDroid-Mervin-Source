@@ -830,21 +830,19 @@ pthread_t g_proc_thread;
 std::atomic<int32_t> g_proc_watch_pid{0};
 
 void* proc_main(void*) {
-  std::atomic<uint32_t>* w = proc::events_word();
-  if (!w) return nullptr;
   // Until the first child or EVFILT_PROC there is nothing to scan on another
-  // process's exec, fork or exit. Pid 1 also checks memory pressure.
+  // process's exec, fork or exit. Pid 1 watches from startup.
   const int32_t pid = proc::self_pid();
   if (pid > 1) {
     int32_t seen;
     while ((seen = g_proc_watch_pid.load(std::memory_order_acquire)) != pid)
       futex_call(&g_proc_watch_pid, FUTEX_WAIT_PRIVATE, seen);
   }
+  std::atomic<uint32_t>* w = proc::events_word();
+  if (!w) return nullptr;
   while (true) {
     uint32_t seq = w->load();
-    // Children that were killed: looked for whenever something happens to a process and,
-    // while there are children, once a second.
-    bool children = proc::poll_children();
+    // The parent's observer publishes confirmed exits to this event word.
     {
       KevHold h;
       for (int i = 0; i < g_knote_end; ++i)
@@ -853,7 +851,7 @@ void* proc_main(void*) {
           else if (g_knotes[i].kev.filter == EVFILT_SIGNAL) sig_check(i);
         }
     }
-    shm::wait(w, seq, children ? 1000000000ll : -1);
+    shm::wait(w, seq, -1);
   }
   return nullptr;
 }

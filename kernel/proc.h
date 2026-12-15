@@ -48,7 +48,7 @@ void record_exec_image(const char* guest_path, char* canonical_out, size_t canon
 // execve.
 [[noreturn]] void exec_image(const char* path, const char* const* argv, const char* const* envp);
 
-// The guest process is ending (exit or a fatal signal): release its kernel objects.
+// Reports exit; the parent releases kernel objects after confirming host process death.
 void on_exit(int status);
 // Records a suspected culprit tweak .dylib from a SpringBoard crash backtrace (or loaded list)
 // so the safe-mode fallback notice can report which tweak to remove in Sileo.
@@ -132,9 +132,6 @@ int shed_tier(const char* path, long pct, const ShedLevels& levels);
 // and the current live early-shed .appex count (accounts for Android ZRAM swap pressure).
 bool should_shed_tier0(long total_kb, long avail_kb, long swap_total_kb, long swap_free_kb,
                        int tier0_appex_count);
-// Finds children of this process that died without saying so (see proc.cpp). Returns
-// whether it has children that run.
-bool poll_children();
 // The host pids of the guest processes that run (up to cap). Returns how many.
 int host_pids(int32_t* out, int cap);
 inline constexpr int kMaxProcs = 512;

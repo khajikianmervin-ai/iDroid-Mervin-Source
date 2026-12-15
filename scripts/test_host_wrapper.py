@@ -20,6 +20,7 @@ EXPECTED_HOST_ORDER = [
     "credtest",
     "proccredtest",
     "fdtest",
+    "proclifecycle",
     "procsignaltest",
     "waittest",
     "socktest",
