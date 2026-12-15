@@ -266,8 +266,11 @@ final class Installer {
     }
 
     static void shared(Context app, InstallJobs store, String key) {
+        String expected = Volumes.identity(store.home);
+        if (expected == null || Volumes.EMPTY.equals(expected)) return;
         run(store.home, () -> {
             try {
+                if (!expected.equals(Volumes.identity(store.home))) return;
                 File file = store.claimShare(key);
                 if (file == null) return;
                 InstallJobs.Job job = store.resumeShare(key, file);

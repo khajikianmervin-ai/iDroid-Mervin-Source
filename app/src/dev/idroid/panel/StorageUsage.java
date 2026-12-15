@@ -77,7 +77,10 @@ final class StorageUsage {
                 && path.endsWith("Library/Caches")) || (path.getNameCount() == apps.getNameCount() + 2 && path.endsWith("tmp")));
         if (!profile && !caches && !path.equals(new File(home, "firmware").toPath())) throw new IOException("Invalid cleanup category");
         if (!Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) return;
-        if (profile) InstancePrefs.clear(c, item.file.getName());
+        if (profile) {
+            InstancePrefs.clear(c, item.file.getName());
+            clearPendingShares(home, item.file.getName());
+        }
         Files.walkFileTree(path, new SimpleFileVisitor<Path>() {
             @Override public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
                 Files.delete(file); return FileVisitResult.CONTINUE;
@@ -85,6 +88,33 @@ final class StorageUsage {
             @Override public FileVisitResult postVisitDirectory(Path dir, IOException error) throws IOException {
                 if (error != null) throw error;
                 if (profile || !dir.equals(path)) Files.delete(dir);
+                return FileVisitResult.CONTINUE;
+            }
+        });
+    }
+
+    private static void clearPendingShares(File home, String name) throws IOException {
+        File pending = new File(home, "pending-shares");
+        if ("Default".equals(name)) {
+            File[] entries = pending.listFiles();
+            if (entries == null) return;
+            for (File entry : entries)
+                if (entry.getName().startsWith("install-")) deleteTree(entry.toPath());
+        } else {
+            deleteTree(new File(pending, "volume-" + name).toPath());
+        }
+    }
+
+    private static void deleteTree(Path path) throws IOException {
+        if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) return;
+        Files.walkFileTree(path, new SimpleFileVisitor<Path>() {
+            @Override public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
+                Files.delete(file);
+                return FileVisitResult.CONTINUE;
+            }
+            @Override public FileVisitResult postVisitDirectory(Path dir, IOException error) throws IOException {
+                if (error != null) throw error;
+                Files.delete(dir);
                 return FileVisitResult.CONTINUE;
             }
         });

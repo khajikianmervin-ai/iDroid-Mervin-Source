@@ -699,6 +699,7 @@ public final class MainActivity extends Activity {
         if (quickActions != null) quickActions.setActive(!isInPictureInPictureMode());
         if (mic != null) mic.focus(hasWindowFocus() && !isInPictureInPictureMode());
         if (touchMapping != null) touchMapping.reload();
+        if (panel != null) panel.reloadPhoneDisplayPrefs();
         if (mac && panel != null) panel.reloadMacPrefs();
         if (mac && macControls != null) {
             macControls.reloadPrefs();

@@ -31,7 +31,7 @@ final class InstallJobs {
         String active = Volumes.activeOrNull(home);
         pendingShares = active == null || "Default".equals(active)
                 ? new File(home, "pending-shares")
-                : new File(new File(home, "pending-shares"), active);
+                : new File(new File(home, "pending-shares"), "volume-" + active);
         transactions = new File(home, "root/private/var/mobile/Library/iDroidInstallTransactions");
         jobs = new File(home, "root/private/var/idroid/install-jobs");
         results = new File(inbox, ".results");

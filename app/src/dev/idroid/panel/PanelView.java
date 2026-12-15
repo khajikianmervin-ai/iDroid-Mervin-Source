@@ -94,7 +94,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private static final float WATCH_FILL = 0.70f;
     static final float WATCH_CORNER = 0.2f;
     private volatile float pixelScale;  // this screen's pixels for one of the panel's
-    private final SharedPreferences phoneDisplayPrefs;
+    private SharedPreferences phoneDisplayPrefs;
+    private boolean phoneDisplayRegistered;
     private volatile boolean pixelPerfect;
     private boolean nativeSizeLayout;  // guarded by lock, with screen
     private final SharedPreferences.OnSharedPreferenceChangeListener phoneDisplayChanged = (prefs, key) -> {
@@ -309,6 +310,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         super.onAttachedToWindow();
         if (phoneDisplayPrefs != null) {
             phoneDisplayPrefs.registerOnSharedPreferenceChangeListener(phoneDisplayChanged);
+            phoneDisplayRegistered = true;
             refreshPixelPerfect(phoneDisplayPrefs);
         }
         if (macTouchPrefs != null) {
@@ -322,8 +324,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     @Override
     protected void onDetachedFromWindow() {
-        if (phoneDisplayPrefs != null) {
+        if (phoneDisplayPrefs != null && phoneDisplayRegistered) {
             phoneDisplayPrefs.unregisterOnSharedPreferenceChangeListener(phoneDisplayChanged);
+            phoneDisplayRegistered = false;
         }
         if (macTouchPrefs != null) macTouchPrefs.unregisterOnSharedPreferenceChangeListener(macTouchChanged);
         getContext().getContentResolver().unregisterContentObserver(saverObserver);
@@ -625,6 +628,19 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (targetChanged) applyRateNow();
         draw();
         keepMoving();
+    }
+
+    /** Rebind pixel-perfect preferences after the active data instance may have changed. */
+    void reloadPhoneDisplayPrefs() {
+        Context c = getContext();
+        if (Device.current(c) != Device.PHONE) return;
+        SharedPreferences prefs = InstancePrefs.get(c, PhoneDisplay.PREFS);
+        if (prefs == phoneDisplayPrefs) return;
+        if (phoneDisplayPrefs != null && phoneDisplayRegistered)
+            phoneDisplayPrefs.unregisterOnSharedPreferenceChangeListener(phoneDisplayChanged);
+        phoneDisplayPrefs = prefs;
+        if (phoneDisplayRegistered) prefs.registerOnSharedPreferenceChangeListener(phoneDisplayChanged);
+        refreshPixelPerfect(prefs);
     }
 
     private void refreshPixelPerfect(SharedPreferences prefs) {

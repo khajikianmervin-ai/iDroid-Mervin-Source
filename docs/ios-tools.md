@@ -40,8 +40,9 @@ Volume selection uses a recoverable rename journal outside the guest root.
 The iOS document provider includes a stable active-volume token in phone root and document
 identifiers, rejects references to another volume, binds legacy unqualified ids to the Default
 instance, and asks Android to reload roots after switches and journal recovery. Offline volume
-work waits for open document writers and rejects new writes, renames and deletes; pending IPA
-shares are isolated per active instance.
+work waits for in-flight document changes and open writers, then rejects new writes, renames and
+deletes; pending IPA shares are isolated per active volume and cleared when that instance is
+deleted.
 
 App restore imports into staging before touching live data. After authentication
 and bundle checks, it replaces the staged container metadata with an independent
@@ -118,7 +119,7 @@ remain unverified on the target firmware.
 
 Completed without compilation:
 
-- Java syntax parsing for all 27 changed/added Java files, Android XML parsing and
+- Java syntax parsing for all 28 changed/added Java files, Android XML parsing and
   selected resource-reference checks. `VolumesTest` is now part of the Android host test
   workflow used by CI.
 - Go syntax parsing for all 8 changed/added Go files, including `backup.go`,

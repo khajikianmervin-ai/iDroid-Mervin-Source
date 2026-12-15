@@ -61,8 +61,9 @@ public final class IosFiles extends DocumentsProvider {
             Document.COLUMN_DOCUMENT_ID, Document.COLUMN_MIME_TYPE, Document.COLUMN_DISPLAY_NAME,
             Document.COLUMN_LAST_MODIFIED, Document.COLUMN_FLAGS, Document.COLUMN_SIZE,
     };
-    private static final Object FILES = new Object();
+    private static final Object FILE_LOCK = new Object();
     private static boolean offline;
+    private static int mutations;
 
     @Override
     public boolean onCreate() {
@@ -309,54 +310,58 @@ public final class IosFiles extends DocumentsProvider {
     @Override
     public ParcelFileDescriptor openDocument(String id, String mode, CancellationSignal signal)
             throws FileNotFoundException {
-        File f = file(id);
-        if (f.isDirectory()) throw new FileNotFoundException(id + " is a folder");
-        int access = ParcelFileDescriptor.parseMode(mode);
-        if ((access & ParcelFileDescriptor.MODE_WRITE_ONLY) == 0)  // (MODE_READ_WRITE has its bit too)
-            return ParcelFileDescriptor.open(f, access);
-        // Written: iOS is told when the writer closes it, so a Files window that shows the
-        // folder in Android redraws too. Until then the file is being written (writing()).
-        String key = identity(f);
-        synchronized (FILES) {
-            if (offline) throw new FileNotFoundException(id + ": iOS data volume is busy");
-            if (key != null) WRITERS.merge(key, 1, Integer::sum);
-        }
+        beginMutation();
         try {
-            return ParcelFileDescriptor.open(f, access, new android.os.Handler(android.os.Looper.getMainLooper()),
-                    e -> {
-                        synchronized (FILES) {
-                            if (key != null) {
-                                if (WRITERS.computeIfPresent(key, (k, n) -> n > 1 ? n - 1 : null) == null)
-                                    PLACEHOLDERS.remove(key);  // saved into: no longer only made
-                            }
-                            FILES.notifyAll();
-                        }
-                        shared(f);
-                        changed(parent(id));
-                    });
-        } catch (IOException e) {
-            synchronized (FILES) {
-                if (key != null) WRITERS.computeIfPresent(key, (k, n) -> n > 1 ? n - 1 : null);
-                FILES.notifyAll();
+            File f = file(id);
+            if (f.isDirectory()) throw new FileNotFoundException(id + " is a folder");
+            int access = ParcelFileDescriptor.parseMode(mode);
+            if ((access & ParcelFileDescriptor.MODE_WRITE_ONLY) == 0)  // (MODE_READ_WRITE has its bit too)
+                return ParcelFileDescriptor.open(f, access);
+            // Written: iOS is told when the writer closes it, so a Files window that shows the
+            // folder in Android redraws too. Until then the file is being written (writing()).
+            String key = identity(f);
+            synchronized (FILE_LOCK) {
+                if (key != null) WRITERS.merge(key, 1, Integer::sum);
             }
-            throw new FileNotFoundException(id + ": " + e.getMessage());
+            try {
+                return ParcelFileDescriptor.open(f, access, new android.os.Handler(android.os.Looper.getMainLooper()),
+                        e -> {
+                            synchronized (FILE_LOCK) {
+                                if (key != null) {
+                                    if (WRITERS.computeIfPresent(key, (k, n) -> n > 1 ? n - 1 : null) == null)
+                                        PLACEHOLDERS.remove(key);  // saved into: no longer only made
+                                }
+                                FILE_LOCK.notifyAll();
+                            }
+                            shared(f);
+                            changed(parent(id));
+                        });
+            } catch (IOException e) {
+                synchronized (FILE_LOCK) {
+                    if (key != null) WRITERS.computeIfPresent(key, (k, n) -> n > 1 ? n - 1 : null);
+                    FILE_LOCK.notifyAll();
+                }
+                throw new FileNotFoundException(id + ": " + e.getMessage());
+            }
+        } finally {
+            endMutation();
         }
     }
 
-    /** Waits for open document writers to close, then blocks new writes and directory changes. */
+    /** Waits for in-flight document changes and writers, then blocks new writes and directory changes. */
     static void beginOffline() throws IOException {
-        synchronized (FILES) {
+        synchronized (FILE_LOCK) {
             if (offline) throw new IOException("iOS files are already offline");
             offline = true;
             long deadline = System.nanoTime() + 30_000_000_000L;
-            while (!WRITERS.isEmpty()) {
+            while (!WRITERS.isEmpty() || mutations > 0) {
                 long left = deadline - System.nanoTime();
                 if (left <= 0) {
                     offline = false;
-                    throw new IOException("Android files are still being written");
+                    throw new IOException("Android files are still being changed");
                 }
                 try {
-                    FILES.wait(Math.max(1L, left / 1_000_000L));
+                    FILE_LOCK.wait(Math.max(1L, left / 1_000_000L));
                 } catch (InterruptedException e) {
                     offline = false;
                     Thread.currentThread().interrupt();
@@ -367,15 +372,22 @@ public final class IosFiles extends DocumentsProvider {
     }
 
     static void endOffline() {
-        synchronized (FILES) {
+        synchronized (FILE_LOCK) {
             offline = false;
-            FILES.notifyAll();
+            FILE_LOCK.notifyAll();
         }
     }
 
-    private static void requireOnline() throws FileNotFoundException {
-        synchronized (FILES) {
+    private static void beginMutation() throws FileNotFoundException {
+        synchronized (FILE_LOCK) {
             if (offline) throw new FileNotFoundException("iOS data volume is busy");
+            ++mutations;
+        }
+    }
+
+    private static void endMutation() {
+        synchronized (FILE_LOCK) {
+            if (--mutations == 0) FILE_LOCK.notifyAll();
         }
     }
 
@@ -399,7 +411,7 @@ public final class IosFiles extends DocumentsProvider {
     /** Whether an Android app has f open for writing through this provider (SendToAndroid waits). */
     static boolean writing(File f) {
         String key = identity(f);
-        synchronized (FILES) {
+        synchronized (FILE_LOCK) {
             return key != null && WRITERS.containsKey(key);
         }
     }
@@ -407,7 +419,7 @@ public final class IosFiles extends DocumentsProvider {
     /** Whether f is a document made here and not yet saved into (SendToAndroid waits). */
     static boolean placeholder(File f) {
         String key = identity(f);
-        synchronized (FILES) {
+        synchronized (FILE_LOCK) {
             return key != null && PLACEHOLDERS.contains(key);
         }
     }
@@ -422,54 +434,66 @@ public final class IosFiles extends DocumentsProvider {
 
     @Override
     public String createDocument(String parentId, String mimeType, String displayName) throws FileNotFoundException {
-        requireOnline();
-        File dir = file(parentId);
-        String name = displayName.replace('/', '_');
-        if (name.isEmpty() || name.equals(".") || name.equals("..")) name = "_";
-        File f = new File(dir, name);
-        for (int n = 2; f.exists(); n++) {  // as Twoyi's: "name (2)" beside one that exists
-            int dot = name.lastIndexOf('.');
-            String stem = dot > 0 ? name.substring(0, dot) : name, ext = dot > 0 ? name.substring(dot) : "";
-            f = new File(dir, stem + " (" + n + ")" + ext);
-        }
-        String id = id(parentId, f.getName());
-        file(id);
+        beginMutation();
         try {
-            boolean made = Document.MIME_TYPE_DIR.equals(mimeType) ? f.mkdir() : f.createNewFile();
-            if (!made) throw new IOException("not made");
-            String key = f.isFile() ? identity(f) : null;
-            if (key != null) {
-                synchronized (FILES) {
-                    PLACEHOLDERS.add(key);
-                }
+            File dir = file(parentId);
+            String name = displayName.replace('/', '_');
+            if (name.isEmpty() || name.equals(".") || name.equals("..")) name = "_";
+            File f = new File(dir, name);
+            for (int n = 2; f.exists(); n++) {  // as Twoyi's: "name (2)" beside one that exists
+                int dot = name.lastIndexOf('.');
+                String stem = dot > 0 ? name.substring(0, dot) : name, ext = dot > 0 ? name.substring(dot) : "";
+                f = new File(dir, stem + " (" + n + ")" + ext);
             }
-        } catch (IOException e) {
-            throw new FileNotFoundException("cannot make " + id + ": " + e.getMessage());
+            String id = id(parentId, f.getName());
+            file(id);
+            try {
+                boolean made = Document.MIME_TYPE_DIR.equals(mimeType) ? f.mkdir() : f.createNewFile();
+                if (!made) throw new IOException("not made");
+                String key = f.isFile() ? identity(f) : null;
+                if (key != null) {
+                    synchronized (FILE_LOCK) {
+                        PLACEHOLDERS.add(key);
+                    }
+                }
+            } catch (IOException e) {
+                throw new FileNotFoundException("cannot make " + id + ": " + e.getMessage());
+            }
+            shared(f);
+            changed(parentId);
+            return id;
+        } finally {
+            endMutation();
         }
-        shared(f);
-        changed(parentId);
-        return id;
     }
 
     @Override
     public String renameDocument(String id, String displayName) throws FileNotFoundException {
-        requireOnline();
-        File f = file(id);
-        String name = displayName.replace('/', '_');
-        String parentId = parent(id), to = id(parentId, name);
-        File t = file(to);
-        if (t.exists() || !f.renameTo(t)) throw new FileNotFoundException("cannot rename " + id + " to " + name);
-        changed(parentId);
-        return to;
+        beginMutation();
+        try {
+            File f = file(id);
+            String name = displayName.replace('/', '_');
+            String parentId = parent(id), to = id(parentId, name);
+            File t = file(to);
+            if (t.exists() || !f.renameTo(t)) throw new FileNotFoundException("cannot rename " + id + " to " + name);
+            changed(parentId);
+            return to;
+        } finally {
+            endMutation();
+        }
     }
 
     @Override
     public void deleteDocument(String id) throws FileNotFoundException {
-        requireOnline();
-        File f = file(id);
-        if (id.endsWith(":")) throw new FileNotFoundException("a root is not deleted");
-        if (!delete(f)) throw new FileNotFoundException("cannot delete " + id);
-        changed(parent(id));
+        beginMutation();
+        try {
+            File f = file(id);
+            if (id.endsWith(":")) throw new FileNotFoundException("a root is not deleted");
+            if (!delete(f)) throw new FileNotFoundException("cannot delete " + id);
+            changed(parent(id));
+        } finally {
+            endMutation();
+        }
     }
 
     /** f and, for a folder, everything in it; a link is removed, never followed. */

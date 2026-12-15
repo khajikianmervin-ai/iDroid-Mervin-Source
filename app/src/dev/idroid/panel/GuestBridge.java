@@ -136,7 +136,18 @@ final class GuestBridge {
                     inflight = null;
                 }
                 if (inflight == null) {
-                    inflight = requests.pollFirst();
+                    if (HomeReady.isSince(c, 0)) {
+                        inflight = requests.pollFirst();
+                    } else {
+                        for (Iterator<Request> it = requests.iterator(); it.hasNext(); ) {
+                            Request candidate = it.next();
+                            if (!"launch".equals(candidate.value.optString("kind"))) {
+                                it.remove();
+                                inflight = candidate;
+                                break;
+                            }
+                        }
+                    }
                     if (inflight == null && now - lastConfig >= 5000) {
                         inflight = new Request(new JSONObject().put("kind", "configure").put("enabled", on));
                         lastConfig = now;

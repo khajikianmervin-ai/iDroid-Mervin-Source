@@ -6,21 +6,26 @@ import android.os.FileObserver;
 import android.util.Log;
 
 import java.io.File;
+import java.io.IOException;
 
 /** The iOS UI publishes a complete file after confirmation and follows its UUID in install-jobs. */
 final class GuestShare {
     private final Context app;
-    private final InstallJobs store;
+    private final File home;
+    private InstallJobs store;
     private FileObserver observer;
 
     GuestShare(Context context, File home) {
         app = context.getApplicationContext();
-        store = new InstallJobs(home);
+        this.home = home;
     }
 
     @SuppressWarnings("deprecation")
     synchronized void start() {
         if (observer != null) return;
+        try { Volumes.recover(home); }
+        catch (IOException e) { Log.e("iDroid", "Cannot recover data volume", e); return; }
+        store = new InstallJobs(home);
         File dir = store.shares;
         if (!dir.isDirectory() && !dir.mkdirs()) {
             Log.e("iDroid", "Cannot create guest share directory");
@@ -41,9 +46,12 @@ final class GuestShare {
     synchronized void stop() {
         if (observer != null) observer.stopWatching();
         observer = null;
+        store = null;
     }
 
     private synchronized void claim(String key) {
-        if (observer != null && key.startsWith("install-")) Installer.shared(app, store, key);
+        InstallJobs current = store;
+        if (observer != null && current != null && key.startsWith("install-"))
+            Installer.shared(app, current, key);
     }
 }
