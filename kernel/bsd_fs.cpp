@@ -25,6 +25,7 @@
 #include <cstring>
 
 #include "darwin.h"
+#include "download.h"
 #include "loader.h"
 #include "log.h"
 #include "memobj.h"
@@ -249,6 +250,12 @@ int clone_tree(const char* src, const char* dst, bool own, int depth = 0) {
   } else if (S_ISREG(st.st_mode)) {
     int in = open(src, O_RDONLY | O_CLOEXEC);
     if (in < 0) return d::err(errno);
+    if (!depth && download::importing(g_exe_path, src)) {
+      if (int error = download::snapshot(in, st)) {
+        close(in);
+        return d::err(error);
+      }
+    }
     int out = open(dst, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, (st.st_mode & 07777) | 0600);
     if (out < 0) { int e = d::err(errno); close(in); return e; }
     int e = 0;

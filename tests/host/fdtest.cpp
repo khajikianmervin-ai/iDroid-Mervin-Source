@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Host test of getdirentries64 (kernel/bsd_fd.cpp): the entries come back as Darwin's
-// struct dirent (64-bit inode), and basep is the offset the block starts at. XNU's
+// Host tests of the Safari download handoff and getdirentries64 (kernel/bsd_fd.cpp).
+// The entries come back as Darwin's struct dirent (64-bit inode), and basep is
+// the offset the block starts at. XNU's
 // getdirentries_common returns loff, the offset before the read
 // (getdirentries(2): "the position of the block read"), and libc fixes its telldir
 // cookies up from it (_fixtelldir); returning the offset after the read instead made a
@@ -19,6 +20,7 @@
 
 #include "../../kernel/bsd_fd.h"
 #include "../../kernel/darwin.h"
+#include "../../kernel/download.h"
 
 namespace idroid {
 uint32_t g_log_mask = 0;
@@ -76,6 +78,35 @@ static int64_t getdents(int fd, uint8_t* buf, size_t cap, int64_t* base, int* er
   *base = -1;
   *err = 0;
   return bsd_fd::getdirentries64(fd, buf, cap, base, err);
+}
+
+// Reproduce the handoff without depending on which process runs first.
+static void download_snapshot(const char* root) {
+  const char* web = "/com.apple.WebKit.Networking";
+  const char* importer = "/com.apple.DocumentManagerCore.Downloads";
+  const char* src = "/Library/Safari/Downloads/id/file";
+  int flags = O_WRONLY | O_CREAT | O_EXCL;
+  check(download::writer(web, src, flags) && download::importing(importer, src), "Safari handoff");
+  check(!download::writer(web, src, O_WRONLY) && !download::writer(importer, src, flags) &&
+        !download::writer(web, "/Downloads/file", flags) &&
+        !download::importing(web, src) && !download::importing(importer, "/Downloads/file"),
+        "ordinary opens and clones stay independent");
+
+  char file[600];
+  snprintf(file, sizeof file, "%s/staging", root);
+  int out = open(file, flags, 0600);
+  int in = open(file, O_RDONLY);
+  unlink(file);
+  struct stat st{};
+  check(flock(out, LOCK_EX | LOCK_NB) == 0 && write(out, "a", 1) == 1 &&
+        fstat(in, &st) == 0 && st.st_size == 1, "first block in staging");
+  int tail = dup(out);
+  close(out);
+  check(download::snapshot(in, st) == ETIMEDOUT, "no snapshot while a writer is still open");
+  check(write(tail, "b", 1) == 1, "append last block");
+  close(tail);
+  check(download::snapshot(in, st) == 0 && st.st_size == 2, "snapshot includes last block after close");
+  close(in);
 }
 
 int main() {
@@ -216,6 +247,7 @@ int main() {
     snprintf(p, sizeof p, "%s/%s", root, name);
     unlink(p);
   }
+  download_snapshot(root);
   rmdir(root);
 
   if (failures) {
