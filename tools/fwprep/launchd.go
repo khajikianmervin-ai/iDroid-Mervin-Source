@@ -589,6 +589,9 @@ func pruneLaunchdDocFor(doc map[string]any, watch bool) {
 const installerJobKey = "/System/Library/LaunchDaemons/dev.idroid.installd.plist"
 const dnsJobKey = "/System/Library/LaunchDaemons/dev.idroid.dns.plist"
 const locationJobKey = "/System/Library/LaunchDaemons/dev.idroid.location.plist"
+const btJobKey = "/System/Library/LaunchDaemons/dev.idroid.bt.plist"
+const stockBtJobKey = "/System/Library/LaunchDaemons/com.apple.bluetoothd.plist"
+const btGeneralService = "com.apple.server.bluetooth.general.xpc"
 const mdnsJobKey = "/System/Library/LaunchDaemons/com.apple.mDNSResponder.plist"
 
 func installerJob() map[string]any {
@@ -610,6 +613,19 @@ func locationJob() map[string]any {
 		"RunAtLoad":        true,
 		"KeepAlive":        map[string]any{"SuccessfulExit": false},
 		"ProcessType":      "Background",
+	}
+}
+
+func btJob() map[string]any {
+	return map[string]any{
+		"Label":            "dev.idroid.bt",
+		"ProgramArguments": []any{"/usr/libexec/idroid-bt"},
+		"UserName":         "mobile",
+		"MachServices": map[string]any{
+			btGeneralService: true,
+		},
+		"RunAtLoad": true,
+		"KeepAlive": true,
 	}
 }
 
@@ -690,6 +706,22 @@ func ownJobs(root string, lds map[string]any) bool {
 		lds[locationJobKey] = job
 	} else if os.IsNotExist(err) && lds[locationJobKey] != nil {
 		delete(lds, locationJobKey)
+		changed = true
+	}
+	// The Bluetooth bridge daemon (guest/bt), where the app has put it there (and
+	// bluetoothd then gives up com.apple.server.bluetooth.general.xpc while retaining
+	// its other services).
+	stockBt, _ := lds[stockBtJobKey].(map[string]any)
+	btServices, _ := stockBt["MachServices"].(map[string]any)
+	_, err = os.Stat(filepath.Join(root, "usr/libexec/idroid-bt"))
+	if err == nil && btServices != nil {
+		job := btJob()
+		changed = changed || btServices[btGeneralService] != nil || !reflect.DeepEqual(lds[btJobKey], job)
+		delete(btServices, btGeneralService)
+		lds[btJobKey] = job
+	} else if os.IsNotExist(err) && lds[btJobKey] != nil && btServices != nil {
+		delete(lds, btJobKey)
+		btServices[btGeneralService] = true
 		changed = true
 	}
 	return changed
