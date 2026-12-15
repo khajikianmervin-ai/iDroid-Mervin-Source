@@ -18,7 +18,7 @@ final class Volumes {
     static File store(File home) { return new File(home, "profiles"); }
 
     static String name(String value) throws IOException {
-        if (!value.matches("[\\p{L}0-9_-]{1,32}")) throw new IOException("Invalid environment name");
+        if (value == null || !value.matches("[\\p{L}0-9_-]{1,32}")) throw new IOException("Invalid environment name");
         return value;
     }
 
@@ -27,6 +27,19 @@ final class Volumes {
         return f.exists() ? name(read(f)) : "Default";
     }
 
+    static final String EMPTY = "-empty-";
+    static synchronized String identity(File home) {
+        File root = new File(home, "root"), live = new File(root, "private/var");
+        try {
+            if (!Files.notExists(new File(store(home), ".pending").toPath(), LinkOption.NOFOLLOW_LINKS)) return null;
+            if (Files.notExists(root.toPath(), LinkOption.NOFOLLOW_LINKS)) return EMPTY;
+            if (!volume(root) || !volume(live.getParentFile())) return null;
+            java.nio.file.attribute.BasicFileAttributes attrs = Files.readAttributes(live.toPath(),
+                    java.nio.file.attribute.BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            if (!attrs.isDirectory() || attrs.fileKey() == null) return null;
+            return active(home) + "." + attrs.fileKey();
+        } catch (IOException | SecurityException e) { return null; }
+    }
     private static String read(File f) throws IOException {
         return new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8);
     }

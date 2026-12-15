@@ -8,9 +8,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
+	"github.com/blacktop/go-plist"
 	"idroid/tools/fwprep/snapshot"
 )
 
@@ -56,7 +58,8 @@ func backup(args []string) error {
 		}
 		return verifyBackup(args[1], bufio.NewReader(os.Stdin), os.Stdout)
 	}
-	if len(args) != 3 {
+	appOp := len(args) > 0 && (args[0] == "save-app" || args[0] == "restore-app")
+	if appOp && len(args) != 4 || !appOp && len(args) != 3 {
 		return errors.New("expected operation, firmware identity and kernel")
 	}
 	// A clone has no pipe traffic. Do not keep copying after Android kills its UI.
@@ -107,6 +110,9 @@ func backup(args []string) error {
 	if err != nil {
 		return err
 	}
+	if appOp {
+		return appBackup(dir, stage, args[3], identity, password, op == "restore-app", in, os.Stdout)
+	}
 	key := backupKey(identity, full)
 	switch op {
 	case "save-full", "save-data":
@@ -156,4 +162,83 @@ func backup(args []string) error {
 	default:
 		return errors.New("unknown backup operation")
 	}
+}
+
+var backupBundle = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9.-]{0,254}$`)
+
+func containerIdentifier(dir string) (string, error) {
+	path := filepath.Join(dir, mcmMetadataFile)
+	st, err := os.Lstat(path)
+	if err != nil || !st.Mode().IsRegular() || st.Size() > 1<<20 {
+		return "", errors.New("missing application metadata")
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	var meta map[string]any
+	if _, err = plist.Unmarshal(raw, &meta); err != nil {
+		return "", err
+	}
+	id, _ := meta["MCMMetadataIdentifier"].(string)
+	return id, nil
+}
+
+func appContainer(volume, bundle string) (string, error) {
+	if !backupBundle.MatchString(bundle) {
+		return "", errors.New("invalid bundle identifier")
+	}
+	base := volume
+	for _, part := range []string{"mobile", "Containers", "Data", "Application"} {
+		base = filepath.Join(base, part)
+		if st, err := os.Lstat(base); err != nil || !st.IsDir() {
+			return "", errors.New("application data unavailable")
+		}
+	}
+	entries, err := os.ReadDir(base)
+	if err != nil {
+		return "", err
+	}
+	var found string
+	for _, entry := range entries {
+		if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
+			continue
+		}
+		dir := filepath.Join(base, entry.Name())
+		if id, e := containerIdentifier(dir); e == nil && id == bundle {
+			if found != "" {
+				return "", errors.New("multiple containers for this application")
+			}
+			found = dir
+		}
+	}
+	if found == "" {
+		return "", errors.New("application container not found")
+	}
+	return found, nil
+}
+
+func appBackup(volume, stage, bundle, identity, password string, restore bool, in io.Reader, out io.Writer) error {
+	dir, err := appContainer(volume, bundle)
+	if err != nil {
+		return err
+	}
+	key := "idroid-v1/" + identity + "/app/" + bundle
+	if !restore {
+		return snapshot.Export(dir, key, password, out)
+	}
+	if err = snapshot.Import(stage, key, password, in); err != nil {
+		return err
+	}
+	if id, e := containerIdentifier(stage); e != nil || id != bundle {
+		return errors.New("application metadata mismatch")
+	}
+	meta := filepath.Join(stage, mcmMetadataFile)
+	if err = os.Remove(meta); err != nil {
+		return err
+	}
+	if err = snapshot.CopyFile(filepath.Join(dir, mcmMetadataFile), meta); err != nil {
+		return fmt.Errorf("cannot preserve application metadata: %w", err)
+	}
+	return snapshot.Exchange(stage, dir)
 }

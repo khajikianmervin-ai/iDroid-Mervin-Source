@@ -26,4 +26,9 @@
     <string name="backup_error">操作失败，请勿使用未完成的备份。\n%s</string>
     <string name="backup_open">打开 iDroid</string>
     <string name="backup_busy">请先完成当前操作，再重新打开 iPhone 的设置。</string>
+    <string name="app_save">备份单个应用</string>
+    <string name="app_load">恢复单个应用</string>
+    <string name="app_scope">仅包含应用私有数据，不含共享组和钥匙串。恢复时请选择同一应用和固件版本。</string>
+    <string name="app_warn">将停止 iOS 并覆盖所选应用的私有数据，请先备份。</string>
+    <string name="app_empty">未找到可备份的数据容器，请先在 iOS 中打开应用。</string>
 </resources>

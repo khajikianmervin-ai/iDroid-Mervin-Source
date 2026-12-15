@@ -42,6 +42,7 @@ final class Kernel {
 
     /** Boots iOS unless it is running already (from this or an earlier app process). */
     static synchronized State boot(Context c) {
+        if (BackupActivity.busy || SettingsActivity.deleting || DownloadService.running()) return State.FAILED;
         if (!hasFirmware(c)) return State.NO_FIRMWARE;
         if (process != null && process.isAlive()) return State.RUNNING;
         ExitReport.finish();
@@ -96,7 +97,7 @@ final class Kernel {
         PhoneDisplay display = null;
         String macPanelSpec = null;
         if (device == Device.PHONE) {
-            android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);
+            android.content.SharedPreferences prefs = InstancePrefs.get(c, PhoneDisplay.PREFS);
             int quality = prefs.getInt(PhoneDisplay.SCALE, 3);
             try {
                 display = Device.phoneDisplay(c, prefs.getInt(PhoneDisplay.WIDTH, 390), quality).effective(extra);
@@ -281,6 +282,7 @@ final class Kernel {
      * never takes the old one's last moments for the new one running.
      */
     static synchronized void switchTo(Context c, Device d) {
+        GuestBridge.stop();
         BackgroundService.stop();
         if (!d.ios()) WifiLink.stop();
         ExitReport.finish();
@@ -315,7 +317,8 @@ final class Kernel {
         File home = d.home(c), trash = trash(c);
         trash.mkdirs();
         boolean moved = true;
-        for (String name : new String[] {"root", "root.new", "firmware", "pending-shares"}) {
+        for (String name : new String[] {"root", "root.new", "firmware", "pending-shares", "profiles", "backup.stage",
+                "guest-events.fifo", "guest-app.request", "guest-app.request.new", "guest-app.request.bak"}) {
             File f = new File(home, name);
             if (!f.exists()) continue;
             File to = new File(trash, d.model + "-" + name + "-" + System.nanoTime());
@@ -477,6 +480,7 @@ final class Kernel {
 
     /** Powers the phone off: ends every guest process. */
     static synchronized void shutdown() {
+        GuestBridge.stop();
         BackgroundService.stop();
         WifiLink.stop();
         ExitReport.finish();

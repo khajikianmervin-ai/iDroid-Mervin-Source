@@ -60,6 +60,11 @@
             android:theme="@style/Theme.Idroid"
             android:taskAffinity="dev.idroid.panel.settings"
             android:screenOrientation="portrait" />
+        <activity android:name=".IosToolsActivity" android:exported="false"
+            android:theme="@style/Theme.Idroid" android:screenOrientation="portrait" />
+        <activity android:name=".AppLaunchActivity" android:exported="true"
+            android:theme="@style/Theme.Idroid" android:excludeFromRecents="true" android:taskAffinity="dev.idroid.panel.launch" />
+        <receiver android:name=".GuestNotificationReceiver" android:exported="false" />
         <activity android:name=".BackupActivity" android:exported="false"
             android:theme="@android:style/Theme.Material.NoActionBar"
             android:configChanges="orientation|screenSize|keyboardHidden"

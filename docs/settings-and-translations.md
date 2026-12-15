@@ -1,6 +1,9 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # Settings and translations
 
+See [iPhone tools](ios-tools.md) for the local tools integration, its entry points,
+source attribution and pending device validation.
+
 ## Where does a new setting go?
 
 Give it one home in the Android launcher's [SettingsActivity](../app/src/dev/idroid/panel/SettingsActivity.java).

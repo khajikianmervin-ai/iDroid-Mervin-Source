@@ -302,6 +302,13 @@ public final class SettingsActivity extends Activity {
         if (current == Device.PHONE)
             row(g, getString(R.string.backup_title), getString(R.string.backup_detail), v ->
                     startActivity(new android.content.Intent(this, BackupActivity.class)));
+        if (current == Device.PHONE && current.installed(this)) {
+            row(g, getString(R.string.tools_shortcuts), getString(R.string.tools_shortcuts_detail), v -> IosToolsActivity.open(this, "shortcuts"));
+            row(g, getString(R.string.tools_notifications), getString(R.string.tools_notification_detail), v -> IosToolsActivity.open(this, "notifications"));
+            row(g, getString(R.string.tools_storage), getString(R.string.tools_storage_detail), v -> IosToolsActivity.open(this, "storage"));
+            row(g, getString(R.string.tools_input), getString(R.string.tools_input_detail), v -> IosToolsActivity.open(this, "input"));
+            row(g, getString(R.string.tools_sensors), getString(R.string.tools_sensors_detail), v -> IosToolsActivity.open(this, "sensors"));
+        }
         if (current.ios()) {
             row(g, getString(R.string.ipa_pick), getString(R.string.ipa_pick_detail, current.system),
                     v -> InstallActivity.pick(this));
@@ -346,10 +353,11 @@ public final class SettingsActivity extends Activity {
                     });
         }
         if (Device.current(this) == Device.PHONE) {
-            android.content.SharedPreferences prefs = getSharedPreferences(PhoneDisplay.PREFS, MODE_PRIVATE);
+            android.content.SharedPreferences prefs = InstancePrefs.get(this, PhoneDisplay.PREFS);
             PhoneDisplay display = Device.phoneDisplay(this, prefs.getInt(PhoneDisplay.WIDTH, 390),
                     prefs.getInt(PhoneDisplay.SCALE, 3));
             LinearLayout screen = group(getString(R.string.phone_display));
+            row(screen, getString(R.string.tools_custom_display), display.mode(), v -> IosToolsActivity.open(this, "display"));
             row(screen, getString(R.string.phone_zoom), getString(R.string.phone_points, display.points),
                     v -> chooseDisplay(prefs, display, true));
             row(screen, getString(R.string.phone_quality), qualityLabel(display),

@@ -70,3 +70,7 @@ func restoreAttrs(p string, h *tar.Header) error {
 	}
 	return nil
 }
+
+func Exchange(stage, target string) error {
+	return unix.Renameat2(unix.AT_FDCWD, stage, unix.AT_FDCWD, target, unix.RENAME_EXCHANGE)
+}

@@ -26,4 +26,9 @@
     <string name="backup_error">Operation failed. Do not use an incomplete export.\n%s</string>
     <string name="backup_open">Open iDroid</string>
     <string name="backup_busy">Finish the current operation and open the iPhone settings again.</string>
+    <string name="app_save">Back up one app</string>
+    <string name="app_load">Restore one app</string>
+    <string name="app_scope">Private app data only. Shared groups and Keychain are excluded. Select the same app and firmware to restore.</string>
+    <string name="app_warn">This stops iOS and replaces the selected app’s private data. Back up first.</string>
+    <string name="app_empty">No app data containers found. Open the app in iOS first.</string>
 </resources>

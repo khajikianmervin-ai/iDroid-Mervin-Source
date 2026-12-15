@@ -1493,6 +1493,25 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
     }
 
+    boolean hasMappedTouch(int pointer) { return fingerOf(pointer, false) >= 0; }
+    boolean mappedTouch(int pointer, int phase, float x, float y) {
+        if (link == null || (phase == PanelLink.DOWN && !showsIos())) return false;
+        int f = fingerOf(pointer, phase == PanelLink.DOWN);
+        if (f < 0) return false;
+        if (phase == PanelLink.DOWN) {
+            int q;
+            synchronized (lock) { if (!connected) { pointerOfFinger[f] = -1; return false; } q = quarterTurns; }
+            switch (q & 3) {
+                case 1: fingerX[f] = 1 - y; fingerY[f] = x; break;
+                case 2: fingerX[f] = 1 - x; fingerY[f] = 1 - y; break;
+                case 3: fingerX[f] = y; fingerY[f] = 1 - x; break;
+                default: fingerX[f] = x; fingerY[f] = y;
+            }
+        }
+        link.touch(System.nanoTime(), f, phase, fingerX[f], fingerY[f], false);
+        if (phase == PanelLink.UP) pointerOfFinger[f] = -1;
+        return true;
+    }
     private int fingerOf(int pointerId, boolean assign) {
         for (int f = 0; f < MAX_FINGERS; ++f)
             if (pointerOfFinger[f] == pointerId) return f;

@@ -75,6 +75,7 @@ extern SInt32 displayNotice(CFTimeInterval timeout, CFOptionFlags flags, CFURLRe
                                                   CFStringRef alertMessage, CFStringRef defaultButtonTitle)
     __asm__("_CFUserNotificationDisplayNotice");
 
+#import "host_bridge.h"
 static NSString* const kTransactions = @"/private/var/mobile/Library/iDroidInstallTransactions";
 static NSString* const kInbox = @"/private/var/mobile/Media/iDroidInbox";
 // (Not in /var/run, which the boot makes anew: the app watches the directory.)
@@ -599,6 +600,7 @@ static void scan(void) {
 
 // Only fixed actions and Settings pages are accepted.
 static void runAction(char command) {
+  if (command == 'O') { runHostRequest(); return; }
   if (command == 'D') { checkNetwork(); return; }
   if (command == 'R' || command == 'r') {
     const char *what = command == 'R' ? "lock" : "unlock";

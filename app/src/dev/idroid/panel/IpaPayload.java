@@ -79,7 +79,7 @@ final class IpaPayload {
     }
 
     /** The top-level dictionary of a property list, in either of the two formats. */
-    private static Map<String, String> read(byte[] data) {
+    static Map<String, String> read(byte[] data) {
         byte[] binary = {'b', 'p', 'l', 'i', 's', 't', '0', '0'};
         boolean binaryFormat = data.length > binary.length;
         for (int i = 0; binaryFormat && i < binary.length; i++) binaryFormat = data[i] == binary[i];

@@ -21,7 +21,7 @@ final class PhoneDisplay {
         this.shortSide = shortSide;
         this.longSide = longSide;
         int valid = 390;
-        for (int w : WIDTHS) if (w == requested) valid = w;
+        if (requested >= 320 && requested <= 720 && requested % 2 == 0) valid = requested;
         points = valid;
         this.quality = quality == AUTO || quality == 2 ? quality : 3;
         scale = this.quality == AUTO ? (saving ? 2 : 3) : this.quality;
@@ -41,11 +41,17 @@ final class PhoneDisplay {
         if (i < 0 && args.contains("--panel")) return null;
         if (i < 0) return standard() ? null : this;
         if (i + 1 < args.size()) {
-            for (int w : WIDTHS) for (int s = 2; s <= 3; s++) {
-                PhoneDisplay candidate = new PhoneDisplay(w, s);
-                if (candidate.spec().equals(args.get(i + 1))) return candidate;
-                candidate = new PhoneDisplay(w, s, false, shortSide, longSide);
-                if (candidate.spec().equals(args.get(i + 1))) return candidate;
+            String spec = args.get(i + 1);
+            if (spec.matches("[0-9]{3,4}x[0-9]{3,4}@[23]")) {
+                String[] parts = spec.split("[x@]");
+                int pixels = Integer.parseInt(parts[0]), scale = Integer.parseInt(parts[2]);
+                int points = pixels / scale;
+                if (points >= 320 && points <= 720 && points % 2 == 0 && pixels == points * scale) {
+                    PhoneDisplay candidate = new PhoneDisplay(points, scale);
+                    if (candidate.spec().equals(spec)) return candidate;
+                    candidate = new PhoneDisplay(points, scale, false, shortSide, longSide);
+                    if (candidate.spec().equals(spec)) return candidate;
+                }
             }
         }
         throw new IllegalArgumentException("Invalid --phone-display");

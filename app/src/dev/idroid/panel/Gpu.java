@@ -86,7 +86,7 @@ final class Gpu {
         }
 
         void save(Context c) {
-            c.getSharedPreferences("panel", Context.MODE_PRIVATE).edit().putString(PREF, name()).apply();
+            InstancePrefs.get(c, "panel").edit().putString(PREF, name()).apply();
         }
     }
 
@@ -523,6 +523,8 @@ final class Gpu {
      */
     enum RefreshMode {
         AUTO(R.string.settings_refresh_auto, R.string.settings_refresh_auto_detail, 0),
+        HZ120(R.string.tools_fps120, R.string.tools_rate_detail, 120),
+        HZ90(R.string.tools_fps90, R.string.tools_rate_detail, 90),
         HZ60(R.string.settings_refresh_60, R.string.settings_refresh_60_detail, 60),
         HZ30(R.string.settings_refresh_30, R.string.settings_refresh_30_detail, 30);
 
@@ -541,7 +543,7 @@ final class Gpu {
         }
 
         static RefreshMode current(Context c) {
-            android.content.SharedPreferences prefs = c.getSharedPreferences("panel", Context.MODE_PRIVATE);
+            android.content.SharedPreferences prefs = InstancePrefs.get(c, "panel");
             String saved = prefs.getString(PREF, null);
             if (saved == null) return prefs.getBoolean(LEGACY_CAP_60, false) ? HZ60 : AUTO;
             try { return valueOf(saved); }
@@ -549,7 +551,7 @@ final class Gpu {
         }
 
         void save(Context c) {
-            c.getSharedPreferences("panel", Context.MODE_PRIVATE).edit().putString(PREF, name()).apply();
+            InstancePrefs.get(c, "panel").edit().putString(PREF, name()).apply();
         }
     }
 

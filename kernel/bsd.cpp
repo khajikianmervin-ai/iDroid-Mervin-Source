@@ -300,6 +300,22 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
       return Sys::fail(d::EACCES_);
     return host(open(fifo, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | (lflags & O_NONBLOCK)));
   }
+  if (!strcmp(host_path, "/dev/idroid-app-request") || !strcmp(host_path, "/dev/idroid-host-events")) {
+    bool events = !strcmp(host_path, "/dev/idroid-host-events");
+    if (strcmp(g_exe_path, "/usr/libexec/idroid-installd") ||
+        (lflags & O_ACCMODE) != (events ? O_WRONLY : O_RDONLY)) return Sys::fail(d::EACCES_);
+    char file[path::kMax];
+    if (snprintf(file, sizeof file, "%s/../%s", path::root(), events ? "guest-events.fifo" : "guest-app.request") >= static_cast<int>(sizeof file))
+      return Sys::fail(d::ENAMETOOLONG_);
+    int fd = open(file, (events ? O_WRONLY : O_RDONLY) | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return host(fd);
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_uid != getuid() || (st.st_mode & 0077) || st.st_nlink != 1 ||
+        (events ? !S_ISFIFO(st.st_mode) : (!S_ISREG(st.st_mode) || st.st_size > 4096))) {
+      close(fd); return Sys::fail(d::EACCES_);
+    }
+    return host(fd);
+  }
   // Android creates a fresh report for one confirmed check. Never open a guest-provided
   // path, create the file here, or allow later writes to follow a replacement.
   if (!strcmp(host_path, "/dev/idroid-network-report")) {

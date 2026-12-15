@@ -43,6 +43,7 @@ public final class BackgroundService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         running = this;
+        if (Device.current(this) == Device.PHONE) GuestBridge.start(this);
         CharSequence title = Device.current(this).words(getString(R.string.running_title));
         NotificationManager nm = getSystemService(NotificationManager.class);
         nm.createNotificationChannel(new NotificationChannel(CHANNEL, getString(R.string.running_channel),

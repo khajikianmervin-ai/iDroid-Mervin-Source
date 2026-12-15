@@ -77,6 +77,7 @@ final class MotionSensors implements SensorEventListener {
 
     /** iOS wants a sample of `sensor` every `us` microseconds; 0: none. */
     synchronized void rate(int sensor, int us) {
+        if (sensor >= 1 && sensor <= 4 && !InstancePrefs.get(context, "sensor-bridge").getBoolean("sensor:" + sensor, true)) us = 0;
         if (sensor < 1 || sensor > 5 || micros[sensor] == us) return;
         if (us != 0) refreshDisplayRotation();
         if (sensor == DEVICE_MOTION) {

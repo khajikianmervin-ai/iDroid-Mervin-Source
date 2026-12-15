@@ -39,6 +39,7 @@ public final class MainActivity extends Activity {
     private volatile float sentVolume = -1;   // what the phone last told the guest
     private volatile long guestAt;   // when iOS's last came
     private PanelView panel;
+    private TouchMapping touchMapping;
     private GuestQuickActions quickActions;
     private HomeReady homeReady;
     private OrientationLockSync orientationLock;
@@ -200,6 +201,7 @@ public final class MainActivity extends Activity {
                     () -> { if (panel != null) panel.resyncOrientation(); });
         }
         panel = new PanelView(this);
+        if (device == Device.PHONE) touchMapping = new TouchMapping(this, panel);
         if (orientationLock != null) {
             panel.onOrientationResynced(orientationLock::onOrientationSettled);
             applyRequestedOrientation(orientationLock.initialRequestedOrientation());
@@ -252,6 +254,14 @@ public final class MainActivity extends Activity {
     }
 
     private boolean pendingQuickActions;
+    @Override public boolean dispatchGenericMotionEvent(android.view.MotionEvent event) {
+        if (touchMapping != null && (touchMapping.motion(event) || touchMapping.mouse(event))) return true;
+        return super.dispatchGenericMotionEvent(event);
+    }
+    @Override public boolean dispatchTouchEvent(android.view.MotionEvent event) {
+        if (touchMapping != null && touchMapping.mouse(event)) return true;
+        return super.dispatchTouchEvent(event);
+    }
 
     /** A completed back with no left-edge gesture closes macOS IME, takes iOS Home, or leaves the app. */
     private void backWithoutGesture() {
@@ -368,6 +378,7 @@ public final class MainActivity extends Activity {
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent e) {
+        if (touchMapping != null && touchMapping.key(e)) return true;
         if (mac && e.getKeyCode() == KeyEvent.KEYCODE_BACK
                 && (e.isFromSource(InputDevice.SOURCE_MOUSE) || e.isFromSource(InputDevice.SOURCE_TOUCHPAD))) {
             return true;
@@ -609,6 +620,7 @@ public final class MainActivity extends Activity {
         if (quickActions != null) quickActions.setActive(resumed && !small);
         // The panel and audio stay connected until onStop. Release capture while minimized.
         if (small) {
+            if (touchMapping != null) touchMapping.release();
             panel.cancelTouches();
             if (camera != null) camera.pause();
             getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -627,6 +639,7 @@ public final class MainActivity extends Activity {
     @Override
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
+        if (touchMapping != null) touchMapping.release();
         if (link != null) link.refreshDisplayRotation();
         syncMacDisplay();
         if (newConfig.densityDpi != lastDensityDpi) {
@@ -659,6 +672,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onPause() {
+        if (touchMapping != null) touchMapping.release();
         resumed = false;
         returnKey.cancel();
         View decor = getWindow().peekDecorView();
@@ -715,6 +729,7 @@ public final class MainActivity extends Activity {
             }
             applyImmersiveMode();
         } else {
+            if (touchMapping != null) touchMapping.release();
             returnKey.cancel();
             if (macControls != null) scheduleKeyRelease();
             if (decor != null) decor.removeCallbacks(reapplyImmersive);
@@ -915,6 +930,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (touchMapping != null) touchMapping.close();
         if (visible != null && visible.get() == this) visible = null;
         if (Kernel.onEnd == end) Kernel.onEnd = null;
         if (camera != null) { camera.close(); camera = null; }

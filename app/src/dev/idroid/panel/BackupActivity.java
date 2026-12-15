@@ -17,7 +17,8 @@ import java.util.Arrays;
 public final class BackupActivity extends Activity {
     static volatile boolean busy;
     private static final int SAVE = 101, FULL = 102, LOAD = 103, RESTORE = 104, CLONE = 105, SWITCH = 106,
-            VERIFY = 107;
+            VERIFY = 107, SAVE_APP = 109, LOAD_APP = 110;
+    private String selectedApp, menuVolume, pendingVolume;
     private LinearLayout body;
     private TextView progress;
     private File home;
@@ -60,19 +61,24 @@ public final class BackupActivity extends Activity {
         body.removeAllViews();
         label(getString(R.string.backup_title), 26);
         label(getString(R.string.backup_info, Device.PHONE.build, Setup.bytes(home.getUsableSpace())), 15);
-        if (busy || Device.current(this) != Device.PHONE || DownloadService.running()) {
+        if (SettingsActivity.deleting || busy || Device.current(this) != Device.PHONE || DownloadService.running()) {
             label(getString(DownloadService.running() ? R.string.settings_device_busy : R.string.backup_busy), 17);
             return;
         }
+        menuVolume = Volumes.identity(home);
         button(getString(R.string.backup_verify), v -> pick(VERIFY));
-        if (!Kernel.hasFirmware(this)) {
+        if (!new File(home, "root").isDirectory()) {
             button(getString(R.string.restore_full), v -> pick(RESTORE));
             return;
         }
+        if (!Kernel.hasFirmware(this)) return;
         try {
             label(getString(R.string.backup_active, Volumes.active(home)), 19);
             button(getString(R.string.backup_data), v -> confirm(SAVE, null, null));
             button(getString(R.string.backup_full), v -> confirm(FULL, null, null));
+            label(getString(R.string.app_scope), 15);
+            button(getString(R.string.app_save), v -> chooseApp(SAVE_APP));
+            button(getString(R.string.app_load), v -> chooseApp(LOAD_APP));
             button(getString(R.string.restore_data), v -> pick(LOAD));
             button(getString(R.string.backup_clone), v -> confirm(CLONE, null, null));
             File[] profiles = Volumes.store(home).listFiles();
@@ -84,12 +90,48 @@ public final class BackupActivity extends Activity {
         } catch (IOException e) { label(e.getMessage(), 16); }
     }
 
+    private void chooseApp(int op) {
+        if (working || busy) return;
+        begin();
+        Volumes.transfers.execute(() -> {
+            java.util.Set<String> names = new java.util.TreeSet<>();
+            File dir = new File(home, "root/private/var/mobile/Containers/Data/Application");
+            File[] entries = dir.listFiles();
+            if (entries != null) for (File entry : entries) {
+                if (entry.getName().startsWith(".")) continue;
+                String bundle = IosApps.identifier(entry);
+                if (bundle != null && bundle.matches("[A-Za-z0-9][A-Za-z0-9.-]{0,254}")) names.add(bundle);
+            }
+            String[] apps = names.toArray(new String[0]);
+            runOnUiThread(() -> {
+                working = false;
+                if (isFinishing() || isDestroyed()) return;
+                getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                String original = menuVolume;
+                showMenu();
+                if (busy || original == null || !original.equals(menuVolume)) return;
+                if (apps.length == 0) { label(getString(R.string.app_empty), 16); return; }
+                new AlertDialog.Builder(this).setTitle(op == SAVE_APP ? R.string.app_save : R.string.app_load)
+                        .setItems(apps, (d, which) -> {
+                            selectedApp = apps[which];
+                            if (op == SAVE_APP) confirm(op, null, selectedApp);
+                            else pick(op);
+                        }).setNegativeButton(android.R.string.cancel, null).show();
+            });
+        });
+    }
+
+    private static boolean exporting(int op) {
+        return op == SAVE || op == FULL || op == SAVE_APP;
+    }
+
     private void pick(int op) {
-        boolean save = op == SAVE || op == FULL;
+        pendingVolume = menuVolume;
+        boolean save = exporting(op);
         Intent i = new Intent(save ? Intent.ACTION_CREATE_DOCUMENT : Intent.ACTION_OPEN_DOCUMENT)
                 .addCategory(Intent.CATEGORY_OPENABLE).setType(save ? "application/octet-stream" : "*/*");
         if (save) i.putExtra(Intent.EXTRA_TITLE, "iDroid-" + Device.PHONE.build +
-                (op == FULL ? "-full-" : "-data-") + System.currentTimeMillis() + ".idroid");
+                (op == SAVE_APP ? "-app-" : op == FULL ? "-full-" : "-data-") + System.currentTimeMillis() + ".idroid");
         try { startActivityForResult(i, op); }
         catch (android.content.ActivityNotFoundException e) {
             exportPassword = null;
@@ -103,10 +145,18 @@ public final class BackupActivity extends Activity {
         exportPassword = null;
         if (result != RESULT_OK || data == null || data.getData() == null ||
                 !"content".equals(data.getData().getScheme())) return;
-        if (request == SAVE || request == FULL) {
-            if (password != null) run(request, data.getData(), password, "");
+        if (request != VERIFY && (pendingVolume == null || !pendingVolume.equals(Volumes.identity(home)))) {
+            showMenu();
+            label(getString(R.string.backup_busy), 16);
+            return;
+        }
+        if ((request == SAVE_APP || request == LOAD_APP) && selectedApp == null) return;
+        if (exporting(request)) {
+            if (password != null) run(request, data.getData(), password, request == SAVE_APP ? selectedApp : "");
             else label(getString(R.string.backup_error, getString(R.string.backup_password)), 16);
-        } else if (request == LOAD || request == RESTORE || request == VERIFY) confirm(request, data.getData(), null);
+        } else if (request == LOAD_APP) confirm(request, data.getData(), selectedApp);
+        else if (request == LOAD || request == RESTORE || request == VERIFY)
+            confirm(request, data.getData(), null);
     }
 
     private void confirm(int op, Uri uri, String target) {
@@ -124,13 +174,15 @@ public final class BackupActivity extends Activity {
             field.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
             field.setSaveEnabled(false);
         }
-        boolean save = op == SAVE || op == FULL;
+        boolean save = exporting(op);
         if (save || uri != null) box.addView(pw);
         if (save) box.addView(again);
-        String title = getString(op == VERIFY ? R.string.backup_verify : R.string.backup_title);
+        String title = getString(op == VERIFY ? R.string.backup_verify : op == SAVE_APP ? R.string.app_save : op == LOAD_APP ? R.string.app_load : R.string.backup_title);
+        if (op == SWITCH) title = getString(R.string.backup_switch, target);
+        if (op == SAVE_APP || op == LOAD_APP) title += " · " + target;
         AlertDialog dialog = new AlertDialog.Builder(this)
-                .setTitle(target == null ? title : getString(R.string.backup_switch, target))
-                .setMessage(op == VERIFY ? R.string.backup_verify_info : R.string.backup_confirm).setView(box)
+                .setTitle(title)
+                .setMessage(op == VERIFY ? R.string.backup_verify_info : op == LOAD_APP ? R.string.app_warn : R.string.backup_confirm).setView(box)
                 .setNegativeButton(android.R.string.cancel, null).setPositiveButton(android.R.string.ok, null).show();
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
             String id = target == null ? name.getText().toString().trim() : target;
@@ -223,6 +275,8 @@ public final class BackupActivity extends Activity {
 
     private void run(int op, Uri uri, String password, String id) {
         if (SettingsActivity.deleting || busy || DownloadService.running() || Device.current(this) != Device.PHONE) { showMenu(); return; }
+        String expected = menuVolume;
+        if (expected == null || !expected.equals(Volumes.identity(home))) { showMenu(); return; }
         busy = true;
         begin();
         Volumes.transfers.execute(() -> {
@@ -231,15 +285,23 @@ public final class BackupActivity extends Activity {
             try {
                 // 等待先前的 IPA 任务时不持有内核锁，离线操作期间才阻止启动和切换设备。
                 synchronized (Kernel.class) {
-                    if (Device.current(this) != Device.PHONE || DownloadService.running())
+                    if (SettingsActivity.deleting || Device.current(this) != Device.PHONE || DownloadService.running())
                         throw new IOException(getString(R.string.settings_device_busy));
+                    if (!expected.equals(Volumes.identity(home))) throw new IOException(getString(R.string.backup_busy));
                     Kernel.offline(this);
                     Volumes.recover(home);
+                    if (!expected.equals(Volumes.identity(home))) throw new IOException(getString(R.string.backup_busy));
                     if (op == SWITCH) Volumes.select(home, id);
                     else {
-                        transfer(op, uri, password);
+                        transfer(op, uri, password, id);
                         restored = op == RESTORE;
-                        if (op == LOAD || op == CLONE) Volumes.add(home, id);
+                        if (op == LOAD || op == CLONE) {
+                            // Configure before publishing the new volume. A failed configuration
+                            // cannot leave a selectable, partially configured instance.
+                            if (op == CLONE) InstancePrefs.copy(this, Volumes.active(home), id);
+                            else InstancePrefs.clear(this, id);
+                            Volumes.add(home, id);
+                        }
                     }
                 }
             } catch (Exception e) { message = getString(R.string.backup_error, e.getMessage()); }
@@ -274,24 +336,27 @@ public final class BackupActivity extends Activity {
 
     @Override public void onBackPressed() { if (!working) super.onBackPressed(); }
 
-    private void transfer(int op, Uri uri, String password) throws Exception {
+    private void transfer(int op, Uri uri, String password, String id) throws Exception {
         String lib = getApplicationInfo().nativeLibraryDir;
         String action = op == SAVE ? "save-data" : op == FULL ? "save-full" :
+                op == SAVE_APP ? "save-app" : op == LOAD_APP ? "restore-app" :
                 op == LOAD ? "restore-data" : op == RESTORE ? "restore-full" : "clone";
         File errors = new File(getCacheDir(), "backup-error.txt");
-        Process p = new ProcessBuilder(lib + "/libfwprep.so", "backup", action,
+        ProcessBuilder command = new ProcessBuilder(lib + "/libfwprep.so", "backup", action,
                 Device.PHONE.model + "/" + Device.PHONE.build, lib + "/libikernel.so")
-                .directory(home).redirectError(errors).start();
+                .directory(home).redirectError(errors);
+        if (op == SAVE_APP || op == LOAD_APP) command.command().add(id);
+        Process p = command.start();
         Exception failure = null;
         try {
             try (OutputStream stdin = p.getOutputStream()) {
                 if (op != CLONE) stdin.write((password + "\n").getBytes(StandardCharsets.UTF_8));
-                if (op == LOAD || op == RESTORE) {
+                if (op == LOAD || op == RESTORE || op == LOAD_APP) {
                     try (InputStream src = getContentResolver().openInputStream(uri)) { copy(src, stdin); }
                 }
             }
             try (InputStream stdout = p.getInputStream()) {
-                if (op == SAVE || op == FULL) {
+                if (exporting(op)) {
                     try (OutputStream dest = getContentResolver().openOutputStream(uri, "wt")) { copy(stdout, dest); }
                 }
             }
