@@ -247,6 +247,26 @@ share that refresh or the reported ready time follows presentation. Those frames
 count towards cadence. A pause between gestures also produces a gap, so compare with
 the input or rendering trace before attributing one to the GPU.
 
+To measure the full duration of one continuous drag, use the separate debug-only
+framebench fixture. Build it with JDK 21, the API 37 platform and a compatible
+Android SDK build-tools directory. Install it only on a test device you control,
+then open the guest page you intend to measure before starting the drag.
+
+```sh
+python3 gpu/perf/framebench/build.py /path/to/android.jar /path/to/build-tools build/framebench.apk
+adb install -r build/framebench.apk
+python3 gpu/perf/sustained.py --output build/sustained.json --seconds 15 --hz 120
+python3 gpu/perf/sustained.py --replay build/sustained.json --hz 120
+```
+
+The fixture uses ADB instrumentation; it is not part of the production APK.
+The runner counts distinct presents over the entire injected gesture, including
+the two edges, so its FPS denominator differs from `present.py`. It saves the
+observed refresh periods and omits missed-refresh estimates unless the capture
+is complete and the period is stable and matches `--hz`. A lost timestamp window
+requires a repeat capture. Inspect `p99_ms` and `longest_without_new_present` as
+well as FPS. The offline suite runs with `python3 -m unittest discover -s gpu/perf`.
+
 For a sustained 120 Hz check, keep the app in front, confirm the actual period in each
 snapshot (about 8.33 ms) and keep the same guest size and scale across builds. Record the
 temperature at both ends. Compare a drag between pages separately from a drag past the

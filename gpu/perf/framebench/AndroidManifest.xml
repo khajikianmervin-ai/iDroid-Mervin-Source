@@ -1,0 +1,6 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="dev.idroid.framebench">
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="37" />
+    <application android:label="iDroid frame benchmark" />
+    <instrumentation android:name=".Drag" android:targetPackage="dev.idroid.framebench" />
+</manifest>
