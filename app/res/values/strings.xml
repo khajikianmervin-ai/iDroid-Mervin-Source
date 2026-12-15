@@ -64,7 +64,8 @@
     <string name="phantom_item">Child process limit</string>
     <string name="phantom_off">Lifted</string>
     <string name="phantom_adb_confirmed">Lifted with ADB (as you said)</string>
-    <string name="phantom_on">On: iOS would be stopped</string>
+    <string name="phantom_on">Limit unverified</string>
+    <string name="phantom_adb_verify">Already used ADB? Check the limit below. If it shows max_phantom_processes=2147483647, tap “%1$s” below even if the warning remains. Otherwise follow the steps to lift the limit.</string>
     <string name="phantom_not_needed">This Android version has no such limit.</string>
     <string name="phantom_how_settings">Turn on <b>Disable child process restrictions</b> in Developer options, then come back.</string>
     <string name="phantom_how_devoptions">Developer options are hidden. Open <b>About phone</b> and tap <b>Build number</b> (on some phones: the OS version) seven times, then come back.</string>

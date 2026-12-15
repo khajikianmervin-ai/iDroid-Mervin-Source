@@ -61,7 +61,8 @@
     <string name="phantom_item">子程序限制</string>
     <string name="phantom_off">已解除</string>
     <string name="phantom_adb_confirmed">已用 ADB 解除（按你的確認）</string>
-    <string name="phantom_on">開啟中：iOS 會被結束</string>
+    <string name="phantom_on">尚未確認限制</string>
+    <string name="phantom_adb_verify">已經用過 ADB 了嗎？請用下方指令檢查限制。如果顯示 max_phantom_processes=2147483647，即使警告仍在，也請點選下方的「%1$s」。否則，請依照步驟解除限制。</string>
     <string name="phantom_not_needed">這個 Android 版本沒有這項限制。</string>
     <string name="phantom_how_settings">在開發者選項中開啟<b>停用子程序限制</b>（Disable child process restrictions），然後回到這裡。</string>
     <string name="phantom_how_devoptions">開發者選項還沒有開啟。進入<b>關於手機</b>，連續點按<b>版本號</b>（有些手機是系統版本號）七次，然後回到這裡。</string>
