@@ -18,6 +18,22 @@ scripts/boot.sh [options]   # boot iOS as adb's shell user, outside the app (boo
 scripts/sym.sh 0x18053efd8  # resolve a guest address in the firmware's shared cache
 ```
 
+## Installing an unsigned IPA that needs an app group
+
+An unsigned IPA has no signed entitlements to tell the installer which shared container
+the app expects. If the app uses `group.<bundle-id>`, supply that exact ID when installing
+from a computer with a C compiler. For example, for an unsigned Firefox for iOS build:
+
+```sh
+scripts/install-ipa.sh --app-group group.org.mozilla.ios.Firefox firefox-ios-aarch64.ipa
+```
+
+The script signs the app and its bundled PlugIns extensions in a temporary copy. They
+share the app group and keep separate keychain groups. The guest creates the container
+on demand. Use the option again on updates and quit the old process before relaunching.
+Apps that switch from private to shared storage may show first-run setup again. The
+installer does not migrate data between containers.
+
 ## Device targets (`IDROID_TARGET`)
 
 Two locations on a device can hold the firmware, selected via `IDROID_TARGET`
