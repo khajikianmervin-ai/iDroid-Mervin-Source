@@ -269,6 +269,7 @@ struct IpcHold {
     g_gone_handles = &handles;
   }
   ~IpcHold() {
+    shm::QuiesceGuard deferred;
     g_wakes = nullptr;
     g_gone_handles = nullptr;
     g->lock.unlock();

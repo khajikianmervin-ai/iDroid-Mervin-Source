@@ -33,6 +33,7 @@
 #include "bsd_lock.h"
 #include "bsd_fd.h"
 #include "commpage.h"
+#include "cpu_topo.h"
 #include "fileport.h"
 #include "hostlink.h"
 #include "identity.h"
@@ -2316,7 +2317,18 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_bsdthread_terminate: return threads::bsdthread_terminate(c, a);
     case B_workq_open: return Sys::ok();
     case B_workq_kernreturn: return threads::workq_kernreturn(c, a);
-    case B_bsdthread_ctl: return Sys::ok();
+    case B_bsdthread_ctl: {
+      // (cmd, arg1, arg2, arg3): handle BSDTHREAD_CTL_QOS_MAX_PARALLELISM (0x800) so
+      // pthread_qos_max_parallelism / pthread_time_constraint_max_parallelism and
+      // os_workgroup_max_parallel_threads receive non-zero core counts matching XNU.
+      if (a[0] == 0x800 /*BSDTHREAD_CTL_QOS_MAX_PARALLELISM*/) {
+        if (a[3] != 0) return Sys::fail(d::EINVAL_);
+        int n = cpu_topo::qos_max_parallelism(cpu_topo::info(), a[1], a[2]);
+        if (n == -2) return Sys::fail(d::ENOTSUP_);
+        return n < 0 ? Sys::fail(d::EINVAL_) : Sys::ok(static_cast<uint64_t>(n));
+      }
+      return Sys::ok();
+    }
     case B___semwait_signal: case B___semwait_signal_nocancel: {
       // (cond_sem, mutex_sem, timeout, relative, tv_sec, tv_nsec): nanosleep and the
       // legacy condition variables.
