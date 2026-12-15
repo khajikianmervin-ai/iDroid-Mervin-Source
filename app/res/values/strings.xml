@@ -199,6 +199,10 @@
     <string name="settings_beta_detail">Also offer builds of the latest code, made at every change</string>
     <string name="settings_beta_note">Beta builds are published without being tested. Turned off, the one installed stays until the next release: Android does not install an older version over a newer one.</string>
     <string name="settings_device">Device</string>
+    <string name="settings_download_connections">Firmware download connections</string>
+    <string name="settings_download_connections_help">Apple\'s servers give each connection only so much speed, so the firmware is fetched over several ranges at once. Fewer connections use less CPU, memory and battery but may download more slowly. The choice applies the next time a download starts.</string>
+    <string name="settings_download_connections_one">1 connection</string>
+    <string name="settings_download_connections_many">%1$d connections</string>
     <string name="settings_device_current">running now</string>
     <string name="settings_device_switch">Switch to %1$s?</string>
     <string name="settings_device_switch_detail">%1$s is powered off; what is on it stays. A device without firmware yet downloads its own first.</string>

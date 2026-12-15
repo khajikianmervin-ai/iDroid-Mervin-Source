@@ -197,6 +197,10 @@
     <string name="settings_beta_detail">同时提示由最新代码构建的测试版（每次代码更新都会构建）</string>
     <string name="settings_beta_note">测试版发布前未经测试。关闭后，已安装的测试版会保留到下一个正式版：安卓不能用旧版本覆盖安装新版本。</string>
     <string name="settings_device">设备</string>
+    <string name="settings_download_connections">固件下载连接数</string>
+    <string name="settings_download_connections_help">Apple 的服务器会限制单个连接的速度，因此固件会同时通过多个分段下载。连接越少，占用的 CPU、内存和电量越少，但下载可能更慢。更改会在下次开始下载时生效。</string>
+    <string name="settings_download_connections_one">1 个连接</string>
+    <string name="settings_download_connections_many">%1$d 个连接</string>
     <string name="settings_device_current">当前运行</string>
     <string name="settings_device_switch">切换到 %1$s？</string>
     <string name="settings_device_switch_detail">%1$s 会关机，里面的数据保留。还没有固件的设备会先下载自己的固件。</string>

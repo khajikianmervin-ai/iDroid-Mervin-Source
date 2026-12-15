@@ -289,6 +289,10 @@ public final class SettingsActivity extends Activity {
             String detail = d.system + " " + d.version + (now ? " · " + getString(R.string.settings_device_current) : "");
             row(g, d.name, detail, v -> { if (!now) switchTo(d); });
         }
+        ui.row(g, getString(R.string.settings_download_connections),
+                connectionCount(FirmwareConnections.sanitize(getSharedPreferences("panel", MODE_PRIVATE)
+                        .getInt(FirmwareConnections.KEY, FirmwareConnections.DEFAULT))),
+                R.string.settings_download_connections_help, v -> chooseConnections());
         if (current == Device.MAC) {
             LinearLayout desktop = group(null);
             desktopDetail = row(desktop, getString(R.string.mac_desktop_title), desktopSummary(), v -> go(Page.MAC_DESKTOP));
@@ -462,6 +466,27 @@ public final class SettingsActivity extends Activity {
         g = group(null);
         row(g, getString(R.string.settings_shutdown_all), getString(R.string.settings_shutdown_all_detail),
                 v -> confirmShutdownAll());
+    }
+
+    private String connectionCount(int count) {
+        return count == 1 ? getString(R.string.settings_download_connections_one)
+                : getString(R.string.settings_download_connections_many, count);
+    }
+
+    private void chooseConnections() {
+        android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
+        int current = FirmwareConnections.sanitize(prefs.getInt(FirmwareConnections.KEY, FirmwareConnections.DEFAULT));
+        int[] choices = FirmwareConnections.CHOICES;
+        String[] labels = new String[choices.length];
+        int checked = 0;
+        for (int i = 0; i < choices.length; i++) {
+            labels[i] = connectionCount(choices[i]);
+            if (choices[i] == current) checked = i;
+        }
+        ui.choose(getString(R.string.settings_download_connections), labels, checked, which -> {
+            prefs.edit().putInt(FirmwareConnections.KEY, choices[which]).apply();
+            render();
+        });
     }
 
     private void chooseRefreshMode(Gpu.RefreshMode current) {
