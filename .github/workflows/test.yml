@@ -139,6 +139,9 @@ jobs:
           javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
             app/src/dev/idroid/panel/PanelOutbox.java tests/host/PanelOutboxTest.java
           java -cp build/host/java-classes dev.idroid.panel.PanelOutboxTest
+          javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
+            app/src/dev/idroid/panel/OrientationLockSyncState.java tests/host/OrientationLockSyncTest.java
+          java -cp build/host/java-classes dev.idroid.panel.OrientationLockSyncTest
       # The base's ikernel, for the comparison of the two (the guest job). A pull request is
       # checked out merged into its target branch, whose commit is the merge's first parent.
       - name: ikernel of the base
@@ -181,6 +184,7 @@ jobs:
             build/host/semtest
             build/host/threadinfotest
             build/host/vulkanadapttest
+            build/host/gpuperftest
           if-no-files-found: error
 
   scripts:
@@ -344,7 +348,7 @@ jobs:
           [ "$(df --output=avail -BG "$IDROID_LOCAL_DIR" | tail -1 | tr -dc 0-9)" -ge 40 ]
       - name: fwprep
         run: |
-          chmod 755 build/android/ikernel build/host/locktest build/host/pathtest build/host/credtest build/host/waittest build/host/iokittest build/host/threadinfotest build/guest/*
+          chmod 755 build/android/ikernel build/guest/*
           [ ! -e build/android/ikernel-base ] || chmod 755 build/android/ikernel-base
           scripts/build-fwprep.sh host
       - name: IPSW
@@ -359,18 +363,20 @@ jobs:
             -root "$IDROID_LOCAL_DIR/root" -ikernel "$PWD/build/android/ikernel" \
             < "$IDROID_LOCAL_DIR/fw.ipsw" 2>&1 | grep -v '^progress ' | tail -60
           rm -f "$IDROID_LOCAL_DIR/fw.ipsw"
-          du -sh "$IDROID_LOCAL_DIR/root"; df -h "$IDROID_LOCAL_DIR"
+          df -h "$IDROID_LOCAL_DIR"
       - name: Guest tests
         run: |
-          scripts/run.sh /usr/local/bin/hello 2>&1 | tail -20 || true
-          time scripts/test-guest.sh
+          IDROID_PREPARE=only scripts/run.sh
+          IDROID_PREPARE=skip scripts/run.sh /usr/local/bin/hello 2>&1 | tail -20 || true
+          # Host tests already ran in the `local` job.
+          time IDROID_PREPARE=skip scripts/test-guest.sh --no-host
       - name: Wallpaper preview on the CPU
         run: |
           # This job pins the iPhone cache. A missing overlay must fail the test.
           test -s "$IDROID_LOCAL_DIR/root/private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld/idroid-cpu"
-          scripts/test-guest.sh postersnapshot
+          IDROID_PREPARE=skip scripts/test-guest.sh postersnapshot
       - name: ABI tests, ikernel against XNU's records
-        run: scripts/test-abi.sh
+        run: IDROID_PREPARE=skip scripts/test-abi.sh
       - name: Basic operations, base against head
         run: |
           # No base where the base did not build (the build job says so).

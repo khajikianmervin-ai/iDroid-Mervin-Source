@@ -928,7 +928,7 @@ func TestPrepareMacOSDataUmaskAndLaunchAgents(t *testing.T) {
 	if _, err := plist.Unmarshal(rawWS, &ws); err != nil {
 		t.Fatal(err)
 	}
-	if ws["CAEnableDeepFramebuffer"] != false || ws["CADeviceUseCIF10"] != false || ws["CAUseSWCursor"] != true {
+	if ws["CAEnableDeepFramebuffer"] != false || ws["CADeviceUseCIF10"] != false || ws["CAUseSWCursor"] != false {
 		t.Fatalf("windowserver prefs = %#v", ws)
 	}
 
@@ -1007,7 +1007,7 @@ func TestPrepareMacOSDataUmaskAndLaunchAgents(t *testing.T) {
 	if gp["AppleInterfaceStyle"] != "Dark" {
 		t.Errorf("repairMacOSData discarded sentinel preference: %#v", gp)
 	}
-	if gp["CAEnableDeepFramebuffer"] != false || gp["CADeviceUseCIF10"] != false || gp["CAUseSWCursor"] != true {
+	if gp["CAEnableDeepFramebuffer"] != false || gp["CADeviceUseCIF10"] != false || gp["CAUseSWCursor"] != false {
 		t.Errorf("repairMacOSData did not enforce 8-bit FB prefs: %#v", gp)
 	}
 

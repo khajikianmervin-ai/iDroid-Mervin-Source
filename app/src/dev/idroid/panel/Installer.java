@@ -344,6 +344,11 @@ final class Installer {
                 && signal(new File(device.home(c), "quick-actions.fifo"), (byte)'D');
     }
 
+    static boolean setOrientationLocked(Context c, Device device, boolean locked) {
+        return device.ios() && Device.current(c) == device && device.installed(c)
+                && signal(new File(device.home(c), "quick-actions.fifo"), (byte)(locked ? 'R' : 'r'));
+    }
+
     private static boolean signal(File fifo, byte command) {
         try {
             FileDescriptor fd = Os.open(fifo.getPath(), OsConstants.O_WRONLY | OsConstants.O_NONBLOCK | OsConstants.O_NOFOLLOW, 0);

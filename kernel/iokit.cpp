@@ -892,6 +892,21 @@ void sync_display_timing() {
       }
       set_prop(n.props, "IOMFBDisplayRefresh", make_num(hz, 32));
     }
+    if (identity::mac()) {
+      Value layers;
+      layers.t = Value::kDict;
+      set_prop(layers, "MaxNumLayers", make_num(2, 32));
+      Value ffr;
+      ffr.t = Value::kBool;
+      ffr.b = false;
+      set_prop(layers, "FullFrameRequired", std::move(ffr));
+      set_prop(n.props, "IOMFBNumLayers", std::move(layers));
+      Value tval;
+      tval.t = Value::kBool;
+      tval.b = true;
+      set_prop(n.props, "IOMFBRGBMultiPlaneSupportKey", tval);
+      set_prop(n.props, "IOMFBRGBSupportsCursorOnSCLregionKey", tval);
+    }
   }
 }
 
@@ -1584,6 +1599,73 @@ void swap_end(Swap swap) {
 
 }  // namespace
 
+uint64_t g_cursor_hash = 0;
+uint32_t g_cursor_hash_w = 0;
+uint32_t g_cursor_hash_h = 0;
+
+void update_cursor_layer(const std::string& inband, const uint32_t ids[5]) {
+  const uint32_t panel_w = static_cast<uint32_t>(kPanelWidth);
+  const uint32_t panel_h = static_cast<uint32_t>(kPanelHeight);
+  if (inband.size() < 0x150) return;
+  uint32_t active_mask = 0;
+  memcpy(&active_mask, inband.data() + 0x14c, sizeof active_mask);
+  const uint32_t sid = ids[2];
+  int32_t dst[4] = {};
+  memcpy(dst, inband.data() + 0x11c, sizeof dst);
+  if (!(active_mask & 2u)) return;
+  if (!sid || dst[2] <= 0 || dst[3] <= 0) {
+    hostlink::cursor_pos(0, 0, 0, 0, panel_w, panel_h, false);
+    return;
+  }
+  iosurface::Props lay{};
+  void* base = nullptr;
+  if (!iosurface::hold(sid, &lay, &base)) return;
+  const uint32_t w = static_cast<uint32_t>(lay.width);
+  const uint32_t h = static_cast<uint32_t>(lay.height);
+  const size_t min_bytes =
+      lay.offset + (h ? (static_cast<size_t>(h - 1) * lay.bytes_per_row + static_cast<size_t>(w) * 4) : 0);
+  if (base && w > 0 && h > 0 && w <= 1024 && h <= 1024 &&
+      lay.bytes_per_row >= static_cast<uint64_t>(w) * 4 && lay.alloc_size >= min_bytes) {
+    iosurface::cpu_reads(sid);
+    const uint8_t* pixels = static_cast<const uint8_t*>(base) + lay.offset;
+    uint64_t hash = 14695981039346656037ULL;
+    for (uint32_t y = 0; y < h; ++y) {
+      const uint8_t* row = pixels + static_cast<size_t>(y) * lay.bytes_per_row;
+      for (uint32_t x = 0; x < w; ++x) {
+        uint32_t px;
+        memcpy(&px, row + static_cast<size_t>(x) * 4, sizeof px);
+        hash ^= px;
+        hash *= 1099511628211ULL;
+      }
+    }
+    if (hash != g_cursor_hash || w != g_cursor_hash_w || h != g_cursor_hash_h) {
+      std::vector<uint8_t> rgba(static_cast<size_t>(w) * h * 4);
+      const bool bgra = lay.pixel_format != 0x52474241u;
+      for (uint32_t y = 0; y < h; ++y) {
+        const uint8_t* src = pixels + static_cast<size_t>(y) * lay.bytes_per_row;
+        uint8_t* out = rgba.data() + static_cast<size_t>(y) * w * 4;
+        for (uint32_t x = 0; x < w; ++x) {
+          if (bgra) {
+            out[x * 4 + 0] = src[x * 4 + 2];
+            out[x * 4 + 1] = src[x * 4 + 1];
+            out[x * 4 + 2] = src[x * 4 + 0];
+            out[x * 4 + 3] = src[x * 4 + 3];
+          } else {
+            memcpy(out + x * 4, src + x * 4, 4);
+          }
+        }
+      }
+      hostlink::cursor_image(w, h, rgba.data());
+      g_cursor_hash = hash;
+      g_cursor_hash_w = w;
+      g_cursor_hash_h = h;
+    }
+    hostlink::cursor_pos(dst[0], dst[1], static_cast<uint32_t>(dst[2]), static_cast<uint32_t>(dst[3]),
+                         panel_w, panel_h, true);
+  }
+  iosurface::unhold(sid);
+}
+
 void reset_after_fork() {
   g_iters.reset_after_fork();
   g_conns.reset_after_fork();
@@ -1597,6 +1679,9 @@ void reset_after_fork() {
   new (&g_swaps_changed) std::condition_variable();
   g_swaps.clear();
   g_swaps_pid = 0;
+  g_cursor_hash = 0;
+  g_cursor_hash_w = 0;
+  g_cursor_hash_h = 0;
 }
 
 namespace {
@@ -3295,7 +3380,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           const bool on = scalars[0] != 0;
           g_panel_on->store(on, std::memory_order_release);
           hostlink::power(on);
-          if (!on) swaps_blank();
+          if (!on) {
+            swaps_blank();
+            if (identity::mac()) hostlink::cursor_pos(0, 0, 0, 0, kPanelWidth, kPanelHeight, false);
+          }
         } else if (selector == 18 && scalar_out >= 1) {  // IsMainDisplay
           // The virtual framebuffer drives the sole built-in panel.
           oscal[0] = 1;
@@ -3327,13 +3415,13 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           swap.id = ids[0];
           for (int l = 1; l <= 4 && !swap.surface; ++l) {
             if (!ids[l]) continue;
+            if (identity::mac() && l == 2) continue;
             if (l > 1) {
-              // Skip small overlay/cursor layers (e.g. 128x128 HW cursor on layer 2) on
-              // cursor-only swaps so they do not replace the primary scanout surface.
+              // Skip small overlay/cursor layers so they do not replace the primary scanout surface.
               iosurface::Props lay;
               void* base = nullptr;
               if (!iosurface::hold(ids[l], &lay, &base)) continue;
-              const bool full = lay.width >= g_panel_width / 2 && lay.height >= g_panel_height / 2;
+              const bool full = lay.width >= kPanelWidth / 2 && lay.height >= kPanelHeight / 2;
               if (!full && !said_before(0xC0500000ull | (static_cast<uint64_t>(l) << 16) | lay.width)) {
                 logf("iokit: SwapEnd skipped overlay layer %d surf=%u (%lux%lu bpr=%lu)",
                      l, ids[l], (unsigned long)lay.width, (unsigned long)lay.height,
@@ -3356,7 +3444,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               if (uint64_t name = swap_event_name(ports[1])) swap.signals.push_back({name, values[1]});
             }
           }
-          swap_end(std::move(swap));
+          if (identity::mac()) update_cursor_layer(inband, ids);
+          if (!(identity::mac() && !swap.surface && swap.waits.empty() && swap.signals.empty())) {
+            swap_end(std::move(swap));
+          }
         }
       } else if (conforms(g_nodes[cn.node], "AppleSMC")) {
         // AppleSMCClient: 0 open, 1 close, 2 a command in libSMC's parameter block (0xa8

@@ -53,10 +53,13 @@ if [ "$mode" != ikernel ]; then
   exec scripts/abi-compare.py --kernel "this Mac's XNU" tests/abi/expected $out $TESTS
 fi
 
+if [ "${IDROID_PREPARE:-}" != skip ]; then
+  IDROID_PREPARE=only scripts/run.sh || exit 1
+fi
 out=build/abi/ikernel-records
 mkdir -p $out
 for t in $TESTS; do
-  scripts/run.sh "/usr/local/bin/abi-$t" > "$out/$t.out" 2>&1; status=$?
+  IDROID_PREPARE=skip scripts/run.sh "/usr/local/bin/abi-$t" > "$out/$t.out" 2>&1; status=$?
   records < "$out/$t.out" > "$out/$t.txt"
   ended $status "$out/$t.txt"
 done

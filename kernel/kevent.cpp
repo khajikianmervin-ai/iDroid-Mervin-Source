@@ -2057,8 +2057,8 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
     timeout_ns = ts[0] * 1000000000 + ts[1];
   }
   struct timespec deadline;
-  clock_gettime(CLOCK_MONOTONIC, &deadline);
   if (timeout_ns > 0) {
+    clock_gettime(CLOCK_MONOTONIC, &deadline);
     deadline.tv_sec += timeout_ns / 1000000000;
     deadline.tv_nsec += timeout_ns % 1000000000;
     if (deadline.tv_nsec >= 1000000000) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000; }
