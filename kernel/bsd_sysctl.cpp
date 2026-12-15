@@ -19,6 +19,7 @@
 #include "memobj.h"
 #include "proc.h"
 #include "sensors.h"
+#include "sysctl_reply.h"
 #include "trap.h"
 #include "vm.h"
 
@@ -478,39 +479,26 @@ Sys sysctl(Ctx&, const uint64_t* a) {
   unsigned n = static_cast<unsigned>(a[1]);
   if (n >= 2 && name[0] == 0 && name[1] == 3) {
     // sysctl.name2oid: newp = name, oldp = int[]
+    auto reply_oid = [&](const void* oid, uint64_t size) {
+      int e = sysctl_detail::write_oid_reply(a[2], a[3], oid, size, copy_in, copy_out);
+      return e ? Sys::fail(e) : Sys::ok();
+    };
     const char* nm = reinterpret_cast<const char*>(a[4]);
     size_t nl = a[5];
     while (nl && nm[nl - 1] == 0) --nl;
     if (nl == sizeof(kProcCpuTypeName) - 1 && !memcmp(nm, kProcCpuTypeName, nl)) {
-      if (!a[3]) return a[2] ? Sys::fail(d::EFAULT_) : Sys::ok();
-      uint64_t len = sizeof kProcCpuType, cap = 0;
-      if (a[2] && !copy_in(&cap, a[3], 8)) return Sys::fail(d::EFAULT_);
-      if (!copy_out(a[3], &len, 8)) return Sys::fail(d::EFAULT_);
-      if (!a[2]) return Sys::ok();
-      if (cap < len) return Sys::fail(d::ENOMEM_);
-      return copy_out(a[2], &kProcCpuType, len) ? Sys::ok() : Sys::fail(d::EFAULT_);
+      return reply_oid(&kProcCpuType, sizeof kProcCpuType);
     }
     if (nl == sizeof(kIfCountName) - 1 && !memcmp(nm, kIfCountName, nl)) {
-      uint64_t cap = 0, size = sizeof kIfCountOid;
-      if (a[2] && !copy_in(&cap, a[3], sizeof cap)) return Sys::fail(d::EFAULT_);
-      if (!copy_out(a[3], &size, sizeof size)) return Sys::fail(d::EFAULT_);
-      if (!a[2]) return Sys::ok();
-      if (cap < size) return Sys::fail(d::ENOMEM_);
-      return copy_out(a[2], kIfCountOid, size) ? Sys::ok() : Sys::fail(d::EFAULT_);
+      return reply_oid(kIfCountOid, sizeof kIfCountOid);
     }
     if (nl == sizeof(kResolve4Name) - 1 && !memcmp(nm, kResolve4Name, nl)) {
       int oid = kResolve4Oid;
-      memcpy(reinterpret_cast<void*>(a[2]), &oid, 4);
-      uint64_t l = 4;
-      memcpy(reinterpret_cast<void*>(a[3]), &l, 8);
-      return Sys::ok();
+      return reply_oid(&oid, sizeof oid);
     }
     if (nl == sizeof(kLocationName) - 1 && !memcmp(nm, kLocationName, nl)) {
       int oid = kLocationOid;
-      if (!copy_out(a[2], &oid, 4)) return Sys::fail(d::EFAULT_);
-      uint64_t l = 4;
-      if (!copy_out(a[3], &l, 8)) return Sys::fail(d::EFAULT_);
-      return Sys::ok();
+      return reply_oid(&oid, sizeof oid);
     }
     const Entry* e = by_name(nm, nl);
     ILOG(kTrap, "  name2oid %.*s", static_cast<int>(nl), nm);
@@ -524,11 +512,8 @@ Sys sysctl(Ctx&, const uint64_t* a) {
       }
       if (dv) {
         int oid = kDynBase + static_cast<int>(dv - g_dyn);
-        memcpy(reinterpret_cast<void*>(a[2]), &oid, 4);
-        uint64_t l = 4;
-        memcpy(reinterpret_cast<void*>(a[3]), &l, 8);
         ILOG(kMissing, "sysctl name2oid %.*s (unknown: settable)", static_cast<int>(nl), nm);
-        return Sys::ok();
+        return reply_oid(&oid, sizeof oid);
       }
     }
     if (!e) {
@@ -539,10 +524,7 @@ Sys sysctl(Ctx&, const uint64_t* a) {
     unsigned on = e->oid[0] ? 2 : 1;
     if (e->oid[0]) { oid[0] = e->oid[0]; oid[1] = e->oid[1]; }
     else oid[0] = kSyntheticBase + static_cast<int>(e - kEntries);
-    memcpy(reinterpret_cast<void*>(a[2]), oid, on * 4);
-    uint64_t l = on * 4;
-    memcpy(reinterpret_cast<void*>(a[3]), &l, 8);
-    return Sys::ok();
+    return reply_oid(oid, on * sizeof(int));
   }
   if (n == 1 && name[0] == kResolve4Oid) return resolve4(a);
   if ((n == 1 || n == 2) && name[0] == kProcCpuType)
