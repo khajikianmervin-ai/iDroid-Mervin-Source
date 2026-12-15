@@ -397,7 +397,7 @@ public final class MainActivity extends Activity {
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent e) {
-        if (mac && e.getKeyCode() == KeyEvent.KEYCODE_BACK
+        if (!watch && e.getKeyCode() == KeyEvent.KEYCODE_BACK
                 && (e.isFromSource(InputDevice.SOURCE_MOUSE) || e.isFromSource(InputDevice.SOURCE_TOUCHPAD))) {
             return true;
         }

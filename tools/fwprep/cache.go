@@ -130,6 +130,15 @@ var codePatches = []codePatch{
 	// str x9, [x20, #8856]; nop.
 	{addr: 0x1843DA054, sum: "8714623e3f17da9f3d6fa1091a8f07e2f3e8afef6ea551aee478ea6ac0fe2ecb",
 		words: []uint32{0xF9415909, 0xB27D0129, 0xF9114E89, 0xD503201F}},
+	// QuartzCore CA::OGL::MetalContext::get_surface: disable the optional 90-degree rotated
+	// render-target path (surface->flags bit 10 / MTLTextureDescriptor setRotation:3) when
+	// drawing landscape frames into a portrait IOSurface. On rotated targets, QuartzCore's
+	// projection matrix turns geometry 90 degrees into the swapped texture, which disagrees
+	// with CA::OGL::PathRasterizer's scanline orientation and distorts/clips the iPadOS
+	// pointer cursor (and triggers two full-screen RgfxRotatedSurface turn passes per frame).
+	// Nopping the branch falls through to QuartzCore's built-in unrotated path.
+	{addr: 0x18434F310, sum: "c874aaa90c217b30bd31bef1475fb8532f7b3569a6b0b3850e6eaac030ec63e1",
+		words: []uint32{0xD503201F}},
 	// WebCore PlatformCALayer::contentsFormatForLayer: request standard
 	// contents (mov w0, #1) for the software window server. With a P3 display
 	// the web process otherwise paints b3a8 and w30r tiles that the software
@@ -1193,7 +1202,7 @@ func patchCache(dir string) error {
 // each version of the list (a patch already made is left). The Data volume is not touched.
 const (
 	watchCachePatchVersion = "2\n"       // 1: the empty face gallery; 2: appsRestoreFile
-	phoneCachePatchVersion = "phone-6\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot
+	phoneCachePatchVersion = "phone-7\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: disable rotated Metal render targets
 )
 
 func refreshCachePatches(root string) error {

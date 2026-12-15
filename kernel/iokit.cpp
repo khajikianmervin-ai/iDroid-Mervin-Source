@@ -519,6 +519,8 @@ int add_node(const Value& v, int parent) {
   return idx;
 }
 
+bool conforms(const Node& n, const std::string& cls);
+
 void add_virtual_services() {
   int platform = -1;
   uint64_t top = 0;
@@ -527,6 +529,12 @@ void add_virtual_services() {
     if (g_nodes[i].id > top) top = g_nodes[i].id;
   }
   if (platform < 0) return;
+  auto str = [](const char* s) {
+    Value v;
+    v.t = Value::kString;
+    v.s = s;
+    return v;
+  };
   auto publish = [&](Node n) {
     n.id = ++top;
     n.planes = 1;
@@ -546,16 +554,68 @@ void add_virtual_services() {
     disk.name = disk.cls = "IOBlockStorageDriver";
     disk.chain = {"IOBlockStorageDriver", "IOService", "IORegistryEntry", "OSObject"};
     publish(std::move(disk));
+  } else if (identity::ios()) {
+    // Publish a virtual USB mouse pointer HID service on iOS/iPadOS if the prepared
+    // registry does not already carry one. Dormant until pointer events arrive.
+    bool has_pointer = false;
+    for (const auto& nd : g_nodes) {
+      const Value* p = nd.props.get("PrimaryUsagePage");
+      const Value* u = nd.props.get("PrimaryUsage");
+      if (p && u && p->t == Value::kNumber && u->t == Value::kNumber &&
+          p->num == 0x01 && u->num == 0x02 && conforms(nd, "IOHIDEventService")) {
+        has_pointer = true;
+        break;
+      }
+    }
+    if (!has_pointer) {
+      auto make_num = [](uint64_t v) {
+        Value x;
+        x.t = Value::kNumber;
+        x.num = v;
+        x.bits = 64;
+        return x;
+      };
+      auto make_bool = [](bool b) {
+        Value x;
+        x.t = Value::kBool;
+        x.b = b;
+        return x;
+      };
+      Value pair;
+      pair.t = Value::kDict;
+      pair.dict = {{"DeviceUsagePage", make_num(0x01)}, {"DeviceUsage", make_num(0x02)}};
+      Value pairs;
+      pairs.t = Value::kArray;
+      pairs.arr.push_back(std::move(pair));
+
+      Node ptr;
+      ptr.name = "pointer";
+      ptr.cls = "IOHIDEventDriver";
+      ptr.chain = {"IOHIDEventDriver", "IOHIDEventService", "IOService", "IORegistryEntry", "OSObject"};
+      ptr.props.dict = {
+          {"IOClass", str("IOHIDEventDriver")},
+          {"IOProviderClass", str("IOHIDInterface")},
+          {"IOUserClientClass", str("IOHIDEventServiceUserClient")},
+          {"HIDServiceSupport", make_bool(true)},
+          {"Built-In", make_bool(false)},
+          {"Transport", str("USB")},
+          {"Product", str("iDroid Mouse")},
+          {"Manufacturer", str("Apple Inc.")},
+          {"VendorID", make_num(0x05AC)},
+          {"ProductID", make_num(0)},
+          {"LocationID", make_num(0)},
+          {"PrimaryUsagePage", make_num(0x01)},
+          {"PrimaryUsage", make_num(0x02)},
+          {"DeviceUsagePairs", std::move(pairs)},
+          {"ReportInterval", make_num(8333)},
+          {"PointerResolution", make_num(400ull << 16)},
+      };
+      publish(std::move(ptr));
+    }
   }
 
   // Metal looks up the guest driver bundle on an IOAcceleratorES service.
   if (!gpu::present()) return;
-  auto str = [](const char* s) {
-    Value v;
-    v.t = Value::kString;
-    v.s = s;
-    return v;
-  };
   Node n;
   n.name = n.cls = "RgfxAccelerator";
   n.chain = {"RgfxAccelerator", "IOGPU", gpu::kServiceClass, "IOGraphicsAccelerator2",
@@ -568,7 +628,6 @@ void add_virtual_services() {
   publish(std::move(n));
 }
 
-bool conforms(const Node& n, const std::string& cls);
 // The network stack's service, as XNU publishes it at boot. configd's InterfaceNamer waits
 // for it before it publishes State:/Plugin/InterfaceNamer; without it, only after its
 // stack timeout (300 s), and SCNetworkInterfaceCopyAll (Settings, ...) waits that long for
@@ -2590,6 +2649,7 @@ void pointer_from_host(HidService& d, double dx, double dy, uint64_t time_ns, bo
   for (uint32_t i = 0; i < n; ++i) {
     q.children[i].h = q.h;
     q.children[i].h.options = kHidOptAbsolute;
+    q.children[i].h.event_count = 1;
   }
   hid_enqueue(d, &q, sizeof q.h + sizeof q.e + n * sizeof(Child));
 }

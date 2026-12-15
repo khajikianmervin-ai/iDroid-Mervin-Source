@@ -60,6 +60,7 @@ static bool g_test_mac = false;
 namespace identity {
 unsigned display_scale() { return 2; }
 bool mac() { return g_test_mac; }
+bool ios() { return !g_test_mac; }
 const Identity& get() {
   static Identity i;
   return i;
@@ -404,18 +405,23 @@ static void test_touch_startup() {
     send(Input::kTrackpad, 2, 0, 2, down_ns + 50'000'000);
     if (!quiet_on_down) return false;
 
-    // A queue entry has a size word, a 28-byte event header and a 48-byte pointer report.
-    // Use the entry size to skip the button child when advancing to the next report.
+    // A queue entry has a size word, a 28-byte event header and a 48-byte pointer report,
+    // followed on button transitions by a 28-byte child header (event_count=1) and 32-byte button report.
     constexpr uint32_t kMinReportBytes = 28 + 48;
+    constexpr uint32_t kButtonChildBytes = 28 + 32;
+    constexpr uint32_t kParentEventCountWord = 24 / sizeof(uint32_t);
     constexpr uint32_t kButtonMaskWord = (28 + 40) / sizeof(uint32_t);
+    constexpr uint32_t kChildEventCountWord = (28 + 48 + 24) / sizeof(uint32_t);
     const uint32_t end = pointer[2];
     for (uint32_t mask : {1u, 0u}) {
-      if (end - offset < sizeof(uint32_t) + kMinReportBytes) return false;
+      if (end - offset < sizeof(uint32_t) + kMinReportBytes + kButtonChildBytes) return false;
       const uint32_t* entry = pointer + 3 + offset / sizeof(uint32_t);
       const uint32_t size = entry[0];
-      if (size < kMinReportBytes || size % sizeof(uint32_t) || size > end - offset - sizeof(uint32_t))
+      if (size != kMinReportBytes + kButtonChildBytes || size > end - offset - sizeof(uint32_t))
         return false;
+      if (entry[1 + kParentEventCountWord] != 2) return false;
       if (entry[1 + kButtonMaskWord] != mask) return false;
+      if (entry[1 + kChildEventCountWord] != 1) return false;
       offset += sizeof(uint32_t) + size;
     }
     return offset == end;
