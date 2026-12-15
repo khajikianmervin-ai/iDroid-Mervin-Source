@@ -150,8 +150,14 @@ final class FirmwareDownload {
         return n;
     }
 
+    private static boolean complete(Context c, String member) {
+        File cached = file(c, member);
+        // 解压后的文件大小可能与归档记录不同，但固件成员都应有内容。
+        return cached.isFile() && cached.length() > 0;
+    }
+
     static boolean downloaded(Context c) {
-        for (String m : Device.current(c).members) if (!file(c, m).exists()) return false;
+        for (String m : Device.current(c).members) if (!complete(c, m)) return false;
         return true;
     }
 
@@ -160,7 +166,7 @@ final class FirmwareDownload {
         long n = 0;
         for (String m : Device.current(c).members) {
             long size = sizeOf(c, m);
-            n += file(c, m).exists() ? size : bytes(chunksGot(c, m, size));
+            n += complete(c, m) ? size : bytes(chunksGot(c, m, size));
         }
         return n;
     }
@@ -234,7 +240,7 @@ final class FirmwareDownload {
                 dir(context).mkdirs();
                 List<Member> plan = plan();
                 for (Member m : plan) {
-                    if (file(context, m.name).exists()) continue;
+                    if (complete(context, m.name)) continue;
                     fetch(m);
                     wait = 2;
                 }

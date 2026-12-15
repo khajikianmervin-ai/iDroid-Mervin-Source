@@ -36,6 +36,21 @@ public final class FirmwareResumeTest {
         // Raw DEFLATE stored block, one byte 'a'.
         byte[] valid = {1, 1, 0, -2, -1, 97};
         try {
+            // 空文件不能让向导跳过下载，也不能计入已完成的字节数。
+            for (String name : Device.current(context).members) {
+                check(FirmwareDownload.file(context, name).createNewFile());
+            }
+            try {
+                check(!FirmwareDownload.downloaded(context));
+                check(FirmwareDownload.have(context) == 0);
+                for (String name : Device.current(context).members)
+                    Files.write(FirmwareDownload.file(context, name).toPath(), valid);
+                check(FirmwareDownload.downloaded(context));
+                check(FirmwareDownload.have(context) == FirmwareDownload.total(context));
+            } finally {
+                FirmwareDownload.delete(context);
+            }
+
             // An interrupted write left a shorter part than the progress log says.
             // Pausing after re-extension must not let stale records come back next time.
             member.compressedSize = valid.length;
