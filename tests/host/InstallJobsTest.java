@@ -106,6 +106,7 @@ public final class InstallJobsTest {
             metadata(new File(home, "metadata"));
             shares(new File(home, "shares"));
             InstallJobs store = new InstallJobs(home);
+            check(!store.guestBusy());
             File staged = new File(store.inbox, "malformed.part");
             check(InstallJobs.payloadFile(staged, "iTunesMetadata.plist") == null);
             check(InstallJobs.payloadFile(staged, "Payload/Reader.app/Info.plist")
@@ -144,6 +145,7 @@ public final class InstallJobsTest {
             write(source, "original");
             write(new File(part, "Payload/tmp"), "partial");
             write(new File(pending, "Payload/Reader.app/Info.plist"), "app");
+            check(store.guestBusy());
             a.bytes = 32768;
             store.save(a, "unpacking", "");
             store.save(b, "waiting", "");
@@ -180,6 +182,7 @@ public final class InstallJobsTest {
             check(claim.mkdirs() && pending.renameTo(new File(claim, "input")));
             store.recover();
             check(store.list().get(0).stage.equals("waiting"));
+            check(store.guestBusy());
             write(rollback, "keep");
             for (String stage : new String[]{"checking","moving","registering","restoring","recovery","restored"}) {
                 write(receipt, stage + "\nmessage");

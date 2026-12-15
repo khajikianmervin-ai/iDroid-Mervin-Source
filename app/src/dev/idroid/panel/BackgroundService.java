@@ -69,11 +69,11 @@ public final class BackgroundService extends Service {
         if (rootIntent == null || !new android.content.ComponentName(this, MainActivity.class)
                 .equals(rootIntent.getComponent()) || Device.current(this) != Device.PHONE
                 || !getSharedPreferences("panel", MODE_PRIVATE).getBoolean(STOP_ON_REMOVE, false)) return;
-        BootStats removed = Kernel.stats;
+        int removed = Kernel.generation();
         Context app = getApplicationContext();
         new Thread(() -> {
             synchronized (Kernel.class) {
-                if (running != this || removed == null || Kernel.stats != removed
+                if (running != this || Kernel.generation() != removed
                         || Device.current(app) != Device.PHONE || DownloadService.running() || Installer.busy()
                         || !app.getSharedPreferences("panel", MODE_PRIVATE).getBoolean(STOP_ON_REMOVE, false)) return;
                 // The callback can arrive after the user already reopened the panel.
@@ -86,6 +86,9 @@ public final class BackgroundService extends Service {
                 } catch (RuntimeException e) {
                     return;  // Cannot verify that the panel is gone.
                 }
+                // A reattached guest has no BootStats. Verify its live panel under the boot lock.
+                if (Kernel.stats == null && !Kernel.panelAnswers(app)) return;
+                if (new InstallJobs(Device.PHONE.home(app)).guestBusy()) return;
                 Kernel.restart(app);  // stops and waits for disconnect, the next launch boots
             }
         }, "removed-panel").start();
