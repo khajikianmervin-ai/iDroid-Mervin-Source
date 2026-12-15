@@ -541,8 +541,11 @@ final class FirmwareDownload {
                     if (stopped) throw new Stopped();
                     if (failure.get() != null) return;  // another chunk failed: this one goes on later
                     ByteBuffer b = ByteBuffer.wrap(buf, 0, n);
-                    while (b.hasRemaining()) at += out.write(b, at);
-                    addDone(n);
+                    while (b.hasRemaining()) {
+                        int written = out.write(b, at);
+                        at += written;
+                        addDone(written);
+                    }
                 }
             } finally {
                 connections.remove(c);
@@ -559,19 +562,30 @@ final class FirmwareDownload {
             // here goes with what ended the fetch, if anything did; else it is the failure.
             if (at > from + start) {
                 try {
-                    out.force(false);
-                    String line = at == to ? i + "\n" : i + "+" + (at - from) + "\n";
-                    synchronized (log) {
-                        log.write(line.getBytes(StandardCharsets.US_ASCII));
-                        log.getFD().sync();
-                    }
-                    got[i] = at - from;
+                    recordChunk(out, log, got, i, at - from, at == to);
                 } catch (IOException e) {
                     if (ended == null) throw e;
                     ended.addSuppressed(e);
                 }
             }
         }
+    }
+
+    static void recordChunk(FileChannel out, FileOutputStream log, long[] got, int i,
+                            long written, boolean complete) throws IOException {
+        try {
+            out.force(false);
+            String line = complete ? i + "\n" : i + "+" + written + "\n";
+            synchronized (log) {
+                log.write(line.getBytes(StandardCharsets.US_ASCII));
+                log.getFD().sync();
+            }
+        } catch (IOException e) {
+            // 下次从上次已记录的位置重试，只撤销本次计入的字节。
+            addDone(got[i] - written);
+            throw e;
+        }
+        got[i] = written;
     }
 
     private long crc(File f) throws IOException {
