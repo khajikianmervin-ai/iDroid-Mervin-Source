@@ -91,7 +91,7 @@ jobs:
           if ! git rev-parse -q --verify HEAD^1 >/dev/null 2>&1; then
             all "no HEAD^1"
           fi
-          FILES=$(git diff --name-only HEAD^1 HEAD)
+          FILES=$(git diff --no-renames --name-only HEAD^1 HEAD)
           if [ -z "$FILES" ]; then
             all "empty diff"
           fi
@@ -197,7 +197,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: ${{ needs.plan.outputs.bench == 'true' && 0 || 1 }}
+          fetch-depth: ${{ needs.plan.outputs.bench == 'true' && '0' || '1' }}
       - name: NDK
         run: |
           NDK="$ANDROID_HOME/ndk/$NDK_VERSION"
@@ -401,10 +401,11 @@ jobs:
     if: needs.plan.outputs.guest == 'true' && needs.guest-kept.outputs.hit != 'true'
     runs-on: xcode-27
     timeout-minutes: 20
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_${{ env.XCODE_VERSION }}.app/Contents/Developer
     steps:
       - uses: actions/checkout@v7
+      - name: Xcode
+        run: |
+          echo "DEVELOPER_DIR=/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer" >> "$GITHUB_ENV"
       - name: Installer transaction tests (macOS)
         run: |
           mkdir -p build/host
