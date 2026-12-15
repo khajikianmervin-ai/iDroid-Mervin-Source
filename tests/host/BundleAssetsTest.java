@@ -57,8 +57,16 @@ public final class BundleAssetsTest {
                 addEntry(zos, "assets/reims-graphics.bundle/../../escape.txt", plist);
                 addEntry(zos, "assets/reims-graphics-macos.bundle/Contents/Info.plist", plist);
                 addEntry(zos, "assets/reims-graphics-macos.bundle/Contents/MacOS/reims-graphics", MACHO_64);
+                addEntry(zos, "assets/pair/config.new", plist);
+                addEntry(zos, "assets/pair/config", script);
                 addEntry(zos, "assets/clip/Clip.app/Clip", script);
             }
+
+            // 安装 config 时，已安装的 config.new 也必须保留。
+            Path pair = tmp.resolve("pair");
+            check(BundleAssets.install(apk, "assets/pair/", pair.toFile(), false) == 2);
+            check(java.util.Arrays.equals(Files.readAllBytes(pair.resolve("config.new")), plist));
+            check(java.util.Arrays.equals(Files.readAllBytes(pair.resolve("config")), script));
 
             // 1. Fresh iOS bundle install: dirs 0755-accessible, plist readable, Mach-O readable+exec.
             File iosBundle = tmp.resolve("ios/System/Library/Extensions/reims-graphics.bundle").toFile();
