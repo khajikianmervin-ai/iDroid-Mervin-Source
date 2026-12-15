@@ -53,6 +53,8 @@ void before_fork();
 void after_fork(bool child);
 // In a fork's child: the parent's client and context are not its own.
 void reset_after_fork();
+// Whether fd belongs to the kernel's GPU host link or backing files (not guest-closable).
+bool is_internal_fd(int fd);
 
 // A user-client method on a connection of `type`. struct_out_max is the size the caller
 // gave for its struct output. Returns an IOReturn; out keeps the count asked for,

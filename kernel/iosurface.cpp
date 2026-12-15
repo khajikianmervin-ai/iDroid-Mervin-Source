@@ -472,6 +472,10 @@ bool layout_rows(uint64_t width, uint64_t height, uint64_t ew, uint64_t eh, uint
   return lead <= size && min_extent <= size - lead;
 }
 
+// Cap attach() map-failure logs per process so memory-pressure retry storms cannot flood the log.
+constexpr uint32_t kMapFailLogLimit = 32;
+std::atomic<uint32_t> g_map_fails_logged{0};
+
 // Maps surface id here (or adds a reference to its mapping): its own file, or with `in_ram`
 // its part of the surface RAM from `ram_at`.
 bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_ram = false, uint64_t ram_at = 0) {
@@ -499,12 +503,35 @@ bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_r
     }
   }
   uint64_t addr = vm::allocate(len, vm::kHeapRangeLo);
-  void* r = addr ? mmap(reinterpret_cast<void*>(addr), len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd,
-                        static_cast<off_t>(in_ram ? ram_at : 0))
-                 : MAP_FAILED;
-  if (!in_ram) close(fd);  // (the surface RAM's file is the process's, kept)
+  if (!addr) {
+    if (!in_ram) {
+      close(fd);
+      fd = -1;
+    }
+    const uint32_t n = g_map_fails_logged.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= kMapFailLogLimit) {
+      logf("ikernel: IOSurface %u: vm::allocate failed for %llu bytes (%s)%s", id, (unsigned long long)len,
+           in_ram ? "surface RAM" : "file",
+           n == kMapFailLogLimit ? " (no more of these from this process)" : "");
+    }
+    return false;
+  }
+  const int map_fd = fd;
+  const off_t map_off = static_cast<off_t>(in_ram ? ram_at : 0);
+  void* r = mmap(reinterpret_cast<void*>(addr), len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, map_fd, map_off);
+  const int map_err = (r == MAP_FAILED) ? errno : 0;
+  if (!in_ram) {
+    close(fd);  // (the surface RAM's file is the process's, kept)
+    fd = -1;
+  }
   if (r == MAP_FAILED) {
-    if (addr) vm::release(addr, len);
+    const uint32_t n = g_map_fails_logged.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= kMapFailLogLimit) {
+      logf("ikernel: IOSurface %u: mmap failed for %llu bytes (%s, fd %d, off %#llx): %s (errno %d)%s", id,
+           (unsigned long long)len, in_ram ? "surface RAM" : "file", map_fd, (unsigned long long)map_off,
+           strerror(map_err), map_err, n == kMapFailLogLimit ? " (no more of these from this process)" : "");
+    }
+    vm::release(addr, len);
     return false;
   }
   memobj::bump_maps_gen();
@@ -821,6 +848,7 @@ void reset() {
   g_local.clear();
   g_fails_logged = 0;
   g_fallbacks_logged = 0;
+  g_map_fails_logged = 0;
 }
 
 void reset_after_fork() {
@@ -828,6 +856,7 @@ void reset_after_fork() {
   new (&g_local_lock) std::mutex();
   g_fails_logged = 0;
   g_fallbacks_logged = 0;
+  g_map_fails_logged = 0;
 }
 
 // A surface that could not be made: a picture that stays blank (a wallpaper, a widget, a
