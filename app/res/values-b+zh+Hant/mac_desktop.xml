@@ -2,7 +2,7 @@
 <resources>
     <string name="mac_desktop_title">電腦桌面模式</string>
     <string name="mac_desktop_summary_off">透過 scrcpy 或外接顯示器在電腦上全屏使用 macOS</string>
-    <string name="mac_desktop_summary_on">就緖 · %1$s</string>
+    <string name="mac_desktop_summary_on">就緒 · %1$s</string>
     <string name="mac_desktop_summary_connected">已連線顯示器 · %1$s</string>
 
     <string name="mac_desktop_status_heading">環境檢查</string>
