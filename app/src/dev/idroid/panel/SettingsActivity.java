@@ -292,6 +292,8 @@ public final class SettingsActivity extends Activity {
             LinearLayout desktop = group(null);
             desktopDetail = row(desktop, getString(R.string.mac_desktop_title), desktopSummary(), v -> go(Page.MAC_DESKTOP));
         }
+        if (current == Device.PHONE && current.installed(this))
+            row(g, getString(R.string.safe_start), getString(R.string.safe_detail), v -> safeStart());
         boolean installed = false;
         for (Device d : Device.listed()) installed |= d.installed(this);
         if (installed)
@@ -1146,6 +1148,49 @@ public final class SettingsActivity extends Activity {
                         .show();
             });
         }, "probe-mac").start();
+    }
+
+    private boolean startingSafe;
+
+    private void safeStart() {
+        if (startingSafe || deleting) return;
+        if (DownloadService.running()) {
+            android.widget.Toast.makeText(this, R.string.settings_device_busy, android.widget.Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (Installer.busy()) {
+            android.widget.Toast.makeText(this, R.string.settings_delete_system_installing, android.widget.Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (Setup.needed(this)) {
+            startActivity(new Intent(this, SetupActivity.class)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK));
+            finish();
+            return;
+        }
+        new AlertDialog.Builder(this).setTitle(R.string.safe_start).setMessage(R.string.safe_detail)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(android.R.string.ok, (dialog, which) -> {
+                    if (startingSafe || deleting) return;
+                    startingSafe = true;
+                    final android.content.Context app = getApplicationContext();
+                    new Thread(() -> {
+                        String failure = null;
+                        try {
+                            if (Kernel.safeBoot(app) != Kernel.State.RUNNING)
+                                failure = getString(R.string.safe_failed);
+                        } catch (java.io.IOException | RuntimeException e) {
+                            failure = getString(R.string.safe_failed) + " " + e.getMessage();
+                        }
+                        String error = failure;
+                        runOnUiThread(() -> {
+                            startingSafe = false;
+                            if (isDestroyed() || isFinishing()) return;
+                            if (error == null) reopenMainActivityAfterRestart();
+                            else android.widget.Toast.makeText(this, error, android.widget.Toast.LENGTH_LONG).show();
+                        });
+                    }, "safe boot").start();
+                }).show();
     }
 
     private void openMainActivity() {
