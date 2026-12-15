@@ -81,6 +81,13 @@ static struct Buffer g_buffers[kBuffers];
 static int g_started;
 static float g_rate;      // the pictures a second the layer gets at most (0: not said)
 static float g_rate_set;  // what the layer was last told
+static ASurfaceControl* g_cursor_control;
+static AHardwareBuffer* g_cursor_buffer;
+static uint32_t g_cursor_img_w, g_cursor_img_h;
+static int g_cursor_has_buffer;
+static int32_t g_cursor_x, g_cursor_y, g_cursor_w, g_cursor_h;
+static uint32_t g_cursor_panel_w, g_cursor_panel_h;
+static int g_cursor_visible;
 
 // The layer's frame rate goes with the next transaction where it changed (g_lock held).
 // Prefer Android 12's ASurfaceTransaction_setFrameRateWithChangeStrategy so the panel holds
@@ -280,20 +287,16 @@ static void* release_after_fence(void* context) {
   return NULL;
 }
 
-static void on_buffer_release(void* context, int fence) {
-  struct FrameRelease* frame = context;
-  if (!frame) {
-    if (fence >= 0) close(fence);
-    return;
-  }
-  frame->fence = fence;
-  if (fence < 0 || frame->forward_fence) {
-    int error = acknowledge(frame, fence);
-    if (error != EAGAIN && !(fence >= 0 && error == ETOOMANYREFS)) {
-      free_release(frame);
-      return;
-    }
-  }
+// A successful or terminal ACK has nothing left for a worker to do.
+static int release_now(const struct FrameRelease* frame) {
+  const int fence = frame->fence;
+  if (fence >= 0 && !frame->forward_fence) return 0;
+  const int error = acknowledge(frame, fence);
+  return error != EAGAIN && !(fence >= 0 && error == ETOOMANYREFS);
+}
+
+// Takes ownership of both the heap context and the frame's release fence.
+static void defer_release(struct FrameRelease* frame) {
   // At most the image reader's in-flight frames can be waiting on this path.
   pthread_t worker;
   if (pthread_create(&worker, NULL, release_after_fence, frame) == 0) {
@@ -304,17 +307,34 @@ static void on_buffer_release(void* context, int fence) {
   free_release(frame);
 }
 
-// Use the same release path for a fence collected from a transaction or a skipped frame.
-static void release_frame(uint32_t generation, uint32_t seq, int fence, int forward) {
-  struct FrameRelease* frame = malloc(sizeof *frame);
+static void on_buffer_release(void* context, int fence) {
+  struct FrameRelease* frame = context;
   if (!frame) {
-    const struct FrameRelease failed = {.generation = generation};
-    abort_release(&failed);
     if (fence >= 0) close(fence);
     return;
   }
-  *frame = (struct FrameRelease){.generation = generation, .seq = seq, .forward_fence = forward};
-  on_buffer_release(frame, fence);
+  frame->fence = fence;
+  if (release_now(frame)) free_release(frame);
+  else defer_release(frame);
+}
+
+// A skipped frame or a legacy transaction already has its fence. Allocate
+// only if it must outlive this call, not for a synchronous acknowledgement.
+static void release_frame(uint32_t generation, uint32_t seq, int fence, int forward) {
+  const struct FrameRelease request = {.generation = generation, .seq = seq,
+                                       .forward_fence = forward, .fence = fence};
+  if (release_now(&request)) {
+    if (fence >= 0) close(fence);
+    return;
+  }
+  struct FrameRelease* frame = malloc(sizeof *frame);
+  if (!frame) {
+    abort_release(&request);
+    if (fence >= 0) close(fence);
+    return;
+  }
+  *frame = request;
+  defer_release(frame);
 }
 
 // The app's end of a link notification: invokes a static void DisplayLink method from a
@@ -439,12 +459,72 @@ static int superseded(int fd) {
   return pacing && (matched ? queued : next_is_frame(fd));
 }
 
+static int32_t clamp_i32(int32_t v, int32_t lo, int32_t hi) {
+  return v < lo ? lo : (v > hi ? hi : v);
+}
+
+// Positions and shows or hides the hardware cursor layer (g_lock held).
+static void set_cursor_state(ASurfaceTransaction* t) {
+  if (!g_cursor_control) return;
+  const int can_show = g_layer && g_shown && g_on_screen && g_alpha > 0 &&
+                       g_cursor_has_buffer && g_cursor_visible &&
+                       g_width > 0 && g_height > 0 &&
+                       g_cursor_panel_w > 0 && g_cursor_panel_h > 0 &&
+                       g_cursor_w > 0 && g_cursor_h > 0 &&
+                       g_cursor_img_w > 0 && g_cursor_img_h > 0;
+  if (!can_show) {
+    ASurfaceTransaction_setVisibility(t, g_cursor_control, ASURFACE_TRANSACTION_VISIBILITY_HIDE);
+    return;
+  }
+  const double sx = (double)g_width / g_cursor_panel_w;
+  const double sy = (double)g_height / g_cursor_panel_h;
+  const double dl = g_left + (double)g_cursor_x * sx;
+  const double dt = g_top + (double)g_cursor_y * sy;
+  const double dr = g_left + (double)(g_cursor_x + g_cursor_w) * sx;
+  const double db = g_top + (double)(g_cursor_y + g_cursor_h) * sy;
+  const double pl = g_left < 0 ? 0.0 : (double)g_left;
+  const double pt = g_top < 0 ? 0.0 : (double)g_top;
+  const double pr = (double)(g_left + g_width);
+  const double pb = (double)(g_top + g_height);
+  const double cl = dl < pl ? pl : dl;
+  const double ct = dt < pt ? pt : dt;
+  const double cr = dr > pr ? pr : dr;
+  const double cb = db > pb ? pb : db;
+  const double dw = dr - dl;
+  const double dh = db - dt;
+  if (cr <= cl || cb <= ct || dw <= 0.0 || dh <= 0.0) {
+    ASurfaceTransaction_setVisibility(t, g_cursor_control, ASURFACE_TRANSACTION_VISIBILITY_HIDE);
+    return;
+  }
+  const int32_t iw = (int32_t)g_cursor_img_w;
+  const int32_t ih = (int32_t)g_cursor_img_h;
+  const int32_t sl = clamp_i32((int32_t)(((cl - dl) / dw) * iw + 0.5), 0, iw);
+  const int32_t st = clamp_i32((int32_t)(((ct - dt) / dh) * ih + 0.5), 0, ih);
+  const int32_t sr = clamp_i32((int32_t)(((cr - dl) / dw) * iw + 0.5), 0, iw);
+  const int32_t sb = clamp_i32((int32_t)(((cb - dt) / dh) * ih + 0.5), 0, ih);
+  const int32_t dst_l = (int32_t)(cl + 0.5);
+  const int32_t dst_t = (int32_t)(ct + 0.5);
+  const int32_t dst_r = (int32_t)(cr + 0.5);
+  const int32_t dst_b = (int32_t)(cb + 0.5);
+  if (sr <= sl || sb <= st || dst_r <= dst_l || dst_b <= dst_t) {
+    ASurfaceTransaction_setVisibility(t, g_cursor_control, ASURFACE_TRANSACTION_VISIBILITY_HIDE);
+    return;
+  }
+  ARect source = {sl, st, sr, sb};
+  ARect dest = {dst_l, dst_t, dst_r, dst_b};
+  ASurfaceTransaction_setGeometry(t, g_cursor_control, &source, &dest, ANATIVEWINDOW_TRANSFORM_IDENTITY);
+  ASurfaceTransaction_setZOrder(t, g_cursor_control, 2);
+  ASurfaceTransaction_setVisibility(t, g_cursor_control, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
+  ASurfaceTransaction_setBufferAlpha(t, g_cursor_control, g_alpha);
+}
+
 // Shows or hides the layer, and how much (g_lock held, g_layer there).
 static void set_shown(ASurfaceTransaction* t) {
   int visible = g_shown && g_on_screen && g_alpha > 0;
   ASurfaceTransaction_setVisibility(t, g_layer->control,
                                     visible ? ASURFACE_TRANSACTION_VISIBILITY_SHOW : ASURFACE_TRANSACTION_VISIBILITY_HIDE);
   if (visible) ASurfaceTransaction_setBufferAlpha(t, g_layer->control, g_alpha);
+  set_cursor_state(t);
 }
 
 // Places the layer and shows or hides it (g_lock held). With a buffer, a frame of it.
@@ -776,6 +856,7 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
       ASurfaceTransaction_setZOrder(t, new_parent, 1);
     }
     ASurfaceTransaction_reparent(t, g_layer->control, new_parent);
+    if (g_cursor_control) ASurfaceTransaction_reparent(t, g_cursor_control, new_parent);
     if (g_parent && g_parent_owned) ASurfaceTransaction_reparent(t, g_parent, NULL);
     g_rate_set = 0;  // a new display surface may target a different refresh rate
     set_shown(t);
@@ -792,6 +873,12 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
       ASurfaceTransaction* t = ASurfaceTransaction_create();
       SetBufferWithRelease set = buffer_release_api();
       if (set && g_on_screen) set(t, g_layer->control, NULL, -1, NULL, on_buffer_release);
+      if (g_cursor_control) {
+        ASurfaceTransaction_setVisibility(t, g_cursor_control, ASURFACE_TRANSACTION_VISIBILITY_HIDE);
+        ASurfaceTransaction_reparent(t, g_cursor_control, NULL);
+        ASurfaceControl_release(g_cursor_control);
+        g_cursor_control = NULL;
+      }
       ASurfaceTransaction_reparent(t, g_layer->control, NULL);
       if (g_parent && g_parent_owned) ASurfaceTransaction_reparent(t, g_parent, NULL);
       if (!set && g_on_screen && g_client >= 0) {
@@ -828,6 +915,16 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
         g_layer = calloc(1, sizeof *g_layer);
         g_layer->control = control;
         g_layer->holds = 1;
+        g_cursor_control = ASurfaceControl_create(new_parent, "iDroid cursor");
+        if (g_cursor_control && g_cursor_has_buffer && g_cursor_buffer) {
+          ASurfaceTransaction* ct = ASurfaceTransaction_create();
+          ASurfaceTransaction_setBuffer(ct, g_cursor_control, g_cursor_buffer, -1);
+          ASurfaceTransaction_setBufferTransparency(ct, g_cursor_control,
+                                                    ASURFACE_TRANSACTION_TRANSPARENCY_TRANSLUCENT);
+          set_cursor_state(ct);
+          ASurfaceTransaction_apply(ct);
+          ASurfaceTransaction_delete(ct);
+        }
         g_parent = new_parent;
         g_window = new_window;
         g_parent_owned = new_owned;
@@ -961,4 +1058,118 @@ JNIEXPORT jboolean JNICALL Java_dev_idroid_panel_DisplayLink_onScreenNative(JNIE
   jboolean shown = g_layer_shown ? JNI_TRUE : JNI_FALSE;
   pthread_mutex_unlock(&g_lock);
   return shown;
+}
+
+JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setCursorImage(
+    JNIEnv* env, jclass cls, jint width, jint height, jbyteArray rgba) {
+  (void)cls;
+  if (!rgba || width <= 0 || height <= 0 || width > 1024 || height > 1024) return;
+  const jsize need = width * height * 4;
+  if ((*env)->GetArrayLength(env, rgba) < need) return;
+  jbyte* bytes = (*env)->GetByteArrayElements(env, rgba, NULL);
+  if (!bytes) return;
+
+  // Allocate a fresh buffer for each bitmap change so rapid cursor changes never overwrite
+  // a buffer SurfaceFlinger has not yet finished presenting.
+  AHardwareBuffer* buf = NULL;
+  AHardwareBuffer_Desc desc = {
+      .width = (uint32_t)width,
+      .height = (uint32_t)height,
+      .layers = 1,
+      .format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM,
+      .usage = AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
+               AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY,
+  };
+  int copied = 0;
+  if (AHardwareBuffer_allocate(&desc, &buf) == 0 && buf) {
+    AHardwareBuffer_Desc info = {0};
+    AHardwareBuffer_describe(buf, &info);
+    void* mapped = NULL;
+    if (AHardwareBuffer_lock(buf, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL, &mapped) == 0 &&
+        mapped) {
+      const size_t row_bytes = (size_t)width * 4;
+      const size_t dst_stride = (size_t)info.stride * 4;
+      const uint8_t* src = (const uint8_t*)bytes;
+      uint8_t* dst = (uint8_t*)mapped;
+      for (jint y = 0; y < height; ++y) {
+        memcpy(dst + (size_t)y * dst_stride, src + (size_t)y * row_bytes, row_bytes);
+      }
+      AHardwareBuffer_unlock(buf, NULL);
+      copied = 1;
+    }
+    if (!copied) {
+      AHardwareBuffer_release(buf);
+      buf = NULL;
+    }
+  }
+  (*env)->ReleaseByteArrayElements(env, rgba, bytes, JNI_ABORT);
+  if (!copied) return;
+
+  pthread_mutex_lock(&g_lock);
+  if (g_cursor_buffer) AHardwareBuffer_release(g_cursor_buffer);
+  g_cursor_buffer = buf;
+  g_cursor_img_w = (uint32_t)width;
+  g_cursor_img_h = (uint32_t)height;
+  g_cursor_has_buffer = 1;
+  if (g_cursor_control) {
+    ASurfaceTransaction* t = ASurfaceTransaction_create();
+    ASurfaceTransaction_setBuffer(t, g_cursor_control, buf, -1);
+    ASurfaceTransaction_setBufferTransparency(t, g_cursor_control,
+                                              ASURFACE_TRANSACTION_TRANSPARENCY_TRANSLUCENT);
+    set_cursor_state(t);
+    ASurfaceTransaction_apply(t);
+    ASurfaceTransaction_delete(t);
+  }
+  pthread_mutex_unlock(&g_lock);
+}
+
+JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setCursorPos(
+    JNIEnv* env, jclass cls, jint x, jint y, jint w, jint h, jint panel_w, jint panel_h,
+    jboolean visible) {
+  (void)env;
+  (void)cls;
+  pthread_mutex_lock(&g_lock);
+  g_cursor_x = x;
+  g_cursor_y = y;
+  g_cursor_w = w;
+  g_cursor_h = h;
+  g_cursor_panel_w = panel_w > 0 ? (uint32_t)panel_w : 0;
+  g_cursor_panel_h = panel_h > 0 ? (uint32_t)panel_h : 0;
+  g_cursor_visible = visible ? 1 : 0;
+  if (g_cursor_control) {
+    ASurfaceTransaction* t = ASurfaceTransaction_create();
+    set_cursor_state(t);
+    ASurfaceTransaction_apply(t);
+    ASurfaceTransaction_delete(t);
+  }
+  pthread_mutex_unlock(&g_lock);
+}
+
+// Whether a system listens at the panel link's socket (Kernel.panelAnswers): it takes the
+// connection, or its queue is full (EAGAIN: a nonblocking connect to a Unix socket never
+// waits for one). The socket is in the app's private directory; a peer that answers is
+// checked to be this app's user all the same.
+JNIEXPORT jboolean JNICALL Java_dev_idroid_panel_DisplayLink_listeningNative(JNIEnv* env, jclass cls,
+                                                                            jstring path) {
+  (void)cls;
+  struct sockaddr_un addr = {.sun_family = AF_UNIX};
+  const char* chars = (*env)->GetStringUTFChars(env, path, NULL);
+  if (!chars) return JNI_FALSE;
+  const size_t n = strlen(chars);
+  const int fits = n < sizeof addr.sun_path;
+  if (fits) memcpy(addr.sun_path, chars, n + 1);
+  (*env)->ReleaseStringUTFChars(env, path, chars);
+  if (!fits) return JNI_FALSE;
+  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+  if (fd < 0) return JNI_FALSE;
+  jboolean answers = JNI_FALSE;
+  if (connect(fd, (struct sockaddr*)&addr, sizeof addr) == 0) {
+    struct ucred peer;
+    socklen_t len = sizeof peer;
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) == 0 && peer.uid == getuid()) answers = JNI_TRUE;
+  } else if (errno == EAGAIN) {
+    answers = JNI_TRUE;
+  }
+  close(fd);
+  return answers;
 }

@@ -37,7 +37,11 @@
 // so is path resolution (kernel/path.cpp), which finds the registry.
 namespace idroid {
 
-int create_host_thread(pthread_t*, const pthread_attr_t*, void* (*)(void*), void*) { return 0; }
+static int g_thread_spawns = 0;
+int create_host_thread(pthread_t*, const pthread_attr_t*, void* (*)(void*), void*) {
+  ++g_thread_spawns;
+  return 0;
+}
 
 namespace vm {
 int map_anon(uint64_t* addr, uint64_t size, uint64_t, uint32_t, int) {
@@ -50,9 +54,11 @@ int map_anon(uint64_t* addr, uint64_t size, uint64_t, uint32_t, int) {
 int deallocate(uint64_t, uint64_t) { return 0; }
 }  // namespace vm
 
+static bool g_test_mac = false;
+
 namespace identity {
 unsigned display_scale() { return 2; }
-bool mac() { return false; }
+bool mac() { return g_test_mac; }
 const Identity& get() {
   static Identity i;
   return i;
@@ -87,6 +93,18 @@ void event_signal(uint64_t, uint64_t) {}
 bool present_surface(uint32_t, bool*, uint64_t, uint64_t) { return false; }
 }  // namespace gpu
 
+static int g_changed_calls = 0;
+
+static struct {
+  int img_calls = 0;
+  uint32_t img_w = 0, img_h = 0;
+  uint8_t img_px0[4] = {};
+  int pos_calls = 0;
+  int32_t x = 0, y = 0;
+  uint32_t w = 0, h = 0, pw = 0, ph = 0;
+  bool visible = false;
+} g_cursor_rec;
+
 namespace hostlink {
 int g_refresh_hz = 60;
 static InputSink deliver_input;
@@ -95,7 +113,23 @@ void set_input_sink(InputSink sink) { deliver_input = sink; }
 void power(bool) {}
 void sensor_interval(Sensor, uint32_t) {}
 void set_scanout(bool (*)(Picture*), void (*)()) {}
-void changed(bool) {}
+void changed(bool) { ++g_changed_calls; }
+void cursor_image(uint32_t w, uint32_t h, const uint8_t* rgba) {
+  ++g_cursor_rec.img_calls;
+  g_cursor_rec.img_w = w;
+  g_cursor_rec.img_h = h;
+  if (rgba) memcpy(g_cursor_rec.img_px0, rgba, 4);
+}
+void cursor_pos(int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t pw, uint32_t ph, bool vis) {
+  ++g_cursor_rec.pos_calls;
+  g_cursor_rec.x = x;
+  g_cursor_rec.y = y;
+  g_cursor_rec.w = w;
+  g_cursor_rec.h = h;
+  g_cursor_rec.pw = pw;
+  g_cursor_rec.ph = ph;
+  g_cursor_rec.visible = vis;
+}
 }  // namespace hostlink
 
 namespace battery {
@@ -113,8 +147,40 @@ namespace wifi {
 bool enabled() { return false; }
 }  // namespace wifi
 
+static uint8_t g_fake_cursor_bgra[128 * 128 * 4];
+static uint8_t g_fake_desktop_bgra[64 * 64 * 4];
+
 namespace iosurface {
-bool hold(uint32_t, Props*, void**) { return false; }
+bool hold(uint32_t id, Props* out, void** base) {
+  if (!out || !base) return false;
+  if (id == 9) {
+    *out = Props{};
+    out->width = 128;
+    out->height = 128;
+    out->bytes_per_row = 128 * 4;
+    out->bytes_per_element = 4;
+    out->element_width = 1;
+    out->element_height = 1;
+    out->alloc_size = sizeof g_fake_cursor_bgra;
+    out->pixel_format = 0x42475241u;  // 'BGRA'
+    *base = g_fake_cursor_bgra;
+    return true;
+  }
+  if (id == 7) {
+    *out = Props{};
+    out->width = 64;
+    out->height = 64;
+    out->bytes_per_row = 64 * 4;
+    out->bytes_per_element = 4;
+    out->element_width = 1;
+    out->element_height = 1;
+    out->alloc_size = sizeof g_fake_desktop_bgra;
+    out->pixel_format = 0x42475241u;  // 'BGRA'
+    *base = g_fake_desktop_bgra;
+    return true;
+  }
+  return false;
+}
 void unhold(uint32_t) {}
 void cpu_reads(uint32_t) {}
 int32_t method(uint32_t, const std::vector<uint64_t>&, const std::string&, const Props*,
@@ -164,6 +230,7 @@ struct Val {
 };
 
 static void put32(std::string& o, uint32_t w) { o.append(reinterpret_cast<const char*>(&w), 4); }
+static void put64(std::string& o, uint64_t w) { o.append(reinterpret_cast<const char*>(&w), 8); }
 static void putBytes(std::string& o, const char* p, size_t n) {
   o.append(p, n);
   while (o.size() & 3) o.push_back(0);
@@ -418,6 +485,15 @@ int main() {
       })},
       {"children", Val::arrOf({})},
   });
+  Val fb = Val::dictOf({
+      {"name", Val("disp0")},
+      {"class", Val("IOMobileFramebufferShim")},
+      {"chain", Val::arrOf({Val("IOMobileFramebufferShim"), Val("IOService"), Val("IORegistryEntry"), Val("OSObject")})},
+      {"id", Val(7)},
+      {"planes", Val(1)},
+      {"props", Val::dictOf({})},
+      {"children", Val::arrOf({})},
+  });
   Val camera = Val::dictOf({
       {"name", Val("iDroidCamera")}, {"class", Val("AppleCamera")}, {"id", Val(5)},
       {"chain", Val::arrOf({Val("AppleCamera"), Val("IOService")})},
@@ -436,7 +512,7 @@ int main() {
       {"id", Val(1)},
       {"planes", Val(3)},
       {"props", Val::dictOf({})},
-      {"children", Val::arrOf({service, hid_node("pointer", 3, 1, 2), hid_node("touchscreen", 4, 0xD, 4), camera, powerSource})},
+      {"children", Val::arrOf({service, hid_node("pointer", 3, 1, 2), hid_node("touchscreen", 4, 0xD, 4), fb, camera, powerSource})},
   });
   std::string registry = std::string("\xd3\x00\x00\x00", 4);
   encode(rootVal, true, registry);
@@ -553,6 +629,74 @@ int main() {
            iokit::serve(mig::Kobj::kIoObject, rq, outEnabled) && outEnabled.ret == 0 &&
                outEnabled.reply_notifier == 0xBEEF && battery::g_interest_calls == 1, 1);
   }
+
+  // macOS SwapEnd hardware cursor extraction with default panel geometry (g_panel_width/height == 0).
+  memset(g_fake_cursor_bgra, 0, sizeof g_fake_cursor_bgra);
+  g_fake_cursor_bgra[0] = 0x11;  // B
+  g_fake_cursor_bgra[1] = 0x22;  // G
+  g_fake_cursor_bgra[2] = 0x33;  // R
+  g_fake_cursor_bgra[3] = 0x44;  // A
+  g_test_mac = true;
+  iokit::g_panel_width = 0;
+  iokit::g_panel_height = 0;
+
+  auto fb_opened = hid_request(2862, mig::Kobj::kIoObject, 4, 0);
+  uint64_t fb_conn = 0;
+  expect("open IOMobileFramebufferShim",
+         (!fb_opened.ret && fb_opened.ports.size() == 1 &&
+          ipc::kobject_of(fb_opened.ports[0], &fb_conn) != mig::Kobj::kNone) ? 0 : 1,
+         0);
+
+  auto sendSwap = [&](const uint32_t ids[5], const int32_t dst[4], uint32_t mask) {
+    std::string inband(0x2d0, '\0');
+    memcpy(&inband[0x98], ids, 20);
+    memcpy(&inband[0x11c], dst, 16);
+    memcpy(&inband[0x14c], &mask, 4);
+    std::string req;
+    put32(req, 5);  // SwapEnd
+    put32(req, 0);  // 0 input scalars
+    put32(req, static_cast<uint32_t>(inband.size()));
+    req.append(inband);
+    while (req.size() & 3) req.push_back(0);
+    put64(req, 0);  // ool_in
+    put64(req, 0);  // ool_in_size
+    put32(req, 0);  // inband_out
+    put32(req, 0);  // scalar_out
+    put64(req, 0);  // ool_addr
+    put64(req, 0);  // ool_out
+    return ask(2865, static_cast<uint32_t>(fb_conn), req, nullptr, mig::Kobj::kIoConnect);
+  };
+
+  const uint32_t c_ids[5] = {1, 0, 9, 0, 0};
+  const int32_t c_dst1[4] = {100, 200, 128, 128};
+  expect("SwapEnd cursor-only (no --panel)", sendSwap(c_ids, c_dst1, 2), 0);
+  expect("cursor-only swap skipped present", g_changed_calls, 0);
+  expect("cursor_image called once", g_cursor_rec.img_calls, 1);
+  expect("cursor width", static_cast<int32_t>(g_cursor_rec.img_w), 128);
+  expect("cursor pixel BGRA->RGBA",
+         (g_cursor_rec.img_px0[0] == 0x33 && g_cursor_rec.img_px0[1] == 0x22 &&
+          g_cursor_rec.img_px0[2] == 0x11 && g_cursor_rec.img_px0[3] == 0x44) ? 1 : 0,
+         1);
+  expect("cursor_pos x", g_cursor_rec.x, 100);
+  expect("cursor_pos y", g_cursor_rec.y, 200);
+  expect("cursor_pos fallback panel width", static_cast<int32_t>(g_cursor_rec.pw), 1170);
+  expect("cursor_pos visible", g_cursor_rec.visible ? 1 : 0, 1);
+
+  const int32_t c_dst2[4] = {120, 210, 128, 128};
+  expect("SwapEnd cursor move same pixels", sendSwap(c_ids, c_dst2, 2), 0);
+  expect("cursor_image hashed skip", g_cursor_rec.img_calls, 1);
+  expect("cursor_pos updated x", g_cursor_rec.x, 120);
+
+  const uint32_t d_ids[5] = {2, 7, 0, 0, 0};
+  const int32_t zero_dst[4] = {0, 0, 0, 0};
+  expect("SwapEnd desktop-only preserves cursor", sendSwap(d_ids, zero_dst, 1), 0);
+  expect("desktop swap ran present", g_changed_calls, 1);
+  expect("cursor still visible after desktop swap", g_cursor_rec.visible ? 1 : 0, 1);
+
+  const uint32_t h_ids[5] = {3, 0, 0, 0, 0};
+  expect("SwapEnd cursor hide", sendSwap(h_ids, zero_dst, 2), 0);
+  expect("cursor hidden", g_cursor_rec.visible ? 1 : 0, 0);
+  g_test_mac = false;
 
   std::string rm = std::string("rm -rf ") + root;
   system(rm.c_str());

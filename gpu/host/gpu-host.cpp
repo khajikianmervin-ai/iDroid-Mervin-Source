@@ -96,6 +96,7 @@
 
 #include "display_out.hpp"
 #include "frame_hint.hpp"
+#include "gpu_perf.hpp"
 #include "peer_watch.hpp"
 
 // SIGUSR2: every thread's frames (module + offset), for a call that never comes back from the
@@ -284,136 +285,6 @@ bool peer_gone(int fd) {
   ssize_t n = recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
   return n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR);
 }
-
-// The big.LITTLE placement of this process's render/display threads: a thread that wakes per
-// frame gets the render priority, and on a heterogeneous CPU the performance cores. The ADPF
-// session those threads report their frames to is FrameHint's (frame_hint.hpp), which keeps the
-// process's one session and times each frame from the compositor's swap to the window's picture.
-struct GpuPerf {
-  bool has_p_cores = false;
-  int p_cpus = 0;
-  cpu_set_t p_mask{};
-  std::mutex lock;  // one look at /proc at a time
-  // Under lock: each thread already given render priority, by the name it had: a thread whose
-  // TID the kernel gives to another is not mistaken for the one that had it.
-  std::unordered_map<int32_t, std::string> boosted_;
-  std::chrono::steady_clock::time_point placed_at_{};  // under lock: the last full scan
-
-  void init() {
-    // Detect P-cores (all clusters faster than the lowest-frequency efficiency cluster).
-    struct Pol { long max_khz; cpu_set_t mask; int count; };
-    Pol pols[16]{};
-    int npol = 0;
-    long min_khz = 0, max_khz = 0;
-    if (DIR* d = opendir("/sys/devices/system/cpu/cpufreq")) {
-      while (dirent* e = readdir(d)) {
-        if (strncmp(e->d_name, "policy", 6) != 0 || npol >= 16) continue;
-        char path[256], buf[256];
-        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpufreq/%s/cpuinfo_max_freq", e->d_name);
-        FILE* f = fopen(path, "r");
-        if (!f) continue;
-        long khz = 0;
-        if (fscanf(f, "%ld", &khz) != 1) khz = 0;
-        fclose(f);
-        if (khz <= 0) continue;
-        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpufreq/%s/related_cpus", e->d_name);
-        f = fopen(path, "r");
-        if (!f) continue;
-        size_t n = fread(buf, 1, sizeof buf - 1, f);
-        fclose(f);
-        buf[n] = '\0';
-        CPU_ZERO(&pols[npol].mask);
-        pols[npol].max_khz = khz;
-        const char* p = buf;
-        while (*p) {
-          while (*p == ' ' || *p == ',' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
-          if (!*p) break;
-          char* end = nullptr;
-          long a = strtol(p, &end, 10);
-          if (end == p) break;
-          p = end;
-          long b = (*p == '-') ? strtol(p + 1, &end, 10) : a;
-          if (*p == '-' && end > p + 1) p = end;
-          for (long c = a; c <= b && c >= 0 && c < CPU_SETSIZE; ++c) {
-            if (!CPU_ISSET(static_cast<int>(c), &pols[npol].mask)) {
-              CPU_SET(static_cast<int>(c), &pols[npol].mask);
-              ++pols[npol].count;
-            }
-          }
-        }
-        if (pols[npol].count > 0) {
-          if (min_khz == 0 || khz < min_khz) min_khz = khz;
-          if (khz > max_khz) max_khz = khz;
-          ++npol;
-        }
-      }
-      closedir(d);
-    }
-    if (npol >= 2 && max_khz > min_khz + min_khz / 10) {
-      CPU_ZERO(&p_mask);
-      for (int i = 0; i < npol; ++i) {
-        if (pols[i].max_khz <= min_khz + min_khz / 20) continue;
-        for (int c = 0; c < CPU_SETSIZE; ++c) {
-          if (CPU_ISSET(c, &pols[i].mask) && !CPU_ISSET(c, &p_mask)) {
-            CPU_SET(c, &p_mask);
-            ++p_cpus;
-          }
-        }
-      }
-      has_p_cores = (p_cpus >= 4);
-    }
-  }
-
-  // Whether the thread took the whole placement: a process Android has restricted to another
-  // CPU set can refuse the affinity, and a refusal is retried by the next scan.
-  bool boost_tid(int32_t tid, int nice_val, bool pin_p) {
-    bool placed = setpriority(PRIO_PROCESS, static_cast<id_t>(tid), nice_val) == 0;
-    if (pin_p && has_p_cores)
-      placed = sched_setaffinity(tid, sizeof p_mask, &p_mask) == 0 && placed;
-    return placed;
-  }
-
-  // Each thread of this process whose work is a frame's: its window draw, its submissions and
-  // their completions, its service thread and its display relay. Never "reims-vgpu.grap": Linux
-  // truncates a thread's comm to 15 bytes, so the background shader compile pool
-  // ("reims-vgpu.graphics-compile-0..3") shares that prefix and is no part of a frame.
-  // QueueCreate bursts call this often: a full scan waits 500 ms after the last (the first
-  // always scans), and a thread it has placed is not placed again unless its TID now names
-  // another thread.
-  void apply_placement() {
-    std::lock_guard<std::mutex> hold(lock);
-    const auto now = std::chrono::steady_clock::now();
-    if (!placed_at_.time_since_epoch().count() || now - placed_at_ >= std::chrono::milliseconds(500))
-      placed_at_ = now;
-    else
-      return;
-    std::unordered_set<int32_t> live;
-    if (DIR* d = opendir("/proc/self/task")) {
-      while (dirent* e = readdir(d)) {
-        if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
-        int32_t tid = static_cast<int32_t>(atoi(e->d_name));
-        live.insert(tid);
-        char path[96], comm[64] = {};
-        snprintf(path, sizeof path, "/proc/self/task/%d/comm", tid);
-        int fd = open(path, O_RDONLY | O_CLOEXEC);
-        if (fd < 0) continue;
-        ssize_t n = read(fd, comm, sizeof comm - 1);
-        close(fd);
-        if (n <= 0) continue;
-        if (strncmp(comm, "reims-vgpu.wind", 15) == 0 || strncmp(comm, "m2v-submit", 10) == 0 ||
-            strncmp(comm, "m2v-complete", 12) == 0 || strncmp(comm, "gpu-service", 11) == 0 ||
-            strncmp(comm, "display-link", 12) == 0) {
-          auto it = boosted_.find(tid);
-          if (it != boosted_.end() && it->second == comm) continue;
-          if (boost_tid(tid, -8, true)) boosted_[tid] = comm;
-        }
-      }
-      closedir(d);
-    }
-    for (auto it = boosted_.begin(); it != boosted_.end();)
-      if (live.count(it->first)) ++it; else it = boosted_.erase(it);
-  }
-};
 
 struct Queue {
   RgfxQueueCreate create;
@@ -2004,7 +1875,7 @@ class Host {
         return surface_block(c, in, struct_in, rq.struct_in_size, rp, gone);
       case kRgfxAccelMethodSurfaceBlockRelease:
         if (n_in != 1) return kIOReturnBadArgument;
-        return surface_let_go(c, in[0], false);
+        return surface_let_go(c, in[0]);
       case kRgfxAccelMethodSurfaceWrites: {
         // queue, seqno, count, then (block, IOSurfaceID) each: a command buffer's writes of
         // surfaces, which a CPU lock of one waits for.
@@ -2780,10 +2651,8 @@ class Host {
     return kIOReturnSuccess;
   }
 
-  // The kext's selector 8: the client lets go of one ask of the block at `offset`, or with
-  // `all` of every one it has. Its last unshares the block; the block's last releases it, the
-  // device writing what its cache holds to the pages before it answers.
-  int32_t surface_let_go(Client& c, uint64_t offset, bool all) {
+  // The kext's selector 8: the client lets go of one ask of the block at `offset`.
+  int32_t surface_let_go(Client& c, uint64_t offset) {
     std::unique_lock<std::mutex> hold(surface_lock_);
     auto it = std::find_if(surfaces_.begin(), surfaces_.end(), [&](const auto& e) {
       return e.second.offset == offset && !e.second.making && !e.second.releasing;
@@ -2792,8 +2661,14 @@ class Host {
     SurfaceBlock& b = it->second;
     auto mine = b.holds.find(c.id);
     if (mine == b.holds.end()) return kIOReturnBadArgument;
-    if (!all && --mine->second > 0) return kIOReturnSuccess;
-    b.holds.erase(mine);
+    if (--mine->second == 0) surface_drop(c, b, hold);
+    return kIOReturnSuccess;
+  }
+
+  // Drop all of this client's asks. Returns with the lock released. The last holder
+  // releases the block, the device writing its cached pixels before it answers.
+  void surface_drop(Client& c, SurfaceBlock& b, std::unique_lock<std::mutex>& hold) {
+    b.holds.erase(c.id);
     if (!b.holds.empty()) {
       RgfxBlockGrant unshare = {};
       unshare.header.type = RGFX_CMD_BLOCK_UNSHARE;
@@ -2802,13 +2677,14 @@ class Host {
       unshare.size = b.size;
       post(bytes_of(unshare));
       store32(region_ + b.offset + kSurfaceClientsAt, static_cast<uint32_t>(b.holds.size()));
-      return kIOReturnSuccess;
+      hold.unlock();
+      return;
     }
     b.releasing = true;
     const uint32_t surface = b.surface;
+    const uint64_t offset = b.offset;
     hold.unlock();
     surface_release(c, surface, offset);
-    return kIOReturnSuccess;
   }
 
   // The release of surface `surface`'s block, which nobody holds and which is marked `releasing`.
@@ -2877,20 +2753,18 @@ class Host {
 
   // A client's end: every block it holds, let go.
   void surface_let_go_all(Client& c) {
-    for (;;) {
-      uint64_t offset = 0;
-      bool found = false;
-      {
-        std::unique_lock<std::mutex> hold(surface_lock_);
-        for (auto& [id, b] : surfaces_) {
-          if (!b.holds.count(c.id)) continue;
-          if (b.making || b.releasing) continue;
-          offset = b.offset;
-          found = true;
-          break;
-        }
+    std::unique_lock<std::mutex> hold(surface_lock_);
+    for (auto it = surfaces_.begin(); it != surfaces_.end();) {
+      SurfaceBlock& b = it->second;
+      if (b.making || b.releasing || !b.holds.count(c.id)) {
+        ++it;
+        continue;
       }
-      if (!found || surface_let_go(c, offset, true) != kIOReturnSuccess) return;
+      // detach 已等到此客户端的调用全部结束，不会再新增持有。解锁后表项可能已被删除或复用。
+      const uint32_t surface = it->first;
+      surface_drop(c, b, hold);
+      hold.lock();
+      it = surfaces_.upper_bound(surface);
     }
   }
 
@@ -3389,7 +3263,7 @@ class Host {
 
   std::mutex size_cache_lock_;
   std::unordered_map<SizeDescKey, RgfxSizeAndAlign, SizeDescHash> size_cache_cur_, size_cache_prev_;
-  GpuPerf perf_;
+  GpuPerf perf_{say};
   PeerWatcher peers_;
 };
 

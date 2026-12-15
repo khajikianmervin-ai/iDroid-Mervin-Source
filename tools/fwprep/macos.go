@@ -342,9 +342,11 @@ func buildMacRegistry(dt *dtNode) *regNode {
 				{"IOMFBDisplayExternal", vBool(false)},
 				{"IOMFBSupportsRotation", vBool(true)},
 				{"IOMFBNumLayers", vDict{
-					{"MaxNumLayers", vU32(1)},
-					{"FullFrameRequired", vBool(true)},
+					{"MaxNumLayers", vU32(2)},
+					{"FullFrameRequired", vBool(false)},
 				}},
+				{"IOMFBRGBMultiPlaneSupportKey", vBool(true)},
+				{"IOMFBRGBSupportsCursorOnSCLregionKey", vBool(true)},
 				{"IOFBTransform", vU32(0)},
 				{"IOMFBUUID", vStr(displayUUID)},
 				{"DisplayContainerID", vStr(displayUUID)},
@@ -1554,7 +1556,7 @@ func refreshMacDefaultWallpaper(root string) error {
 	return applyMacDefaultWallpaper(root)
 }
 
-// ensureMacFramebufferPrefs sets software cursor + 8-bit BGRA framebuffer keys without
+// ensureMacFramebufferPrefs sets hardware cursor + 8-bit BGRA framebuffer keys without
 // discarding unrelated preferences already present in each dictionary.
 func ensureMacFramebufferPrefs(root string) error {
 	for _, p := range []string{
@@ -1581,7 +1583,7 @@ func ensureMacFramebufferPrefs(root string) error {
 				dict = existing
 			}
 		}
-		dict["CAUseSWCursor"] = true
+		dict["CAUseSWCursor"] = false
 		dict["CAEnableDeepFramebuffer"] = false
 		dict["CADeviceUseCIF10"] = false
 		b, err := plist.Marshal(dict, plist.BinaryFormat)

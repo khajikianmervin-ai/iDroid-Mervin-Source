@@ -60,6 +60,26 @@ class BenchCompare(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("nothing slower by more than 100%", result.stdout)
 
+    def test_strict_threshold(self):
+        for head, expected in (("115.68", 0), ("115.69", 0), ("115.70", 1)):
+            with self.subTest(head=head):
+                result = self.compare(base="100.60", head=head)
+                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                verdict = "slower by more than 15%: probe" if expected else "nothing slower by more than 15%"
+                self.assertIn(verdict, result.stdout)
+        result = self.compare("--limit=10", base="100.00", head="110.00")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_even_median_at_limit(self):
+        main = runpy.run_path(str(BENCH))["main"]
+        # Warm-up, base, head, head, base. The fastest run regresses by more
+        # than 15%, but the medians are exactly 100.60 ms and 115.69 ms.
+        samples = ("1.00", "100.00", "115.01", "116.37", "101.20")
+        runs = [subprocess.CompletedProcess([], 0, f"probe {ms} ms\ndone\n") for ms in samples]
+        with mock.patch.object(sys, "argv", [str(BENCH), "--rounds", "2", "root", "base", "head"]), \
+                mock.patch("subprocess.run", side_effect=runs), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(main(), 0)
+
     def test_median_and_fastest_must_both_regress(self):
         main = runpy.run_path(str(BENCH))["main"]
         times = {
