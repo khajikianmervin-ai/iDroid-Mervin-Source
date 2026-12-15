@@ -165,6 +165,15 @@ var codePatches = []codePatch{
 	// adrp/add x8, UTTypePNG (0x1E0BDCCE0), before the existing load.
 	{addr: 0x1C60B3DC0, cpuSubcache: ".17", always: true, padCPU: true, sum: "4eef8fc7e52ca4aff89ea1862559cc88a4908aee046a2c448b11deb7391ecec6",
 		words: []uint32{0xB00D5948, 0x91338108}},
+	// +[PFParallaxAssetResource saveImage:toURL:error:] (PhotosFormats): a poster made from a photo
+	// archives its proxy image as HEIC, and HEVC encoding fails with -12782 here: "Unable to Save
+	// Wallpaper". The function takes the HEIC type identifier from the framework's table of
+	// constants and then uses it; the two words write the page and the offset of UTTypePNG
+	// (0x1E0BDCCE0) into the same register in its place. The reader,
+	// +newImageWithContentsOfURL:error:, makes its image source without a type. Same bytes in
+	// the iPad's cache.
+	{addr: 0x1B41A920C, cpuSubcache: ".13", always: true, padCPU: true, sum: "39e9f2c633039210f1a9ed75fe9b8232433a482b26be3fbf11b42dedd3c7b2a8",
+		words: []uint32{0xF0165188, 0x91338108}},
 	// WeatherUI: WeatherConditionBackgroundModel.canShowAnimatedBackground
 	// takes its disabled path. Weather keeps the gradient instead of submitting
 	// a VFXLoadRequest. Removal requests still reach executeRequests: after
