@@ -1,0 +1,158 @@
+name: Build iDroid (Pixel 8 Pro / Android 18 Beta 1)
+
+on:
+  workflow_dispatch:
+    inputs:
+      apply_pixel_mali_prs:
+        description: "Cherry-pick open PRs for Mali-G715, Tensor G3 & Android 18 OTA cache"
+        required: false
+        default: true
+        type: boolean
+      enforce_16kb_alignment:
+        description: "Add -Wl,-z,max-page-size=16384 to CMakeLists.txt"
+        required: false
+        default: true
+        type: boolean
+
+jobs:
+  build-apk:
+    runs-on: macos-15
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Configure git identity for cherry-pick
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Apply Pixel 8 Pro / Mali-G715 / Android 18 Beta 1 PR fixes
+        if: ${{ inputs.apply_pixel_mali_prs }}
+        run: |
+          # 2388: invalidate stale GPU shader caches on OS updates (Android 18 Beta OTAs)
+          # 2356: fix map_entry/vm_copy races in kernel/memobj
+          # 2350: rewrite trapping pacga to keyed stubs (Armv9 / Tensor G3)
+          # 2307: metal2vulkan Mali pass fixes
+          # 2334: stop asking for Power HAL hint sessions where unsupported
+          # 2372: cache winning GPU attempt mode
+          # 2386: AppleM2ScalerCSCDriver shared event fix
+          # 2371: Android Shared pool host over AHardwareBuffer BLOBs
+          # 2349, 2374, 2317: fchmod_extended, UDP loopback, DNS/VPN fixes
+          PRS="2388 2356 2350 2307 2334 2372 2386 2371 2349 2374 2317"
+          for pr in $PRS; do
+            echo "=== Fetching PR #$pr ==="
+            if git fetch https://github.com/tiann/iDroid.git "pull/$pr/head:pr-$pr"; then
+              if git merge-base --is-ancestor "pr-$pr" HEAD; then
+                echo "PR #$pr is already in HEAD, skipping."
+              else
+                if ! git cherry-pick --no-commit "pr-$pr"; then
+                  echo "::warning::PR #$pr had conflicts, aborting this cherry-pick and continuing."
+                  git cherry-pick --abort || git reset --hard HEAD
+                else
+                  if ! git diff --cached --quiet; then
+                    git commit -m "Apply PR #$pr for Pixel 8 Pro / Android 18"
+                  fi
+                fi
+              fi
+            else
+              echo "::warning::Could not fetch PR #$pr, skipping."
+            fi
+          done
+
+      - name: Enforce 16 KB ELF page-size alignment
+        if: ${{ inputs.enforce_16kb_alignment }}
+        run: |
+          if ! grep -q "max-page-size=16384" CMakeLists.txt; then
+            printf '\n# Ensure 16 KB page-size compatibility on Pixel 8 Pro\nadd_link_options(-Wl,-z,max-page-size=16384)\n' >> CMakeLists.txt
+          fi
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: tools/fwprep/go.mod
+
+      - name: Set up Python & uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Set up Rust (nightly + aarch64-linux-android)
+        run: |
+          rustup toolchain install nightly --target aarch64-linux-android
+          rustup default nightly
+
+      - name: Install CMake and Ninja
+        run: brew install cmake ninja
+
+      - name: Install Android SDK (Platform 37, Build-Tools 37.0.2, NDK 29)
+        run: |
+          # Avoid Build-Tools 38.0.0 rc1 (broken in Android 18 Beta 1); use 37.0.2
+          SDK_ROOT="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+
+          SDKMANAGER="$(command -v sdkmanager || find "$SDK_ROOT" -name sdkmanager -type f 2>/dev/null | head -n1)"
+          if [ -z "$SDKMANAGER" ]; then
+            echo "sdkmanager not found!" && exit 1
+          fi
+
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" \
+            "platform-tools" \
+            "platforms;android-37" \
+            "platforms;android-36" \
+            "build-tools;37.0.2" \
+            "ndk;29.0.13113456" || "$SDKMANAGER" "platform-tools" "platforms;android-36" "build-tools;37.0.2" "ndk;29.0.13113456"
+
+          NDK_DIR="$(ls -d "$SDK_ROOT/ndk/29."* 2>/dev/null | sort -V | tail -n1)"
+          if [ -z "$NDK_DIR" ]; then
+            NDK_DIR="$(ls -d "$SDK_ROOT/ndk/"* 2>/dev/null | sort -V | tail -n1)"
+          fi
+          echo "ANDROID_NDK=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+
+      - name: Fetch and patch GPU sources (reims-vgpu & metal2vulkan)
+        run: ./scripts/gpu-sources.sh
+
+      - name: Build GPU host and Metal bundle
+        run: ./scripts/build-gpu.sh
+
+      - name: Build ikernel and guest modules
+        run: |
+          ./scripts/build.sh
+          ./scripts/build-audio.sh
+          [ -x ./scripts/build-camera.sh ] && ./scripts/build-camera.sh || true
+          [ -x ./scripts/build-dns.sh ] && ./scripts/build-dns.sh || true
+          ./scripts/build-installer.sh
+
+      - name: Build Android APK
+        run: ./scripts/build-apk.sh
+
+      - name: Sign APK if unsigned
+        run: |
+          APK_PATH="build/apk/idroid.apk"
+          APKSIGNER="$ANDROID_HOME/build-tools/37.0.2/apksigner"
+          if ! "$APKSIGNER" verify "$APK_PATH" >/dev/null 2>&1; then
+            keytool -genkey -v -keystore /tmp/idroid-personal.jks \
+              -alias idroid -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass idroidpass -keypass idroidpass \
+              -dname "CN=iDroid Personal, OU=Dev, O=Local, L=Local, S=Local, C=US"
+            "$APKSIGNER" sign --ks /tmp/idroid-personal.jks \
+              --ks-pass pass:idroidpass --key-pass pass:idroidpass \
+              "$APK_PATH"
+          fi
+          "$APKSIGNER" verify --print-certs "$APK_PATH"
+
+      - name: Upload iDroid APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: iDroid-Pixel8Pro-Android18Beta1-APK
+          path: build/apk/idroid.apk
+          retention-days: 14
