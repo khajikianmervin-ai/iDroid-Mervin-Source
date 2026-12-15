@@ -6,7 +6,6 @@
 #ifndef SHARE_EXTENSION
 #import <FileProvider/FileProvider.h>
 #import "FolderRegistration.h"
-extern NSDictionary *folderRequest(NSString *, NSArray *, NSURL *, NSProgress *, NSError **);
 #endif
 
 extern void startClipboard(UILabel *label);
@@ -206,17 +205,14 @@ static NSString *text(NSString *zh, NSString *en) {
   void (^finish)(NSString *, NSError *) = ^(NSString *step, NSError *error) {
     dispatch_async(dispatch_get_main_queue(), ^{
       self->connectFolder.enabled = self->primary.enabled = YES;
-      if ([error.domain isEqual:NSFileProviderErrorDomain] && error.code == NSFileProviderErrorNotAuthenticated)
-        self->detail.text = text(@"请先在安卓的 iDroid 设置中选择共享目录。", @"Choose a shared folder in iDroid settings on Android.");
-      else if (error) {
+      if (error) {
         NSString *reason = error.localizedFailureReason ?: error.userInfo[NSDebugDescriptionErrorKey] ?: error.localizedDescription;
         self->detail.text = [NSString stringWithFormat:@"%@ · %@ %ld\n%@", step, error.domain, (long)error.code, reason];
-      } else self->detail.text = text(@"请在“文件” → “浏览”中打开 iDroid。", @"Open iDroid in Files → Browse.");
+      } else self->detail.text = text(@"在安卓端选择目录后，请在“文件” → “浏览” → “编辑”中启用 iDroid。", @"Choose a folder on Android, then enable iDroid in Files → Browse → Edit.");
     });
   };
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
     NSError *error = nil;
-    if (!folderRequest(@"item", @[], nil, nil, &error)) { finish(@"Android", error); return; }
     NSFileProviderManager *manager = NSFileProviderManager.defaultManager;
     if (!manager.documentStorageURL) {
       finish(text(@"共享容器", @"Shared container"),

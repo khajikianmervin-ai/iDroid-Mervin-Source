@@ -62,7 +62,8 @@ emulation and no hypervisor: a small program, `ikernel`, stands in for Apple's X
   This does not provide TrollStore privileges.
 - **Browse an Android folder in Files (experimental).** Choose *Shared Android folder*
   in iDroid settings and grant read access to one folder. In the iOS assistant, tap
-  *Connect or refresh Android folder*, then look under *Files → Browse → iDroid*.
+  *Connect or refresh Android folder*, then enable *iDroid* in *Files → Browse → … → Edit*.
+  Update the assistant in iDroid settings after upgrading the bundled provider.
   Refresh from the assistant after changes. Stopping sharing blocks new reads but
   does not erase copies already downloaded to iOS.
 

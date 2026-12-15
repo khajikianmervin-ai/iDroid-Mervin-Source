@@ -5,7 +5,7 @@
   <key>CFBundleName</key><string>Android</string>
   <key>CFBundleDisplayName</key><string>Android</string>
   <key>CFBundlePackageType</key><string>XPC!</string>
-  <key>CFBundleVersion</key><string>14</string>
+  <key>CFBundleVersion</key><string>15</string>
   <key>CFBundleShortVersionString</key><string>1.0</string>
   <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
   <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
@@ -16,7 +16,7 @@
     <key>NSExtensionFileProviderReadOnly</key><true/>
     <key>NSExtensionPrincipalClass</key><string>AndroidProvider</string>
     <key>NSExtensionFileProviderSupportsEnumeration</key><true/>
-    <key>NSExtensionFileProviderEnabledByDefault</key><true/>
+    <key>NSExtensionFileProviderEnabledByDefault</key><false/>
     <key>NSFileProviderDefaultDomainEnabled</key><true/>
     <key>NSFileProviderDefaultDomainVisible</key><true/>
   </dict>

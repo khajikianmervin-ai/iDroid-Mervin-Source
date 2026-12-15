@@ -142,6 +142,13 @@
     <!-- Installing an IPA file shared to iDroid or opened with it (InstallActivity, Installer). -->
     <string name="ipa_pick">IPA をインストール</string>
     <string name="ipa_pick_detail">%1$s にインストールするローカルの .ipa または .tipa ファイルを選択</string>
+    <string name="folder_title">Android の共有フォルダ</string>
+    <string name="folder_detail">読み取り専用で共有するフォルダを選択し、iOS の iDroid アシスタントで接続してください。ダウンロードしたコピーは iOS に残ります。</string>
+    <string name="folder_selected">%1$s を共有中です。共有を停止してもダウンロード済みのコピーは iOS に残ります。</string>
+    <string name="folder_choose">フォルダを選択</string>
+    <string name="folder_stop">共有を停止</string>
+    <string name="folder_ready">許可しました。iOS の iDroid アシスタントで接続してください。</string>
+    <string name="folder_failed">フォルダの読み取り権限を保持できません</string>
     <string name="share_install">iDroid アシスタント</string>
     <string name="share_detail">共有された IPA・TIPA ファイルのインストールやクリップボード転送に使う iOS アプリを管理</string>
     <string name="share_detail_pad">共有された IPA・TIPA ファイルをインストールする iPad アプリを管理</string>

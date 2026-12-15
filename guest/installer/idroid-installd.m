@@ -546,12 +546,12 @@ static NSString* installEntry(NSString* entry, NSString** name, NSString** insta
     NSString* extID = @"dev.idroid.install.folder";
     NSURL* groupURL = container(@"MCMSharedDataContainer", groupID, &err);
     if (!groupURL)
-      return [NSString stringWithFormat:@"Cannot create the Android folder group: %@", err.localizedDescription];
-    if (!container(@"MCMPluginKitPluginDataContainer", extID, &err))
-      return [NSString stringWithFormat:@"Cannot create the Android folder container: %@", err.localizedDescription];
-    if (!registerAppGroup(bundleID, 2 /* app data */, nil, groupID) ||
-        !registerAppGroup(extID, 4 /* plugin data */, bundleID, groupID))
-      return @"Cannot register the Android folder group with ContainerManager.";
+      NSLog(@"Cannot create the Android folder group: %@", err.localizedDescription);
+    else if (!container(@"MCMPluginKitPluginDataContainer", extID, &err))
+      NSLog(@"Cannot create the Android folder container: %@", err.localizedDescription);
+    else if (!registerAppGroup(bundleID, 2 /* app data */, nil, groupID) ||
+             !registerAppGroup(extID, 4 /* plugin data */, bundleID, groupID))
+      NSLog(@"Cannot register the Android folder group with ContainerManager.");
   }
   LSApplicationWorkspace* ws = [NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace];
   NSString* failure = replaceInstall(entry, bundle.path, bundleID, apps[0], [ws applicationIsInstalled:bundleID],

@@ -46,5 +46,5 @@ xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O1 -Wall -fob
   -fapplication-extension -e _NSExtensionMain -framework Foundation -framework FileProvider \
   -framework UniformTypeIdentifiers guest/share/Folder.m guest/share/FolderLink.m -o "$folder/Folder"
 codesign -f -s - --entitlements guest/share/Folder.entitlements "$folder"
-build_share guest/clipboard/main.m guest/share/FolderLink.m -framework FileProvider -o "$app/Install"
+build_share guest/clipboard/main.m -framework FileProvider -o "$app/Install"
 codesign -f -s - --entitlements guest/share/Folder.entitlements "$app"

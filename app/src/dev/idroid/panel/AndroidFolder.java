@@ -30,8 +30,10 @@ import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 /** Read-only bridge for the tree chosen by the user. The guest never supplies a URI. */
 final class AndroidFolder {
@@ -39,7 +41,8 @@ final class AndroidFolder {
     private static final int READ = Intent.FLAG_GRANT_READ_URI_PERMISSION;
     private static final String[] COLUMNS = { Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME,
             Document.COLUMN_MIME_TYPE, Document.COLUMN_SIZE, Document.COLUMN_LAST_MODIFIED };
-    private static final ExecutorService readers = Executors.newFixedThreadPool(3);
+    private static final ThreadPoolExecutor readers = new ThreadPoolExecutor(3, 3, 0, TimeUnit.SECONDS,
+            new ArrayBlockingQueue<>(6));
     private static final java.util.EnumMap<Device, LocalSocket> active = new java.util.EnumMap<>(Device.class);
 
     private static SharedPreferences prefs(Context c) {
@@ -50,8 +53,7 @@ final class AndroidFolder {
         String saved = prefs(a).getString(device.name(), null);
         AlertDialog.Builder dialog = new AlertDialog.Builder(a, R.style.Idroid_Dialog)
                 .setTitle(R.string.folder_title)
-                .setMessage(saved == null ? a.getString(R.string.folder_detail) :
-                        a.getString(R.string.folder_selected, DocumentsContract.getTreeDocumentId(Uri.parse(saved))))
+                .setMessage(saved == null ? R.string.folder_detail : R.string.folder_title)
                 .setPositiveButton(R.string.folder_choose, (d, i) -> {
                     Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
                             .addFlags(READ | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
@@ -62,7 +64,21 @@ final class AndroidFolder {
                     }
                 }).setNegativeButton(android.R.string.cancel, null);
         if (saved != null) dialog.setNeutralButton(R.string.folder_stop, (d, i) -> set(a, device, null));
-        dialog.show();
+        AlertDialog shown = dialog.show();
+        if (saved != null) new Thread(() -> {
+            Uri tree = Uri.parse(saved);
+            Uri root = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree));
+            try (Cursor c = a.getContentResolver().query(root, new String[]{Document.COLUMN_DISPLAY_NAME}, null, null, null)) {
+                if (c != null && c.moveToFirst()) {
+                    String message = a.getString(R.string.folder_selected, c.getString(0));
+                    a.runOnUiThread(() -> shown.setMessage(message));
+                    return;
+                }
+            } catch (SecurityException | IllegalArgumentException e) {
+                Log.i("iDroid", "Shared folder unavailable");
+            }
+            a.runOnUiThread(() -> shown.setMessage(a.getString(R.string.folder_failed)));
+        }, "Shared folder name").start();
     }
 
     static void picked(Activity a, int request, int result, Intent data) {
@@ -82,6 +98,8 @@ final class AndroidFolder {
         SharedPreferences p = prefs(c);
         String old = p.getString(device.name(), null);
         p.edit().putString(device.name(), tree).apply();
+        if (tree == null) stop(device);
+        else new Thread(() -> start(c, device), "Start shared folder").start();
         if (old != null && !p.getAll().containsValue(old)) {
             try { c.getContentResolver().releasePersistableUriPermission(Uri.parse(old), READ); }
             catch (SecurityException e) { Log.i("iDroid", "Folder permission already revoked"); }
@@ -102,10 +120,18 @@ final class AndroidFolder {
     static synchronized void start(Context context, Device device) {
         if (!device.ios()) return;
         Context app = context.getApplicationContext();
-        File path = new File(device.home(app), "root/private/var/idroid/folder.sock");
+        String saved = prefs(app).getString(device.name(), null);
+        if (saved == null || !app.getContentResolver().getPersistedUriPermissions().stream()
+                .anyMatch(p -> p.isReadPermission() && saved.equals(p.getUri().toString()))) {
+            stop(device);
+            return;
+        }
+        File home = device.home(app);
+        File path = new File(home, "folder.sock");
         if (active.containsKey(device) && path.exists()) return;
         stop(device);
-        path.getParentFile().mkdirs();
+        if (GuestFiles.copy(app, InstallJobs.HELPER + "PlugIns/Folder.appex/",
+                new File(home, "folder-provider")) == 0) return;
         path.delete();
         LocalSocket socket = new LocalSocket(LocalSocket.SOCKET_STREAM);
         LocalServerSocket server;
@@ -122,7 +148,11 @@ final class AndroidFolder {
             try {
                 for (;;) {
                     LocalSocket client = server.accept();
-                    readers.execute(() -> serve(app, device, client));
+                    try {
+                        readers.execute(() -> serve(app, device, client));
+                    } catch (RejectedExecutionException busy) {
+                        try { client.close(); } catch (IOException e) { Log.w("iDroid", "Closing excess client", e); }
+                    }
                 }
             } catch (IOException e) {
                 synchronized (AndroidFolder.class) {
@@ -141,7 +171,7 @@ final class AndroidFolder {
 
     private static void serve(Context app, Device device, LocalSocket peer) {
         try (LocalSocket socket = peer) {
-            socket.setSoTimeout(30000);
+            socket.setSoTimeout(5000);
             DataInputStream in = new DataInputStream(new BufferedInputStream(socket.getInputStream()));
             DataOutputStream out = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()));
             int length = in.readInt();

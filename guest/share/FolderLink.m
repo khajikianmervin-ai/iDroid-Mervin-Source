@@ -2,7 +2,6 @@
 #import <Foundation/Foundation.h>
 #import <FileProvider/FileProvider.h>
 #include <sys/socket.h>
-#include <sys/un.h>
 #include <arpa/inet.h>
 #include <unistd.h>
 #include <fcntl.h>
@@ -24,7 +23,7 @@ static BOOL transfer(int fd, void *buffer, size_t size, BOOL sending) {
 NSDictionary *folderRequest(NSString *op, NSArray *path, NSURL *target, NSProgress *progress, NSError **error) {
   NSError *__autoreleasing ignored = nil;
   if (!error) error = &ignored;
-  int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+  int fd = open("/dev/idroid-folder", O_RDWR | O_CLOEXEC);
   NSDictionary *reply = nil;
   int output = -1;
   @try {
@@ -33,9 +32,6 @@ NSDictionary *folderRequest(NSString *op, NSArray *path, NSURL *target, NSProgre
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof yes);
     struct timeval timeout = {30, 0};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
-    struct sockaddr_un address = { .sun_len = sizeof address, .sun_family = AF_UNIX,
-                                   .sun_path = "/private/var/idroid/folder.sock" };
-    if (connect(fd, (struct sockaddr *)&address, sizeof address)) return nil;
     NSMutableData *json = [[NSJSONSerialization dataWithJSONObject:@{@"op":op, @"path":path}
                                                        options:0 error:error] mutableCopy];
     uint32_t size = htonl((uint32_t)json.length);
