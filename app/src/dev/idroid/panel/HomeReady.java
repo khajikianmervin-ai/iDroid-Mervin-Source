@@ -25,6 +25,7 @@ final class HomeReady {
     /** A new system is about to boot: what the last one said goes. */
     static void forget(Context c) {
         new File(dir(c), NAME).delete();
+        new File(dir(c), REBOOT_REQUEST).delete();
     }
 
     /** Has the Home Screen of the system that runs been up for `ms`? */
@@ -84,10 +85,12 @@ final class HomeReady {
     private synchronized void checkRebootRequest() {
         if (observer == null || activity == null || Device.current(activity) != Device.PHONE) return;
         if (!new File(dir, REBOOT_REQUEST).delete()) return;
+        int boot = Kernel.generation();
         Context app = activity.getApplicationContext();
         new Thread(() -> {
             // Let pkgd return the command result to Sileo before ending its guest process.
             android.os.SystemClock.sleep(250);
+            if (Kernel.generation() != boot) return;
             Kernel.restartPhone(app);
             activity.runOnUiThread(() -> {
                 if (!activity.isFinishing() && !activity.isDestroyed()) activity.recreate();

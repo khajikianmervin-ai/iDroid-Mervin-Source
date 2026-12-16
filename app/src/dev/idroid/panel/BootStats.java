@@ -46,11 +46,11 @@ final class BootStats {
 
     synchronized void endRestart() { restarting = false; }
 
-    // Decoder flags are extracted by Kernel. The remaining valueless flags must not
-    // consume the next option when parsing the command.
+    // Valueless ikernel flags must not consume the next option when parsing the command.
     static int optionWidth(String arg) {
         return "--no-qos-nice".equals(arg) || "--sileo".equals(arg)
-                || "--tweaks".equals(arg) ? 1 : 2;
+                || "--tweaks".equals(arg) || "--avc-decoder".equals(arg)
+                || "--hevc-decoder".equals(arg) || "--pacga-trap".equals(arg) ? 1 : 2;
     }
 
     /** Keep developer arguments intact while excluding iPhone-only flags on other guests. */
