@@ -7,6 +7,10 @@
 
 #include "../../kernel/cpu_topo.h"
 
+namespace idroid {
+void logf(const char*, ...) {}
+}  // namespace idroid
+
 namespace cpu_topo = idroid::cpu_topo;
 
 static int failures;
@@ -205,6 +209,159 @@ int main() {
               cpu_topo::qos_max_parallelism(het, 0, 0x1) == -1 &&
               cpu_topo::qos_max_parallelism(het, 7, 0x1) == -1,
           "invalid flags or qos return -1");
+  }
+
+  // 10. Real 8-core layouts (3-cluster 4+3+1, 2+6, 1+3+2+2) and hotplugged-offline cores
+  {
+    auto make_mask = [](const char* list) {
+      cpu_set_t s;
+      CPU_ZERO(&s);
+      int n = 0;
+      cpu_topo::parse_cpu_list(list, &s, &n);
+      return s;
+    };
+
+    // 3-cluster 4E + 3M + 1P (typical Snapdragon 8 Gen 1 / 8+ Gen 1)
+    const cpu_topo::Policy p431[] = {
+        make_policy(1804800, "0-3"),
+        make_policy(2496000, "4-6"),
+        make_policy(3000000, "7"),
+    };
+    const cpu_topo::Info r431 = cpu_topo::classify(8, p431, 3);
+    check(r431.total == 8 && r431.heterogeneous && r431.p_cpus == 4 && r431.e_cpus == 4 &&
+              has_exact_cpus(r431.e_mask, {0, 1, 2, 3}) &&
+              has_exact_cpus(r431.p_mask, {4, 5, 6, 7}),
+          "3-cluster 4+3+1 -> 4 P / 4 E");
+
+    // 3-cluster with hotplugged-offline prime core (policy7 vanished, online 0-6)
+    const cpu_set_t online_0_6 = make_mask("0-6");
+    const cpu_topo::Info r431_off = cpu_topo::classify(8, p431, 2, &online_0_6);
+    check(r431_off.total == 8 && r431_off.heterogeneous && r431_off.p_cpus == 4 &&
+              r431_off.e_cpus == 4 && has_exact_cpus(r431_off.e_mask, {0, 1, 2, 3}) &&
+              has_exact_cpus(r431_off.p_mask, {4, 5, 6, 7}) &&
+              has_exact_cpus(r431_off.all_mask, {0, 1, 2, 3, 4, 5, 6, 7}),
+          "3-cluster with offline prime CPU 7 preserves 4 P / 4 E and full masks");
+
+    // 2P + 6E layout (Snapdragon 8 Elite / Oryon) with one P-core offline
+    const cpu_topo::Policy p26_off[] = {
+        make_policy(3532800, "0-5"),
+        make_policy(4320000, "6"),
+    };
+    const cpu_topo::Info r26_off = cpu_topo::classify(8, p26_off, 2, &online_0_6);
+    check(r26_off.total == 8 && r26_off.heterogeneous && r26_off.p_cpus == 2 &&
+              r26_off.e_cpus == 6 && has_exact_cpus(r26_off.e_mask, {0, 1, 2, 3, 4, 5}) &&
+              has_exact_cpus(r26_off.p_mask, {6, 7}),
+          "2+6 with offline CPU 7 preserves 2 P / 6 E");
+
+    // 1+3+2+2 layout (Snapdragon 8 Gen 3 / SM8650: 2 E + 2 M + 3 B + 1 Prime)
+    const cpu_topo::Policy p1322[] = {
+        make_policy(2265600, "0-1"),
+        make_policy(2956800, "2-3"),
+        make_policy(3148800, "4-6"),
+        make_policy(3302400, "7"),
+    };
+    const cpu_topo::Info r1322 = cpu_topo::classify(8, p1322, 4);
+    check(r1322.total == 8 && r1322.heterogeneous && r1322.p_cpus == 6 && r1322.e_cpus == 2 &&
+              has_exact_cpus(r1322.e_mask, {0, 1}) &&
+              has_exact_cpus(r1322.p_mask, {2, 3, 4, 5, 6, 7}),
+          "1+3+2+2 -> 6 P / 2 E");
+
+    // 1+3+2+2 with offline prime CPU 7
+    const cpu_topo::Info r1322_off = cpu_topo::classify(8, p1322, 3, &online_0_6);
+    check(r1322_off.total == 8 && r1322_off.heterogeneous && r1322_off.p_cpus == 6 &&
+              r1322_off.e_cpus == 2 && has_exact_cpus(r1322_off.e_mask, {0, 1}) &&
+              has_exact_cpus(r1322_off.p_mask, {2, 3, 4, 5, 6, 7}),
+          "1+3+2+2 with offline CPU 7 preserves 6 P / 2 E");
+
+    // Missing an ONLINE CPU still falls back to homogeneous even when online mask is passed
+    const cpu_set_t online_all = make_mask("0-7");
+    const cpu_topo::Info r_miss_online = cpu_topo::classify(8, p431, 2, &online_all);
+    check(!r_miss_online.heterogeneous && r_miss_online.p_cpus == 8 && r_miss_online.e_cpus == 0 &&
+              CPU_COUNT(&r_miss_online.p_mask) == 0 && CPU_COUNT(&r_miss_online.e_mask) == 0,
+          "missing online CPU -> homogeneous fallback");
+
+    // Offline E-core via affected_cpus fallback stays out of e_mask
+    const cpu_set_t online_no_3 = make_mask("0-2,4-7");
+    const cpu_topo::Policy p_aff[] = {
+        make_policy(1800000, "0-2"),
+        make_policy(2600000, "4-7"),
+    };
+    const cpu_topo::Info r_aff = cpu_topo::classify(8, p_aff, 2, &online_no_3);
+    check(r_aff.total == 8 && r_aff.heterogeneous && r_aff.e_cpus == 3 && r_aff.p_cpus == 5 &&
+              has_exact_cpus(r_aff.e_mask, {0, 1, 2}) &&
+              has_exact_cpus(r_aff.p_mask, {3, 4, 5, 6, 7}),
+          "offline E-core uncovered by affected_cpus stays out of e_mask");
+  }
+
+  // 11. Out-of-range policies (>= ncpu) are ignored and freq sources are never mixed
+  {
+    // Policy with CPUs all >= ncpu must not skew min_khz/max_khz.
+    const cpu_topo::Policy p_oor_lo[] = {
+        make_policy(1800000, "0-3"),
+        make_policy(2800000, "4-7"),
+        make_policy(500000, "8-9"),
+    };
+    const cpu_topo::Info r_oor_lo = cpu_topo::classify(8, p_oor_lo, 3);
+    check(r_oor_lo.heterogeneous && r_oor_lo.e_cpus == 4 && r_oor_lo.p_cpus == 4 &&
+              has_exact_cpus(r_oor_lo.e_mask, {0, 1, 2, 3}) &&
+              has_exact_cpus(r_oor_lo.p_mask, {4, 5, 6, 7}),
+          "out-of-range low-freq policy (>= ncpu) ignored in min_khz/max_khz");
+
+    const cpu_topo::Policy p_oor_hom[] = {
+        make_policy(2000000, "0-3"),
+        make_policy(3500000, "4-7"),
+    };
+    const cpu_topo::Info r_oor_hom = cpu_topo::classify(4, p_oor_hom, 2);
+    check(!r_oor_hom.heterogeneous && r_oor_hom.p_cpus == 4 && r_oor_hom.e_cpus == 0,
+          "out-of-range high-freq policy (>= ncpu) does not trigger false heterogeneous split");
+
+    auto make_raw = [](long ci_khz, long sc_khz, const char* list) {
+      cpu_topo::RawPolicy rp{};
+      rp.cpuinfo_khz = ci_khz;
+      rp.scaling_khz = sc_khz;
+      CPU_ZERO(&rp.mask);
+      rp.count = 0;
+      cpu_topo::parse_cpu_list(list, &rp.mask, &rp.count);
+      return rp;
+    };
+
+    // Uniform cpuinfo_max_freq preferred over throttled scaling_max_freq.
+    const cpu_topo::RawPolicy raw_ci[] = {
+        make_raw(1800000, 1200000, "0-3"),
+        make_raw(2800000, 1300000, "4-7"),
+    };
+    cpu_topo::Policy resolved[16]{};
+    int n = cpu_topo::resolve_policy_freqs(raw_ci, 2, resolved, 16);
+    check(n == 2 && resolved[0].max_khz == 1800000 && resolved[1].max_khz == 2800000,
+          "resolve_policy_freqs uses cpuinfo_max_freq uniformly when available");
+
+    // Partial cpuinfo_max_freq falls back uniformly to scaling_max_freq (no mixing).
+    const cpu_topo::RawPolicy raw_partial[] = {
+        make_raw(1800000, 1500000, "0-3"),
+        make_raw(0, 2400000, "4-7"),
+    };
+    n = cpu_topo::resolve_policy_freqs(raw_partial, 2, resolved, 16);
+    check(n == 2 && resolved[0].max_khz == 1500000 && resolved[1].max_khz == 2400000,
+          "resolve_policy_freqs falls back uniformly to scaling_max_freq without mixing");
+
+    // All cpuinfo_max_freq missing -> uniform scaling_max_freq.
+    const cpu_topo::RawPolicy raw_sc[] = {
+        make_raw(0, 1800000, "0-3"),
+        make_raw(0, 2800000, "4-7"),
+    };
+    n = cpu_topo::resolve_policy_freqs(raw_sc, 2, resolved, 16);
+    check(n == 2 && resolved[0].max_khz == 1800000 && resolved[1].max_khz == 2800000,
+          "resolve_policy_freqs uses scaling_max_freq when cpuinfo_max_freq unavailable");
+
+    // Disjoint sources (one only cpuinfo, one only scaling) must never be mixed.
+    const cpu_topo::RawPolicy raw_disjoint[] = {
+        make_raw(1800000, 0, "0-3"),
+        make_raw(0, 2800000, "4-7"),
+    };
+    n = cpu_topo::resolve_policy_freqs(raw_disjoint, 2, resolved, 16);
+    const cpu_topo::Info r_disjoint = cpu_topo::classify(8, resolved, n);
+    check(n == 1 && !r_disjoint.heterogeneous,
+          "resolve_policy_freqs never mixes disjoint cpuinfo/scaling sources");
   }
 
   printf("cputopotest: %s\n", failures == 0 ? "PASS" : "FAIL");

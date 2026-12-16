@@ -14,6 +14,7 @@
 #include <initializer_list>
 
 #include "commpage.h"
+#include "cpu_topo.h"
 #include "log.h"
 #include "signals.h"
 #include "quiescent.h"
@@ -162,7 +163,7 @@ void install() {
     put<uint8_t>(p, 0x024, 14);                        // user page shift 32
     put<uint8_t>(p, 0x025, 14);                        // user page shift 64
     put<uint16_t>(p, 0x026, 64);                       // cache line
-    put<uint8_t>(p, 0x02F, 1);                         // clusters
+    put<uint8_t>(p, 0x02F, cpu_topo::info().heterogeneous ? 2 : 1);  // _COMM_PAGE_CPU_CLUSTERS
     put<uint8_t>(p, 0x034, static_cast<uint8_t>(ncpu));
     put<uint8_t>(p, 0x035, static_cast<uint8_t>(ncpu));
     put<uint8_t>(p, 0x036, static_cast<uint8_t>(ncpu));
