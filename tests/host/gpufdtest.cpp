@@ -162,6 +162,8 @@ struct ServerState {
   std::atomic<bool> drop_surface_ram_once{false};
   std::atomic<bool> hold_open{false};
   std::atomic<bool> in_open{false};
+  std::atomic<bool> hold_surface_gone{false};
+  std::atomic<bool> in_surface_gone{false};
 };
 
 std::vector<int> list_open_internal_private_fds(int span = 128) {
@@ -273,6 +275,13 @@ void run_mock_server(int listen_fd, int stop_rd, int ram_backing, int region_bac
           send_reply(c, rp, nullptr, 0, -1);
         } else if (rq.op == gpulink::kSurfaceGone) {
           state->surface_gone_calls.fetch_add(1, std::memory_order_relaxed);
+          if (state->hold_surface_gone.load(std::memory_order_acquire)) {
+            state->in_surface_gone.store(true, std::memory_order_release);
+            while (state->hold_surface_gone.load(std::memory_order_acquire) &&
+                   !stopping.load(std::memory_order_acquire)) {
+              std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+          }
           send_reply(c, rp, nullptr, 0, -1);
         } else {
           rp.scalars_out = rq.scalars_out;
@@ -675,8 +684,10 @@ int main() {
             WEXITSTATUS(st) == 0,
         "display_call replaces inherited g_display_fd on pid change with a private fd");
 
-  // Permanent EINVAL low-rlimit: use_host() transient kHello probe must still work, while
-  // surface_ram() latches permanent EINVAL and display_call()/take_plain() leak no low fds.
+  // Permanent EINVAL low-rlimit: use_host() transient kHello probe must still work,
+  // surface_ram() latches permanent EINVAL, display_call() fails without leaking, and one-shot
+  // plain calls (event_port_open/surface_lock/surface_gone) succeed via protected uncached
+  // fallback without leaving any low fd open afterward.
   const pid_t pid_low = fork();
   if (pid_low == 0) {
     gpu::reset_after_fork();
@@ -691,18 +702,188 @@ int main() {
     const bool ram1 = gpu::surface_ram(&low_ram, &low_size);
     const bool disp_ok = gpu::present_surface(1);
     const uint64_t plain_port = gpu::event_port_open();
+    const uint32_t lock_before = state->surface_lock_calls.load(std::memory_order_relaxed);
+    gpu::surface_lock(7, true);
+    const bool lock_ok = state->surface_lock_calls.load(std::memory_order_relaxed) == lock_before + 1;
+    const bool gone_ok = gpu::surface_gone(7);
     const bool no_low = !has_unexpected_low_fd(baseline_low, 256);
     // Restore soft limit: because EINVAL latched g_ram_fd = -2, surface_ram() stays disabled.
     if (setrlimit(RLIMIT_NOFILE, &orig) != 0) _exit(4);
     const bool ram2 = gpu::surface_ram(&low_ram, &low_size);
     const uint32_t ram_after = state->surface_ram_calls.load(std::memory_order_relaxed);
-    _exit((hello_ok && !ram1 && !ram2 && ram_after == ram_before && !disp_ok && plain_port == 0 && no_low)
+    _exit((hello_ok && !ram1 && !ram2 && ram_after == ram_before && !disp_ok && plain_port == 42 &&
+           lock_ok && gone_ok && no_low)
               ? 0
               : 1);
   }
   st = 0;
   check(pid_low > 0 && waitpid(pid_low, &st, 0) == pid_low && WIFEXITED(st) && WEXITSTATUS(st) == 0,
-        "low RLIMIT_NOFILE keeps use_host() working while latching EINVAL on private GPU fds");
+        "low RLIMIT_NOFILE keeps use_host and one-shot plain fallback working while latching EINVAL on surface_ram");
+
+  // Transient private-range exhaustion: occupy every fd >= kPrivate so plain promotion fails
+  // with EMFILE while low slots remain free; verify in-flight surface_gone() uses a tracked,
+  // protected low socket (is_internal_fd == true), succeeds, and closes it immediately without
+  // caching a low fd.
+  const pid_t pid_plain_fallback = fork();
+  if (pid_plain_fallback == 0) {
+    gpu::reset_after_fork();
+    rlimit cur{};
+    if (getrlimit(RLIMIT_NOFILE, &cur) != 0) _exit(2);
+    cur.rlim_cur = static_cast<rlim_t>(fileport::kPrivate + 16);
+    if (setrlimit(RLIMIT_NOFILE, &cur) != 0) _exit(3);
+    const int devnull = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    if (devnull < 0) _exit(4);
+    std::vector<int> fillers;
+    for (;;) {
+      const int dup_fd = fcntl(devnull, F_DUPFD_CLOEXEC, fileport::kPrivate);
+      if (dup_fd < 0) break;
+      fillers.push_back(dup_fd);
+    }
+    close(devnull);
+    if (fillers.empty()) _exit(5);
+
+    state->in_surface_gone.store(false, std::memory_order_release);
+    state->hold_surface_gone.store(true, std::memory_order_release);
+    bool gone_ok = false;
+    std::thread t([&] { gone_ok = gpu::surface_gone(99); });
+    for (int i = 0; i < 2000 && !state->in_surface_gone.load(std::memory_order_acquire); ++i)
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    int tracked_low = -1;
+    for (int fd = 3; fd < fileport::kPrivate; ++fd) {
+      if (!baseline_low[fd] && fcntl(fd, F_GETFD) >= 0 && gpu::is_internal_fd(fd)) {
+        tracked_low = fd;
+        break;
+      }
+    }
+    state->hold_surface_gone.store(false, std::memory_order_release);
+    t.join();
+    const bool closed_after = tracked_low >= 0 && fcntl(tracked_low, F_GETFD) < 0 &&
+                              !gpu::is_internal_fd(tracked_low);
+    const uint32_t lock_before = state->surface_lock_calls.load(std::memory_order_relaxed);
+    gpu::surface_lock(99, false);
+    const bool lock_ok = state->surface_lock_calls.load(std::memory_order_relaxed) == lock_before + 1;
+    const bool no_low_after = !has_unexpected_low_fd(baseline_low);
+    for (int f : fillers) close(f);
+    _exit((tracked_low >= 0 && gone_ok && closed_after && lock_ok && no_low_after) ? 0 : 1);
+  }
+  st = 0;
+  check(pid_plain_fallback > 0 && waitpid(pid_plain_fallback, &st, 0) == pid_plain_fallback &&
+            WIFEXITED(st) && WEXITSTATUS(st) == 0,
+        "private-range exhaustion uses protected uncached low fallback for surface_gone and surface_lock");
+
+  // FdGuard serializes descriptor promotion with guest close/dup2/dup3 checks.
+  const pid_t pid_guard = fork();
+  if (pid_guard == 0) {
+    gpu::reset_after_fork();
+    std::atomic<bool> done{false};
+    std::atomic<bool> started{false};
+    int32_t mr = -1;
+    std::thread worker;
+    bool blocked_while_held = false;
+    {
+      gpu::FdGuard guard;
+      worker = std::thread([&] {
+        started.store(true, std::memory_order_release);
+        gpu::open(gpu::kBundleClient);
+        std::vector<uint64_t> mout(1, 0);
+        std::vector<uint8_t> msout;
+        mr = gpu::method(gpu::kBundleClient, 3, {}, "", 0, mout, msout);
+        done.store(true, std::memory_order_release);
+      });
+      for (int i = 0; i < 200 && !started.load(std::memory_order_acquire); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      blocked_while_held = !done.load(std::memory_order_acquire) &&
+                           list_open_internal_private_fds().empty();
+    }
+    worker.join();
+    const bool finished_ok = done.load(std::memory_order_acquire) && mr == 0 &&
+                             list_open_internal_private_fds().size() >= 2;
+    _exit((blocked_while_held && finished_ok) ? 0 : 1);
+  }
+  st = 0;
+  check(pid_guard > 0 && waitpid(pid_guard, &st, 0) == pid_guard && WIFEXITED(st) &&
+            WEXITSTATUS(st) == 0,
+        "FdGuard blocks concurrent GPU descriptor promotion until released");
+
+  // Concurrent before_fork()/fork()/after_fork()/reset_after_fork() during socket creation and
+  // SCM_RIGHTS receipt must never leak an untracked low or private fd into a child.
+  const pid_t pid_fork_race = fork();
+  if (pid_fork_race == 0) {
+    gpu::reset_after_fork();
+    std::atomic<bool> stop_race{false};
+    std::thread dialer([&] {
+      while (!stop_race.load(std::memory_order_acquire)) {
+        (void)gpu::event_port_open();
+        (void)gpu::present_surface(4);
+      }
+    });
+    std::thread ram_asker([&] {
+      while (!stop_race.load(std::memory_order_acquire)) {
+        int rfd = -1;
+        uint64_t rsz = 0;
+        (void)gpu::surface_ram(&rfd, &rsz);
+      }
+    });
+    bool all_children_clean = true;
+    for (int i = 0; i < 20 && all_children_clean; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      gpu::before_fork();
+      const pid_t c = fork();
+      gpu::after_fork(c == 0);
+      if (c == 0) {
+        gpu::reset_after_fork();
+        bool clean = !has_unexpected_low_fd(baseline_low);
+        for (int fd = fileport::kPrivate; clean && fd < fileport::kPrivate + 128; ++fd) {
+          if (fcntl(fd, F_GETFD) >= 0 || gpu::is_internal_fd(fd)) clean = false;
+        }
+        _exit(clean ? 0 : 1);
+      }
+      int cst = 0;
+      if (c < 0 || waitpid(c, &cst, 0) != c || !WIFEXITED(cst) || WEXITSTATUS(cst) != 0)
+        all_children_clean = false;
+    }
+    stop_race.store(true, std::memory_order_release);
+    dialer.join();
+    ram_asker.join();
+    _exit(all_children_clean ? 0 : 1);
+  }
+  st = 0;
+  check(pid_fork_race > 0 && waitpid(pid_fork_race, &st, 0) == pid_fork_race && WIFEXITED(st) &&
+            WEXITSTATUS(st) == 0,
+        "concurrent fork during dial and SCM_RIGHTS receipt leaves zero untracked fds in child");
+
+  // Explicit gpu::reset() (SETEXEC) closes RGFX client & region fds while keeping ram, display,
+  // and plain fds open and tracked.
+  const pid_t pid_reset = fork();
+  if (pid_reset == 0) {
+    gpu::reset_after_fork();
+    int r_ram = -1;
+    uint64_t r_sz = 0;
+    const bool setup_ok = gpu::surface_ram(&r_ram, &r_sz) && gpu::present_surface(5) &&
+                          gpu::event_port_open() == 42;
+    auto before_client = list_open_internal_private_fds();
+    const bool open_ok = gpu::open(gpu::kBundleClient) == 0;
+    std::vector<uint64_t> mout(1, 0);
+    std::vector<uint8_t> msout;
+    const bool method_ok = gpu::method(gpu::kBundleClient, 3, {}, "", 0, mout, msout) == 0;
+    auto after_client = list_open_internal_private_fds();
+    auto client_fds = find_new_fds(before_client, after_client);
+    gpu::reset();
+    bool client_closed = client_fds.size() >= 2;
+    for (int fd : client_fds) {
+      if (fcntl(fd, F_GETFD) >= 0 || gpu::is_internal_fd(fd)) client_closed = false;
+    }
+    bool kept_ok = before_client.size() >= 3;
+    for (int fd : before_client) {
+      if (fcntl(fd, F_GETFD) < 0 || !gpu::is_internal_fd(fd)) kept_ok = false;
+    }
+    _exit((setup_ok && open_ok && method_ok && client_closed && kept_ok) ? 0 : 1);
+  }
+  st = 0;
+  check(pid_reset > 0 && waitpid(pid_reset, &st, 0) == pid_reset && WIFEXITED(st) &&
+            WEXITSTATUS(st) == 0,
+        "gpu::reset closes RGFX client fds while retaining ram, display, and plain private fds");
 
   gpu::close(gpu::kBundleClient);
   check(gpu::is_internal_fd(ram_fd) && gpu::is_internal_fd(display_fd) && gpu::is_internal_fd(plain_fd),

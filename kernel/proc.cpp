@@ -1085,7 +1085,12 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
             if (path::has_nofollow_prefix(gpth)) lflags |= O_NOFOLLOW;
             int nfd = open(hp, lflags, mode);
             if (nfd >= 0 && nfd != fd) {
-              if (dup2(nfd, fd) >= 0) {
+              int dr = -1;
+              {
+                gpu::FdGuard guard;
+                if (!gpu::is_internal_fd(fd)) dr = dup2(nfd, fd);
+              }
+              if (dr >= 0) {
                 if (setexec) kevent::fd_gone(fd);
                 trap::net_fd_closed(fd);
               }
@@ -1094,18 +1099,34 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
           }
           break;
         }
-        case 1: close(fd); break;                                      // CLOSE
+        case 1: {  // CLOSE
+          gpu::FdGuard guard;
+          if (!gpu::is_internal_fd(fd)) close(fd);
+          break;
+        }
         case 2: {  // DUP2
           int nfd;
           memcpy(&nfd, act + 8, 4);
-          if (dup2(fd, nfd) >= 0 && fd != nfd) {
+          int dr = -1;
+          {
+            gpu::FdGuard guard;
+            if (!gpu::is_internal_fd(fd) && !gpu::is_internal_fd(nfd)) dr = dup2(fd, nfd);
+          }
+          if (dr >= 0 && fd != nfd) {
             if (setexec) kevent::fd_duplicated(fd, nfd);
             trap::net_fd_closed(nfd);
             trap::necp_duplicated(fd, nfd);
           }
           break;
         }
-        case 3: { int fl = fcntl(fd, F_GETFD); if (fl >= 0) fcntl(fd, F_SETFD, fl & ~FD_CLOEXEC); break; }
+        case 3: {
+          gpu::FdGuard guard;
+          if (!gpu::is_internal_fd(fd)) {
+            int fl = fcntl(fd, F_GETFD);
+            if (fl >= 0) fcntl(fd, F_SETFD, fl & ~FD_CLOEXEC);
+          }
+          break;
+        }
         case 5:  // CHDIR
           if (path::chdir(reinterpret_cast<const char*>(act + 8)) == 0) set_cwd(path::process_cwd());
           break;
@@ -1115,10 +1136,12 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   }
   if (flags & 0x4000) {  // CLOEXEC_DEFAULT: descriptors no action named are closed
     for (int fd = 0; fd < 1024; ++fd)
-      if (!keep[fd] && fd != kLogFd) {
+      if (!keep[fd] && fd != kLogFd && !fileport::is_endpoint(fd) && !is_image_fd(fd) &&
+          !gpu::is_internal_fd(fd)) {
         if (setexec) kevent::fd_gone(fd);
         trap::net_fd_closed(fd);
-        close(fd);
+        gpu::FdGuard guard;
+        if (!gpu::is_internal_fd(fd)) close(fd);
       }
   }
   if (flags & 0x400) (void)proc::setsid();  // POSIX_SPAWN_SETSID

@@ -476,6 +476,12 @@ bool layout_rows(uint64_t width, uint64_t height, uint64_t ew, uint64_t eh, uint
 constexpr uint32_t kMapFailLogLimit = 32;
 std::atomic<uint32_t> g_map_fails_logged{0};
 
+bool claim_map_fail_log(bool* last) {
+  const uint32_t n = g_map_fails_logged.fetch_add(1, std::memory_order_relaxed) + 1;
+  *last = (n == kMapFailLogLimit);
+  return n <= kMapFailLogLimit;
+}
+
 // Maps surface id here (or adds a reference to its mapping): its own file, or with `in_ram`
 // its part of the surface RAM from `ram_at`.
 bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_ram = false, uint64_t ram_at = 0) {
@@ -488,8 +494,12 @@ bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_r
   uint64_t ram_size = 0;
   if (in_ram) {
     if (!gpu::surface_ram(&fd, &ram_size) || ram_at > ram_size || len > ram_size - ram_at) {
-      logf("ikernel: IOSurface %u: no surface RAM here for its %llu bytes at %#llx", id, (unsigned long long)len,
-           (unsigned long long)ram_at);
+      bool last = false;
+      if (claim_map_fail_log(&last)) {
+        logf("ikernel: IOSurface %u: no surface RAM here for its %llu bytes at %#llx%s", id,
+             (unsigned long long)len, (unsigned long long)ram_at,
+             last ? " (no more of these from this process)" : "");
+      }
       return false;
     }
   } else {
@@ -508,11 +518,11 @@ bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_r
       close(fd);
       fd = -1;
     }
-    const uint32_t n = g_map_fails_logged.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (n <= kMapFailLogLimit) {
+    bool last = false;
+    if (claim_map_fail_log(&last)) {
       logf("ikernel: IOSurface %u: vm::allocate failed for %llu bytes (%s)%s", id, (unsigned long long)len,
            in_ram ? "surface RAM" : "file",
-           n == kMapFailLogLimit ? " (no more of these from this process)" : "");
+           last ? " (no more of these from this process)" : "");
     }
     return false;
   }
@@ -525,11 +535,11 @@ bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_r
     fd = -1;
   }
   if (r == MAP_FAILED) {
-    const uint32_t n = g_map_fails_logged.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (n <= kMapFailLogLimit) {
+    bool last = false;
+    if (claim_map_fail_log(&last)) {
       logf("ikernel: IOSurface %u: mmap failed for %llu bytes (%s, fd %d, off %#llx): %s (errno %d)%s", id,
            (unsigned long long)len, in_ram ? "surface RAM" : "file", map_fd, (unsigned long long)map_off,
-           strerror(map_err), map_err, n == kMapFailLogLimit ? " (no more of these from this process)" : "");
+           strerror(map_err), map_err, last ? " (no more of these from this process)" : "");
     }
     vm::release(addr, len);
     return false;

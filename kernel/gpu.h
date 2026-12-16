@@ -55,6 +55,15 @@ void after_fork(bool child);
 void reset_after_fork();
 // Whether fd belongs to the kernel's GPU host link or backing files (not guest-closable).
 bool is_internal_fd(int fd);
+// Serializes guest close/dup2/dup3/SETEXEC checks with GPU descriptor promotion.
+// Leaf lock: never held across blocking host I/O.
+class FdGuard {
+ public:
+  FdGuard();
+  ~FdGuard();
+  FdGuard(const FdGuard&) = delete;
+  FdGuard& operator=(const FdGuard&) = delete;
+};
 
 // A user-client method on a connection of `type`. struct_out_max is the size the caller
 // gave for its struct output. Returns an IOReturn; out keeps the count asked for,

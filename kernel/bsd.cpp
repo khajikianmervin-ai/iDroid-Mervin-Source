@@ -1560,9 +1560,15 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         net_fd_closed(fd);
       }
       int lo = fd >= 0 ? net_lo_closing(fd) : -1;
-      Sys r = host(close(fd));
+      Sys r;
+      bool blocked = false;
+      {
+        gpu::FdGuard guard;
+        if (gpu::is_internal_fd(fd)) blocked = true;
+        else r = host(close(fd));
+      }
       net_lo_closed(lo);
-      return r;
+      return blocked ? Sys::fail(d::EBADF_) : r;
     }
     case B_lseek: return host(lseek(static_cast<int>(a[0]), static_cast<off_t>(a[1]), static_cast<int>(a[2])));
     // Guarded descriptors (path, guard*, guardflags, flags, mode): the guard only makes
@@ -1601,32 +1607,57 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_dup: return duplicated(static_cast<int>(a[0]), dup(static_cast<int>(a[0])));
     case B_dup2: {
       int from = static_cast<int>(a[0]), to = static_cast<int>(a[1]), lo = -1;
-      if (to == kLogFd || fileport::is_endpoint(to) || proc::is_image_fd(to) || gpu::is_internal_fd(to))
+      if (to == kLogFd || fileport::is_endpoint(to) || proc::is_image_fd(to) ||
+          gpu::is_internal_fd(to) || gpu::is_internal_fd(from))
         return Sys::fail(d::EBADF_);
       if (from != to && to >= 0 && fcntl(from, F_GETFD) >= 0) {
         if (int err = kevent::fd_closed(to)) return Sys::fail(err);
         net_fd_closed(to);
         lo = net_lo_closing(to);
       }
-      Sys r = duplicated(from, dup2(from, to));
+      int dup_res = -1, dup_err = 0;
+      bool blocked = false;
+      {
+        gpu::FdGuard guard;
+        if (gpu::is_internal_fd(to) || gpu::is_internal_fd(from)) {
+          blocked = true;
+        } else {
+          dup_res = dup2(from, to);
+          if (dup_res < 0) dup_err = errno;
+        }
+      }
       net_lo_closed(lo);
-      return r;
+      if (blocked) return Sys::fail(d::EBADF_);
+      if (dup_res < 0) errno = dup_err;
+      return duplicated(from, dup_res);
     }
     case B_dup3: {
       int from = static_cast<int>(a[0]), to = static_cast<int>(a[1]), flags = static_cast<int>(a[2]), lo = -1;
       if (flags & ~(d::O_CLOEXEC_ | d::O_CLOFORK_)) return Sys::fail(d::EINVAL_);
       if (from == to) return Sys::fail(d::EINVAL_);
-      if (to == kLogFd || fileport::is_endpoint(to) || proc::is_image_fd(to) || gpu::is_internal_fd(to))
+      if (to == kLogFd || fileport::is_endpoint(to) || proc::is_image_fd(to) ||
+          gpu::is_internal_fd(to) || gpu::is_internal_fd(from))
         return Sys::fail(d::EBADF_);
       if (to >= 0 && fcntl(from, F_GETFD) >= 0) {
         if (int err = kevent::fd_closed(to)) return Sys::fail(err);
         net_fd_closed(to);
         lo = net_lo_closing(to);
       }
-      Sys r = duplicated(from, dup3(from, to, (flags & d::O_CLOEXEC_) ? O_CLOEXEC : 0),
-                         flags & d::O_CLOFORK_);
+      int dup_res = -1, dup_err = 0;
+      bool blocked = false;
+      {
+        gpu::FdGuard guard;
+        if (gpu::is_internal_fd(to) || gpu::is_internal_fd(from)) {
+          blocked = true;
+        } else {
+          dup_res = dup3(from, to, (flags & d::O_CLOEXEC_) ? O_CLOEXEC : 0);
+          if (dup_res < 0) dup_err = errno;
+        }
+      }
       net_lo_closed(lo);
-      return r;
+      if (blocked) return Sys::fail(d::EBADF_);
+      if (dup_res < 0) errno = dup_err;
+      return duplicated(from, dup_res, flags & d::O_CLOFORK_);
     }
     case B_fstat64: {
       int fd = static_cast<int>(a[0]);

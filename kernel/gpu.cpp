@@ -4,6 +4,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
@@ -211,15 +212,18 @@ std::mutex g_display_lock;
 int g_display_fd = -1;
 int g_display_pid = 0;
 
-// Tracks live private GPU descriptors (>= fileport::kPrivate) so is_internal_fd() can
-// answer lock-freely without stalling behind blocking host RPCs. g_fd_lock is a leaf lock
-// held only around fcntl/close and bit updates, never across host I/O.
+// Tracks live internal GPU descriptors so is_internal_fd() can answer lock-freely without
+// stalling behind blocking host RPCs. Private descriptors (>= fileport::kPrivate) use the
+// bitset; descriptors outside that window (including protected one-shot low fallbacks) use
+// g_private_overflow storing (fd + 1), with 0 meaning empty. g_fd_lock is a leaf lock held
+// only around non-blocking fd syscalls and tracking updates, never across blocking host I/O.
 constexpr int kTrackedPrivateFds = 32768;
 constexpr size_t kTrackedWords = kTrackedPrivateFds / 64;
 constexpr size_t kOverflowPrivateFds = 64;
 std::mutex g_fd_lock;
 std::atomic<uint64_t> g_private_bits[kTrackedWords]{};
 std::atomic<int> g_private_overflow[kOverflowPrivateFds]{};
+std::atomic<uint32_t> g_overflow_count{0};
 
 // Cap promotion-failure logs per process so EMFILE retry storms cannot flood ikernel.log.
 constexpr uint32_t kPromoteLogLimit = 32;
@@ -232,29 +236,38 @@ void log_promote_failure(const char* what, int err) {
        strerror(err), err, n == kPromoteLogLimit ? " (no more of these from this process)" : "");
 }
 
-void track_private_fd_locked(int fd) {
+bool track_internal_fd_locked(int fd) {
+  if (fd < 0) return false;
   const int off = fd - fileport::kPrivate;
   if (off >= 0 && off < kTrackedPrivateFds) {
     g_private_bits[off / 64].fetch_or(1ull << (off % 64), std::memory_order_release);
-    return;
+    return true;
   }
+  const int encoded = fd + 1;
+  std::atomic<int>* empty = nullptr;
   for (auto& slot : g_private_overflow) {
-    if (slot.load(std::memory_order_relaxed) == 0) {
-      slot.store(fd, std::memory_order_release);
-      return;
-    }
+    const int cur = slot.load(std::memory_order_relaxed);
+    if (cur == encoded) return true;
+    if (cur == 0 && !empty) empty = &slot;
   }
+  if (!empty) return false;
+  empty->store(encoded, std::memory_order_release);
+  g_overflow_count.fetch_add(1, std::memory_order_release);
+  return true;
 }
 
-void untrack_private_fd_locked(int fd) {
+void untrack_internal_fd_locked(int fd) {
+  if (fd < 0) return;
   const int off = fd - fileport::kPrivate;
   if (off >= 0 && off < kTrackedPrivateFds) {
     g_private_bits[off / 64].fetch_and(~(1ull << (off % 64)), std::memory_order_release);
     return;
   }
+  const int encoded = fd + 1;
   for (auto& slot : g_private_overflow) {
-    if (slot.load(std::memory_order_relaxed) == fd) {
+    if (slot.load(std::memory_order_relaxed) == encoded) {
       slot.store(0, std::memory_order_release);
+      g_overflow_count.fetch_sub(1, std::memory_order_release);
       return;
     }
   }
@@ -264,9 +277,9 @@ void close_private_fd_locked(int fd) {
   if (fd < 0) return;
   const int saved = errno;
   // Close while still marked internal so concurrent guest close()/dup2() cannot steal the slot,
-  // then clear the bit under g_fd_lock before another GPU thread can reuse the number.
+  // then clear tracking under g_fd_lock before another GPU thread can reuse the number.
   ::close(fd);
-  if (fd >= fileport::kPrivate) untrack_private_fd_locked(fd);
+  untrack_internal_fd_locked(fd);
   errno = saved;
 }
 
@@ -286,9 +299,10 @@ void close_all_tracked_private_fds_locked() {
     }
   }
   for (auto& slot : g_private_overflow) {
-    const int fd = slot.exchange(0, std::memory_order_acq_rel);
-    if (fd >= fileport::kPrivate) ::close(fd);
+    const int encoded = slot.exchange(0, std::memory_order_acq_rel);
+    if (encoded > 0) ::close(encoded - 1);
   }
+  g_overflow_count.store(0, std::memory_order_release);
 }
 
 // This process's client at the host (g_lock).
@@ -347,18 +361,25 @@ bool connect_host(int fd) {
 }
 
 // Moves a GPU descriptor into the private range (>= fileport::kPrivate) and marks it
-// internal before returning so is_internal_fd() protects it prior to any blocking host I/O.
-// Always closes `fd` on failure and preserves errno.
-int promote_private_fd(int fd) {
+// internal while holding g_fd_lock. Always closes `fd` on failure and preserves errno.
+int promote_private_fd_locked(int fd) {
   if (fd < 0) return -1;
-  std::lock_guard<std::mutex> hold(g_fd_lock);
   if (fd >= fileport::kPrivate) {
-    track_private_fd_locked(fd);
+    if (!track_internal_fd_locked(fd)) {
+      ::close(fd);
+      errno = ENOMEM;
+      return -1;
+    }
     return fd;
   }
   const int high = fcntl(fd, F_DUPFD_CLOEXEC, fileport::kPrivate);
   const int err = errno;
-  if (high >= 0) track_private_fd_locked(high);
+  if (high >= 0 && !track_internal_fd_locked(high)) {
+    ::close(high);
+    ::close(fd);
+    errno = ENOMEM;
+    return -1;
+  }
   ::close(fd);
   if (high < 0) {
     errno = err;
@@ -367,13 +388,46 @@ int promote_private_fd(int fd) {
   return high;
 }
 
-int dial(bool private_fd = true) {
-  int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
-  if (fd < 0) return -1;
-  if (private_fd) {
-    fd = promote_private_fd(fd);
-    if (fd < 0) return -1;
+// Creates a host link socket atomically with private promotion and internal-fd tracking under
+// g_fd_lock so concurrent fork() never inherits an untracked low socket. When allow_low_fallback
+// is set and private slots are exhausted, keeps the low socket tracked as internal (uncached)
+// and records the promotion error in *promote_err.
+int create_gpu_socket(bool private_fd, bool allow_low_fallback = false, int* promote_err = nullptr) {
+  if (promote_err) *promote_err = 0;
+  if (!private_fd) return socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+  std::lock_guard<std::mutex> hold(g_fd_lock);
+  const int raw = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+  if (raw < 0) return -1;
+  if (raw >= fileport::kPrivate) {
+    if (!track_internal_fd_locked(raw)) {
+      ::close(raw);
+      errno = ENOMEM;
+      return -1;
+    }
+    return raw;
   }
+  const int high = fcntl(raw, F_DUPFD_CLOEXEC, fileport::kPrivate);
+  if (high >= 0) {
+    if (!track_internal_fd_locked(high)) {
+      ::close(high);
+      ::close(raw);
+      errno = ENOMEM;
+      return -1;
+    }
+    ::close(raw);
+    return high;
+  }
+  const int err = errno;
+  if (promote_err) *promote_err = err;
+  if (allow_low_fallback && track_internal_fd_locked(raw)) return raw;
+  ::close(raw);
+  errno = err;
+  return -1;
+}
+
+int dial(bool private_fd = true) {
+  const int fd = create_gpu_socket(private_fd);
+  if (fd < 0) return -1;
   if (!connect_host(fd)) {
     const int err = errno;
     if (private_fd) close_private_fd(fd);
@@ -384,10 +438,14 @@ int dial(bool private_fd = true) {
   return fd;
 }
 
-// One request and its reply. The reply's bytes past its header land in `bytes`, a file it
-// carries in *passed.
+// One request and its reply. The reply's bytes past its header land in `bytes`. When `passed`
+// is non-null, polls outside g_fd_lock and runs non-blocking recvmsg + private-fd promotion
+// atomically under g_fd_lock so concurrent fork() cannot inherit an untracked SCM_RIGHTS fd;
+// a promotion failure leaves *passed == -1 and sets *promote_err.
 bool exchange(int fd, const gpulink::Request& rq, const void* struct_in, gpulink::Reply& rp,
-              std::vector<uint8_t>& bytes, int* passed = nullptr) {
+              std::vector<uint8_t>& bytes, int* passed = nullptr, int* promote_err = nullptr) {
+  if (passed) *passed = -1;
+  if (promote_err) *promote_err = 0;
   iovec out[2] = {{const_cast<gpulink::Request*>(&rq), sizeof rq},
                   {const_cast<void*>(struct_in), rq.struct_in_size}};
   msghdr msg{};
@@ -410,30 +468,67 @@ bool exchange(int fd, const gpulink::Request& rq, const void* struct_in, gpulink
   }
   iovec in = {recv_buf, recv_cap};
   alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))];
-  msghdr reply{};
-  reply.msg_iov = &in;
-  reply.msg_iovlen = 1;
-  reply.msg_control = control;
-  reply.msg_controllen = sizeof control;
-  do n = recvmsg(fd, &reply, MSG_CMSG_CLOEXEC);
-  while (n < 0 && errno == EINTR);
-  if (n < 0) return false;  // No control message was received.
-  int got = -1;
-  for (cmsghdr* cm = CMSG_FIRSTHDR(&reply); cm; cm = CMSG_NXTHDR(&reply, cm))
-    if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS &&
-        cm->cmsg_len >= CMSG_LEN(sizeof got))
-      memcpy(&got, CMSG_DATA(cm), sizeof got);
-  bool ok = n >= static_cast<ssize_t>(sizeof rp) && (reply.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) == 0;
-  if (ok) {
-    memcpy(&rp, recv_buf, sizeof rp);
-    ok = sizeof rp + rp.struct_out_size == static_cast<size_t>(n) && rp.scalars_out <= gpulink::kScalars;
+  bool ok = false;
+  if (passed) {
+    while (true) {
+      pollfd pfd{fd, POLLIN, 0};
+      int pr;
+      do pr = poll(&pfd, 1, -1);
+      while (pr < 0 && errno == EINTR);
+      if (pr < 0) return false;
+      std::lock_guard<std::mutex> hold(g_fd_lock);
+      msghdr reply{};
+      reply.msg_iov = &in;
+      reply.msg_iovlen = 1;
+      reply.msg_control = control;
+      reply.msg_controllen = sizeof control;
+      n = recvmsg(fd, &reply, MSG_CMSG_CLOEXEC | MSG_DONTWAIT);
+      if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+      if (n < 0) return false;
+      int got = -1;
+      for (cmsghdr* cm = CMSG_FIRSTHDR(&reply); cm; cm = CMSG_NXTHDR(&reply, cm))
+        if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS &&
+            cm->cmsg_len >= CMSG_LEN(sizeof got))
+          memcpy(&got, CMSG_DATA(cm), sizeof got);
+      ok = n >= static_cast<ssize_t>(sizeof rp) && (reply.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) == 0;
+      if (ok) {
+        memcpy(&rp, recv_buf, sizeof rp);
+        ok = sizeof rp + rp.struct_out_size == static_cast<size_t>(n) && rp.scalars_out <= gpulink::kScalars;
+      }
+      if (ok && got >= 0) {
+        const int promoted = promote_private_fd_locked(got);
+        if (promoted >= 0) *passed = promoted;
+        else if (promote_err) *promote_err = errno;
+      } else if (got >= 0) {
+        ::close(got);
+      }
+      break;
+    }
+  } else {
+    msghdr reply{};
+    reply.msg_iov = &in;
+    reply.msg_iovlen = 1;
+    reply.msg_control = control;
+    reply.msg_controllen = sizeof control;
+    do n = recvmsg(fd, &reply, MSG_CMSG_CLOEXEC);
+    while (n < 0 && errno == EINTR);
+    if (n < 0) return false;
+    int got = -1;
+    for (cmsghdr* cm = CMSG_FIRSTHDR(&reply); cm; cm = CMSG_NXTHDR(&reply, cm))
+      if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS &&
+          cm->cmsg_len >= CMSG_LEN(sizeof got))
+        memcpy(&got, CMSG_DATA(cm), sizeof got);
+    if (got >= 0) ::close(got);
+    ok = n >= static_cast<ssize_t>(sizeof rp) && (reply.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) == 0;
+    if (ok) {
+      memcpy(&rp, recv_buf, sizeof rp);
+      ok = sizeof rp + rp.struct_out_size == static_cast<size_t>(n) && rp.scalars_out <= gpulink::kScalars;
+    }
   }
   if (ok) {
     if (rp.struct_out_size) bytes.assign(recv_buf + sizeof rp, recv_buf + n);
     else bytes.clear();
   }
-  if (ok && passed) *passed = got;
-  else if (got >= 0) ::close(got);
   return ok;
 }
 
@@ -464,24 +559,20 @@ int take_connection(uint32_t* generation, bool require_open = false) {
   gpulink::Reply rp{};
   std::vector<uint8_t> bytes;
   int region = -1;
-  if (!exchange(fd, rq, nullptr, rp, bytes, &region) || rp.result != 0 || (!g_client && region < 0)) {
-    if (region >= 0) ::close(region);
+  int promote_err = 0;
+  if (!exchange(fd, rq, nullptr, rp, bytes, &region, &promote_err) || rp.result != 0 ||
+      (!g_client && region < 0)) {
+    if (region >= 0) close_private_fd(region);
     close_private_fd(fd);
+    if (promote_err) log_promote_failure("GPU region", promote_err);
     return -1;
   }
   if (!g_client) {
-    region = promote_private_fd(region);
-    if (region < 0) {
-      const int err = errno;
-      close_private_fd(fd);
-      log_promote_failure("GPU region", err);
-      return -1;
-    }
     g_client = rp.client;
     g_key = rp.key;
     g_region_fd = region;
   } else if (region >= 0) {
-    ::close(region);
+    close_private_fd(region);
   }
   g_busy.push_back(fd);
   return fd;
@@ -546,7 +637,8 @@ void close_plain_locked() {
 
 void give_plain(int fd, bool good) {
   std::lock_guard<std::mutex> hold(g_plain_lock);
-  if (good && g_plain.size() < 4) {
+  // Never cache a low one-shot fallback socket in the idle pool.
+  if (good && fd >= fileport::kPrivate && g_plain.size() < 4) {
     g_plain.push_back(fd);
     return;
   }
@@ -564,22 +656,15 @@ int take_plain() {
       g_plain.pop_back();
       return fd;
     }
-    // Track every plain socket under g_plain_lock before connecting so fork sees in-flight
-    // connections while keeping blocking host I/O outside the lock.
-    fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
-    if (fd < 0) return -1;
-    fd = promote_private_fd(fd);
-    if (fd < 0) {
-      promote_err = errno;
-    } else {
-      g_plain_all.push_back(fd);
-    }
+    // Track every plain socket under g_plain_lock + g_fd_lock before connecting so fork sees
+    // in-flight connections while keeping blocking host I/O outside both locks. Under private
+    // slot exhaustion, keep a protected uncached low socket so one-shot surface_lock/surface_gone
+    // calls still complete instead of skipping sync or stranding surface RAM.
+    fd = create_gpu_socket(/*private_fd=*/true, /*allow_low_fallback=*/true, &promote_err);
+    if (fd >= 0) g_plain_all.push_back(fd);
   }
-  if (fd < 0) {
-    log_promote_failure("GPU plain link", promote_err);
-    errno = promote_err;
-    return -1;
-  }
+  if (promote_err) log_promote_failure("GPU plain link", promote_err);
+  if (fd < 0) return -1;
   if (connect_host(fd)) return fd;
   give_plain(fd, false);
   return -1;
@@ -1107,24 +1192,21 @@ bool surface_ram(int* fd, uint64_t* size) {
       gpulink::Reply rp{};
       std::vector<uint8_t> bytes;
       int file = -1;
-      if (exchange(link, rq, nullptr, rp, bytes, &file)) {
+      int promote_err = 0;
+      if (exchange(link, rq, nullptr, rp, bytes, &file, &promote_err)) {
         if (rp.result != 0 || rp.out[0] == 0) {
-          if (file >= 0) ::close(file);
+          if (file >= 0) close_private_fd(file);
           g_ram_fd = -2;
         } else if (file >= 0) {
-          file = promote_private_fd(file);
-          if (file >= 0) {
-            g_ram_fd = file;
-            g_ram_size = rp.out[0];
+          g_ram_fd = file;
+          g_ram_size = rp.out[0];
+        } else if (promote_err) {
+          if (promote_err == EINVAL) {
+            logf("ikernel: could not move surface RAM fd above %d: %s (errno %d)", fileport::kPrivate,
+                 strerror(promote_err), promote_err);
+            g_ram_fd = -2;
           } else {
-            const int err = errno;
-            if (err == EINVAL) {
-              logf("ikernel: could not move surface RAM fd above %d: %s (errno %d)", fileport::kPrivate,
-                   strerror(err), err);
-              g_ram_fd = -2;
-            } else {
-              log_promote_failure("surface RAM", err);
-            }
+            log_promote_failure("surface RAM", promote_err);
           }
         }
       }
@@ -1134,6 +1216,8 @@ bool surface_ram(int* fd, uint64_t* size) {
       logf("ikernel: could not move surface RAM host link above %d: %s (errno %d)", fileport::kPrivate,
            strerror(err), err);
       g_ram_fd = -2;
+    } else if (errno == EMFILE || errno == ENFILE) {
+      log_promote_failure("surface RAM host link", errno);
     }
   }
   if (g_ram_fd < 0) return false;
@@ -1142,13 +1226,18 @@ bool surface_ram(int* fd, uint64_t* size) {
   return true;
 }
 
+FdGuard::FdGuard() { g_fd_lock.lock(); }
+FdGuard::~FdGuard() { g_fd_lock.unlock(); }
+
 bool is_internal_fd(int fd) {
-  if (fd < fileport::kPrivate) return false;
+  if (fd < 0) return false;
   const int off = fd - fileport::kPrivate;
-  if (off < kTrackedPrivateFds)
+  if (off >= 0 && off < kTrackedPrivateFds)
     return (g_private_bits[off / 64].load(std::memory_order_acquire) & (1ull << (off % 64))) != 0;
+  if (g_overflow_count.load(std::memory_order_acquire) == 0) return false;
+  const int encoded = fd + 1;
   for (const auto& slot : g_private_overflow)
-    if (slot.load(std::memory_order_acquire) == fd) return true;
+    if (slot.load(std::memory_order_acquire) == encoded) return true;
   return false;
 }
 
