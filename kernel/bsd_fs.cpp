@@ -1399,10 +1399,38 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = host(mkfifo(hp, static_cast<mode_t>(a[1])));
       return true;
     case B_pathconf: case B_fpathconf: {
-      // _PC_LINK_MAX 1, NAME_MAX 4, PATH_MAX 5, PIPE_BUF 6, CASE_SENSITIVE 11, ...
-      static const int64_t kVals[] = {0, 32767, 255, 255, 255, 1024, 512, 1, 0, 0, 0, 1, 1, 64};
-      int64_t name = static_cast<int64_t>(a[1]);
-      *out = Sys::ok(name >= 0 && name < 14 ? static_cast<uint64_t>(kVals[name]) : 0);
+      struct stat st;
+      if (n == B_pathconf) {
+        if ((e = copy_in_path(a[0], gpath)) || (e = path::resolve(gpath, true, hp))) {
+          *out = Sys::fail(e);
+          return true;
+        }
+        if (stat(hp, &st)) {
+          int error = errno;
+          if (error != ENOENT || !synthetic_device(hp)) {
+            *out = Sys::fail(d::err(error));
+            return true;
+          }
+        }
+      } else if (fstat(static_cast<int>(a[0]), &st)) {
+        *out = Sys::fail(d::err(errno));
+        return true;
+      }
+      // Darwin unistd.h selector order. APFS values observed with pathconf
+      // on macOS, except that the guest filesystem is case-sensitive.
+      static constexpr int limits[] = {
+          -1, 32767, -1, -1, 255, 1024, 512, 200112, 200112, -1,  // through _PC_VDISABLE
+          255, 1, 1, 1, 0, 1, 1, 1, 56, 0,  // _PC_NAME_CHARS_MAX through _PC_PRIO_IO
+          4096, 65536, 4096, 4096, 255, 0, 56, 4096,  // through _PC_MIN_HOLE_SIZE
+      };
+      unsigned name = static_cast<unsigned>(a[1]);
+      // Pipes and sockets only have an atomic write limit (_PC_PIPE_BUF).
+      if (name >= std::size(limits) || limits[name] < 0 ||
+          (n == B_fpathconf && name != 6 &&
+           (S_ISSOCK(st.st_mode) || (S_ISFIFO(st.st_mode) && is_anonymous_pipe(static_cast<int>(a[0]))))))
+        *out = Sys::fail(d::EINVAL_);
+      else
+        *out = Sys::ok(static_cast<uint64_t>(limits[name]));
       return true;
     }
     case B_getattrlist: case B_getattrlistat: case B_fgetattrlist: {
@@ -1533,7 +1561,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = host(fd);
       return true;
     }
-    case B_sem_close: *out = host(close(static_cast<int>(a[0]))); return true;
+    case B_sem_close: *out = host(close_guest_slot(static_cast<int>(a[0]))); return true;
     case B_sem_wait: case B_sem_wait_nocancel: case B_sem_trywait: case B_sem_post: {
       void* m = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, static_cast<int>(a[0]), 0);
       if (m == MAP_FAILED) { *out = Sys::fail(d::EINVAL_); return true; }
@@ -1622,17 +1650,23 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_setxattr: case B_fsetxattr: {
       char nm[256];
       if ((e = xattr_name(gstr(a[1]), nm, sizeof nm))) { *out = Sys::fail(e); return true; }
+      // Darwin sys/xattr.h: CREATE and REPLACE are 2 and 4. Let the
+      // host check existence in the same operation that writes the value.
+      if ((a[5] & 6) == 6) { *out = Sys::fail(d::EINVAL_); return true; }
+      int flags = (a[5] & 2) ? XATTR_CREATE : (a[5] & 4) ? XATTR_REPLACE : 0;
       int r;
       if (n == B_fsetxattr) {
         if (d::is_macos_sealed_fd(static_cast<int>(a[0]))) { *out = Sys::fail(d::EROFS_); return true; }
-        r = fsetxattr(static_cast<int>(a[0]), nm, gp<void>(a[2]), a[3], 0);
+        r = fsetxattr(static_cast<int>(a[0]), nm, gp<void>(a[2]), a[3], flags);
       } else {
         if ((e = path::resolve(gstr(a[0]), !(a[5] & 1), hp))) { *out = Sys::fail(e); return true; }
         if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
-        r = (a[5] & 1) ? lsetxattr(hp, nm, gp<void>(a[2]), a[3], 0)
-                       : setxattr(hp, nm, gp<void>(a[2]), a[3], 0);
+        r = (a[5] & 1) ? lsetxattr(hp, nm, gp<void>(a[2]), a[3], flags)
+                       : setxattr(hp, nm, gp<void>(a[2]), a[3], flags);
       }
-      *out = (r < 0 && (errno == ENOTSUP || errno == EOPNOTSUPP)) ? Sys::ok() : host(r);
+      if (r < 0 && errno == ENODATA) *out = Sys::fail(d::ENOATTR_);
+      else if (r < 0 && !flags && (errno == ENOTSUP || errno == EOPNOTSUPP)) *out = Sys::ok();
+      else *out = host(r);
       return true;
     }
     case B_removexattr: case B_fremovexattr: {
@@ -1652,7 +1686,60 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = host(r);
       return true;
     }
-    case B_listxattr: case B_flistxattr: *out = Sys::ok(0); return true;
+    case B_listxattr: case B_flistxattr: {
+      // Darwin sys/xattr.h: XATTR_NOFOLLOW, XATTR_NOFOLLOW_ANY and
+      // XATTR_RESOLVE_BENEATH. As for getattrlist, don't weaken a restricted lookup.
+      bool no_links = a[3] & 0x40;
+      bool follow = !no_links && !(a[3] & 1);
+      if (n == B_listxattr && (a[3] & 0x80)) { *out = Sys::fail(d::ENOTSUP_); return true; }
+      if (n == B_listxattr &&
+          ((e = copy_in_path(a[0], gpath)) ||
+           (e = path::resolve(gpath, follow, hp, nullptr, nullptr, no_links)))) {
+        *out = Sys::fail(e);
+        return true;
+      }
+      auto list = [&](char* buf, size_t size) {
+        if (n == B_flistxattr) {
+          int fd = static_cast<int>(a[0]);
+          ssize_t result = flistxattr(fd, buf, size);
+          if (result >= 0 || errno != EBADF) return result;
+          // O_SYMLINK uses O_PATH. Follow the proc magic link directly
+          // to the held inode, never resolve the original pathname.
+          int flags = fcntl(fd, F_GETFL);
+          if (flags < 0 || !(flags & O_PATH)) return result;
+          char proc[64];
+          snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+          return listxattr(proc, buf, size);
+        }
+        return follow ? listxattr(hp, buf, size) : llistxattr(hp, buf, size);
+      };
+      // Fetch the host list even for size queries: only guest attributes
+      // count. Retry at the Linux list limit if the common case doesn't fit.
+      char small[512];
+      char* names = small;
+      std::vector<char> large;
+      ssize_t bytes = list(names, sizeof small);
+      if (bytes < 0 && errno == ERANGE) {
+        large.resize(65536);
+        names = large.data();
+        bytes = list(names, large.size());
+      }
+      if (bytes < 0) { *out = Sys::fail(d::err(errno)); return true; }
+      size_t used = 0;
+      for (char* cur = names; cur < names + bytes;) {
+        size_t len = strlen(cur) + 1;
+        // Match the clone path: omit host namespaces and private iDroid metadata.
+        if (!strncmp(cur, "user.", 5) && strncmp(cur, "user.idroid.", 12)) {
+          memmove(names + used, cur + 5, len - 5);
+          used += len - 5;
+        }
+        cur += len;
+      }
+      if (a[1] && a[2] && used > a[2]) *out = Sys::fail(d::ERANGE_);
+      else if (a[1] && a[2] && used && !copy_out(a[1], names, used)) *out = Sys::fail(d::EFAULT_);
+      else *out = Sys::ok(used);
+      return true;
+    }
     case B_setsid: *out = proc::setsid(); return true;
     case B_getsid: *out = proc::getsid(static_cast<int32_t>(a[0])); return true;
     case B_setpgid: *out = proc::setpgid(static_cast<int32_t>(a[0]), static_cast<int32_t>(a[1])); return true;

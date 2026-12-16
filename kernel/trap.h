@@ -47,6 +47,8 @@ uint64_t mach(Ctx& c, int num, const uint64_t* a);
 
 // In a forked child: forget the parent's psynch mutex handoffs.
 void reset_sync_after_fork();
+bool synthetic_device(const char* host_path);
+bool is_anonymous_pipe(int fd);
 
 // NECP result readiness and lifetime (bsd_net.cpp) and effective en0 IPv4 (bsd_if.cpp).
 uint32_t net_ipv4_source();
@@ -76,6 +78,11 @@ bool entitlement(const char* guest_path, const char* key, char* out, size_t cap)
 
 // Shared lock for file status flag changes, initialized before the first fork.
 void init_status_lock();
+
+// Serialize close and replacement against file range operations.
+void reset_fd_slots_after_fork();
+int close_guest_slot(int fd);
+int replace_guest_slot(int from, int to, int flags);
 
 // Shared (fsid, inode) -> guest path cache in shm (bsd_fs.cpp), used by fsgetpath /
 // openbyid_np to resolve file-reference URLs and bookmarks across processes.

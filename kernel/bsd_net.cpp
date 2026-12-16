@@ -2708,7 +2708,11 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       return Sys::fail(d::err(errno));
     return option_result(a, value);
   }
-  if (domain != AF_INET && domain != AF_INET6 &&
+  // Local sockets also have real send/receive deadlines and readable data.
+  // Use the same Darwin timeval and SO_NREAD conversions as Internet sockets.
+  const bool local_io = domain == AF_UNIX && level == 0xffff &&
+                        (opt == 0x1005 || opt == 0x1006 || (get && opt == 0x1020));
+  if (domain != AF_INET && domain != AF_INET6 && !local_io &&
       !(domain == AF_UNIX && level == 0xffff && lo_bound_port(fd) >= 0) && !type_query) {
     // Local socket pairs and inert control sockets have advisory options.
     if (get && a[3] && a[4]) {

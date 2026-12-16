@@ -79,6 +79,7 @@ pid_t fork_guest() {
   vm::after_fork();
   if (child == 0) {
     shm::reset_after_fork();
+    trap::reset_fd_slots_after_fork();
     path::fork_child();
   }
   iosurface::after_fork(child == 0);
@@ -1417,7 +1418,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
             if (path::has_nofollow_prefix(gpth)) lflags |= O_NOFOLLOW;
             int nfd = open(hp, lflags, mode);
             if (nfd >= 0 && nfd != fd) {
-              if (dup2(nfd, fd) >= 0) {
+              if (trap::replace_guest_slot(nfd, fd, 0) >= 0) {
                 if (setexec) kevent::fd_gone(fd);
                 trap::net_fd_closed(fd);
               }
@@ -1426,11 +1427,11 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
           }
           break;
         }
-        case 1: close(fd); break;                                      // CLOSE
+        case 1: trap::close_guest_slot(fd); break;                                      // CLOSE
         case 2: {  // DUP2
           int nfd;
           memcpy(&nfd, act + 8, 4);
-          if (dup2(fd, nfd) >= 0 && fd != nfd) {
+          if (trap::replace_guest_slot(fd, nfd, 0) >= 0 && fd != nfd) {
             if (setexec) kevent::fd_duplicated(fd, nfd);
             trap::net_fd_closed(nfd);
             trap::necp_duplicated(fd, nfd);
@@ -1450,7 +1451,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       if (!keep[fd] && fd != kLogFd) {
         if (setexec) kevent::fd_gone(fd);
         trap::net_fd_closed(fd);
-        close(fd);
+        trap::close_guest_slot(fd);
       }
   }
   if (flags & 0x400) (void)proc::setsid();  // POSIX_SPAWN_SETSID
