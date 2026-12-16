@@ -71,6 +71,7 @@ struct Surface {
   bool on_gpu;                // the GPU was asked to work on it in place
   bool no_ram_reuse;          // a holder failed to isolate its mapping: keep RAM range reserved
   int32_t deferred_host_pid;  // >0: self-exit left GPU sockets open; finish_dead after it exits
+  int32_t reap_claimant_pid;  // >0: host pid currently running finish_dead for this deferred surface
   uint64_t ram_at, ram_len;
 };
 
@@ -112,6 +113,19 @@ std::atomic<bool> g_gpu_disconnected{true};
 // scratch pages during teardown (kPending until isolated; kFailed if an mmap failed).
 enum class IsolateState : uint8_t { kPending, kOk, kFailed };
 std::atomic<IsolateState> g_isolate_state{IsolateState::kPending};
+// Bumped on exec and child fork so a stale pre-exec thread cannot map reused surface RAM
+// or drop references owned by the new image.
+std::atomic<uint64_t> g_image_gen{1};
+std::atomic<BeforeAttachHook> g_before_attach_hook{nullptr};
+std::atomic<ScratchRemapHook> g_scratch_remap_hook{nullptr};
+
+bool remap_to_scratch(uint64_t addr, uint64_t len) {
+  if (auto hook = g_scratch_remap_hook.load(std::memory_order_acquire)) {
+    return hook(addr, len);
+  }
+  return mmap(reinterpret_cast<void*>(addr), len, PROT_READ | PROT_WRITE,
+              MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) != MAP_FAILED;
+}
 
 bool self_exit_gpu_pending() {
   return g_tearing_down.load(std::memory_order_acquire) &&
@@ -175,8 +189,9 @@ Owner current_owner() {
   return refresh_owner();
 }
 
-// This process's mappings (g_local_lock: its threads make and drop them at the same time,
-// the one that shows the display's swaps among them).
+// This process's mappings (threads make and drop them concurrently, including the
+// display thread). Kept behind an atomic pointer so exec can swap in a fresh empty
+// state if a stuck sibling holds the old lock past the isolation timeout.
 struct Local {
   uint32_t id;
   uint64_t addr, len;
@@ -185,14 +200,21 @@ struct Local {
   bool in_ram;
   uint64_t ram_at;
 };
-std::mutex g_local_lock;
-std::vector<Local> g_local;
-thread_local bool t_holding_local_lock = false;
+struct LocalState {
+  std::mutex lock;
+  std::vector<Local> entries;
+};
+LocalState g_initial_local;
+std::atomic<LocalState*> g_local_state{&g_initial_local};
+thread_local LocalState* t_locked_local_state = nullptr;
 
 struct LocalHold {
+  LocalState* st;
   std::unique_lock<std::mutex> lock;
-  LocalHold() : lock(g_local_lock) { t_holding_local_lock = true; }
-  ~LocalHold() { t_holding_local_lock = false; }
+  LocalHold() : st(g_local_state.load(std::memory_order_acquire)), lock(st->lock) {
+    t_locked_local_state = st;
+  }
+  ~LocalHold() { t_locked_local_state = nullptr; }
   LocalHold(const LocalHold&) = delete;
   LocalHold& operator=(const LocalHold&) = delete;
 };
@@ -201,30 +223,31 @@ std::atomic<uint32_t>* word(const Local& l, uint64_t off) {
   return reinterpret_cast<std::atomic<uint32_t>*>(l.addr + off);
 }
 
-bool lock_local(bool bounded) {
-  if (t_holding_local_lock) return false;
+LocalState* lock_local(bool bounded) {
+  LocalState* st = g_local_state.load(std::memory_order_acquire);
+  if (t_locked_local_state == st) return nullptr;
   if (!bounded) {
-    g_local_lock.lock();
-    t_holding_local_lock = true;
-    return true;
+    st->lock.lock();
+    t_locked_local_state = st;
+    return st;
   }
-  if (g_local_lock.try_lock()) {
-    t_holding_local_lock = true;
-    return true;
+  if (st->lock.try_lock()) {
+    t_locked_local_state = st;
+    return st;
   }
   timespec start{};
   clock_gettime(CLOCK_MONOTONIC, &start);
   const int64_t deadline_ns = static_cast<int64_t>(start.tv_sec) * 1000000000ll + start.tv_nsec + 50000000ll;
   while (true) {
     usleep(100);
-    if (g_local_lock.try_lock()) {
-      t_holding_local_lock = true;
-      return true;
+    if (st->lock.try_lock()) {
+      t_locked_local_state = st;
+      return st;
     }
     timespec now{};
     clock_gettime(CLOCK_MONOTONIC, &now);
     const int64_t now_ns = static_cast<int64_t>(now.tv_sec) * 1000000000ll + now.tv_nsec;
-    if (now_ns >= deadline_ns) return false;
+    if (now_ns >= deadline_ns) return nullptr;
   }
 }
 
@@ -235,7 +258,8 @@ bool isolate_local_mappings(bool bounded) {
   const IsolateState st = g_isolate_state.load(std::memory_order_acquire);
   if (st == IsolateState::kOk) return true;
   if (st == IsolateState::kFailed) return false;
-  if (!lock_local(bounded)) {
+  LocalState* ls = lock_local(bounded);
+  if (!ls) {
     IsolateState expected = IsolateState::kPending;
     g_isolate_state.compare_exchange_strong(expected, IsolateState::kFailed,
                                             std::memory_order_acq_rel, std::memory_order_acquire);
@@ -243,8 +267,8 @@ bool isolate_local_mappings(bool bounded) {
   }
   const IsolateState after = g_isolate_state.load(std::memory_order_acquire);
   if (after != IsolateState::kPending) {
-    t_holding_local_lock = false;
-    g_local_lock.unlock();
+    t_locked_local_state = nullptr;
+    ls->lock.unlock();
     return after == IsolateState::kOk;
   }
   bool ok = true;
@@ -252,10 +276,9 @@ bool isolate_local_mappings(bool bounded) {
   uint32_t failed_ids[64];
   size_t nfailed = 0;
   std::vector<uint32_t> failed_extra;
-  for (const auto& l : g_local) {
+  for (const auto& l : ls->entries) {
     if (!l.in_ram) continue;
-    if (mmap(reinterpret_cast<void*>(l.addr), l.len, PROT_READ | PROT_WRITE,
-             MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) != MAP_FAILED) {
+    if (remap_to_scratch(l.addr, l.len)) {
       remapped = true;
     } else {
       ok = false;
@@ -263,11 +286,11 @@ bool isolate_local_mappings(bool bounded) {
       else failed_extra.push_back(l.id);
     }
   }
-  g_local.clear();
+  ls->entries.clear();
   if (remapped) memobj::bump_maps_gen();
   g_isolate_state.store(ok ? IsolateState::kOk : IsolateState::kFailed, std::memory_order_release);
-  t_holding_local_lock = false;
-  g_local_lock.unlock();
+  t_locked_local_state = nullptr;
+  ls->lock.unlock();
   if (!ok && g) {
     shm::Hold h(g->lock);
     for (size_t i = 0; i < nfailed; ++i) mark_no_ram_reuse_locked(failed_ids[i]);
@@ -622,7 +645,8 @@ bool ram_room(uint64_t len, uint64_t size, uint64_t* at) {
 // This process's mapping of surface id, as it is now.
 bool local(uint32_t id, Local* out) {
   LocalHold hold;
-  for (auto& l : g_local)
+  if (hold.st != g_local_state.load(std::memory_order_acquire)) return false;
+  for (auto& l : hold.st->entries)
     if (l.id == id) { *out = l; return true; }
   return false;
 }
@@ -664,18 +688,25 @@ bool layout_rows(uint64_t width, uint64_t height, uint64_t ew, uint64_t eh, uint
   return lead <= size && min_extent <= size - lead;
 }
 
+enum class AttachResult { kOk, kFailed, kStaleGen };
+
 // Maps surface id here (or adds a reference to its mapping): its own file, or with `in_ram`
 // its part of the surface RAM from `ram_at`.
-bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_ram = false, uint64_t ram_at = 0,
-            bool tracked = true) {
+AttachResult attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_ram, uint64_t ram_at,
+                    bool tracked, uint64_t gen) {
   LocalHold hold;
-  if (g_tearing_down.load(std::memory_order_acquire)) return false;
-  for (auto& l : g_local)
+  if (g_image_gen.load(std::memory_order_acquire) != gen ||
+      hold.st != g_local_state.load(std::memory_order_acquire)) {
+    return AttachResult::kStaleGen;
+  }
+  if (g_tearing_down.load(std::memory_order_acquire)) return AttachResult::kFailed;
+  auto& entries = hold.st->entries;
+  for (auto& l : entries)
     if (l.id == id) {
       l.refs++;
       if (!tracked) l.untracked_refs++;
       *out = l;
-      return true;
+      return AttachResult::kOk;
     }
   char f[path::kMax + 64];
   uint64_t len = kStatePage + alloc_size;
@@ -685,7 +716,7 @@ bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_r
     if (!gpu::surface_ram(&fd, &ram_size) || ram_at > ram_size || len > ram_size - ram_at) {
       logf("ikernel: IOSurface %u: no surface RAM here for its %llu bytes at %#llx", id, (unsigned long long)len,
            (unsigned long long)ram_at);
-      return false;
+      return AttachResult::kFailed;
     }
   } else {
     if (create) mkdir(path::shm_dir(), 0777);
@@ -694,7 +725,7 @@ bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_r
     if (fd < 0 || (create && ftruncate(fd, static_cast<off_t>(len)) != 0)) {
       logf("ikernel: IOSurface %u: %s: %s", id, f, strerror(errno));
       if (fd >= 0) close(fd);
-      return false;
+      return AttachResult::kFailed;
     }
   }
   uint64_t addr = vm::allocate(len, vm::kHeapRangeLo);
@@ -704,7 +735,7 @@ bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_r
   if (!in_ram) close(fd);  // (the surface RAM's file is the process's, kept)
   if (r == MAP_FAILED) {
     if (addr) vm::release(addr, len);
-    return false;
+    return AttachResult::kFailed;
   }
   memobj::bump_maps_gen();
   Local created{id, addr, len, 1, tracked ? 0 : 1, in_ram, ram_at};
@@ -714,21 +745,26 @@ bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_r
     *reinterpret_cast<uint8_t*>(created.addr + kStDisplayable) = 1;
     word(created, kStSeed)->store(1);
   }
-  g_local.push_back(created);
+  entries.push_back(created);
   *out = created;
-  return true;
+  return AttachResult::kOk;
 }
 
-bool detach(uint32_t id, bool* was_tracked = nullptr) {
+bool detach(uint32_t id, uint64_t gen, bool* was_tracked = nullptr) {
   LocalHold hold;
-  for (size_t i = 0; i < g_local.size(); ++i) {
-    if (g_local[i].id != id) continue;
-    const bool untracked = g_local[i].untracked_refs > 0;
-    if (untracked) --g_local[i].untracked_refs;
+  if (g_image_gen.load(std::memory_order_acquire) != gen ||
+      hold.st != g_local_state.load(std::memory_order_acquire)) {
+    return false;
+  }
+  auto& entries = hold.st->entries;
+  for (size_t i = 0; i < entries.size(); ++i) {
+    if (entries[i].id != id) continue;
+    const bool untracked = entries[i].untracked_refs > 0;
+    if (untracked) --entries[i].untracked_refs;
     if (was_tracked) *was_tracked = !untracked;
-    if (--g_local[i].refs > 0) return true;
-    vm::release(g_local[i].addr, g_local[i].len);
-    g_local.erase(g_local.begin() + static_cast<long>(i));
+    if (--entries[i].refs > 0) return true;
+    vm::release(entries[i].addr, entries[i].len);
+    entries.erase(entries.begin() + static_cast<long>(i));
     return true;
   }
   return false;
@@ -776,8 +812,11 @@ void task_ref_erase_slot_locked(uint32_t hole) {
   }
 }
 
-TrackResult task_ref_add_locked(Owner o, uint32_t id, bool* full_log) {
-  if (g_tearing_down.load(std::memory_order_acquire)) return TrackResult::kRejected;
+TrackResult task_ref_add_locked(Owner o, uint32_t id, uint64_t gen, bool* full_log) {
+  if (g_tearing_down.load(std::memory_order_acquire) ||
+      g_image_gen.load(std::memory_order_acquire) != gen) {
+    return TrackResult::kRejected;
+  }
   if (o.task < 0) return TrackResult::kUntracked;
   if (o.task >= ipc::kMaxTasks || o.pid <= 0) return TrackResult::kRejected;
   uint32_t idx = task_ref_hash(o.task, o.pid, id);
@@ -834,6 +873,7 @@ bool release_refs_locked(uint32_t id, int32_t count, DeadSurface* dead,
     s->dying = true;  // its part of the surface RAM stays its own for now
     if (deferred) {
       s->deferred_host_pid = static_cast<int32_t>(getpid());
+      s->reap_claimant_pid = 0;
       g->deferred_gpu_count.fetch_add(1, std::memory_order_release);
     }
   } else {
@@ -842,7 +882,7 @@ bool release_refs_locked(uint32_t id, int32_t count, DeadSurface* dead,
   return true;
 }
 
-void finish_dead(const DeadSurface& d, bool reuse_ram = true) {
+void finish_dead(const DeadSurface& d, bool reuse_ram = true, int32_t deferred_claimant = 0) {
   {
     char aux[path::kMax + 64];
     kv_file_of(d.id, aux, sizeof aux);
@@ -854,9 +894,24 @@ void finish_dead(const DeadSurface& d, bool reuse_ram = true) {
     unlink(f);
     return;
   }
+  auto complete_deferred = [&](bool free_slot) {
+    shm::Hold h(g->lock);
+    for (auto& s : g->s)
+      if (s.used && s.dying && s.id == d.id) {
+        if (deferred_claimant > 0 && s.deferred_host_pid > 0 &&
+            s.reap_claimant_pid == deferred_claimant) {
+          s.deferred_host_pid = 0;
+          s.reap_claimant_pid = 0;
+          g->deferred_gpu_count.fetch_sub(1, std::memory_order_acq_rel);
+        }
+        if (free_slot && !s.no_ram_reuse) s.used = false;
+        break;
+      }
+  };
   if (!reuse_ram || d.no_ram_reuse) {
     logf("ikernel: IOSurface %u is gone while local mappings could not be isolated: its %llu bytes stay unused",
          d.id, (unsigned long long)d.ram_len);
+    if (deferred_claimant > 0) complete_deferred(/*free_slot=*/false);
     return;
   }
   if (d.deferred) return;
@@ -865,6 +920,7 @@ void finish_dead(const DeadSurface& d, bool reuse_ram = true) {
   if (d.on_gpu && !gpu::surface_gone(d.id)) {
     logf("ikernel: IOSurface %u is gone and the GPU's host still uses its pixels: their %llu bytes stay unused",
          d.id, (unsigned long long)d.ram_len);
+    if (deferred_claimant > 0) complete_deferred(/*free_slot=*/false);
     return;
   }
   // Its memory back to the system, and zeros for the surface that takes the part next.
@@ -873,31 +929,29 @@ void finish_dead(const DeadSurface& d, bool reuse_ram = true) {
   if (gpu::surface_ram(&fd, &ram_size))
     fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, static_cast<off_t>(d.ram_at),
               static_cast<off_t>(d.ram_len));
-  shm::Hold h(g->lock);
-  for (auto& s : g->s)
-    if (s.used && s.dying && s.id == d.id) {
-      if (!s.no_ram_reuse) s.used = false;
-    }
+  complete_deferred(/*free_slot=*/true);
 }
 
 void drop_global(uint32_t id) {
   DeadSurface d{};
   bool gone = false;
-  const bool mark_no_reuse = g_isolate_state.load(std::memory_order_acquire) == IsolateState::kFailed;
   const bool defer_gpu = self_exit_gpu_pending();
   {
     shm::Hold h(g->lock);
-    gone = release_refs_locked(id, 1, &d, mark_no_reuse, defer_gpu);
+    // Never propagate process-wide isolation failure to unrelated port-only surfaces;
+    // surfaces mapped by this task are marked in isolate_local_mappings() or task_gone().
+    gone = release_refs_locked(id, 1, &d, /*mark_no_reuse=*/false, defer_gpu);
   }
   if (gone) finish_dead(d);
 }
 
-void drop_task_ref(Owner o, uint32_t id) {
+void drop_task_ref(Owner o, uint32_t id, uint64_t gen) {
   DeadSurface d{};
   bool gone = false;
   const bool defer_gpu = self_exit_gpu_pending();
   {
     shm::Hold h(g->lock);
+    if (g_image_gen.load(std::memory_order_acquire) != gen) return;
     // Only decrement the surface's global refcount if this task still owns a tracked ref;
     // task_gone() may have already drained it concurrently on process exit.
     if (!task_ref_sub_locked(o, id)) return;
@@ -947,6 +1001,7 @@ void reply(const Props& p, uint32_t id, const Local& l, std::vector<uint8_t>& ou
 }
 
 int32_t lookup(uint32_t id, std::vector<uint8_t>& out) {
+  const uint64_t gen = g_image_gen.load(std::memory_order_acquire);
   if (g_tearing_down.load(std::memory_order_acquire)) return kIOReturnNoMemory;
   const Owner owner = current_owner();
   Props p;
@@ -958,17 +1013,22 @@ int32_t lookup(uint32_t id, std::vector<uint8_t>& out) {
     shm::Hold h(g->lock);
     Surface* s = find(id);
     if (!s) return kIOReturnNotFound;
-    track = task_ref_add_locked(owner, id, &full_log);
+    track = task_ref_add_locked(owner, id, gen, &full_log);
     if (track == TrackResult::kRejected) return kIOReturnNoMemory;
     s->refs++;
     p = s->p;
     in_ram = s->in_ram, ram_at = s->ram_at;
   }
   if (full_log) log_task_ref_full();
+  if (auto hook = g_before_attach_hook.load(std::memory_order_acquire)) hook(id, false);
   Local l;
-  if (!attach(id, p.alloc_size, false, &l, in_ram, ram_at, track == TrackResult::kTracked)) {
-    if (track == TrackResult::kTracked) drop_task_ref(owner, id);
-    else drop_global(id);
+  const AttachResult ar = attach(id, p.alloc_size, false, &l, in_ram, ram_at,
+                                 track == TrackResult::kTracked, gen);
+  if (ar != AttachResult::kOk) {
+    if (ar != AttachResult::kStaleGen) {
+      if (track == TrackResult::kTracked) drop_task_ref(owner, id, gen);
+      else if (g_image_gen.load(std::memory_order_acquire) == gen) drop_global(id);
+    }
     return kIOReturnNoMemory;
   }
   reply(p, id, l, out);
@@ -1149,6 +1209,14 @@ bool layout(Props& p) {
   return layout_at(p, kRowAlign) && !planes_overlap(p);
 }
 
+void set_before_attach_hook(BeforeAttachHook hook) {
+  g_before_attach_hook.store(hook, std::memory_order_release);
+}
+
+void set_scratch_remap_hook(ScratchRemapHook hook) {
+  g_scratch_remap_hook.store(hook, std::memory_order_release);
+}
+
 void begin_exit(bool gpu_disconnected) {
   g_gpu_disconnected.store(gpu_disconnected, std::memory_order_release);
   g_tearing_down.store(true, std::memory_order_release);
@@ -1157,6 +1225,7 @@ void begin_exit(bool gpu_disconnected) {
 
 void prepare_exec() {
   g_tearing_down.store(true, std::memory_order_release);
+  g_image_gen.fetch_add(1, std::memory_order_acq_rel);
   isolate_local_mappings(/*bounded=*/true);
 }
 
@@ -1210,26 +1279,57 @@ void task_gone(int task, int32_t pid) { task_gone_internal(task, pid, std::nullo
 
 void reap_deferred(int32_t host_pid) {
   if (!g || g->deferred_gpu_count.load(std::memory_order_acquire) == 0) return;
+  const int32_t my_pid = static_cast<int32_t>(getpid());
   std::vector<DeadSurface> dead;
+  auto has_pid = [](const std::vector<int32_t>& v, int32_t p) {
+    return std::find(v.begin(), v.end(), p) != v.end();
+  };
+  auto add_unique = [&](std::vector<int32_t>& v, int32_t p) {
+    if (!has_pid(v, p)) v.push_back(p);
+  };
   if (host_pid > 0) {
-    shm::Hold h(g->lock);
-    if (g->deferred_gpu_count.load(std::memory_order_relaxed) == 0) return;
-    for (auto& s : g->s) {
-      if (!s.used || !s.dying || s.deferred_host_pid != host_pid) continue;
-      s.deferred_host_pid = 0;
-      g->deferred_gpu_count.fetch_sub(1, std::memory_order_acq_rel);
-      dead.push_back({s.id, s.in_ram, s.on_gpu, s.no_ram_reuse, false, s.ram_at, s.ram_len});
+    std::vector<int32_t> claimants;
+    {
+      shm::Hold h(g->lock);
+      if (g->deferred_gpu_count.load(std::memory_order_relaxed) == 0) return;
+      for (auto& s : g->s) {
+        if (!s.used || !s.dying || s.deferred_host_pid != host_pid) continue;
+        if (s.reap_claimant_pid == 0) {
+          s.reap_claimant_pid = my_pid;
+          dead.push_back({s.id, s.in_ram, s.on_gpu, s.no_ram_reuse, false, s.ram_at, s.ram_len});
+        } else {
+          add_unique(claimants, s.reap_claimant_pid);
+        }
+      }
+    }
+    if (!claimants.empty()) {
+      std::vector<int32_t> dead_claimants;
+      for (int32_t cpid : claimants) {
+        if (host_pid_dead(cpid)) dead_claimants.push_back(cpid);
+      }
+      if (!dead_claimants.empty()) {
+        shm::Hold h(g->lock);
+        for (auto& s : g->s) {
+          if (!s.used || !s.dying || s.deferred_host_pid != host_pid) continue;
+          if (s.reap_claimant_pid == 0 || has_pid(dead_claimants, s.reap_claimant_pid)) {
+            s.reap_claimant_pid = my_pid;
+            dead.push_back({s.id, s.in_ram, s.on_gpu, s.no_ram_reuse, false, s.ram_at, s.ram_len});
+          }
+        }
+      }
     }
   } else {
-    // Sweep deferred surfaces whose exiting host process has already died or turned zombie.
+    // Sweep deferred surfaces whose exiting host process has already died or turned zombie,
+    // retrying any whose previous reaper died before finish_dead() completed.
     std::vector<int32_t> candidates;
+    std::vector<int32_t> claimants;
     {
       shm::Hold h(g->lock);
       if (g->deferred_gpu_count.load(std::memory_order_relaxed) == 0) return;
       for (const auto& s : g->s) {
         if (!s.used || !s.dying || s.deferred_host_pid <= 0) continue;
-        if (std::find(candidates.begin(), candidates.end(), s.deferred_host_pid) == candidates.end())
-          candidates.push_back(s.deferred_host_pid);
+        add_unique(candidates, s.deferred_host_pid);
+        if (s.reap_claimant_pid > 0) add_unique(claimants, s.reap_claimant_pid);
       }
     }
     std::vector<int32_t> gone_pids;
@@ -1237,19 +1337,22 @@ void reap_deferred(int32_t host_pid) {
       if (host_pid_dead(hpid)) gone_pids.push_back(hpid);
     }
     if (gone_pids.empty()) return;
+    std::vector<int32_t> dead_claimants;
+    for (int32_t cpid : claimants) {
+      if (host_pid_dead(cpid)) dead_claimants.push_back(cpid);
+    }
     {
       shm::Hold h(g->lock);
       for (auto& s : g->s) {
         if (!s.used || !s.dying || s.deferred_host_pid <= 0) continue;
-        if (std::find(gone_pids.begin(), gone_pids.end(), s.deferred_host_pid) == gone_pids.end())
-          continue;
-        s.deferred_host_pid = 0;
-        g->deferred_gpu_count.fetch_sub(1, std::memory_order_acq_rel);
+        if (!has_pid(gone_pids, s.deferred_host_pid)) continue;
+        if (s.reap_claimant_pid != 0 && !has_pid(dead_claimants, s.reap_claimant_pid)) continue;
+        s.reap_claimant_pid = my_pid;
         dead.push_back({s.id, s.in_ram, s.on_gpu, s.no_ram_reuse, false, s.ram_at, s.ram_len});
       }
     }
   }
-  for (const auto& d : dead) finish_dead(d);
+  for (const auto& d : dead) finish_dead(d, /*reuse_ram=*/true, my_pid);
 }
 
 void init() {
@@ -1261,6 +1364,7 @@ void init() {
   memset(g->task_ref_count, 0, sizeof g->task_ref_count);
   memset(g->task_refs, 0, sizeof g->task_refs);
   refresh_owner();
+  g_image_gen.fetch_add(1, std::memory_order_acq_rel);
   g_isolate_state.store(IsolateState::kPending, std::memory_order_release);
   g_tearing_down.store(false, std::memory_order_release);
   g_gpu_disconnected.store(true, std::memory_order_release);
@@ -1273,56 +1377,80 @@ static std::atomic<uint32_t> g_fails_logged{0};
 static std::atomic<uint32_t> g_fallbacks_logged{0};
 
 void before_fork() {
-  g_local_lock.lock();
-  t_holding_local_lock = true;
+  while (true) {
+    LocalState* st = g_local_state.load(std::memory_order_acquire);
+    st->lock.lock();
+    if (g_local_state.load(std::memory_order_acquire) == st) {
+      t_locked_local_state = st;
+      return;
+    }
+    st->lock.unlock();
+  }
 }
 
 void after_fork(bool child) {
+  LocalState* st = t_locked_local_state;
+  if (!st) return;
   bool remapped = false;
   if (child) {
     // Isolate inherited in-RAM mappings with private scratch pages (without calling vm::release)
     // so a forked child cannot read or corrupt surface RAM later reused by another process.
-    for (const auto& l : g_local) {
+    // Terminate immediately if any remap fails, since the parent may already have freed and
+    // reused that range before this child runs.
+    for (const auto& l : st->entries) {
       if (!l.in_ram) continue;
-      if (mmap(reinterpret_cast<void*>(l.addr), l.len, PROT_READ | PROT_WRITE,
-               MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) != MAP_FAILED) {
+      if (remap_to_scratch(l.addr, l.len)) {
         remapped = true;
-      } else if (g) {
-        shm::Hold h(g->lock);
-        mark_no_ram_reuse_locked(l.id);
+      } else {
+        const int err = errno;
+        logf("ikernel: IOSurface %u: failed to isolate inherited surface mapping in forked child: %s",
+             l.id, strerror(err));
+        _exit(134);
       }
     }
-    g_local.clear();
+    st->entries.clear();
+    g_image_gen.fetch_add(1, std::memory_order_acq_rel);
     g_isolate_state.store(IsolateState::kPending, std::memory_order_release);
     g_tearing_down.store(false, std::memory_order_release);
     g_gpu_disconnected.store(true, std::memory_order_release);
   }
-  t_holding_local_lock = false;
-  g_local_lock.unlock();
+  t_locked_local_state = nullptr;
+  st->lock.unlock();
   if (remapped) memobj::bump_maps_gen();
 }
 
 void reset() {
   g_tearing_down.store(true, std::memory_order_release);
+  g_image_gen.fetch_add(1, std::memory_order_acq_rel);
   g_gpu_disconnected.store(true, std::memory_order_release);
   const bool isolated = isolate_local_mappings(/*bounded=*/true);
   g_fails_logged = 0;
   g_fallbacks_logged = 0;
   const Owner owner = refresh_owner();
   if (owner.task >= 0 && owner.pid > 0) task_gone_internal(owner.task, owner.pid, isolated);
+  if (!isolated) {
+    // A stuck sibling may still hold the old LocalState lock with pre-exec entries; swap in a
+    // fresh empty state and keep the old struct alive so the sibling never hits a destroyed mutex.
+    LocalState* fresh = new (std::nothrow) LocalState();
+    if (!fresh) fatal("iosurface: cannot allocate local mapping state on exec");
+    g_local_state.store(fresh, std::memory_order_release);
+  }
   g_isolate_state.store(IsolateState::kPending, std::memory_order_release);
+  g_image_gen.fetch_add(1, std::memory_order_acq_rel);
   g_tearing_down.store(false, std::memory_order_release);
 }
 
 void reset_after_fork() {
   // Runs in a forked child after after_fork(true) isolated inherited mappings and
   // ipc::become_task() switched to the child's task.
-  new (&g_local_lock) std::mutex();
-  t_holding_local_lock = false;
-  g_local.clear();
+  LocalState* st = g_local_state.load(std::memory_order_acquire);
+  new (&st->lock) std::mutex();
+  t_locked_local_state = nullptr;
+  st->entries.clear();
   g_fails_logged = 0;
   g_fallbacks_logged = 0;
   refresh_owner();
+  g_image_gen.fetch_add(1, std::memory_order_acq_rel);
   g_isolate_state.store(IsolateState::kPending, std::memory_order_release);
   g_tearing_down.store(false, std::memory_order_release);
   g_gpu_disconnected.store(true, std::memory_order_release);
@@ -1396,6 +1524,7 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
         create_failed("no layout", p, kIOReturnBadArgument);
         return kIOReturnBadArgument;
       }
+      const uint64_t gen = g_image_gen.load(std::memory_order_acquire);
       const Owner owner = current_owner();
       uint32_t id = 0;
       TrackResult track = TrackResult::kRejected;
@@ -1412,7 +1541,8 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       }
       {
         shm::Hold h(g->lock);
-        if (g_tearing_down.load(std::memory_order_acquire)) {
+        if (g_tearing_down.load(std::memory_order_acquire) ||
+            g_image_gen.load(std::memory_order_acquire) != gen) {
           fail_why = "task tearing down";
         } else if (owner.task >= ipc::kMaxTasks || (owner.task >= 0 && owner.pid <= 0)) {
           fail_why = "owner lookup failed";
@@ -1422,16 +1552,18 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
             if (!s.used) {
               uint32_t cand_id = g->next_id;
               if (!cand_id) cand_id = 1;
-              track = task_ref_add_locked(owner, cand_id, &full_log);
+              track = task_ref_add_locked(owner, cand_id, gen, &full_log);
               if (track == TrackResult::kRejected) {
-                fail_why = g_tearing_down.load(std::memory_order_acquire) ? "task tearing down"
-                                                                          : "owner lookup failed";
+                fail_why = (g_tearing_down.load(std::memory_order_acquire) ||
+                            g_image_gen.load(std::memory_order_acquire) != gen)
+                               ? "task tearing down"
+                               : "owner lookup failed";
                 break;
               }
               id = cand_id;
               g->next_id = cand_id + 1;
               if (!g->next_id) g->next_id = 1;
-              s = {true, id, 1, p, in_ram, false, false, false, 0, ram_at, ram_len};
+              s = {true, id, 1, p, in_ram, false, false, false, 0, 0, ram_at, ram_len};
               break;
             }
         }
@@ -1441,13 +1573,18 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
         create_failed(fail_why ? fail_why : "surface table full", p, kIOReturnNoMemory);
         return kIOReturnNoMemory;
       }
+      if (auto hook = g_before_attach_hook.load(std::memory_order_acquire)) hook(id, true);
       Local l;
-      if (!attach(id, p.alloc_size, true, &l, in_ram, ram_at, track == TrackResult::kTracked)) {
-        if (track == TrackResult::kTracked) drop_task_ref(owner, id);
-        else drop_global(id);
-        create_failed(g_tearing_down.load(std::memory_order_acquire) ? "task tearing down"
-                                                                     : "cannot map its memory",
-                      p, kIOReturnNoMemory);
+      const AttachResult ar = attach(id, p.alloc_size, true, &l, in_ram, ram_at,
+                                     track == TrackResult::kTracked, gen);
+      if (ar != AttachResult::kOk) {
+        if (ar != AttachResult::kStaleGen) {
+          if (track == TrackResult::kTracked) drop_task_ref(owner, id, gen);
+          else if (g_image_gen.load(std::memory_order_acquire) == gen) drop_global(id);
+        }
+        const bool tearing = (ar == AttachResult::kStaleGen) ||
+                             g_tearing_down.load(std::memory_order_acquire);
+        create_failed(tearing ? "task tearing down" : "cannot map its memory", p, kIOReturnNoMemory);
         return kIOReturnNoMemory;
       }
       reply(p, id, l, struct_out);
@@ -1670,10 +1807,11 @@ uint64_t trap(uint32_t index, const uint64_t* p) {
       // Lets go of one reference (id): the one a create or a lookup gave. The framework
       // keeps one client a surface in a process, and calls this for each lookup that found
       // the client it already had, and once more as that client ends.
+      const uint64_t gen = g_image_gen.load(std::memory_order_acquire);
       bool was_tracked = false;
-      if (!detach(id, &was_tracked)) return static_cast<uint32_t>(kIOReturnNotFound);
-      if (was_tracked) drop_task_ref(current_owner(), id);
-      else drop_global(id);
+      if (!detach(id, gen, &was_tracked)) return static_cast<uint32_t>(kIOReturnNotFound);
+      if (was_tracked) drop_task_ref(current_owner(), id, gen);
+      else if (g_image_gen.load(std::memory_order_acquire) == gen) drop_global(id);
       return 0;
     }
     case 8:  // remove bridged values
@@ -1687,6 +1825,7 @@ uint64_t trap(uint32_t index, const uint64_t* p) {
 }
 
 bool hold(uint32_t id, Props* layout_out, void** base) {
+  const uint64_t gen = g_image_gen.load(std::memory_order_acquire);
   if (g_tearing_down.load(std::memory_order_acquire)) return false;
   const Owner owner = current_owner();
   Props p;
@@ -1698,17 +1837,22 @@ bool hold(uint32_t id, Props* layout_out, void** base) {
     shm::Hold h(g->lock);
     Surface* s = find(id);
     if (!s) return false;
-    track = task_ref_add_locked(owner, id, &full_log);
+    track = task_ref_add_locked(owner, id, gen, &full_log);
     if (track == TrackResult::kRejected) return false;
     p = s->p;
     s->refs++;
     in_ram = s->in_ram, ram_at = s->ram_at;
   }
   if (full_log) log_task_ref_full();
+  if (auto hook = g_before_attach_hook.load(std::memory_order_acquire)) hook(id, false);
   Local l;
-  if (!attach(id, p.alloc_size, false, &l, in_ram, ram_at, track == TrackResult::kTracked)) {
-    if (track == TrackResult::kTracked) drop_task_ref(owner, id);
-    else drop_global(id);
+  const AttachResult ar = attach(id, p.alloc_size, false, &l, in_ram, ram_at,
+                                 track == TrackResult::kTracked, gen);
+  if (ar != AttachResult::kOk) {
+    if (ar != AttachResult::kStaleGen) {
+      if (track == TrackResult::kTracked) drop_task_ref(owner, id, gen);
+      else if (g_image_gen.load(std::memory_order_acquire) == gen) drop_global(id);
+    }
     return false;
   }
   *layout_out = p;
@@ -1717,10 +1861,11 @@ bool hold(uint32_t id, Props* layout_out, void** base) {
 }
 
 void unhold(uint32_t id) {
+  const uint64_t gen = g_image_gen.load(std::memory_order_acquire);
   bool was_tracked = false;
-  if (!detach(id, &was_tracked)) return;
-  if (was_tracked) drop_task_ref(current_owner(), id);
-  else drop_global(id);
+  if (!detach(id, gen, &was_tracked)) return;
+  if (was_tracked) drop_task_ref(current_owner(), id, gen);
+  else if (g_image_gen.load(std::memory_order_acquire) == gen) drop_global(id);
 }
 
 bool pages_for_gpu(uint32_t id, uint64_t base, uint64_t length, uint64_t* at, uint64_t* pages_length) {

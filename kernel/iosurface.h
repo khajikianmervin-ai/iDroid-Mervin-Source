@@ -65,6 +65,12 @@ void task_gone(int task, int32_t pid);
 // host_pid > 0 claims that process's deferred surfaces; 0 sweeps any whose host process is gone.
 void reap_deferred(int32_t host_pid);
 
+// Test hooks for exercising fork/exec races in host unit tests.
+using BeforeAttachHook = void (*)(uint32_t id, bool create);
+using ScratchRemapHook = bool (*)(uint64_t addr, uint64_t len);
+void set_before_attach_hook(BeforeAttachHook hook);
+void set_scratch_remap_hook(ScratchRemapHook hook);
+
 // A user-client method (io_connect_method on IOSurfaceRoot). props is set for selector 0.
 // Returns an IOReturn; struct_out is resized to the bytes produced.
 int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::string& struct_in,
