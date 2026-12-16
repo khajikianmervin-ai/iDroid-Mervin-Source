@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // Host test of set_owner and set_guest_flags (kernel/darwin.cpp) on special files, and of
-// where and how the creation time is kept (set_guest_crtime/get_guest_crtime). Linux
-// forbids user.* extended attributes (EPERM) on anything other than regular files and
-// directories (Unix domain sockets, FIFOs, symbolic links). Callers that forward helper
+// where and how the creation time is kept (set_guest_crtime/get_guest_crtime) and moved
+// back (lower_guest_crtime). Linux forbids user.* extended attributes (EPERM) on anything
+// other than regular files and directories (Unix domain sockets, FIFOs, symbolic links). Callers that forward helper
 // errors (such as setattrlist() with ATTR_CMN_OWNERID/GRPID/FLAGS and chflags()/fchflags())
 // otherwise fail with EPERM on special files.
 //   scripts/test-host.sh
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <sys/un.h>
 #include <sys/xattr.h>
 #include <unistd.h>
@@ -213,6 +214,62 @@ int main() {
         "creation time through a directory's O_PATH descriptor, not followed");
   if (dfd >= 0) close(dfd);
   rmdir(bdir);
+
+  // iOS's immutable trees: no creation time is written where none is read, by name or by
+  // setattrlist's /proc/self/fd/N name of the file.
+  char app2[512];
+  snprintf(app2, sizeof app2, "%s/Applications/b", dir);
+  close(open(app2, O_CREAT | O_RDWR, 0644));
+  int64_t raw[2];
+  check(darwin::set_guest_crtime(app2, -1, 1600000002, 0) == 0 &&
+            getxattr(app2, "user.idroid.crtime", raw, sizeof raw) < 0,
+        "no creation time written under /Applications on iOS");
+  int a2fd = open(app2, O_PATH);
+  char a2proc[64];
+  snprintf(a2proc, sizeof a2proc, "/proc/self/fd/%d", a2fd);
+  check(a2fd >= 0 && darwin::set_guest_crtime(a2proc, -1, 1600000003, 0) == 0 &&
+            getxattr(app2, "user.idroid.crtime", raw, sizeof raw) < 0,
+        "no creation time written under /Applications on iOS through /proc/self/fd");
+  if (a2fd >= 0) close(a2fd);
+  unlink(app2);
+
+  // A modification time set before the creation time takes it back with it (XNU, APFS); a
+  // later one leaves it. With none recorded, the change time from before is the creation time.
+  char early[512];
+  snprintf(early, sizeof early, "%s/early", dir);
+  close(open(early, O_CREAT | O_RDWR, 0644));
+  struct stat before;
+  auto set_mtime = [&](int64_t s, long ns) {
+    stat(early, &before);
+    struct timespec t[2] = {{0, UTIME_OMIT}, {static_cast<time_t>(s), ns}};
+    utimensat(AT_FDCWD, early, t, 0);
+    darwin::lower_guest_crtime(early, -1, before.st_ctim);
+  };
+  darwin::set_guest_crtime(early, -1, 1600000000, 0);
+  set_mtime(1500000000, 4);
+  sec = nsec = 0;
+  check(darwin::get_guest_crtime(early, -1, true, &sec, &nsec) && sec == 1500000000 && nsec == 4,
+        "an earlier modification time moves the creation time back");
+  set_mtime(1700000000, 0);
+  check(darwin::get_guest_crtime(early, -1, true, &sec, &nsec) && sec == 1500000000 && nsec == 4,
+        "a later modification time leaves the creation time");
+  darwin::set_guest_crtime(early, -1, 4000000000, 0);
+  int efd = open(early, O_RDWR);
+  stat(early, &before);
+  futimens(efd, nullptr);
+  darwin::lower_guest_crtime(nullptr, efd, before.st_ctim);
+  struct stat now_st;
+  fstat(efd, &now_st);
+  check(darwin::get_guest_crtime(nullptr, efd, true, &sec, &nsec) && sec == now_st.st_mtim.tv_sec &&
+            nsec == now_st.st_mtim.tv_nsec,
+        "the current time moves a creation time ahead of it back, by descriptor");
+  if (efd >= 0) close(efd);
+  unlink(early);
+  close(open(early, O_CREAT | O_RDWR, 0644));
+  set_mtime(1500000000, 5);
+  check(darwin::get_guest_crtime(early, -1, true, &sec, &nsec) && sec == 1500000000 && nsec == 5,
+        "an earlier modification time of a file with no creation time recorded");
+  unlink(early);
 
   unlink(app);
   unlink(datafile);

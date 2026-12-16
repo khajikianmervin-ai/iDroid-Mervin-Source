@@ -312,11 +312,18 @@ int clone_entry(char* src, char* dst, bool own, CloneScratch& scratch, int depth
     return d::ENOTSUP_;
   }
   if (!S_ISLNK(st.st_mode)) {
-    // The firmware's own attributes (not the ones the mode and owner are kept in).
+    // The firmware's own attributes (not the ones the mode and owner are kept in), and the
+    // creation time, which XNU's clone keeps (copyfile's COPYFILE_ALL does not;
+    // tests/abi/setattrlist.c).
     auto& names = scratch.names;
     auto& value = scratch.value;
     ssize_t n = llistxattr(src, names, sizeof names);
     for (ssize_t i = 0; i < n; i += static_cast<ssize_t>(strlen(names + i)) + 1) {
+      if (strcmp(names + i, "user.idroid.crtime") == 0) {
+        if (int64_t sec, nsec; d::get_guest_crtime(src, -1, false, &sec, &nsec))
+          d::set_guest_crtime(dst, -1, sec, nsec, false);
+        continue;
+      }
       if (strncmp(names + i, "user.", 5) != 0 || strncmp(names + i, "user.idroid.", 12) == 0) continue;
       ssize_t v = lgetxattr(src, names + i, value, sizeof value);
       if (v >= 0) lsetxattr(dst, names + i, value, static_cast<size_t>(v), 0);
@@ -503,7 +510,10 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
       case 0x100: o.put32(0); break;
       case 0x200: {  // CRTIME: the recorded one (setattrlist), else the change time
         int64_t v[2];
-        if (d::get_guest_crtime(host_path, fd, !nofollow, &v[0], &v[1])) o.put(v, 16);
+        // Only regular files and directories keep one (darwin.h set_guest_crtime).
+        if ((S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) &&
+            d::get_guest_crtime(host_path, fd, !nofollow, &v[0], &v[1]))
+          o.put(v, 16);
         else ts(st.st_ctim);
         break;
       }
@@ -848,8 +858,15 @@ Sys do_setattrlist(int held, uint64_t alist, uint64_t buf, uint64_t size, uint64
   if (ts[0].tv_nsec != UTIME_OMIT || ts[1].tv_nsec != UTIME_OMIT) {
     if (utimensat(AT_FDCWD, host_path, ts, 0) != 0) return Sys::fail(d::err(errno));
   }
+  // A symbolic link keeps no creation time here: Linux has no user.* xattrs on one, where
+  // XNU keeps the link's own (tests/abi/deviations.txt). Its creation time stays the change
+  // time, and setting one is accepted and has no effect.
   if (has_crtime && !is_link) {
     if (int e = d::set_guest_crtime(host_path, fd, crtime.tv_sec, crtime.tv_nsec, follow)) return Sys::fail(e);
+  } else if (ts[1].tv_nsec != UTIME_OMIT && !is_link) {
+    // A modification time before the creation time takes the creation time back with it,
+    // unless the same call gives the creation time (tests/abi/setattrlist.c).
+    d::lower_guest_crtime(host_path, fd, st.st_ctim, follow);
   }
   return Sys::ok();
 }
@@ -1308,14 +1325,22 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         tv[1] = {dtv[1].sec, dtv[1].usec};
         tp = tv;
       }
+      // A modification time before the creation time takes the creation time back with it
+      // (darwin.h lower_guest_crtime).
+      struct stat before;
       if (n == B_futimes) {
-        if (d::is_macos_sealed_fd(static_cast<int>(a[0]))) { *out = Sys::fail(d::EROFS_); return true; }
-        *out = host(futimes(static_cast<int>(a[0]), tp));
+        int fd = static_cast<int>(a[0]);
+        if (d::is_macos_sealed_fd(fd)) { *out = Sys::fail(d::EROFS_); return true; }
+        bool known = fstat(fd, &before) == 0;
+        *out = host(futimes(fd, tp));
+        if (known && !out->err) d::lower_guest_crtime(nullptr, fd, before.st_ctim);
         return true;
       }
       if ((e = path::resolve(gstr(a[0]), true, hp))) { *out = Sys::fail(e); return true; }
       if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
+      bool known = stat(hp, &before) == 0;
       *out = host(utimes(hp, tp));
+      if (known && !out->err) d::lower_guest_crtime(hp, -1, before.st_ctim);
       return true;
     }
     case B_truncate:

@@ -195,8 +195,35 @@ namespace {
 constexpr const char* kCrtimeAttr = "user.idroid.crtime";
 }
 
+// Where no creation time is kept: on a macOS guest the sealed System volume only (its
+// /Applications and /System/Volumes/Data are writable), on iOS the immutable trees.
+static bool crtime_never_kept(const char* host_path) {
+  return g_macos_ssv ? is_macos_sealed_host_path(host_path) : is_immutable_system_path(host_path);
+}
+
+// The name the policy goes by: host_path, or the file's own name where that is a
+// /proc/self/fd/N name (setattrlist's) or where only the descriptor is given.
+static const char* crtime_policy_path(const char* host_path, int fd, char* buf, size_t len) {
+  char proc[32];
+  const char* link = nullptr;
+  if (host_path && strncmp(host_path, "/proc/self/fd/", 14) == 0) {
+    link = host_path;
+  } else if (!host_path && fd >= 0) {
+    snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+    link = proc;
+  }
+  if (!link) return host_path;
+  ssize_t n = readlink(link, buf, len - 1);
+  if (n <= 0) return host_path;
+  buf[n] = 0;
+  return buf;
+}
+
 int set_guest_crtime(const char* host_path, int fd, int64_t sec, int64_t nsec, bool follow) {
   if (host_path ? is_macos_sealed_host_path(host_path) : is_macos_sealed_fd(fd)) return EROFS_;
+  // Not written where get_guest_crtime never looks (iOS's immutable trees).
+  char name[4096];
+  if (const char* p = crtime_policy_path(host_path, fd, name, sizeof name); p && crtime_never_kept(p)) return 0;
   struct ::stat st;
   int r = fd >= 0 ? fstat(fd, &st) : (follow ? stat(host_path, &st) : lstat(host_path, &st));
   if (r != 0) return err(errno);
@@ -210,26 +237,11 @@ int set_guest_crtime(const char* host_path, int fd, int64_t sec, int64_t nsec, b
   return 0;
 }
 
-// Where no creation time is looked up: on a macOS guest the sealed System volume only (its
-// /Applications and /System/Volumes/Data are writable), on iOS the immutable trees.
-static bool crtime_never_kept(const char* host_path) {
-  return g_macos_ssv ? is_macos_sealed_host_path(host_path) : is_immutable_system_path(host_path);
-}
-
 bool get_guest_crtime(const char* host_path, int fd, bool follow, int64_t* sec, int64_t* nsec) {
   // The policy goes by the name (the descriptor's, where only it is given); the value is read
   // from the descriptor where there is one, so that a file unlinked or renamed since keeps its.
-  char fd_buf[4096];
-  const char* p = host_path;
-  if (!p && fd >= 0) {
-    char proc[32];
-    snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
-    ssize_t n = readlink(proc, fd_buf, sizeof fd_buf - 1);
-    if (n > 0) {
-      fd_buf[n] = 0;
-      p = fd_buf;
-    }
-  }
+  char name[4096];
+  const char* p = crtime_policy_path(host_path, fd, name, sizeof name);
   if (!p && fd < 0) return false;
   if (p && crtime_never_kept(p)) return false;  // no xattr lookups there
   int64_t v[2];
@@ -252,6 +264,19 @@ bool get_guest_crtime(const char* host_path, int fd, bool follow, int64_t* sec, 
   *sec = v[0];
   *nsec = v[1];
   return true;
+}
+
+void lower_guest_crtime(const char* host_path, int fd, const struct ::timespec& old_ctime, bool follow) {
+  struct ::stat st;
+  int r = fd >= 0 ? fstat(fd, &st) : (follow ? stat(host_path, &st) : lstat(host_path, &st));
+  if (r != 0 || (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode))) return;
+  int64_t sec, nsec;
+  if (!get_guest_crtime(host_path, fd, follow, &sec, &nsec)) {
+    sec = old_ctime.tv_sec;  // what was reported until now (the change time)
+    nsec = old_ctime.tv_nsec;
+  }
+  if (st.st_mtim.tv_sec < sec || (st.st_mtim.tv_sec == sec && st.st_mtim.tv_nsec < nsec))
+    set_guest_crtime(host_path, fd, st.st_mtim.tv_sec, st.st_mtim.tv_nsec, follow);
 }
 
 bool g_macos_ssv = false;

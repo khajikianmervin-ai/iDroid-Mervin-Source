@@ -4,6 +4,7 @@
 #pragma once
 #include <cerrno>
 #include <cstdint>
+#include <time.h>
 
 namespace idroid::darwin {
 
@@ -103,9 +104,18 @@ uint32_t get_guest_flags(const char* host_path, int fd, bool follow = true);
 // failures, -3005, which this ends; the buffer it reads was not logged). get reads through
 // fd where one is given (host_path, or else fd's name, decides only whether to look), and
 // returns false where none was recorded (callers fall back to the change time). follow
-// applies to host_path; an fd is read as the file it refers to.
+// applies to host_path; an fd is read as the file it refers to. Neither looks at iOS's
+// immutable trees (set skips them) or the sealed macOS System volume (set: EROFS_). Only
+// regular files and directories keep one: Linux has no user.* xattrs on a symbolic link,
+// whose own XNU keeps (tests/abi/deviations.txt).
 int set_guest_crtime(const char* host_path, int fd, int64_t sec, int64_t nsec, bool follow = true);
 bool get_guest_crtime(const char* host_path, int fd, bool follow, int64_t* sec, int64_t* nsec);
+// XNU (APFS) moves the creation time back to a modification time set before it, by utimes,
+// futimes or setattrlist without ATTR_CMN_CRTIME (tests/abi/setattrlist.c); call after the
+// times were set. old_ctime is the change time from before the call: a file with no
+// creation time recorded reported that one, and keeps reporting it no later than its
+// modification time. Best effort: what cannot be recorded is left as it is.
+void lower_guest_crtime(const char* host_path, int fd, const struct ::timespec& old_ctime, bool follow = true);
 // True when running a macOS guest whose immutable System trees carry SF_RESTRICTED.
 extern bool g_macos_ssv;
 // True when a guest path, host path, or open fd targets the read-only sealed macOS System
