@@ -9,6 +9,7 @@
 #include <sched.h>
 #include <unistd.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -41,25 +42,43 @@ struct RawPolicy {
   int count;
 };
 
-// Picks one uniform frequency source across all policies so a thermally capped
-// scaling_max_freq on one cluster is never mixed with cpuinfo_max_freq on another.
-inline int resolve_policy_freqs(const RawPolicy* raw, int nraw, Policy* out, int cap) {
+inline int clamp_cpu_set(int ncpu, const cpu_set_t& src, cpu_set_t* dst) {
+  CPU_ZERO(dst);
+  int count = 0;
+  for (int c = 0; c < ncpu && c < CPU_SETSIZE; ++c) {
+    if (CPU_ISSET(c, &src)) {
+      CPU_SET(c, dst);
+      ++count;
+    }
+  }
+  return count;
+}
+
+// Picks one uniform frequency source across in-range policies so a thermally capped
+// scaling_max_freq on one cluster is never mixed with cpuinfo_max_freq on another,
+// and out-of-range (>= ncpu) policies cannot skew source selection.
+inline int resolve_policy_freqs(int ncpu, const RawPolicy* raw, int nraw, Policy* out, int cap) {
   if (!raw || !out || nraw <= 0 || cap <= 0) return 0;
+  if (ncpu < 1) ncpu = 1;
+  if (ncpu > CPU_SETSIZE) ncpu = CPU_SETSIZE;
   int n_cpuinfo = 0, n_scaling = 0;
   for (int i = 0; i < nraw; ++i) {
-    if (raw[i].count <= 0) continue;
+    cpu_set_t in_range;
+    if (clamp_cpu_set(ncpu, raw[i].mask, &in_range) <= 0) continue;
     if (raw[i].cpuinfo_khz > 0) ++n_cpuinfo;
     if (raw[i].scaling_khz > 0) ++n_scaling;
   }
   const bool use_cpuinfo = (n_cpuinfo > 0 && n_cpuinfo >= n_scaling);
   int npol = 0;
   for (int i = 0; i < nraw && npol < cap; ++i) {
-    if (raw[i].count <= 0) continue;
+    cpu_set_t in_range;
+    const int count = clamp_cpu_set(ncpu, raw[i].mask, &in_range);
+    if (count <= 0) continue;
     const long khz = use_cpuinfo ? raw[i].cpuinfo_khz : raw[i].scaling_khz;
     if (khz <= 0) continue;
     out[npol].max_khz = khz;
-    out[npol].mask = raw[i].mask;
-    out[npol].count = raw[i].count;
+    out[npol].mask = in_range;
+    out[npol].count = count;
     ++npol;
   }
   return npol;
@@ -241,14 +260,18 @@ inline void init() {
       fclose(f);
       buf[n] = '\0';
 
+      cpu_set_t parsed;
+      CPU_ZERO(&parsed);
+      int parsed_count = 0;
+      parse_cpu_list(buf, &parsed, &parsed_count);
+
       RawPolicy& rp = raw[nraw];
-      CPU_ZERO(&rp.mask);
-      rp.count = 0;
-      parse_cpu_list(buf, &rp.mask, &rp.count);
+      rp.count = clamp_cpu_set(ncpu, parsed, &rp.mask);
       if (rp.count <= 0) continue;
 
       memcpy(pol_names[nraw], e->d_name, name_len + 1);
       rp.cpuinfo_khz = read_policy_khz(pol_names[nraw], "cpuinfo_max_freq");
+      rp.scaling_khz = 0;
       if (rp.cpuinfo_khz <= 0) all_have_cpuinfo = false;
       ++nraw;
     }
@@ -260,7 +283,7 @@ inline void init() {
   }
 
   Policy policies[16]{};
-  const int npol = resolve_policy_freqs(raw, nraw, policies, 16);
+  const int npol = resolve_policy_freqs(ncpu, raw, nraw, policies, 16);
 
   g_info = classify(ncpu, policies, npol, online_count > 0 ? &online_mask : nullptr);
   if (g_info.heterogeneous) {
@@ -293,6 +316,22 @@ inline int qos_max_parallelism(const Info& t, uint64_t qos, uint64_t flags) {
   if (qos < 1 || qos > 6) return -1;
   if (t.heterogeneous && qos <= 2) return t.e_cpus;
   return t.total;
+}
+
+// Commpage cluster count (_COMM_PAGE_CPU_CLUSTERS) and logical CPU -> cluster ID map
+// (_COMM_PAGE_CPU_TO_CLUSTER, 256-byte table). Cluster 0 is efficiency cores (or the
+// single cluster on homogeneous hosts); cluster 1 is performance cores.
+inline uint8_t cluster_count(const Info& t) { return t.heterogeneous ? 2 : 1; }
+
+inline void fill_cpu_to_cluster(const Info& t, uint8_t* table, size_t len) {
+  if (!table || len == 0) return;
+  memset(table, 0, len);
+  if (!t.heterogeneous) return;
+  const size_t total = t.total > 0 ? static_cast<size_t>(t.total) : 0;
+  const size_t limit = total < len ? total : len;
+  for (size_t c = 0; c < limit && c < static_cast<size_t>(CPU_SETSIZE); ++c) {
+    table[c] = CPU_ISSET(static_cast<int>(c), &t.p_mask) ? 1 : 0;
+  }
 }
 
 }  // namespace idroid::cpu_topo

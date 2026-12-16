@@ -331,7 +331,7 @@ int main() {
         make_raw(2800000, 1300000, "4-7"),
     };
     cpu_topo::Policy resolved[16]{};
-    int n = cpu_topo::resolve_policy_freqs(raw_ci, 2, resolved, 16);
+    int n = cpu_topo::resolve_policy_freqs(8, raw_ci, 2, resolved, 16);
     check(n == 2 && resolved[0].max_khz == 1800000 && resolved[1].max_khz == 2800000,
           "resolve_policy_freqs uses cpuinfo_max_freq uniformly when available");
 
@@ -340,7 +340,7 @@ int main() {
         make_raw(1800000, 1500000, "0-3"),
         make_raw(0, 2400000, "4-7"),
     };
-    n = cpu_topo::resolve_policy_freqs(raw_partial, 2, resolved, 16);
+    n = cpu_topo::resolve_policy_freqs(8, raw_partial, 2, resolved, 16);
     check(n == 2 && resolved[0].max_khz == 1500000 && resolved[1].max_khz == 2400000,
           "resolve_policy_freqs falls back uniformly to scaling_max_freq without mixing");
 
@@ -349,7 +349,7 @@ int main() {
         make_raw(0, 1800000, "0-3"),
         make_raw(0, 2800000, "4-7"),
     };
-    n = cpu_topo::resolve_policy_freqs(raw_sc, 2, resolved, 16);
+    n = cpu_topo::resolve_policy_freqs(8, raw_sc, 2, resolved, 16);
     check(n == 2 && resolved[0].max_khz == 1800000 && resolved[1].max_khz == 2800000,
           "resolve_policy_freqs uses scaling_max_freq when cpuinfo_max_freq unavailable");
 
@@ -358,10 +358,86 @@ int main() {
         make_raw(1800000, 0, "0-3"),
         make_raw(0, 2800000, "4-7"),
     };
-    n = cpu_topo::resolve_policy_freqs(raw_disjoint, 2, resolved, 16);
+    n = cpu_topo::resolve_policy_freqs(8, raw_disjoint, 2, resolved, 16);
     const cpu_topo::Info r_disjoint = cpu_topo::classify(8, resolved, n);
     check(n == 1 && !r_disjoint.heterogeneous,
           "resolve_policy_freqs never mixes disjoint cpuinfo/scaling sources");
+
+    // Out-of-range scaling-only policy (CPUs 8-9 on an 8-CPU host) must be excluded
+    // before voting so throttled scaling_max_freq does not override cpuinfo_max_freq.
+    const cpu_topo::RawPolicy raw_oor_sc[] = {
+        make_raw(1800000, 1200000, "0-3"),
+        make_raw(2800000, 1200000, "4-7"),
+        make_raw(0, 3200000, "8-9"),
+    };
+    n = cpu_topo::resolve_policy_freqs(8, raw_oor_sc, 3, resolved, 16);
+    const cpu_topo::Info r_oor_sc = cpu_topo::classify(8, resolved, n);
+    check(n == 2 && resolved[0].max_khz == 1800000 && resolved[1].max_khz == 2800000 &&
+              r_oor_sc.heterogeneous && r_oor_sc.e_cpus == 4 && r_oor_sc.p_cpus == 4 &&
+              has_exact_cpus(r_oor_sc.e_mask, {0, 1, 2, 3}) &&
+              has_exact_cpus(r_oor_sc.p_mask, {4, 5, 6, 7}),
+          "out-of-range scaling-only policy does not tip freq source away from cpuinfo");
+
+    // Partially out-of-range policy has bits >= ncpu stripped.
+    const cpu_topo::RawPolicy raw_span[] = {
+        make_raw(1800000, 1200000, "0-3"),
+        make_raw(2800000, 1200000, "4-9"),
+    };
+    n = cpu_topo::resolve_policy_freqs(8, raw_span, 2, resolved, 16);
+    const cpu_topo::Info r_span = cpu_topo::classify(8, resolved, n);
+    check(n == 2 && resolved[1].count == 4 && has_exact_cpus(resolved[1].mask, {4, 5, 6, 7}) &&
+              r_span.heterogeneous && r_span.e_cpus == 4 && r_span.p_cpus == 4,
+          "partially out-of-range policy strips CPU bits >= ncpu");
+  }
+
+  // 12. Commpage cluster count and CPU-to-cluster map consistency
+  {
+    const cpu_topo::Policy p_het[] = {
+        make_policy(1800000, "0-3"),
+        make_policy(2800000, "4-7"),
+    };
+    const cpu_topo::Info het = cpu_topo::classify(8, p_het, 2);
+    uint8_t map[256];
+    memset(map, 0xFF, sizeof map);
+    cpu_topo::fill_cpu_to_cluster(het, map, sizeof map);
+    bool het_ok = cpu_topo::cluster_count(het) == 2;
+    for (int c = 0; c < 256; ++c) {
+      const uint8_t want = (c >= 4 && c < 8) ? 1 : 0;
+      if (map[c] != want) het_ok = false;
+    }
+    check(het_ok, "heterogeneous 4E+4P cluster map assigns E=0, P=1, tail=0");
+
+    // Non-default ordering (P-cores first) still separates clusters cleanly.
+    const cpu_topo::Policy p_rev[] = {
+        make_policy(3200000, "0-1"),
+        make_policy(1800000, "2-7"),
+    };
+    const cpu_topo::Info rev = cpu_topo::classify(8, p_rev, 2);
+    memset(map, 0xFF, sizeof map);
+    cpu_topo::fill_cpu_to_cluster(rev, map, sizeof map);
+    bool rev_ok = cpu_topo::cluster_count(rev) == 2;
+    for (int c = 0; c < 256; ++c) {
+      const uint8_t want = (c < 2) ? 1 : 0;
+      if (map[c] != want) rev_ok = false;
+    }
+    check(rev_ok, "heterogeneous P-first cluster map assigns P=1, E=0, tail=0");
+
+    // Homogeneous host reports 1 cluster and zeros the entire table.
+    const cpu_topo::Info hom = cpu_topo::classify(8, nullptr, 0);
+    memset(map, 0xFF, sizeof map);
+    cpu_topo::fill_cpu_to_cluster(hom, map, sizeof map);
+    bool hom_ok = cpu_topo::cluster_count(hom) == 1;
+    for (int c = 0; c < 256; ++c) {
+      if (map[c] != 0) hom_ok = false;
+    }
+    check(hom_ok, "homogeneous cluster map reports 1 cluster and all zeros");
+
+    // Truncated table length clamps safely without writing past len.
+    uint8_t small_buf[6];
+    memset(small_buf, 0xAA, sizeof small_buf);
+    cpu_topo::fill_cpu_to_cluster(het, small_buf, 5);
+    check(small_buf[0] == 0 && small_buf[3] == 0 && small_buf[4] == 1 && small_buf[5] == 0xAA,
+          "fill_cpu_to_cluster respects buffer length");
   }
 
   printf("cputopotest: %s\n", failures == 0 ? "PASS" : "FAIL");
