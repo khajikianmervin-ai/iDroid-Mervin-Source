@@ -1165,7 +1165,12 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
       // (libinfo's shared mDNSResponder connection read by a sibling search thread, then
       // DNSServiceProcessResult blocked in read until the daemon's 30 s timeout).
       struct pollfd pf{fd, static_cast<short>(k.kev.filter == EVFILT_READ ? (POLLIN | POLLRDHUP) : POLLOUT), 0};
-      if (poll(&pf, 1, 0) == 0) {
+      int polled;
+      do polled = poll(&pf, 1, 0);
+      while (polled < 0 && errno == EINTR);
+      // Anything else that fails the poll itself (EFAULT, ENOMEM) says nothing about the fd:
+      // delivered as before, on the epoll wakeup that activated it.
+      if (polled == 0) {
         k.active = false;
         epoll_arm(i);  // not delivered: still enabled, waits for the next readiness
         return false;
@@ -1311,34 +1316,47 @@ int collect(int kq, Kev* out, int max, uint64_t* data_top, uint64_t data_bottom,
             int manager = -1) {
   int cands[128];
   int nc = 0;
-  for (uint16_t cur = g_kqs[kq].knote_head; cur && nc < 128; cur = g_knotes[cur - 1].kq_next) {
-    int i = cur - 1;
-    Knote& k = g_knotes[i];
-    if (!k.enabled || !k.active || k.busy) continue;
-    if (manager >= 0 && is_manager(k.kev.qos) != (manager == 1)) continue;
-    cands[nc++] = i;
-  }
   int n = 0;
-  for (int ci = 0; ci < nc && n < max; ++ci) {
-    int i = cands[ci];
-    Knote& k = g_knotes[i];
-    if (!k.used || k.kq != kq || !k.enabled || !k.active || k.busy) continue;
-    if (manager >= 0 && is_manager(k.kev.qos) != (manager == 1)) continue;
-    // Busy while produced: produce may drop g_lock (to receive a message), and the knote
-    // must not be delivered twice or deleted under it.
-    k.busy = true;
-    bool got = produce(i, &out[n], data_top, data_bottom, stack_data);
-    g_knotes[i].busy = false;
-    if (got) { g_knotes[i].delivered++; record('E', kq, out[n]); ++n; }
-    if (g_knotes[i].used && g_knotes[i].dying) {
-      drop(i);
-      try_reclaim_closed_kq(kq);
+  // A full batch whose descriptors were all drained since they became readable (produce
+  // looks again and leaves them out) delivers nothing; the knotes after it may still be
+  // ready, and their wakeup is already spent. Those left out are no longer active, so the
+  // next batch starts past them.
+  bool again;
+  do {
+    nc = 0;
+    for (uint16_t cur = g_kqs[kq].knote_head; cur && nc < 128; cur = g_knotes[cur - 1].kq_next) {
+      int i = cur - 1;
+      Knote& k = g_knotes[i];
+      if (!k.enabled || !k.active || k.busy) continue;
+      if (manager >= 0 && is_manager(k.kev.qos) != (manager == 1)) continue;
+      cands[nc++] = i;
     }
-    if (g_busy_waiters > 0) {
-      g_busy_seq.fetch_add(1, std::memory_order_release);
-      queue_wake(&g_busy_seq, true);
+    int stale = 0;
+    for (int ci = 0; ci < nc && n < max; ++ci) {
+      int i = cands[ci];
+      Knote& k = g_knotes[i];
+      if (!k.used || k.kq != kq || !k.enabled || !k.active || k.busy) continue;
+      if (manager >= 0 && is_manager(k.kev.qos) != (manager == 1)) continue;
+      // Busy while produced: produce may drop g_lock (to receive a message), and the knote
+      // must not be delivered twice or deleted under it.
+      k.busy = true;
+      bool got = produce(i, &out[n], data_top, data_bottom, stack_data);
+      g_knotes[i].busy = false;
+      if (got) { g_knotes[i].delivered++; record('E', kq, out[n]); ++n; }
+      else if (g_knotes[i].used && !g_knotes[i].active &&
+               (g_knotes[i].kev.filter == EVFILT_READ || g_knotes[i].kev.filter == EVFILT_WRITE))
+        ++stale;
+      if (g_knotes[i].used && g_knotes[i].dying) {
+        drop(i);
+        try_reclaim_closed_kq(kq);
+      }
+      if (g_busy_waiters > 0) {
+        g_busy_seq.fetch_add(1, std::memory_order_release);
+        queue_wake(&g_busy_seq, true);
+      }
     }
-  }
+    again = n == 0 && nc == 128 && stale > 0;
+  } while (again);
   return n;
 }
 
