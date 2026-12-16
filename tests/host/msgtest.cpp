@@ -219,6 +219,47 @@ static void check_sem_rounds(int n, void (*then)(uint32_t sem), int success, int
   check(bad == 0, what);
 }
 
+// A thread that keeps working in its own task's space while another thread of the same
+// process allocates in and extracts from another task's: what it sees as its task, and the
+// space its own allocations land in, must stay its own.
+struct XtaskRace {
+  int me;
+  int child;
+  int32_t child_pid;
+  uint32_t child_port;  // the child's task port, named in this task's space
+  int rounds;
+  std::atomic<bool> go{false};
+  std::atomic<int> cross_failures{0}, self_failures{0};
+};
+
+static void* xtask_cross(void* arg) {
+  XtaskRace& r = *static_cast<XtaskRace*>(arg);
+  while (!r.go.load(std::memory_order_acquire)) {}
+  for (int i = 0; i < r.rounds; ++i) {
+    uint32_t n = 0, out = 0, disp = 0;
+    if (ipc::port_allocate_task(r.child_port, 1, &n) != 0 ||
+        ipc::port_extract_right(r.child, r.child_pid, n, 16 /*MOVE_RECEIVE*/, &out, &disp) != 0 ||
+        disp != 16 || ipc::port_destroy(r.me, out) != 0)
+      r.cross_failures++;
+  }
+  return nullptr;
+}
+
+static void* xtask_self(void* arg) {
+  XtaskRace& r = *static_cast<XtaskRace*>(arg);
+  while (!r.go.load(std::memory_order_acquire)) {}
+  for (int i = 0; i < r.rounds; ++i) {
+    uint32_t refs = 0;
+    bool ok = ipc::current_task() == r.me;
+    uint32_t n = ipc::port_allocate(1);
+    ok = ok && n && ipc::port_get_refs(r.me, n, 1, &refs) == 0 && refs == 1;
+    ok = ok && ipc::current_task() == r.me;
+    if (n) ipc::port_destroy(r.me, n);
+    if (!ok) r.self_failures++;
+  }
+  return nullptr;
+}
+
 int main() {
   shm::init();
   ipc::init(static_cast<int32_t>(getpid()));
@@ -1167,6 +1208,107 @@ int main() {
       ipc::port_destruct(reply, 0, 0);
       ipc::port_destruct(np, 0, 0);
     }
+  }
+
+  // mach_port_allocate and mach_port_extract_right on another task's task port, as Firefox's
+  // IPC broker does to its content processes (ipc_channel_posix.cc TransferMachPorts).
+  {
+    const int me = ipc::current_task();
+    const int32_t cpid = 501;
+    uint32_t tsz = 0, me_inuse = 0, ch_inuse = 0, inuse = 0, refs = 0, n = 0, out = 0, disp = 0;
+    uint64_t data = 0;
+    int child = ipc::task_create_for_spawn(cpid, me);
+    check(child >= 0 && child != me, "xtask: create a child task");
+    uint32_t tp = ipc::task_port_name(child, cpid);
+    check(tp && ipc::kobject_of(tp, &data) == mig::Kobj::kTask && data == static_cast<uint64_t>(child),
+          "xtask: the child's task port is named here");
+    check(ipc::port_space_basic_info(me, tsz, me_inuse) && ipc::port_space_basic_info(child, tsz, ch_inuse),
+          "xtask: space baselines");
+
+    // Allocation lands in the space of the task named.
+    check(ipc::port_allocate_task(tp, 1, &n) == 0 && n, "xtask: allocate a receive right in the child");
+    check(ipc::port_get_refs(child, n, 1, &refs) == 0 && refs == 1, "xtask: the child holds the receive right");
+    check(ipc::port_space_basic_info(me, tsz, inuse) && inuse == me_inuse,
+          "xtask: nothing was allocated in the caller's space");
+    uint32_t own = 0;
+    check(ipc::port_allocate_task(ipc::kTaskName, 1, &own) == 0 && own &&
+              ipc::port_get_refs(me, own, 1, &refs) == 0 && refs == 1 && ipc::port_destroy(me, own) == 0,
+          "xtask: mach_task_self allocates in the caller's own space");
+    uint32_t ps = 0, dn = 0, bad = 0;
+    check(ipc::port_allocate_task(tp, 3, &ps) == 0 && ipc::port_get_refs(child, ps, 3, &refs) == 0 && refs == 1,
+          "xtask: a port set in the child");
+    check(ipc::port_allocate_task(tp, 4, &dn) == 0 && ipc::port_get_refs(child, dn, 4, &refs) == 0 && refs == 1,
+          "xtask: a dead name in the child");
+    check(ipc::port_allocate_task(tp, 2, &bad) == 4, "xtask: no other right is allocated (KERN_INVALID_ARGUMENT)");
+
+    // Extraction takes the right out of the child's space with the disposition given.
+    check(ipc::port_extract_right(child, cpid, n, 20 /*MAKE_SEND*/, &out, &disp) == 0 && disp == 17 &&
+              ipc::port_get_refs(me, out, 0, &refs) == 0 && refs == 1 &&
+              ipc::port_get_refs(child, n, 1, &refs) == 0 && refs == 1,
+          "xtask: MAKE_SEND brings a send right here and leaves the child its receive right");
+    uint32_t send_here = out;
+    check(ipc::port_extract_right(child, cpid, n, 19 /*COPY_SEND*/, &out, &disp) == 17,
+          "xtask: COPY_SEND of a name with no send right is KERN_INVALID_RIGHT");
+    check(ipc::port_extract_right(child, cpid, 0xFFFF03, 19, &out, &disp) == 15,
+          "xtask: a name the child does not have is KERN_INVALID_NAME");
+    check(ipc::port_extract_right(child, cpid + 7, n, 16, &out, &disp) == 16 &&
+              ipc::port_get_refs(child, n, 1, &refs) == 0 && refs == 1,
+          "xtask: another pid for the slot is KERN_INVALID_TASK and takes nothing");
+    check(ipc::port_extract_right(child, cpid, n, 16 /*MOVE_RECEIVE*/, &out, &disp) == 0 && disp == 16 &&
+              out == send_here && ipc::port_get_refs(me, out, 1, &refs) == 0 && refs == 1 &&
+              ipc::port_get_refs(child, n, 1, &refs) == 15,
+          "xtask: MOVE_RECEIVE moves the receive right here and out of the child");
+    check(ipc::port_destroy(me, out) == 0, "xtask: drop the moved port");
+    uint32_t so_src = 0;
+    check(ipc::port_allocate_task(tp, 1, &so_src) == 0 &&
+              ipc::port_extract_right(child, cpid, so_src, 21 /*MAKE_SEND_ONCE*/, &out, &disp) == 0 &&
+              disp == 18 && ipc::port_get_refs(me, out, 2, &refs) == 0 && refs == 1,
+          "xtask: MAKE_SEND_ONCE brings a send-once right here");
+    check(ipc::port_destroy(me, out) == 0 && ipc::port_destroy(child, so_src, cpid) == 0,
+          "xtask: drop the send-once right and its port");
+
+    // Another thread of this process keeps its own task while cross-task calls run.
+    {
+      XtaskRace race;
+      race.me = me;
+      race.child = child;
+      race.child_pid = cpid;
+      race.child_port = tp;
+      race.rounds = 20000;
+      pthread_t a, b;
+      pthread_create(&a, nullptr, xtask_cross, &race);
+      pthread_create(&b, nullptr, xtask_self, &race);
+      race.go.store(true, std::memory_order_release);
+      pthread_join(a, nullptr);
+      pthread_join(b, nullptr);
+      check(race.cross_failures.load() == 0, "xtask race: every cross-task allocate and extract succeeds");
+      check(race.self_failures.load() == 0,
+            "xtask race: the other thread's task and allocations stay its own");
+      check(ipc::port_space_basic_info(me, tsz, inuse) && inuse == me_inuse,
+            "xtask race: the caller's space is back where it was");
+    }
+
+    // The child ends and another task takes its slot: the old task port acts on neither.
+    ipc::task_destroy(child, cpid);
+    check(ipc::port_allocate_task(tp, 1, &n) == 16, "xtask: the ended child's task port is KERN_INVALID_TASK");
+    const int32_t npid = 502;
+    int next = ipc::task_create_for_spawn(npid, me);
+    check(next == child, "xtask: a new task reuses the slot");
+    uint32_t next_inuse = 0;
+    check(ipc::port_space_basic_info(next, tsz, next_inuse), "xtask: new task's space baseline");
+    check(ipc::port_allocate_task(tp, 1, &n) == 16 && ipc::port_space_basic_info(next, tsz, inuse) &&
+              inuse == next_inuse,
+          "xtask: the old task port allocates nothing in the slot's new task");
+    uint32_t ntp = ipc::task_port_name(next, npid), nr = 0;
+    check(ntp && ntp != tp && ipc::port_allocate_task(ntp, 1, &nr) == 0 &&
+              ipc::port_get_refs(next, nr, 1, &refs) == 0 && refs == 1,
+          "xtask: the new task's own task port allocates in it");
+    check(ipc::port_extract_right(next, cpid, nr, 16, &out, &disp) == 16 &&
+              ipc::port_get_refs(next, nr, 1, &refs) == 0 && refs == 1,
+          "xtask: extraction with the ended child's pid takes nothing from the slot's new task");
+    ipc::task_destroy(next, npid);
+    ipc::port_deallocate(ntp);
+    ipc::port_deallocate(tp);
   }
 
   if (failures) {

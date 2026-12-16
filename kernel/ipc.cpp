@@ -432,7 +432,6 @@ void owner_unlink(uint32_t id) {
   p.owner_task = -1;
   if (tk.owned) tk.owned--;
 }
-uint32_t alloc_name(uint32_t want = 0) { return alloc_name_in(g_task, want); }
 
 bool port_alive(uint32_t id, uint32_t gen) {
   if (!id || id == kDead) return false;
@@ -992,17 +991,17 @@ uint8_t result_type(uint32_t disposition) {
   }
 }
 
-// Takes a right out of this task's space for a message.
-bool copyin(uint32_t name, uint32_t disposition, uint32_t* id_out, uint8_t* right_out) {
+// Takes a right out of task t's space for a message.
+bool copyin_in(int t, uint32_t name, uint32_t disposition, uint32_t* id_out, uint8_t* right_out) {
   *id_out = 0;
   *right_out = R_NONE;
   if (!name) return true;
   if (name == kDead) { *id_out = kDead; return true; }
-  Entry* e = entry(name);
+  Entry* e = entry_in(t, name);
   if (!e) return false;
   if (e->dead_urefs) {
     *id_out = kDead;
-    if (disposition == 17 || disposition == 18) { if (--e->dead_urefs == 0) free_name(name); }
+    if (disposition == 17 || disposition == 18) { if (--e->dead_urefs == 0) free_name_in(t, name); }
     return true;
   }
   uint32_t id = e->port;
@@ -1013,22 +1012,22 @@ bool copyin(uint32_t name, uint32_t disposition, uint32_t* id_out, uint8_t* righ
       e->recv = false;
       ILOG(kLoad, "ipc: receive right of port %u leaves task %d (name %#x)", id, p.recv_task, name);
       p.recv_task = -1;
-      if (!e->send_urefs && !e->sonce) free_name(name);
+      if (!e->send_urefs && !e->sonce) free_name_in(t, name);
       *right_out = R_RECEIVE;
       break;
     case 17:  // MOVE_SEND
       if (!e->send_urefs) return false;
-      if (--e->send_urefs == 0 && !e->recv && !e->sonce) free_name(name);
+      if (--e->send_urefs == 0 && !e->recv && !e->sonce) free_name_in(t, name);
       *right_out = R_SEND;
       break;
     case 18:  // MOVE_SEND_ONCE
       if (!e->sonce) return false;
       if (!e->recv && !e->send_urefs && !port_alive(id, e->port_gen)) {
-        if (--e->sonce == 0) free_name(name);
+        if (--e->sonce == 0) free_name_in(t, name);
         *id_out = kDead;
         return true;
       }
-      if (--e->sonce == 0 && !e->recv && !e->send_urefs) free_name(name);
+      if (--e->sonce == 0 && !e->recv && !e->send_urefs) free_name_in(t, name);
       *right_out = R_SEND_ONCE;
       break;
     case 19:  // COPY_SEND
@@ -1051,6 +1050,9 @@ bool copyin(uint32_t name, uint32_t disposition, uint32_t* id_out, uint8_t* righ
   }
   *id_out = id;
   return true;
+}
+bool copyin(uint32_t name, uint32_t disposition, uint32_t* id_out, uint8_t* right_out) {
+  return copyin_in(g_task, name, disposition, id_out, right_out);
 }
 
 uint32_t trailer_size(uint64_t options) {
@@ -2337,28 +2339,84 @@ uint64_t eventlink_signal(uint32_t name) {
   return 0;
 }
 
-uint32_t port_allocate(uint32_t right) {
-  IpcHold h;
+namespace {
+// A new right of kind `right` in task t's space, under the IPC lock; 0: not a kind there is.
+uint32_t port_allocate_locked(int t, uint32_t right) {
   if (right == 1) {
     uint32_t id = alloc_port(Kind::kNormal);
-    return insert(id, R_RECEIVE);
+    return insert_in(t, id, R_RECEIVE);
   }
   if (right == 3) {
     uint32_t id = alloc_port(Kind::kSet);
-    uint32_t n = alloc_name();
-    entry(n)->port = id;
-    entry(n)->port_gen = g->ports[id].gen;
-    entry(n)->pset = true;
-    set_rev(g_task, id, index_of(n));
-    g->ports[id].recv_task = g_task;
+    uint32_t n = alloc_name_in(t);
+    Entry* e = entry_in(t, n);
+    e->port = id;
+    e->port_gen = g->ports[id].gen;
+    e->pset = true;
+    set_rev(t, id, index_of(n));
+    g->ports[id].recv_task = t;
     return n;
   }
   if (right == 4) {
-    uint32_t n = alloc_name();
-    entry(n)->dead_urefs = 1;
-    entry(n)->port = kDead;
+    uint32_t n = alloc_name_in(t);
+    Entry* e = entry_in(t, n);
+    e->dead_urefs = 1;
+    e->port = kDead;
     return n;
   }
+  return 0;
+}
+
+bool task_matches(int t, int32_t expected_pid) {
+  return t >= 0 && t < kMaxTasks && g->tasks[t].used && g->tasks[t].pid == expected_pid;
+}
+}  // namespace
+
+uint32_t port_allocate(uint32_t right) {
+  IpcHold h;
+  return port_allocate_locked(g_task, right);
+}
+
+// The task port is looked up in the same hold as the allocation, so the space allocated in is
+// the one whose task port the caller named: a task that ended has a dead task port by then,
+// and a slot taken over since has another task port.
+int port_allocate_task(uint32_t task, uint32_t right, uint32_t* name) {
+  IpcHold h;
+  int t = g_task;
+  if (Entry* e = entry(task)) {
+    if (e->dead_urefs || e->port == kDead) return 16;  // KERN_INVALID_TASK
+    const Port& p = g->ports[e->port];
+    if (p.kind == Kind::kKobj && p.kobj == mig::Kobj::kTask) {
+      const uint64_t slot = p.kobj_data;
+      if (!port_alive(e->port, e->port_gen) || slot >= static_cast<uint64_t>(kMaxTasks) ||
+          !g->tasks[slot].used || g->tasks[slot].task_port != e->port)
+        return 16;  // KERN_INVALID_TASK
+      t = static_cast<int>(slot);
+    }
+  }
+  *name = port_allocate_locked(t, right);
+  return *name ? 0 : 4;  // KERN_INVALID_ARGUMENT
+}
+
+// The task is checked against the pid captured with its task port (mig::Request::kobj_pid)
+// in the same hold as the right is taken, as port_destroy does: a slot reused since names
+// another task, and nothing is taken from it.
+int port_extract_right(int task, int32_t expected_pid, uint32_t name, uint32_t disposition,
+                       uint32_t* out_name, uint32_t* out_disposition) {
+  IpcHold h;
+  if (!task_matches(task, expected_pid)) return 16;  // KERN_INVALID_TASK
+  if (disposition < 16 || disposition > 21) return 4;  // KERN_INVALID_ARGUMENT
+  if (!name || !entry_in(task, name)) return 15;      // KERN_INVALID_NAME
+  uint32_t id = 0;
+  uint8_t right = R_NONE;
+  if (!copyin_in(task, name, disposition, &id, &right)) return 17;  // KERN_INVALID_RIGHT
+  if (id == kDead) {
+    *out_name = kDead;
+    *out_disposition = 17;
+    return 0;
+  }
+  *out_name = insert_in(g_task, id, right);
+  *out_disposition = right == R_RECEIVE ? 16 : right == R_SEND_ONCE ? 18 : 17;
   return 0;
 }
 

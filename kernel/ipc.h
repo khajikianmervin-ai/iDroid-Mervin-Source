@@ -123,6 +123,15 @@ enum : uint32_t {
 
 // --- name space -------------------------------------------------------------------
 uint32_t port_allocate(uint32_t right);  // MACH_PORT_RIGHT_RECEIVE 1, PORT_SET 3, DEAD_NAME 4
+// mach_port_allocate in the space `task` (a name in this task's space) stands for: another
+// task's through its task port, else this task's. A kern_return_t; *name is in that space.
+int port_allocate_task(uint32_t task, uint32_t right, uint32_t* name);
+// mach_port_extract_right on another task's port: the right leaves task's space as a message
+// would take it (copyin with `disposition`) and arrives in this one as *out_name, to be handed
+// on with *out_disposition (MOVE_RECEIVE, MOVE_SEND or MOVE_SEND_ONCE). KERN_INVALID_TASK
+// unless the task is still the one with expected_pid (mig::Request::kobj_pid).
+int port_extract_right(int task, int32_t expected_pid, uint32_t name, uint32_t disposition,
+                       uint32_t* out_name, uint32_t* out_disposition);
 uint32_t port_construct(uint64_t options_ptr, uint64_t context);
 int port_destruct(uint32_t name, int32_t srdelta, uint64_t guard);
 int port_destroy(int task, uint32_t name, int32_t expected_pid = -1);

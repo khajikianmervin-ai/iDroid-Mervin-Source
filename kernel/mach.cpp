@@ -140,9 +140,12 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
       if (c.th) c.th->reply_port = n;
       return n;
     }
-    case M__kernelrpc_mach_port_allocate_trap: {
-      uint32_t n = ipc::port_allocate(static_cast<uint32_t>(a[1]));
-      if (!n) return KERN_INVALID_ARGUMENT;
+    case M__kernelrpc_mach_port_allocate_trap: {  // (task, right, name*)
+      // In the space of the task named: Firefox's IPC broker makes a content process's
+      // receive right through its task port (ipc_channel_posix.cc TransferMachPorts).
+      uint32_t n = 0;
+      if (int kr = ipc::port_allocate_task(static_cast<uint32_t>(a[0]), static_cast<uint32_t>(a[1]), &n))
+        return kr;
       put<uint32_t>(a[2], n);
       return KERN_SUCCESS;
     }
