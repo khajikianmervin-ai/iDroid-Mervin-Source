@@ -506,14 +506,7 @@ final class Gpu {
     private static boolean listens(Process p, File log, long from, String socket)
             throws InterruptedException {
         String ready = "gpu-host: listening on " + socket + "\n";
-        for (int i = 0; i < 150; i++) {
-            // Its line first, then whether it runs: a host that ends after the line is no.
-            boolean said = says(log, from, ready);
-            if (!p.isAlive()) return false;
-            if (said) return true;
-            Thread.sleep(100);
-        }
-        return false;
+        return BootWait.await(p, 15, () -> says(log, from, ready));
     }
 
     /**
