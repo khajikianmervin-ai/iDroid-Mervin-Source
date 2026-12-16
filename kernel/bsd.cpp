@@ -308,8 +308,8 @@ Sys open_microphone(int dflags, bool demand) {
 }
 
 // An open waiting in flock must not expose a descriptor which a concurrent
-// close or dup2 could redirect before truncation. Move it to a private slot
-// before releasing the table lock. Never hold that lock while waiting in flock.
+// close or dup2 could redirect before truncation. Reserve the original fd:
+// closing a temporary duplicate would release this process's record locks.
 Lock g_open_lock;
 std::vector<int> g_pending_opens;
 
@@ -327,27 +327,20 @@ int change_fd(int fd, F change) {
 
 int pending_open(const char* name, int flags, mode_t mode) {
   Hold hold(g_open_lock);
-  int fd = open(name, (flags & ~O_TRUNC) | O_CLOEXEC, mode);
-  if (fd < 0) return -1;
-  int pending = fcntl(fd, F_DUPFD_CLOEXEC, fileport::kPrivate);
-  int error = errno;
-  close(fd);
-  if (pending >= 0) g_pending_opens.push_back(pending);
-  else errno = error;
-  return pending;
+  // Even if the path has changed to a FIFO, never rendezvous under the
+  // table lock. Restore blocking mode before taking the advisory lock.
+  int fd = open(name, (flags & ~O_TRUNC) | O_NONBLOCK, mode);
+  if (fd >= 0) g_pending_opens.push_back(fd);
+  return fd;
 }
 
-int finish_open(int pending, int flags, int error) {
+int finish_open(int fd, int error) {
   Hold hold(g_open_lock);
-  int fd = -1;
-  if (!error) {
-    fd = fcntl(pending, (flags & O_CLOEXEC) ? F_DUPFD_CLOEXEC : F_DUPFD, 0);
-    if (fd < 0) error = errno;
-  }
-  std::erase(g_pending_opens, pending);
-  close(pending);
-  if (error) errno = error;
-  return fd;
+  std::erase(g_pending_opens, fd);
+  if (!error) return fd;
+  close(fd);
+  errno = error;
+  return -1;
 }
 
 Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
@@ -475,9 +468,24 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   int lock = (dflags & d::O_EXLOCK_) ? LOCK_EX : (dflags & d::O_SHLOCK_) ? LOCK_SH : 0;
   bool truncate_after_lock = lock && (lflags & O_TRUNC);
   mode_t create_mode = narrow ? (want | 0600) : want;
+  // A named pipe has no data extent to truncate. Its two ends must be
+  // able to open concurrently, without the regular-file reservation.
+  struct stat node;
+  if (lock && !(lflags & O_NONBLOCK) && !lstat(host_path, &node) && S_ISFIFO(node.st_mode)) {
+    int pipe = open(host_path, lflags & ~O_TRUNC, create_mode);
+    if (pipe < 0 || !flock(pipe, lock)) return host(pipe);
+    int error = errno;
+    close(pipe);
+    return Sys::fail(d::err(error));
+  }
   int fd = lock ? pending_open(host_path, lflags, create_mode) : open(host_path, lflags, create_mode);
   if (fd >= 0 && lock) {
-    int rc = flock(fd, lock | ((lflags & O_NONBLOCK) ? LOCK_NB : 0));
+    int rc = 0;
+    if (!(lflags & O_NONBLOCK)) {
+      int status = fcntl(fd, F_GETFL);
+      rc = status < 0 ? -1 : fcntl(fd, F_SETFL, status & ~O_NONBLOCK);
+    }
+    if (!rc) rc = flock(fd, lock | ((lflags & O_NONBLOCK) ? LOCK_NB : 0));
     if (!rc && truncate_after_lock) {
       // ftruncate needs a writable fd. For a read-only open keep the
       // requested access mode and truncate the locked inode by descriptor.
@@ -489,7 +497,7 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
         rc = ftruncate(fd, 0);
       }
     }
-    fd = finish_open(fd, lflags, rc ? errno : 0);
+    fd = finish_open(fd, rc ? errno : 0);
   }
   if (fd >= 0 && download::writer(g_exe_path, host_path, lflags)) {
     if (int error = download::lock_writer(fd, host_path)) {
