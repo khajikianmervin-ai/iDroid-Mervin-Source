@@ -24,6 +24,8 @@ struct Identity {
 // Optional phone display for this boot. The dimensions are backing pixels.
 bool configure_display(const char* spec);
 unsigned display_scale();
+// Whether that display is an iPhone 14 Pro's, the one with the Dynamic Island.
+bool island();
 
 // Read once a process, from the root set at start.
 const Identity& get();

@@ -41,12 +41,12 @@ public final class PhoneDisplayTest {
             stock.effective(java.util.Arrays.asList("--phone-display", "123x456@2"));
             throw new AssertionError();
         } catch (IllegalArgumentException expected) { }
-        // The Dynamic Island's display: an iPhone 14 Pro's panel, given to ikernel as the panel.
+        // The Dynamic Island's display: an iPhone 14 Pro's, one ikernel knows by its spec.
         PhoneDisplay island = stock.withIsland();
-        if (!island.island || island.standard() || !island.mode().equals("1179x2556") || island.scale != 3)
+        if (!island.island || island.standard() || !island.spec().equals("1179x2556@3"))
             throw new AssertionError("island " + island.spec());
-        if (!java.util.Arrays.equals(island.kernelArgs(), new String[]{"--panel", "1179x2556@460"}))
-            throw new AssertionError("island args");
+        PhoneDisplay byHand = stock.effective(java.util.Arrays.asList("--phone-display", "1179x2556@3"));
+        if (byHand == null || !byHand.island) throw new AssertionError("island named in ikernel.args");
         if (island.effective(java.util.Collections.emptyList()) != island) throw new AssertionError("island effective");
         // A display ikernel.args names wins: its --phone-display, or its --panel alone.
         if (island.effective(java.util.Arrays.asList("--panel", "1170x2532@460")) != null)
@@ -58,8 +58,6 @@ public final class PhoneDisplayTest {
         named = tallScreen.withIsland().effective(java.util.Arrays.asList("--phone-display", tallScreen.spec()));
         if (tallScreen.standard() || named == null || named.island || !named.spec().equals(tallScreen.spec()))
             throw new AssertionError("island under a tall --phone-display");
-        if (!java.util.Arrays.equals(stock.kernelArgs(), new String[]{"--phone-display", "1170x2532@3"}))
-            throw new AssertionError("phone args");
         for (int w : PhoneDisplay.WIDTHS) {
             for (int side : new int[]{2600, 2670, 2800, 2801}) {
                 PhoneDisplay other = new PhoneDisplay(w, 3, false, 1200, side);

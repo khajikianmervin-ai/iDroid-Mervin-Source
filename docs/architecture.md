@@ -87,30 +87,24 @@ preparation step, compiled both as `libfwprep.so` for the Android app and as a h
 `fwprep install` reports each completed step's elapsed time on stderr. These timings appear
 in the CI install log and in the app's `fwprep.log`. Download and first boot are separate.
 
-### The Dynamic Island (experimental)
+### The Dynamic Island
 
 The iPhone 14's firmware has the Dynamic Island's code and enables it from MobileGestalt's answers.
-Settings › Display › Dynamic Island turns it on for the phone. Before each boot,
-`GuestFiles` runs `fwprep island -root DIR -on yes|no` (`tools/fwprep/island.go`), and
-`Kernel` boots the panel as an iPhone 14 Pro's, `--panel 1179x2556@460` (`PhoneDisplay.withIsland`).
-`fwprep island` does three things:
+Settings › Display › Dynamic Island turns it on for the phone with two changes:
 
-- **MobileGestalt's cache** (`CacheExtra`): it sets `ArtworkTraits.ArtworkDeviceSubType` to 2556
-  and `DeviceSupportsDynamicIsland` to true.
-- **SpringBoard's defaults**: it sets `SBAlwaysRenderSystemApertureFillOnGPU`. The idle pill is a
-  `CAGainMapLayer`. On the phone's display its black comes from the display's gain map, which
+- **The display.** `Kernel` boots an iPhone 14 Pro's, `--phone-display 1179x2556@3`
+  (`PhoneDisplay.withIsland`). With it `ikernel` changes two properties of `IODeviceTree:/product`
+  in the registry it serves (`kernel/iokit.cpp`), from which MobileGestalt has its answers:
+  `artwork-device-subtype` is 2556 (`ArtworkTraits.ArtworkDeviceSubType`), and
+  `island-notch-location` is there (`DeviceSupportsDynamicIsland`). MobileGestalt's cache needs no
+  edit: `ikernel` drops it when the display differs from the last boot's (`display-mode` beside
+  the root), so it is made again from the registry at the first boot after the option changes.
+- **SpringBoard's defaults.** Before each boot `GuestFiles` runs `fwprep island -root DIR -on yes|no`
+  (`tools/fwprep/island.go`), which sets `SBAlwaysRenderSystemApertureFillOnGPU`. The idle pill is
+  a `CAGainMapLayer`. On the phone's display its black comes from the display's gain map, which
   the framebuffer ikernel shows does not carry. Without this setting the pill shows only while
-  it animates.
-- **A stamp** (`/var/idroid/island.json`): it records what it changed, so turning the option off
-  restores the iPhone 14's answers.
-
-MobileGestalt writes its cache at a Data volume's first boot, and again after the cache was
-dropped because the display changed: `Kernel` drops it for another backing scale
-(`PhoneDisplay.refreshScale`), and `ikernel` for another `--phone-display` than the last boot's
-(`display-mode` beside the root). `ikernel` counts the island's `--panel` as the stock display, so
-on a phone whose display is not the stock one (a tall screen, another interface size) the first
-boot after turning the option on drops the cache `fwprep island` has just written. In each of
-these cases the island appears from the next boot.
+  it animates. A stamp (`/var/idroid/island.json`) keeps what was there before, so turning the
+  option off restores it.
 
 ### A second device: Apple Watch (experimental)
 

@@ -18,6 +18,7 @@ namespace {
 Identity g_id;
 bool g_loaded = false;
 unsigned g_scale = 3;
+bool g_island = false;
 
 void set(char* dst, size_t cap, const char* v) { snprintf(dst, cap, "%s", v); }
 
@@ -66,9 +67,17 @@ const Identity& get() {
 }
 
 unsigned display_scale() { return g_scale; }
+bool island() { return g_island; }
 
 bool configure_display(const char* spec) {
   if (!phone()) return false;
+  // An iPhone 14 Pro's: 393 x 852 points, with the Dynamic Island (iokit.cpp, load).
+  if (!strcmp(spec, "1179x2556@3")) {
+    g_id.panel_width = 1179, g_id.panel_height = 2556, g_id.panel_ppi = 460;
+    g_scale = 3;
+    g_island = true;
+    return true;
+  }
   // PhoneDisplay rounds to even points from the stock aspect through 21:9.
   unsigned w, h, scale;
   if (sscanf(spec, "%4ux%4u@%1u", &w, &h, &scale) != 3) return false;

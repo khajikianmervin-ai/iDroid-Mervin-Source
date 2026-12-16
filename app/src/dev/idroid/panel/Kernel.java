@@ -151,7 +151,8 @@ final class Kernel {
                 else Log.w(TAG, "could not refresh MobileGestalt scale");
             }
             if (display != null && !extra.contains("--phone-display")) {
-                java.util.Collections.addAll(cmd, display.kernelArgs());
+                cmd.add("--phone-display");
+                cmd.add(display.spec());
             }
         } else if (device == Device.MAC) {
             int[] geom = Device.macPanelGeometry(c);

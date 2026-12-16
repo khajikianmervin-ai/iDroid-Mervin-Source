@@ -5,10 +5,8 @@ package dev.idroid.panel;
 final class PhoneDisplay {
     static final String PREFS = "phone-display", WIDTH = "points", SCALE = "scale";
     static final String PIXEL_PERFECT = "pixel-perfect";
-    /** Settings' Dynamic Island (experimental): the panel is an iPhone 14 Pro's, and fwprep island. */
+    /** Settings' Dynamic Island: an iPhone 14 Pro's display, and fwprep island. */
     static final String ISLAND = "island";
-    /** An iPhone 14 Pro's panel: 393 x 852 points at 3x, 460 ppi, the island's artwork (2556). */
-    static final String ISLAND_PANEL = "1179x2556@460";
     static final int AUTO = -1;
     static final int[] WIDTHS = {320, 346, 390, 406, 460, 520};
     private final int shortSide, longSide;
@@ -51,18 +49,13 @@ final class PhoneDisplay {
         island = true;
     }
 
-    /** The Dynamic Island's display on this screen: an iPhone 14 Pro's, whatever the interface size chosen. */
+    /**
+     * The Dynamic Island's display on this screen: an iPhone 14 Pro's, 393 x 852 points at 3x,
+     * whatever the interface size chosen. ikernel turns the island on with it (kernel/iokit.cpp).
+     */
     PhoneDisplay withIsland() { return new PhoneDisplay(this); }
 
     String spec() { return mode() + "@" + scale; }
-
-    /**
-     * ikernel's options for this display: the island's panel is not one of --phone-display's
-     * sizes, so it is the panel itself.
-     */
-    String[] kernelArgs() {
-        return island ? new String[]{"--panel", ISLAND_PANEL} : new String[]{"--phone-display", spec()};
-    }
 
     /** Snap an initial contact at the host rim to the corresponding edge of a 1:1 frame. */
     static float snapToHostRim(float y, int hostHeight, float top, float bottom, float band) {
@@ -77,6 +70,7 @@ final class PhoneDisplay {
         if (i < 0 && args.contains("--panel")) return null;
         if (i < 0) return standard() ? null : this;
         if (i + 1 < args.size()) {
+            if (withIsland().spec().equals(args.get(i + 1))) return withIsland();
             for (int w : WIDTHS) for (int s = 2; s <= 3; s++) {
                 PhoneDisplay candidate = new PhoneDisplay(w, s);
                 if (candidate.spec().equals(args.get(i + 1))) return candidate;

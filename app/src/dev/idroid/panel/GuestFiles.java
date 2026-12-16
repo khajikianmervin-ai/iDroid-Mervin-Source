@@ -59,9 +59,9 @@ final class GuestFiles {
     }
 
     /**
-     * Settings' Dynamic Island: `fwprep island` sets MobileGestalt's answers and SpringBoard's
-     * default for it (tools/fwprep/island.go), or puts back what it changed. Kernel boots the
-     * panel as an iPhone 14 Pro's (PhoneDisplay.withIsland). Nothing runs for a root it never changed.
+     * Settings' Dynamic Island: `fwprep island` sets SpringBoard's default for it
+     * (tools/fwprep/island.go), or puts back what it changed. The island itself comes with the
+     * display Kernel boots (PhoneDisplay.withIsland). Nothing runs for a root it never changed.
      */
     private static void island(Context c, File root) {
         boolean on = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE)
