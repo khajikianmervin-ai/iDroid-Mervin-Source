@@ -180,7 +180,7 @@ final class UpdateCheck {
             if (e == null) {  // a new release: what the feed says of it is read once
                 UpdateFeed feed = feed(c, null, current);
                 e = feed == null ? null : feed.of(tag);
-                if (e != null) keep(c, tag, e, prefs(c).getString(FEED_ETAG, null));
+                if (e != null) keep(c, tag, e, lastEtag);
             }
             newer = release(version, e == null ? "" : UpdateFeed.notes(e.html, chinese), tag, false, null);
         }
@@ -194,7 +194,7 @@ final class UpdateCheck {
                 feed = feed(c, null, current);
                 e = feed == null ? null : feed.of(BETA_TAG);
             }
-            if (feed != null && e != null) keep(c, BETA_TAG, e, etag(c));
+            if (feed != null && e != null) keep(c, BETA_TAG, e, lastEtag);
             Release build = e == null ? null : build(e, c, current, chinese);
             if (build != null && compareBuild(build.version, current) > 0
                     && (newer == null || compareBuild(build.version, newer.version) > 0)) newer = build;
@@ -253,12 +253,16 @@ final class UpdateCheck {
                 throw new IOException("the feed is not read", e);
             }
             // Only once the feed is read: the ETag then names the entry that is kept of it.
-            prefs(c).edit().putString(FEED_ETAG, h.getHeaderField("ETag")).apply();
+            lastEtag = h.getHeaderField("ETag");
+            prefs(c).edit().putString(FEED_ETAG, lastEtag).apply();
             return feed;
         } finally {
             h.disconnect();
         }
     }
+
+    /** The ETag the last successful response gave, to be kept with the entry that was read of it. */
+    private static String lastEtag;
 
     /** What the feed said of the release of a tag, as it was read (keep); null where nothing was. */
     private static UpdateFeed.Entry kept(Context c, String tag) throws IOException {
