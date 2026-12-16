@@ -1,0 +1,6 @@
+size: 33
+short: result -1 errno 34
+names: bytes 33 both 1
+one left: bytes 19
+missing: result -1 errno 2
+end: reached
