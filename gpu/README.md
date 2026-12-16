@@ -100,6 +100,11 @@ Where the device's own driver is below the floor and the package carries Turnip
 hooks and `libidroid_vulkan.so`, which `build-apk.sh` packs as native libraries), the host
 is started again with `--driver` on the package's library directory, and Turnip draws:
 the Adreno 740's case ([docs/gpu/adreno-740-turnip.md](../docs/gpu/adreno-740-turnip.md)).
+`--driver` is strict: libadrenotools returns a loader even where the driver given fails to
+load, so `libidroid_vulkan.so` refuses a device whose driver is not the one named (Turnip's
+`VK_DRIVER_ID_MESA_TURNIP`, or PanVK's `VK_DRIVER_ID_MESA_PANVK`). A Turnip that does not
+load leaves that attempt with no device, and iOS draws on the CPU, never on the vendor's
+driver.
 `files/gpu-driver` keeps which driver the last host took a device with, tried first at
 the next boot while the package and the system are the same (an update of either tries the
 device's own driver first again). The `driver` part needs Meson, Python's mako, packaging and pyyaml, flex,

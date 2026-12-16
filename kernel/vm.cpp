@@ -180,6 +180,8 @@ void clear_outside_nesting(uint64_t lo, uint64_t hi) {
 
 }  // namespace
 
+// MAP_FIXED_NOREPLACE arrived in Linux 4.17: an older kernel takes the flag as a hint, so the
+// range is reserved only where it is free, which the check below states as on 4.17 and later.
 void reserve_all() {
   if (identity::mac()) g_guest_hi = kGuestHiMac;
   void* r = mmap(reinterpret_cast<void*>(kGuestLo), g_guest_hi - kGuestLo, PROT_NONE,

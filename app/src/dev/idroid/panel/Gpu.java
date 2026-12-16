@@ -349,7 +349,14 @@ final class Gpu {
             else if (driver == Driver.PANVK)
                 order.add(new Attempt(driver, true, false, appsOnly ? Probe.APPS : Probe.EXPERIMENTAL));
             else if (device == Device.PHONE)
-                order.add(new Attempt(driver, true, false, Probe.SERVICES));
+                // The device's own driver draws for the wallpaper and capture services; the
+                // package's Turnip draws the system itself, as it does on a pad (Turnip on an
+                // Adreno 640 or earlier is over the small floor, docs/gpu/), unless apps-only
+                // was asked for: then the window server stays on the CPU there too.
+                order.add(new Attempt(driver, true, false, driver == Driver.TURNIP
+                        ? (appsOnly ? Probe.APPS : Probe.YES) : Probe.SERVICES));
+            else if (device == Device.PAD && driver == Driver.TURNIP)
+                order.add(new Attempt(driver, true, false, appsOnly ? Probe.APPS : Probe.YES));
         }
         if (shim && device != Device.PHONE)
             order.add(new Attempt(Driver.SYSTEM, true, true, device == Device.MAC ? Probe.YES : Probe.APPS));
