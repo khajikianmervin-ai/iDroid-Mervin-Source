@@ -180,11 +180,12 @@ public final class IosFiles extends DocumentsProvider {
     private void addRoot(MatrixCursor c, Device d, String kind, int title, int summary, File dir) {
         if (!dir.isDirectory()) return;
         String id = rootId(d, kind);
+        Context text = AppLanguage.wrap(getContext());
         MatrixCursor.RowBuilder row = c.newRow();
         row.add(Root.COLUMN_ROOT_ID, id);
         row.add(Root.COLUMN_DOCUMENT_ID, id + ":");
-        row.add(Root.COLUMN_TITLE, d.words(getContext().getString(title)).toString());
-        row.add(Root.COLUMN_SUMMARY, d.words(getContext().getString(summary)).toString());
+        row.add(Root.COLUMN_TITLE, d.words(text.getString(title)).toString());
+        row.add(Root.COLUMN_SUMMARY, d.words(text.getString(summary)).toString());
         row.add(Root.COLUMN_FLAGS, Root.FLAG_SUPPORTS_CREATE | Root.FLAG_LOCAL_ONLY | Root.FLAG_SUPPORTS_IS_CHILD);
         row.add(Root.COLUMN_ICON, R.mipmap.ic_launcher);
         row.add(Root.COLUMN_AVAILABLE_BYTES, dir.getUsableSpace());
@@ -229,10 +230,15 @@ public final class IosFiles extends DocumentsProvider {
             flags |= Document.FLAG_SUPPORTS_DELETE | Document.FLAG_SUPPORTS_RENAME;
         MatrixCursor.RowBuilder row = c.newRow();
         row.add(Document.COLUMN_DOCUMENT_ID, id);
-        String root = root(id);
-        Device d = top ? device(root) : null;
-        row.add(Document.COLUMN_DISPLAY_NAME, top ? (d != null ? d : Device.PHONE).words(getContext().getString(
-                root.endsWith("." + FILES) ? R.string.files_root_files : R.string.files_root_mobile)).toString() : f.getName());
+        String name = f.getName();
+        if (top) {
+            String root = root(id);
+            Device d = device(root);
+            Context text = AppLanguage.wrap(getContext());
+            name = (d != null ? d : Device.PHONE).words(text.getString(
+                    root.endsWith("." + FILES) ? R.string.files_root_files : R.string.files_root_mobile)).toString();
+        }
+        row.add(Document.COLUMN_DISPLAY_NAME, name);
         row.add(Document.COLUMN_MIME_TYPE, mime(f));
         row.add(Document.COLUMN_SIZE, f.isDirectory() ? null : f.length());
         row.add(Document.COLUMN_LAST_MODIFIED, f.lastModified());

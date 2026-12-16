@@ -44,7 +44,7 @@ FileId file_id(const struct stat& st) {
 
 struct Sig : codesign_parse::ParsedSig {
   uint32_t hash;
-  char path[512];
+  char path[path::kMax];
   FileId file;  // zero: nothing at the path
 };
 
@@ -62,7 +62,7 @@ uint32_t path_hash(const char* s) {
 }
 
 // A descriptor on the file a process runs (img), now that its path names another: the one
-// the process holds (proc.cpp: hold_image), taken over with pidfd_getfd or reopened through
+// the process holds (proc.cpp: record_exec_image), taken over with pidfd_getfd or reopened through
 // /proc. -1 when neither is allowed, or the process holds no such file.
 int open_image(const proc::ExecImage& img, const FileId& want) {
   if (img.fd < 0 || img.host_pid <= 0) return -1;
@@ -159,7 +159,7 @@ bool entitlement(const char* guest_path, const char* key, char* out, size_t cap)
   out[0] = 0;
   // Asked of this process's own executable (its exec, its MIG calls): the file it runs.
   proc::ExecImage img;
-  char own[512];
+  char own[path::kMax];
   const bool self = proc::image_of(proc::self_pid(), own, sizeof own, &img) && strcmp(own, guest_path) == 0;
   std::lock_guard<std::mutex> lock(g_sig_mu);
   const Sig* s = sig_of(guest_path, self ? &img : nullptr);
@@ -196,7 +196,7 @@ Sys csops(Ctx&, const uint64_t* a) {
   int32_t pid = static_cast<int32_t>(a[0]);
   uint32_t ops = static_cast<uint32_t>(a[1]);
   uint64_t uaddr = a[2], usize = a[3];
-  char gpath[512];
+  char gpath[path::kMax];
   proc::ExecImage img;
   if (!proc::image_of(pid ? pid : proc::self_pid(), gpath, sizeof gpath, &img)) return Sys::fail(d::ESRCH_);
   switch (ops) {

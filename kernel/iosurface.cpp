@@ -699,15 +699,19 @@ void compress_normalize(Props& p) {
   }
 }
 
+// The video formats IOSurface lays out itself as two planes: luma, then chroma.
+bool biplanar_format(uint32_t format) {
+  return format == 0x34323076 || format == 0x34323066 ||  // 420v 420f
+         format == 0x78343230 || format == 0x78663230;    // x420 xf20
+}
+
 // layout() with the strides and plane offsets it derives aligned to `row_align`.
 bool layout_at(Props& p, uint64_t row_align) {
   compress_normalize(p);
   if (!p.pixel_format && !p.bytes_per_element && !p.plane_count && !p.alloc_size) p.pixel_format = 0x42475241;  // BGRA
   if (!p.element_width) p.element_width = 1;
   if (!p.element_height) p.element_height = 1;
-  bool biplanar = p.pixel_format == 0x34323076 || p.pixel_format == 0x34323066 ||  // 420v 420f
-                  p.pixel_format == 0x78343230 || p.pixel_format == 0x78663230;    // x420 xf20
-  if (biplanar && !p.plane_count) {
+  if (biplanar_format(p.pixel_format) && !p.plane_count) {
     bool ten = (p.pixel_format >> 24) == 'x';
     p.plane_count = 2;
     p.planes[0] = {p.width, p.height, 0, 0, 0, static_cast<uint16_t>(ten ? 2 : 1), 1, 1};
@@ -792,6 +796,7 @@ bool planes_overlap(const Props& p) {
 // at an offset it gave) is laid out at 64 bytes, as it was without a host: the GPU then works on a
 // copy of the surface, and no surface that a 64-byte layout takes is refused.
 bool layout(Props& p) {
+  const Props asked = p;
   const uint64_t host = gpu::surface_row_alignment();
   if (host > kRowAlign) {
     Props wide = p;
@@ -800,7 +805,21 @@ bool layout(Props& p) {
       return true;
     }
   }
-  return layout_at(p, kRowAlign) && !planes_overlap(p);
+  if (layout_at(p, kRowAlign) && !planes_overlap(p)) return true;
+  // A video surface whose creator's plane geometry does not lay out: IOSurface's own two
+  // planes for the format back it instead, and the reply tells the creator the layout it got.
+  // The creator's size still has to hold them (layout_at checks it), so a short one is
+  // refused as before.
+  if (!biplanar_format(asked.pixel_format) || !asked.plane_count) return false;
+  Props derived = asked;
+  derived.plane_count = 0;
+  derived.bytes_per_row = 0;
+  derived.bytes_per_element = 0;
+  derived.offset = 0;
+  for (Plane& pl : derived.planes) pl = {};
+  if (!layout_at(derived, kRowAlign) || planes_overlap(derived)) return false;
+  p = derived;
+  return true;
 }
 
 void port_gone(uint32_t id) { drop_global(id); }

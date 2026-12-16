@@ -199,6 +199,12 @@ var codePatches = []codePatch{
 	{addr: 0x2270457B8, phone: true, sum: "e26ea49c68fc940479701a30b6461dce4be53b016e1445afb0df5e47c2106f55",
 		words: []uint32{0xB5000099, branch(0x2270457BC, 0x22813F3C0) | 0x80000000,
 			0xAA1F03F7, branch(0x2270457C4, 0x227045888)}},
+	// SpringBoardHome's App Library normally uses Spotlight, whose
+	// indexers are disabled in launchd.go. In _setupLibrary load the
+	// SBHIconLibraryPredicateQueryEngine class from the 24B156 ObjC
+	// class list (0x1E181BD08) to search the icon model locally.
+	{addr: 0x1C5B15168, phone: true, sum: "b0c79a243ffeb5d6ee97e482931b92dfe3b5e0f526decef9d8d7066d70e32da5",
+		words: []uint32{0xD00DE828, 0xF9468500}},
 }
 
 const posterPC = 0x222D56470
@@ -367,8 +373,9 @@ func rewriteTpidrro(b []byte, m mapping) int {
 // host. XPACD becomes a NOP too: the data pointers it strips were never signed (a canonical
 // user address has nothing where the signature would be), and dyld4 strips one in each
 // step of its loader lists (AuthenticatedValue). PACGA (a keyed hash: there is no plain
-// form), LDRAA whose offset no LDR takes and FJCVTZS are left; so is code outside the
-// cache (dyld itself, the programs).
+// form, and the key is ikernel's, drawn at each boot: ikernel rewrites a PACGA that traps
+// to a branch into a stub of its own, docs/pacga.md), LDRAA whose offset no LDR takes and
+// FJCVTZS are left; so is code outside the cache (dyld itself, the programs).
 // Two more are rewritten only for a host without PAuth (Options.NoPauth), where each is a
 // trap and ikernel does in software exactly what the plain form does; a host with PAuth
 // runs them as they are. XPACI becomes a NOP: the compiler strips a code pointer to check
@@ -1192,8 +1199,8 @@ func patchCache(dir string) error {
 // (`fwprep job`): the cache's files are patched in place, as `cache -patch-only` does, once for
 // each version of the list (a patch already made is left). The Data volume is not touched.
 const (
-	watchCachePatchVersion = "2\n"       // 1: the empty face gallery; 2: appsRestoreFile
-	phoneCachePatchVersion = "phone-6\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot
+	watchCachePatchVersion = "2\n"               // 1: the empty face gallery; 2: appsRestoreFile
+	phoneCachePatchVersion = "phone-7-library\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search
 )
 
 func refreshCachePatches(root string) error {

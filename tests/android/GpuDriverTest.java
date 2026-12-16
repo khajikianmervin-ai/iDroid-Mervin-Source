@@ -31,6 +31,13 @@ public class GpuDriverTest {
         checkAttempt(bare.get(1), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.SERVICES);
         checkAttempt(Gpu.attempts(Device.PHONE, system, true, true).get(0),
                 Gpu.Driver.SYSTEM, false, false, Gpu.Probe.APPS);
+        // Drawing on the CPU is a developer's: no attempt that leaves iOS to it otherwise.
+        List<Gpu.Attempt> gpuOnly = Gpu.attempts(Device.PHONE, bundled, true, false, false);
+        if (gpuOnly.size() != 5) throw new AssertionError("attempts without CPU drawing");
+        for (Gpu.Attempt a : gpuOnly)
+            if (a.probe.cpuRendering()) throw new AssertionError(a.name() + " draws on the CPU");
+        if (Gpu.attempts(Device.PHONE, bundled, true, false, true).size() != phone.size())
+            throw new AssertionError("attempts with CPU drawing allowed");
         List<Gpu.Attempt> watch = Gpu.attempts(Device.WATCH, system, true, false);
         checkAttempt(watch.get(1), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.APPS);
         checkAttempt(watch.get(2), Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS);

@@ -109,7 +109,7 @@ struct Proc {
   std::atomic<uint32_t> suspend_seq;
   uint32_t execs;                 // EVFILT_PROC: images entered (NOTE_EXEC)
   uint32_t forks;                 // children created (NOTE_FORK)
-  char path[512];
+  char path[path::kMax];
   ExecImage image;                // the file the executable was mapped from (see proc.h)
   char comm[17];                  // the executable's name (p_comm, MAXCOMLEN), from its full path
   Cred cred;                      // inherited by spawned children
@@ -159,29 +159,6 @@ bool may_fork() {
 // This process's host descriptor on its executable (ExecImage::fd), at a high number the
 // guest does not use (as fileports keep theirs). A fork's child inherits it with the image.
 int g_image_fd = -1;
-
-// At exec: holds the executable at guest path `gpath` open and records which file it is,
-// for csops to read its signature from that file for as long as the process runs.
-void hold_image(const char* gpath) {
-  ExecImage img = {};
-  img.host_pid = getpid();
-  img.fd = -1;
-  char hp[path::kMax];
-  int fd = path::resolve(gpath, true, hp) == 0 ? open(hp, O_RDONLY | O_CLOEXEC) : -1;
-  struct stat st;
-  if (fd >= 0 && fstat(fd, &st) == 0) {
-    img.dev = st.st_dev;
-    img.ino = st.st_ino;
-    img.size = static_cast<uint64_t>(st.st_size);
-    img.mtime_ns = static_cast<int64_t>(st.st_mtim.tv_sec) * 1000000000 + st.st_mtim.tv_nsec;
-    img.fd = fcntl(fd, F_DUPFD_CLOEXEC, fileport::kPrivate);
-  }
-  if (fd >= 0) close(fd);
-  if (g_image_fd >= 0) close(g_image_fd);
-  g_image_fd = img.fd;
-  shm::Hold h(g->lock);
-  self().image = img;
-}
 
 // Under the process lock, claim the task once. The IPC slot and the process
 // table entry have independent lifetimes. Destroy the task after unlocking.
@@ -395,9 +372,39 @@ int task_of_pid(int32_t pid) {
   return p && !p->exited ? p->task : -1;
 }
 
+void record_exec_image(const char* gpath, char* canonical_out, size_t canonical_cap) {
+  ExecImage img = {};
+  img.host_pid = getpid();
+  img.fd = -1;
+  char hp[path::kMax], canonical[path::kMax];
+  const bool resolved = path::resolve(gpath, true, hp, canonical) == 0;
+  // Match XNU's vn_getpath(p_textvp) so PROC_PIDPATHINFO and dyld executable_path agree
+  // (e.g. both report /private/var/... instead of /var/...).
+  const char* stored = resolved ? canonical : gpath;
+  int fd = resolved ? open(hp, O_RDONLY | O_CLOEXEC) : -1;
+  struct stat st;
+  if (fd >= 0 && fstat(fd, &st) == 0) {
+    img.dev = st.st_dev;
+    img.ino = st.st_ino;
+    img.size = static_cast<uint64_t>(st.st_size);
+    img.mtime_ns = static_cast<int64_t>(st.st_mtim.tv_sec) * 1000000000 + st.st_mtim.tv_nsec;
+    img.fd = fcntl(fd, F_DUPFD_CLOEXEC, fileport::kPrivate);
+  }
+  if (fd >= 0) close(fd);
+  if (g_image_fd >= 0) close(g_image_fd);
+  g_image_fd = img.fd;
+  {
+    shm::Hold h(g->lock);
+    snprintf(self().path, sizeof self().path, "%s", stored);
+    set_comm(self(), stored);
+    self().image = img;
+  }
+  if (canonical_out && canonical_cap) snprintf(canonical_out, canonical_cap, "%s", stored);
+}
+
 void exec_image(const char* path_in, const char* const* argv_in, const char* const* envp_in) {
   // Copy everything that may live in the old image first.
-  char path_buf[1024];
+  char path_buf[path::kMax];
   snprintf(path_buf, sizeof path_buf, "%s", path_in);
   int argc = 0, nenv = 0;
   while (argv_in && argv_in[argc]) ++argc;
@@ -407,27 +414,26 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   for (int i = 0; i < argc; ++i) argv[i] = strdup(argv_in[i]);
   for (int i = 0; i < nenv; ++i) envp[i] = strdup(envp_in[i]);
 
-  snprintf(g_exe_path, 1024, "%s", path_buf);
   ipc::set_reclaim_buffer(0, 0);
-  snprintf(self().path, sizeof self().path, "%s", path_buf);
-  set_comm(self(), path_buf);
-  hold_image(path_buf);
+  char resolved[path::kMax];
+  record_exec_image(path_buf, resolved, sizeof resolved);
+  snprintf(g_exe_path, 1024, "%s", resolved);
   {
     // The host thread name shows the guest program in ps/top (15 characters).
-    const char* base = strrchr(path_buf, '/');
-    prctl(PR_SET_NAME, base ? base + 1 : path_buf, 0, 0, 0);
-    log_program(base ? base + 1 : path_buf);
+    const char* base = strrchr(resolved, '/');
+    prctl(PR_SET_NAME, base ? base + 1 : resolved, 0, 0, 0);
+    log_program(base ? base + 1 : resolved);
   }
 
-  ILOG(kLoad, "exec %s: fd0 %s", path_buf, fcntl(0, F_GETFD) >= 0 ? "open" : "closed");
+  ILOG(kLoad, "exec %s: fd0 %s", resolved, fcntl(0, F_GETFD) >= 0 ? "open" : "closed");
   bsd_aio::reset();
   iosurface::reset();
   gpu::reset();
   loader::reset_and_map_shared_cache(loader::shared_cache_dir());
   commpage::install();
   loader::Image exe;
-  if (int e = loader::map_executable(path_buf, &exe)) {
-    logf("ikernel: cannot load %s: errno %d", path_buf, e);
+  if (int e = loader::map_executable(resolved, &exe)) {
+    logf("ikernel: cannot load %s: errno %d", resolved, e);
     on_exit(127 << 8);
     _exit(127);
   }
@@ -437,13 +443,13 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   // such a process does not count as sandboxed (LaunchServices lets it map its database).
   static const char* const kProfileKeys[] = {"com.apple.private.sandbox.profile:embedded",
                                              "com.apple.private.sandbox.profile", "seatbelt-profiles"};
-  bool profile = strstr(path_buf, kAppsDir) != nullptr;
+  bool profile = strstr(resolved, kAppsDir) != nullptr;
   char value[128];
   for (const char* key : kProfileKeys)
-    if (trap::entitlement(path_buf, key, value, sizeof value) && strcmp(value, "temporary-sandbox")) profile = true;
-  if (trap::entitlement(path_buf, "com.apple.private.security.container-required", value, sizeof value)) profile = true;
+    if (trap::entitlement(resolved, key, value, sizeof value) && strcmp(value, "temporary-sandbox")) profile = true;
+  if (trap::entitlement(resolved, "com.apple.private.security.container-required", value, sizeof value)) profile = true;
   if (profile) set_sandboxed();
-  probes_enable(only_matches(path_buf));
+  probes_enable(only_matches(resolved));
   ThreadHost* th = current_thread();
   if (!th) th = thread_prepare();
   th->host_tid = static_cast<int32_t>(gettid());
@@ -461,7 +467,7 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   guest_signals_on_exec(th);
 
   uint64_t lo, hi;
-  uint64_t sp = loader::build_stack(exe, path_buf, argc, argv, envp, &lo, &hi, th->thread_port);
+  uint64_t sp = loader::build_stack(exe, resolved, argc, argv, envp, &lo, &hi, th->thread_port);
   loader::Image dyld;
   if (int e = loader::map_dylinker("/usr/lib/dyld", &dyld)) fatal("cannot load dyld: errno %d", e);
 
@@ -477,7 +483,7 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
     shm::wait(&self().suspend_seq, seq, -1);
   }
 
-  ILOG(kLoad, "exec %s: dyld %#llx sp %#llx", path_buf, (unsigned long long)dyld.entry,
+  ILOG(kLoad, "exec %s: dyld %#llx sp %#llx", resolved, (unsigned long long)dyld.entry,
        (unsigned long long)sp);
   threads::GuestRegs r{};
   r.pc = dyld.entry;
@@ -614,6 +620,36 @@ bool is_webkit_helper(std::string_view gp) {
          gp.find("com.apple.WebKit.GPU") != std::string_view::npos;
 }
 
+}  // namespace
+
+bool is_early_shed_appex(const char* path) {
+  if (!path || !*path) return false;
+  const std::string_view gp(path);
+  const size_t appex = gp.find(".appex/");
+  if (appex == std::string_view::npos || is_webkit_helper(gp)) return false;
+  const size_t slash = gp.rfind('/', appex);
+  const std::string_view bundle =
+      (slash == std::string_view::npos) ? gp.substr(0, appex) : gp.substr(slash + 1, appex - slash - 1);
+  return bundle.find("Widget") != std::string_view::npos ||
+         bundle.find("Poster") != std::string_view::npos ||
+         bundle.find("Wallpaper") != std::string_view::npos ||
+         bundle.find("Complication") != std::string_view::npos;
+}
+
+bool should_shed_tier0(long total_kb, long avail_kb, long swap_total_kb, long swap_free_kb,
+                       int tier0_appex_count) {
+  if (total_kb <= 0) return false;
+  long pct = avail_kb * 100 / total_kb;
+  if (pct < 12) return true;
+  if (pct >= 35 || tier0_appex_count <= 16) return false;
+  long swap_used_kb = (swap_total_kb > swap_free_kb && swap_free_kb >= 0)
+                          ? (swap_total_kb - swap_free_kb)
+                          : 0;
+  return (swap_used_kb * 100 / total_kb) >= 25 || tier0_appex_count > 32;
+}
+
+namespace {
+
 void shed_under_pressure() {
   static std::atomic<int64_t> last_ns{0};
   const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -626,12 +662,15 @@ void shed_under_pressure() {
   if (now - last < 1000000000LL) return;
   if (!last_ns.compare_exchange_strong(last, now)) return;
 
-  long total_kb = 0, avail_kb = 0;
-  if (FILE* f = fopen("/proc/meminfo", "r")) {
+  long total_kb = 0, avail_kb = 0, swap_total_kb = 0, swap_free_kb = 0;
+  int seen = 0;
+  if (FILE* f = fopen("/proc/meminfo", "re")) {
     char line[128];
-    while (fgets(line, sizeof line, f)) {
-      if (sscanf(line, "MemTotal: %ld", &total_kb) == 1) continue;
-      if (sscanf(line, "MemAvailable: %ld", &avail_kb) == 1) break;
+    while (seen < 4 && fgets(line, sizeof line, f)) {
+      if (sscanf(line, "MemTotal: %ld", &total_kb) == 1) { ++seen; continue; }
+      if (sscanf(line, "MemAvailable: %ld", &avail_kb) == 1) { ++seen; continue; }
+      if (sscanf(line, "SwapTotal: %ld", &swap_total_kb) == 1) { ++seen; continue; }
+      if (sscanf(line, "SwapFree: %ld", &swap_free_kb) == 1) { ++seen; continue; }
     }
     fclose(f);
   }
@@ -639,8 +678,26 @@ void shed_under_pressure() {
   long pct = avail_kb * 100 / total_kb;
   if (pct < 0) pct = 0;
   if (pct > 100) pct = 100;
-  g->mem_level = static_cast<int32_t>(pct);
-  if (pct >= 12) return;
+
+  // On Android hosts with large ZRAM (8-16 GB), kswapd compresses anonymous guest pages into
+  // swap so MemAvailable stays near 18-25% even while dozens of idle widget/poster .appex
+  // extensions accumulate gigabytes of VmSwap and thrash CPU. Count live restartable
+  // widget/poster/wallpaper .appex processes when pct < 35 so early shedding and
+  // vm.memory_pressure engage before LMK/kswapd saturation, while keeping interactive
+  // extensions (e.g. Share.appex, Folder.appex) untouched until pct < 12 and WebKit/daemons
+  // strictly gated on severe (pct < 6).
+  const bool low_mem = pct < 12;
+  int early_appex = 0;
+  if (!low_mem && pct < 35) {
+    shm::Hold h(g->lock);
+    for (const auto& p : g->procs) {
+      if (!p.used || p.exited || p.host_pid <= 0 || p.pid == 1) continue;
+      if (is_early_shed_appex(p.path)) ++early_appex;
+    }
+  }
+  const bool shed_tier0 = should_shed_tier0(total_kb, avail_kb, swap_total_kb, swap_free_kb, early_appex);
+  g->mem_level = static_cast<int32_t>(shed_tier0 && pct >= 20 ? 20 : pct);
+  if (!shed_tier0) return;
   const bool severe = pct < 6;
 
   struct Victim {
@@ -661,8 +718,10 @@ void shed_under_pressure() {
         if (is_webkit_helper(gp)) {
           if (!severe) continue;
           tier = 1;  // active WebKit helper: only shed under severe memory pressure
-        } else {
+        } else if (low_mem || is_early_shed_appex(p.path)) {
           tier = 0;  // on-demand extension: shed first, restarted when asked again
+        } else {
+          continue;  // interactive extension (e.g. Share.appex, Folder.appex): spare above 12%
         }
       } else if (severe && !is_protected_daemon(p.path) &&
                gp.find(".app/") == std::string_view::npos &&
@@ -780,9 +839,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     if (attr) memcpy(&psa_flags, reinterpret_cast<void*>(attr), 2);
     if (!(psa_flags & 0x40)) return trap::Sys::fail(d::EPERM_);
   }
-  char hpath[path::kMax];
+  char hpath[path::kMax], canonical[path::kMax];
   const char* gpath = reinterpret_cast<const char*>(a[1]);
-  if (int e = path::resolve(gpath, true, hpath)) return trap::Sys::fail(e);
+  if (int e = path::resolve(gpath, true, hpath, canonical)) return trap::Sys::fail(e);
   if (access(hpath, X_OK) != 0) return trap::Sys::fail(d::err(errno));
 
   short flags = 0;
@@ -889,8 +948,24 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     }
   }
   char** argv = copy_strings(a[3]);
+  // A relative spawn with a CHDIR/FCHDIR file action resolves in the child's new cwd at
+  // exec_image, so keep the caller path here instead of using the parent cwd's resolution.
+  bool spawn_has_chdir = false;
+  if (fa && gpath[0] != '/') {
+    int count = 0;
+    memcpy(&count, reinterpret_cast<uint8_t*>(fa) + 4, 4);
+    for (int i = 0; i < count && i < 256; ++i) {
+      int type = 0;
+      memcpy(&type, reinterpret_cast<uint8_t*>(fa) + 8 + i * 1040, 4);
+      if (type == 5 || type == 6) {
+        spawn_has_chdir = true;
+        break;
+      }
+    }
+  }
+  const char* spawn_path = spawn_has_chdir ? gpath : canonical;
   const char* added[18];
-  const int nadded = guest_env(gpath, added);
+  const int nadded = guest_env(spawn_path, added);
   char** envp = copy_strings(a[4], added, nadded);
   if (!spawn_container[0] && envp) {
     // Fallback when launchd/runningboardd passes the app's Data container via
@@ -961,8 +1036,8 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     shm::wake_all(&g->events);
     p.task = slot;
     p.suspend_count = (flags & 0x80) ? 1 : 0;  // POSIX_SPAWN_START_SUSPENDED
-    snprintf(p.path, sizeof p.path, "%s", gpath);
-    set_comm(p, gpath);
+    snprintf(p.path, sizeof p.path, "%s", spawn_path);
+    set_comm(p, spawn_path);
   }
 
   // Port actions: special ports for the child (TASK_BOOTSTRAP_PORT, ...).
@@ -1215,15 +1290,13 @@ trap::Sys fork() {
 
 // execve(path, argv, envp)
 trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
-  char hpath[path::kMax];
+  char hpath[path::kMax], canonical[path::kMax];
   const char* gpath = reinterpret_cast<const char*>(a[0]);
-  if (int e = path::resolve(gpath, true, hpath)) return trap::Sys::fail(e);
+  if (int e = path::resolve(gpath, true, hpath, canonical)) return trap::Sys::fail(e);
   if (access(hpath, X_OK) != 0) return trap::Sys::fail(d::err(errno));
-  char path_copy[1024];
-  snprintf(path_copy, sizeof path_copy, "%s", gpath);
   char** argv = copy_strings(a[1]);
   const char* added[18];
-  const int nadded = guest_env(gpath, added);
+  const int nadded = guest_env(canonical, added);
   char** envp = copy_strings(a[2], added, nadded);
   // Other threads of the old image end with it (exec keeps only the calling thread).
   stay_if_ending();
@@ -1236,7 +1309,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   trap::reset_sync_after_fork();
   note_exec();
   trap::necp_reset(trap::NecpReset::Exec);
-  exec_image(path_copy, argv, envp);
+  exec_image(canonical, argv, envp);
 }
 
 // The identity the calling thread has assumed (settid), if any: that of the process whose
@@ -1780,6 +1853,39 @@ trap::Sys wait4(trap::Ctx& c, const uint64_t* a) {
     if (a[3]) memset(reinterpret_cast<void*>(a[3]), 0, 144);
     return trap::Sys::ok(static_cast<uint64_t>(out_pid));
   }
+}
+
+// The action of XNU's proc_terminate(pid, &sig): it sends the chosen signal and its caller
+// (launchd) then waits for the process to exit; libproc takes the signal from proc_info's
+// return value. iDroid has no memorystatus dirty state, so use the clean-process SIGKILL
+// path that launchd takes for the loginwindow prelogin jobs.
+int terminate_process(int32_t gpid) {
+  pid_t hpid;
+  {
+    shm::Hold h(g->lock);
+    Proc* p = by_pid(gpid);
+    if (!p || p->exited || p->host_pid <= 0) return d::ESRCH_;
+    hpid = p->host_pid;
+  }
+  if (::kill(hpid, SIGKILL) != 0) return d::err(errno);
+  // The same completion as kill's SIGKILL: its parent looks for dead children when the
+  // process events change, so wait briefly for the host side to become a zombie and wake
+  // the waiters.
+  for (int i = 0; i < 50; ++i) {
+    char path[40], buf[128];
+    snprintf(path, sizeof path, "/proc/%d/stat", hpid);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) break;
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n <= 0) break;
+    buf[n] = 0;
+    const char* paren = strrchr(buf, ')');
+    if (paren && (paren[2] == 'Z' || paren[2] == 'X')) break;
+    usleep(2000);
+  }
+  shm::wake_all(&g->events);
+  return 0;
 }
 
 // kill(pid, signum, posix)

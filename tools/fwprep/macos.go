@@ -785,7 +785,7 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
-const macLaunchdPruneVersion = "mac-5\n"
+const macLaunchdPruneVersion = "mac-6\n"
 
 // applyMacLaunchdPruning prunes System launchd jobs, removes legacy desktop backdrop
 // helper artifacts on upgrade, and writes the prune version stamp only once all writes succeed.
@@ -799,6 +799,9 @@ func applyMacLaunchdPruning(root string) error {
 	if err := disableMacBluetoothAudioPlugin(root); err != nil {
 		return err
 	}
+	if err := consolidateMacXPCInfoPlists(root); err != nil {
+		return err
+	}
 	if err := removeLegacyMacDesktopBackdrop(root); err != nil {
 		return err
 	}
@@ -807,6 +810,111 @@ func applyMacLaunchdPruning(root string) error {
 		return err
 	}
 	return os.Chmod(stampPath, 0o444)
+}
+
+// Per-client XPC services that accumulate 20+ concurrent copies under ikernel (consuming
+// >1.5 GiB RSS across CascadeSets and AudioToolbox) when kept at ServiceType=Application.
+// Switching them to User scopes them to one shared instance per session.
+var macConsolidatedXPCs = map[string]bool{
+	"com.apple.SetStoreUpdateService":    true,
+	"com.apple.audio.SandboxHelper":      true,
+	"com.apple.audio.ComponentTagHelper": true,
+	"com.apple.audio.InfoHelper":         true,
+}
+
+// x86-64-only XPC bundles shipped in the Universal macOS image that always fail with
+// ENOEXEC (errno 8) on arm64 hosts.
+var macDroppedX86XPCs = map[string]bool{
+	"com.apple.audio.CarbonComponentScanner.x86-64":              true,
+	"com.apple.audio.AUHostingService.x86-64":                    true,
+	"com.apple.automator.actionLoader.x86_64":                    true,
+	"com.apple.systempreferences.legacyLoader.x86_64":            true,
+	"com.apple.appkit.xpc.LegacyExternalColorPickerService.x86_64": true,
+}
+
+// consolidateMacXPCInfoPlists mirrors the ServiceType=User change onto the on-disk
+// Info.plists alongside the SystemLibraryTreeState cache update in launchd.plist.
+func consolidateMacXPCInfoPlists(root string) error {
+	relPaths := []string{
+		"System/Library/PrivateFrameworks/CascadeSets.framework/Versions/A/XPCServices/SetStoreUpdateService.xpc/Contents/Info.plist",
+		"System/Library/Frameworks/AudioToolbox.framework/XPCServices/com.apple.audio.SandboxHelper.xpc/Contents/Info.plist",
+		"System/Library/Frameworks/AudioToolbox.framework/XPCServices/com.apple.audio.ComponentTagHelper.xpc/Contents/Info.plist",
+		"System/Library/Frameworks/AudioToolbox.framework/XPCServices/com.apple.audio.InfoHelper.xpc/Contents/Info.plist",
+	}
+	for _, rel := range relPaths {
+		p := filepath.Join(root, rel)
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return err
+		}
+		var doc map[string]any
+		if _, err := plist.Unmarshal(raw, &doc); err != nil {
+			continue
+		}
+		xpc, _ := doc["XPCService"].(map[string]any)
+		if xpc == nil {
+			continue
+		}
+		if cur, _ := xpc["ServiceType"].(string); cur == "User" {
+			continue
+		}
+		xpc["ServiceType"] = "User"
+		out, err := plist.Marshal(doc, plist.XMLFormat)
+		if err != nil {
+			return err
+		}
+		if err := writeFileAtomic(p, out); err != nil {
+			return err
+		}
+		_ = os.Chmod(p, 0o444)
+	}
+	return nil
+}
+
+// pruneMacSystemLibraryTreeState updates the cached XPC service metadata inside launchd.plist's
+// SystemLibraryTreeState (which macOS 27 launchd reads in preference to on-disk Info.plists).
+func pruneMacSystemLibraryTreeState(doc map[string]any) {
+	tree, ok := doc["SystemLibraryTreeState"].(map[string]any)
+	if !ok {
+		return
+	}
+	for _, rawEntry := range tree {
+		entry, ok := rawEntry.(map[string]any)
+		if !ok {
+			continue
+		}
+		sbs, ok := entry["_serviceBundles"].([]any)
+		if !ok || len(sbs) == 0 {
+			continue
+		}
+		kept := sbs[:0]
+		changed := false
+		for _, rawSB := range sbs {
+			sb, ok := rawSB.(map[string]any)
+			if !ok {
+				kept = append(kept, rawSB)
+				continue
+			}
+			ip, _ := sb["_infoPlist"].(map[string]any)
+			bid, _ := ip["CFBundleIdentifier"].(string)
+			if macDroppedX86XPCs[bid] {
+				changed = true
+				continue
+			}
+			if macConsolidatedXPCs[bid] {
+				if xpc, _ := ip["XPCService"].(map[string]any); xpc != nil {
+					xpc["ServiceType"] = "User"
+				}
+			}
+			kept = append(kept, rawSB)
+		}
+		if changed {
+			entry["_serviceBundles"] = kept
+		}
+	}
 }
 
 // disableMacBluetoothAudioPlugin moves BTAudioHALPlugin.driver out of coreaudiod's
@@ -922,6 +1030,7 @@ func ensureMacDNSJob(root string) error {
 	if !changed {
 		return nil
 	}
+	pruneMacSystemLibraryTreeState(doc)
 	out, err := plist.Marshal(doc, plist.BinaryFormat)
 	if err != nil {
 		return err
@@ -1049,6 +1158,7 @@ func pruneMacLaunchd(root string) error {
 			delete(job, "LaunchEvents")
 		}
 	}
+	pruneMacSystemLibraryTreeState(doc)
 	out, err := plist.Marshal(doc, plist.BinaryFormat)
 	if err != nil {
 		return err

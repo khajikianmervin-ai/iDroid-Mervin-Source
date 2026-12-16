@@ -36,10 +36,11 @@ import java.util.zip.ZipException;
  * The firmware, from Apple's servers: of the IPSW (a zip archive, the phone's 11.4 GB) only
  * the members iDroid uses, read with byte ranges: the System volume's image, the OS cryptex's
  * (the shared cache; a watch has none) and the device tree. Which they are is the Device's. Each goes to files/firmware/NAME.part
- * in chunks of CHUNK bytes, CONNECTIONS of them at a time (Apple's servers give one connection
- * only so much speed); files/firmware/NAME.part.chunks says how much of each chunk is on the
- * storage, so a download goes on from where it stopped. When all are there, its CRC (the zip's) is checked
- * and it is renamed NAME. Run by DownloadService; the guide shows `status`.
+ * in chunks of CHUNK bytes, up to the number the user chose at a time (FirmwareConnections;
+ * Apple's servers give one connection only so much speed); files/firmware/NAME.part.chunks
+ * says how much of each chunk is on the storage, so a download goes on from where it stopped.
+ * When all are there, its CRC (the zip's) is checked and it is renamed NAME. Run by
+ * DownloadService; the guide shows `status`.
  */
 final class FirmwareDownload {
     private static final String TAG = "iDroid";
@@ -63,13 +64,12 @@ final class FirmwareDownload {
 
     static final Status status = new Status();
 
-    /** How many ranges of a member are read at once. */
-    private static final int CONNECTIONS = 6;
     /** A member is fetched in chunks of this size; a stopped download loses at most the chunks under way. */
     private static final long CHUNK = 32L << 20;
 
     private final Context context;
     private final Device device;  // whose firmware this downloads
+    private final int rangeConnections;
     private volatile boolean stopped;
     private final Set<HttpURLConnection> connections = Collections.synchronizedSet(new HashSet<>());
     private String etag;
@@ -77,6 +77,7 @@ final class FirmwareDownload {
     FirmwareDownload(Context c) {
         context = c.getApplicationContext();
         device = Device.current(context);
+        rangeConnections = FirmwareConnectionChooser.get(context);
     }
 
     static File dir(Context c) {
@@ -446,7 +447,7 @@ final class FirmwareDownload {
     }
 
     /**
-     * The chunks `todo` of the member, CONNECTIONS at a time, each from where `got` says it
+     * The chunks `todo` of the member, `rangeConnections` at a time, each from where `got` says it
      * stopped, written where they go in `out`. What is on the storage is put on `log`: a chunk
      * once whole, or as far as it got when the download stops or fails. Returns when all are
      * there, or throws what ended the first that failed (the others are ended with it).
@@ -455,7 +456,7 @@ final class FirmwareDownload {
             throws IOException {
         AtomicInteger next = new AtomicInteger();
         AtomicReference<IOException> failure = new AtomicReference<>();
-        int n = Math.min(CONNECTIONS, todo.size());
+        int n = Math.min(rangeConnections, todo.size());
         Thread[] workers = new Thread[n];
         for (int w = 0; w < n; w++) {
             workers[w] = new Thread(() -> {

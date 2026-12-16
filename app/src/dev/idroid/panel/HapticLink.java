@@ -41,19 +41,21 @@ final class HapticLink implements Closeable {
     private volatile boolean closed;
     private LocalSocket current;  // guarded by this
 
-    /** Null where the socket cannot be made: iOS goes without haptics. */
+    /** Null for macOS (its audio driver has no actuator) or if the socket cannot be made. */
     static HapticLink open(Context c, IntSupplier audioLatencyMs) {
+        Device device = Device.current(c);
+        if (device == Device.MAC) return null;
         try {
-            return new HapticLink(c, audioLatencyMs);
+            return new HapticLink(c, device.home(c), audioLatencyMs);
         } catch (IOException e) {
             Log.w(TAG, "cannot serve haptics", e);
             return null;
         }
     }
 
-    private HapticLink(Context c, IntSupplier audioLatencyMs) throws IOException {
+    private HapticLink(Context c, File home, IntSupplier audioLatencyMs) throws IOException {
         app = c.getApplicationContext();
-        File path = new File(Kernel.home(c), "haptic.sock");  // beside the root: where ikernel looks
+        File path = new File(home, "haptic.sock");  // beside the root: where ikernel looks
         path.delete();  // only here: as this link closes, the next one's may be there
         bound = new LocalSocket(LocalSocket.SOCKET_SEQPACKET);
         try {

@@ -42,6 +42,11 @@ public final class BackgroundService extends Service {
     }
 
     @Override
+    protected void attachBaseContext(Context base) {
+        super.attachBaseContext(AppLanguage.wrap(base));
+    }
+
+    @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         running = this;
         CharSequence title = Device.current(this).words(getString(R.string.running_title));

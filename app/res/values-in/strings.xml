@@ -44,7 +44,7 @@
     <string name="device_unsupported">Perangkat ini tidak dapat menjalankan iOS.</string>
 
     <string name="gpu_title">Grafis</string>
-    <string name="gpu_body">iOS merender grafis dengan GPU perangkat ini jika memungkinkan. Tanpa GPU, iOS merender di prosesor: tetap berfungsi, tetapi lambat.</string>
+    <string name="gpu_body">iOS merender grafis dengan GPU perangkat ini. Perangkat yang GPU-nya tidak dapat melakukannya tidak didukung.</string>
     <string name="gpu_checking">Memeriksa GPU…</string>
     <string name="gpu_ok">GPU dapat merender grafis untuk iOS.</string>
     <string name="gpu_experimental">Dukungan GPU eksperimental (PanVK): GPU dapat merender grafis untuk iOS.</string>
@@ -120,13 +120,6 @@
     <string name="notification_title_install">Menyiapkan firmware iOS</string>
     <string name="firmware_delete">Hapus unduhan</string>
 
-    <string name="notice_title">iPhone mungkin akan terasa lambat</string>
-    <string name="notice_banner_title">Perangkat ini di bawah spesifikasi yang disarankan iDroid</string>
-    <string name="notice_banner_body">iOS tetap dapat dimulai dan digunakan, tetapi akan terasa lambat di beberapa bagian. Hal ini wajar pada perangkat ini.</string>
-    <string name="notice_cpu">iOS merender di prosesor alih-alih GPU: animasi dan pengguliran akan patah-patah, dan beberapa layar atau aplikasi mungkin tidak tampil dengan benar.</string>
-    <string name="notice_memory">%1$s. Disarankan 8 GB: aplikasi dapat tertutup saat beberapa aplikasi dibuka bersamaan, dan Android dapat menghentikan iOS saat memori menipis.</string>
-    <string name="notice_expected">Hal ini wajar pada perangkat ini, bukan bug. Jika Anda melaporkan masalah, sebutkan model dan memori perangkat agar bug sebenarnya dapat dibedakan.</string>
-    <string name="notice_continue">Saya mengerti</string>
 
     <string name="first_boot_title">Memulai pertama kali</string>
     <string name="first_boot_body">Saat pertama dimulai, iOS membangun registri aplikasi dan Layar Utamanya. Butuh <b>sekitar satu menit</b>. Selanjutnya akan lebih cepat.\n\n• Biarkan iDroid tetap terbuka dan layar menyala. Jangan geser iDroid dari daftar aplikasi terbaru, karena penyiapan bisa terhenti.\n• Lebih baik sambil mengisi daya karena prosesor bekerja keras.\n• Gestur kembali Android dari tepi kiri berfungsi sebagai gestur kembali di iOS. Tombol volume berfungsi sebagai tombol volume iPhone.</string>
@@ -178,6 +171,9 @@
 
     <string name="pad_zoom_guest">Gunakan dua jari di iPadOS</string>
     <string name="pad_zoom_panel">Gunakan dua jari untuk memperbesar layar iPad</string>
+    <string name="settings_pad_zoom">Zoom panel</string>
+    <string name="settings_pad_zoom_on">Dua jari memperbesar dan menggeser layar iPad. Matikan untuk memberikan cubit ke iPadOS</string>
+    <string name="settings_pad_zoom_off">Dua jari diteruskan ke iPadOS sebagai cubit. Nyalakan untuk memperbesar dan menggeser layar iPad</string>
 
     <string name="local_open">Buka IPSW lokal</string>
     <string name="local_install">Menyiapkan dari IPSW lokal</string>
@@ -204,6 +200,7 @@
     <string name="location_denied">Nonaktif. Untuk memakai lokasi di Peta, ketuk di sini dan buka Izin → Lokasi, lalu izinkan saat menggunakan iDroid.</string>
     <string name="settings_camera">Kamera iPhone</string>
     <string name="settings_camera_detail">Nonaktifkan untuk mengurangi penggunaan memori dan GPU saat kamera tidak diperlukan. Berlaku saat iOS dimulai berikutnya.</string>
+    <string name="camera_permission_off">Izinkan kamera di setelan aplikasi iDroid di Android.</string>
     <string name="camera_wide">Utamakan ultralebar</string>
     <string name="camera_wide_detail">Gunakan sudut terlebar saat kamera belakang iPhone dibuka lagi. Label zoom di iOS tetap sama.</string>
     <string name="settings_pip">Picture-in-picture</string>

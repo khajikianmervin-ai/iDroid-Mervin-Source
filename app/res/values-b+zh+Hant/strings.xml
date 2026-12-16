@@ -42,7 +42,7 @@
     <string name="device_unsupported">這臺裝置無法執行 iOS。</string>
 
     <string name="gpu_title">圖形</string>
-    <string name="gpu_body">iOS 儘量用這臺裝置的 GPU 繪製。沒有 GPU 時 iOS 用處理器繪製：能用，但很慢。</string>
+    <string name="gpu_body">iOS 用這臺裝置的 GPU 繪製。GPU 無法為 iOS 繪製的裝置不受支援。</string>
     <string name="gpu_checking">正在檢測 GPU…</string>
     <string name="gpu_ok">GPU 可以為 iOS 繪製。</string>
     <string name="gpu_experimental">實驗性 GPU 支援（PanVK）：GPU 可以為 iOS 繪製。</string>
@@ -116,13 +116,6 @@
     <string name="notification_title_install">正在準備 iOS 韌體</string>
     <string name="firmware_delete">刪除下載</string>
 
-    <string name="notice_title">iPhone 可能會比較慢</string>
-    <string name="notice_banner_title">這台裝置低於 iDroid 的建議規格</string>
-    <string name="notice_banner_body">iOS 仍會啟動並可使用，但某些地方速度會比較慢。這在這台裝置上是預期內的情況。</string>
-    <string name="notice_cpu">iOS 使用處理器而非 GPU 來繪圖：動畫和捲動會卡頓，有些畫面或應用程式可能無法正確繪製。</string>
-    <string name="notice_memory">%1$s。建議使用 8 GB 記憶體：同時開啟多個應用程式時可能會被關閉，記憶體不足時 Android 也可能會終止 iOS。</string>
-    <string name="notice_expected">這些情況在這台裝置上都屬於預期現象，不是錯誤。若要回報問題，請註明裝置型號與記憶體，以便區分真正的錯誤與上述情況。</string>
-    <string name="notice_continue">我了解</string>
 
     <string name="first_boot_title">首次啟動</string>
     <string name="first_boot_body">iOS 的首次啟動會建立應用註冊庫和主螢幕，<b>大約需要一分鐘</b>，以後啟動會更快。\n\n• 保持 iDroid 在前臺、螢幕常亮。不要從最近任務裡劃掉它：這可能會中斷設定。\n• 最好接上充電器：處理器會滿負荷工作。\n• 從左邊緣滑動的 Android 返回手勢就是 iOS 的返回；音量鍵就是 iPhone 的音量鍵。</string>
@@ -167,6 +160,9 @@
 
     <string name="pad_zoom_guest">將雙指手勢交給 iPadOS</string>
     <string name="pad_zoom_panel">用雙指縮放 iPad 螢幕</string>
+    <string name="settings_pad_zoom">面板縮放</string>
+    <string name="settings_pad_zoom_on">用雙指縮放及平移 iPad 螢幕。關閉後將捏合手勢交給 iPadOS</string>
+    <string name="settings_pad_zoom_off">雙指作為捏合手勢交給 iPadOS。開啟後可縮放及平移 iPad 螢幕</string>
 
     <string name="local_open">開啟本地 IPSW</string>
     <string name="local_install">正在從本地 IPSW 準備系統</string>
@@ -193,6 +189,7 @@
     <string name="location_denied">未允許。如需在地圖中定位，請點一下此處，前往「權限 → 位置」，允許僅在使用 iDroid 時存取。</string>
     <string name="settings_camera">iPhone 相機</string>
     <string name="settings_camera_detail">不使用相機時可關閉此功能，減少記憶體和 GPU 佔用。下次啟動 iOS 時生效。</string>
+    <string name="camera_permission_off">請在 Android 的 iDroid 應用程式設定中允許使用相機。</string>
     <string name="camera_wide">優先使用超廣角</string>
     <string name="camera_wide_detail">下次開啟 iPhone 後置相機時使用最廣視角。iOS 中的變焦標籤維持不變。</string>
     <string name="settings_pip">畫中畫</string>

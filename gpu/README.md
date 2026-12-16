@@ -1,6 +1,6 @@
 # Hardware rendering
 
-The app uses CPU rendering on Android 10. The GPU host needs Android 11 or later.
+The GPU host needs Android 11 or later: on Android 10 there is CPU rendering alone, where chosen.
 On Android 11 the display link assigns each live buffer an ID until the reader removes it.
 On Android 12 and later it uses the platform buffer IDs.
 
@@ -74,7 +74,7 @@ Besides the device and build requirements ([README.md](../README.md),
   and omit `--gpu-not cameracaptured` from the development script's options. The
   preview graph needs Metal even when Camera.app draws on the CPU. If the service
   cannot use the GPU, ikernel omits the camera for that boot. A `no-gpu` file still
-  disables the host. The CPU window server needs standard-gamut snapshots and PNG
+  disables the host. The app starts this host only where CPU rendering was chosen (below). The CPU window server needs standard-gamut snapshots and PNG
   gallery resources. The Android app sets aside previous ATX scratch caches on upgrade.
 - [rustup](https://rustup.rs). The reims-vgpu working copy names its toolchain (a dated
   nightly, installed on first use); that toolchain needs the Android target:
@@ -108,8 +108,16 @@ with `TURNIP_NOTICES=FILE`, its notices (its Mesa, and the copyright notices and
 built into it).
 
 Where the host does not start (no GPU the library takes, a package built without
-`build/gpu`), the app boots iOS on the CPU as before. An empty file `no-gpu` in the
-app's `files` directory does the same on purpose. The host's log is `files/gpu-host.log`.
+`build/gpu`), the device is not supported: the setup guide stops at its GPU step, and a
+system installed by an earlier version is not booted but opens the guide there. Drawn on the
+CPU iOS is slow, and where a device got that without asking, it read as a bug of iDroid's.
+The GPU step offers CPU rendering to who asks for it, behind a dialog that says what to
+expect and can be confirmed only after a few seconds; Settings turns it off again. With it
+the app boots iOS on the CPU as before and keeps the host that serves the wallpapers and the
+camera alone. An empty file `no-gpu` beside the guest's root leaves the host out on purpose.
+`scripts/boot-gpu.sh --sw` and the `shell` target do not go through the app and are not
+affected. Safe mode still draws on the CPU, on a device whose GPU can draw for iOS.
+The host's log is `files/gpu-host.log`.
 
 ```sh
 scripts/gpu-sources.sh && scripts/build-gpu.sh && scripts/build.sh && scripts/build-apk.sh
@@ -263,6 +271,19 @@ interval excludes the input, guest and rendering work before the buffer became r
 Things that make the numbers lie: a system just booted (busy for minutes); a warm phone
 (it holds its processors' clocks down); a vendor that caps the refresh rate (MIUI: 60 Hz
 at night, and 60 Hz whenever the screen is not being touched through Android's input).
+
+For a root-free run with the app's own GPU host, open the first Home Screen page
+in portrait. Run `gpu/perf/app-drag.sh` to drag toward the next page or
+`gpu/perf/app-drag.sh widgets` to drag toward Today View. Return to the first
+page before each run. The script checks focus before each swipe and drags six
+times each way. It skips the first display interval, which can include idle time,
+then reports frames delivered to the app divided by elapsed sample time.
+Where SurfaceFlinger reports presentation timestamps, the script also prints
+the rate and median and 95th-percentile frame gaps from the end of the run (up
+to 127 gaps). These are the frames Android presented on the panel layer.
+The compositor's render passes per posted command buffer, GPU time per
+completed buffer, and mean swap wait and copy times come from separate log
+intervals that can overlap the start and end of the run.
 
 Without root, `gpu-host`'s log counts the frames the window sent to the app's layer each second
 (`the display: N frames to the app`), and `adb shell input swipe` drags

@@ -822,6 +822,44 @@ int main() {
     check(rmdir(path::g_shm_dir) == 0, "surface release cleans up ios-<id> and ios-<id>-kv");
   }
 
+  // A video surface whose creator's plane geometry does not lay out is backed by
+  // IOSurface's own planes for the format instead (#717: videocodecd's 2688x1242 '420v').
+  {
+    iosurface::Props p{};
+    p.width = 2688;
+    p.height = 1242;
+    p.pixel_format = 0x34323076;  // '420v'
+    p.alloc_size = 0x5dd970;
+    p.plane_count = 2;
+    p.planes[0] = {2688, 1242, 0, 0, 0, 1, 1, 1};
+    p.planes[1] = {1344, 621, 0, 1344, 0, 2, 1, 1};  // a chroma row in pixels, two bytes an element
+    check(iosurface::layout(p), "420v with a chroma stride short of its row takes derived planes");
+    check(p.plane_count == 2 && p.planes[0].bytes_per_row == 2688 &&
+              p.planes[1].bytes_per_row == 2688 && p.planes[1].offset == p.planes[0].size,
+          "420v fallback keeps two planes, luma rows and chroma after luma");
+  }
+  {
+    iosurface::Props p{};
+    p.width = 2688;
+    p.height = 1242;
+    p.pixel_format = 0x34323076;  // '420v'
+    p.alloc_size = 0x300000;      // shorter than the derived planes
+    p.plane_count = 2;
+    p.planes[0] = {2688, 1242, 0, 0, 0, 1, 1, 1};
+    p.planes[1] = {1344, 621, 0, 1344, 0, 2, 1, 1};
+    check(!iosurface::layout(p), "420v fallback still refuses a size short of its planes");
+  }
+  {
+    iosurface::Props p{};
+    p.width = 64;
+    p.height = 2;
+    p.pixel_format = 0x42475241;  // 'BGRA'
+    p.alloc_size = 0x10000;
+    p.plane_count = 1;
+    p.planes[0] = {64, 2, 0, 100, 0, 4, 1, 1};  // stride short of a row
+    check(!iosurface::layout(p), "a non-video plane with a short stride is still refused");
+  }
+
   if (failures) {
     fprintf(stderr, "iosurfacetest: %d failed\n", failures);
     return 1;

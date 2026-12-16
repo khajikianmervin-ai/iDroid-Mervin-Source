@@ -4,6 +4,7 @@
 #include "iokit.h"
 
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <ctime>
@@ -43,6 +44,8 @@
 #include "signals.h"
 #include "vm.h"
 #include "wifi.h"
+
+namespace idroid { extern char g_exe_path[1024]; }
 
 namespace idroid::iokit {
 
@@ -924,7 +927,7 @@ void size_disk() {
   statfs(hp, &hs);
   const uint64_t size = static_cast<uint64_t>(hs.f_blocks) * hs.f_bsize;
   for (auto& n : g_nodes) {
-    if (n.cls != "IOMedia") continue;
+    if (n.cls != "IOMedia" && n.cls != "AppleAPFSVolume") continue;
     for (auto& kv : n.props.dict)
       if (kv.first == "Size") kv.second.num = size;
   }
@@ -1188,6 +1191,16 @@ int from_path(const std::string& path) {
   int bit = plane_bit(plane);
   int cur = bit == 2 ? g_dt_root : 0;
   if (cur < 0) return -1;
+  if (bit == 1 && (rest.empty() || rest == "/")) {
+    // On macOS, IORegistryEntryFromPath("IOService:/") resolves to IOPlatformExpertDevice
+    // (the root platform expert holding IOPlatformSerialNumber and serial-number).
+    for (int c : children_in(cur, bit)) {
+      for (const auto& cls : g_nodes[c].chain) {
+        if (cls == "IOPlatformExpertDevice") return c;
+      }
+    }
+    return cur;
+  }
   if (bit == 2 && !rest.empty() && rest[0] != '/') {
     // an alias: /aliases/<name> holds the path
     rest = "/" + rest;
@@ -1456,59 +1469,6 @@ void front_unlock() {
 // so the panel link has nothing to read of it.
 std::atomic<bool> g_front_on_host{false};
 
-// `*copied` (with by_host): the host's display holds the picture in a buffer of its own, and
-// reads the surface no more. `since_ns` (with by_host): when the compositor gave the swap, which
-// the host times its part of the frame from (kernel/gpu_link.h's kPresent).
-void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* copied = nullptr,
-             uint64_t since_ns = 0) {
-  if (copied) *copied = false;
-  if (surface_id != g_front.id) {
-    iosurface::Props lay;
-    void* base = nullptr;
-    if (!iosurface::hold(surface_id, &lay, &base)) {
-      ILOG(kMissing, "framebuffer: swap %u names surface %u, which does not exist", swap_id, surface_id);
-      return;
-    }
-    uint32_t w = static_cast<uint32_t>(lay.width), h = static_cast<uint32_t>(lay.height);
-    const bool rgba16f = lay.pixel_format == 0x52476841 && lay.bytes_per_element == 8;  // RGhA
-    const uint64_t bpp = rgba16f ? 8 : 4;
-    const uint64_t row_bytes = uint64_t{w} * bpp;
-    uint64_t tail_rows = 0;
-    const bool valid_layout =
-        w && h && w <= 8192 && h <= 8192 && (rgba16f || lay.bytes_per_element == 4) &&
-        lay.plane_count == 0 && lay.offset == 0 && lay.element_width == 1 && lay.element_height == 1 &&
-        lay.bytes_per_row >= row_bytes &&
-        !__builtin_mul_overflow(uint64_t{h - 1}, lay.bytes_per_row, &tail_rows) &&
-        tail_rows <= lay.alloc_size && row_bytes <= lay.alloc_size - tail_rows;
-    if (!valid_layout) {
-      ILOG(kMissing,
-           "framebuffer: swap %u surface %u invalid layout (%ux%u, bpe=%u, stride=%llu, planes=%u, elem=%ux%u, alloc=%llu)",
-           swap_id, surface_id, w, h, lay.bytes_per_element,
-           static_cast<unsigned long long>(lay.bytes_per_row), lay.plane_count,
-           lay.element_width, lay.element_height, static_cast<unsigned long long>(lay.alloc_size));
-      iosurface::unhold(surface_id);
-      return;
-    }
-    uint32_t old;
-    {
-      std::lock_guard<std::mutex> hold(g_front.lock);
-      old = g_front.id;
-      g_front.id = surface_id;
-      g_front.picture = {static_cast<const uint8_t*>(base), w, h, lay.bytes_per_row, rgba16f};
-    }
-    if (old) iosurface::unhold(old);
-  }
-  hostlink::set_scanout(front_lock, front_unlock);
-  // The GPU's picture, where the host shows those: the surface's pages are not read at all.
-  const uint64_t period_ns = hostlink::g_refresh_hz > 0 ? 1000000000ull / hostlink::g_refresh_hz : 0;
-  const bool on_host = by_host && gpu::present_surface(surface_id, copied, since_ns, period_ns);
-  // A picture the panel link carries (one the CPU made: the host holds no texture of it) is
-  // shown only where the host's display lets go of the GPU picture it showed before.
-  if (!by_host && g_front_on_host.load()) gpu::present_surface(0);
-  g_front_on_host.store(on_host);
-  if (!on_host) hostlink::changed();
-}
-
 // A swap names, for each layer, a shared event to wait on and one to signal: the GPU's work
 // on the layer's surface gives the first its value once the picture is in it, and the
 // display gives the second its value once the surface is off the glass, which is what the
@@ -1543,6 +1503,96 @@ struct Swap {
 };
 // How long a swap waits for its picture before it is shown as it is.
 constexpr uint32_t kSwapWaitMs = 1000;
+
+// Hold a new front buffer before sending it to the host, but publish its pixels to
+// the panel link only after the GPU wait. Never hold g_front.lock across the wait.
+bool prepare_picture(uint32_t swap_id, uint32_t surface_id, hostlink::Picture* picture) {
+  iosurface::Props lay;
+  void* base = nullptr;
+  if (!iosurface::hold(surface_id, &lay, &base)) {
+    ILOG(kMissing, "framebuffer: swap %u names surface %u, which does not exist", swap_id, surface_id);
+    return false;
+  }
+  uint32_t w = static_cast<uint32_t>(lay.width), h = static_cast<uint32_t>(lay.height);
+  const bool rgba16f = lay.pixel_format == 0x52476841 && lay.bytes_per_element == 8;  // RGhA
+  const uint64_t bpp = rgba16f ? 8 : 4;
+  const uint64_t row_bytes = uint64_t{w} * bpp;
+  uint64_t tail_rows = 0;
+  const bool valid_layout =
+      w && h && w <= 8192 && h <= 8192 && (rgba16f || lay.bytes_per_element == 4) &&
+      lay.plane_count == 0 && lay.offset == 0 && lay.element_width == 1 && lay.element_height == 1 &&
+      lay.bytes_per_row >= row_bytes &&
+      !__builtin_mul_overflow(uint64_t{h - 1}, lay.bytes_per_row, &tail_rows) &&
+      tail_rows <= lay.alloc_size && row_bytes <= lay.alloc_size - tail_rows;
+  if (!valid_layout) {
+    ILOG(kMissing,
+         "framebuffer: swap %u surface %u invalid layout (%ux%u, bpe=%u, stride=%llu, planes=%u, elem=%ux%u, alloc=%llu)",
+         swap_id, surface_id, w, h, lay.bytes_per_element,
+         static_cast<unsigned long long>(lay.bytes_per_row), lay.plane_count,
+         lay.element_width, lay.element_height, static_cast<unsigned long long>(lay.alloc_size));
+    iosurface::unhold(surface_id);
+    return false;
+  }
+  *picture = {static_cast<const uint8_t*>(base), w, h, lay.bytes_per_row, rgba16f};
+  return true;
+}
+
+void wait_failed(uint32_t id, const SwapEvent& e) {
+  ILOG(kMissing, "framebuffer: swap %u is shown before its event %llu reached %llu", id,
+       (unsigned long long)e.name, (unsigned long long)e.value);
+}
+
+// A null swap is the CPU-only path (synchronous or composed). Return true when
+// the host copied the picture, with any signals it already posted removed from
+// the swap.
+bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool combine = false) {
+  using Result = gpulink::SwapResult;
+  const bool changed = surface_id != g_front.id;
+  hostlink::Picture picture{};
+  const bool valid = surface_id && (!changed || prepare_picture(swap_id, surface_id, &picture));
+  const uint64_t period_ns = hostlink::g_refresh_hz > 0 ? 1000000000ull / hostlink::g_refresh_hz : 0;
+  Result result = Result::Separate;
+  if (swap && valid && combine && swap->waits.size() == 1 && swap->signals.size() == 1) {
+    const auto& w = swap->waits.front();
+    const auto& s = swap->signals.front();
+    result = gpu::swap_surface(surface_id, swap->queued_ns, period_ns, w.name, w.value, kSwapWaitMs, s.name, s.value);
+    if (result == Result::WaitFailed) wait_failed(swap_id, w);
+    if (result == Result::Released) {
+      swap->signals.clear();
+      static bool reported = false;
+      if (!reported) {
+        ILOG(kFrames, "framebuffer: GPU host combined wait, present and release");
+        reported = true;
+      }
+    }
+  }
+  if (swap && result == Result::Separate) {
+    for (const SwapEvent& e : swap->waits)
+      if (!gpu::event_wait(e.name, e.value, kSwapWaitMs)) wait_failed(swap_id, e);
+  }
+  if (!valid) return false;
+  if (changed) {
+    uint32_t old;
+    {
+      std::lock_guard<std::mutex> hold(g_front.lock);
+      old = g_front.id;
+      g_front.id = surface_id;
+      g_front.picture = picture;
+    }
+    if (old) iosurface::unhold(old);
+  }
+  hostlink::set_scanout(front_lock, front_unlock);
+  bool copied = result == Result::Copied || result == Result::Released;
+  bool on_host = copied || result == Result::Held;
+  if (swap && (result == Result::Separate || result == Result::WaitFailed))
+    on_host = gpu::present_surface(surface_id, &copied, swap->queued_ns, period_ns);
+  // A picture the panel link carries (one the CPU made: the host holds no texture of it) is
+  // shown only where the host's display lets go of the GPU picture it showed before.
+  if (!swap && g_front_on_host.load()) gpu::present_surface(0);
+  g_front_on_host.store(on_host);
+  if (!on_host) hostlink::changed();
+  return copied;
+}
 
 // The surface the panel shows for a swap. A phone's display pipe scans out up to four layers,
 // each scaled from its rectangle into its place on the panel, YCbCr or RGB: QuartzCore gives
@@ -1699,6 +1749,10 @@ void frames_note(uint64_t taken_ms, uint64_t queued_ms) {
 }
 
 void* show_swaps(void*) {
+  // Only this dedicated display worker gets render priority. SwapEnd itself
+  // can run on a guest worker that will later take unrelated work.
+  pthread_setname_np(pthread_self(), "display-swap");
+  setpriority(PRIO_PROCESS, 0, -8);
   std::vector<SwapEvent> shown;  // the signals of the swap on the glass
   bool settle = false;
   for (;;) {
@@ -1728,24 +1782,25 @@ void* show_swaps(void*) {
     }
     const bool trace_frames = log_on(Log::kFrames);
     const uint64_t taken_ms = trace_frames ? frames_now_ms() : 0;
-    for (const SwapEvent& e : swap.waits)
-      if (!gpu::event_wait(e.name, e.value, kSwapWaitMs))
-        ILOG(kMissing, "framebuffer: swap %u is shown before its event %llu reached %llu", swap.id,
-             (unsigned long long)e.name, (unsigned long long)e.value);
-    bool copied = false;
-    // A swap put together here is a copy as well, made before it is shown: the swap before's
-    // surfaces are off the glass as the copy starts. (The compositor's next frame, which the
-    // copy's reading of a surface the GPU draws waits for, may wait for them.)
     const bool composed = Composer::composes(swap);
+    bool copied = false;
     if (composed) {
+      for (const SwapEvent& e : swap.waits)
+        if (!gpu::event_wait(e.name, e.value, kSwapWaitMs)) wait_failed(swap.id, e);
+      // A swap put together here is a copy as well, made before it is shown: the swap before's
+      // surfaces are off the glass as the copy starts. (The compositor's next frame, which the
+      // copy's reading of a surface the GPU draws waits for, may wait for them.)
       for (const SwapEvent& e : shown) gpu::event_signal(e.name, e.value);
       shown.clear();
+      // A composed picture is the CPU's, in a surface of the composer's own the GPU never drew:
+      // the host's display has no texture of it, so it goes by the panel link.
+      if (uint32_t composed_surface = g_composer.shown(swap)) present(swap.id, composed_surface);
+      copied = true;
+    } else {
+      // A previous surface still on the glass must be released first.
+      copied = present(swap.id, swap.surface, &swap, shown.empty() && g_front_on_host.load());
     }
-    // A composed picture is the CPU's, in a surface of the composer's own the GPU never drew:
-    // the host's display has no texture of it, so it goes by the panel link.
-    if (uint32_t shown = g_composer.shown(swap)) present(swap.id, shown, !composed, &copied, swap.queued_ns);
     if (swap.held) iosurface::unhold(swap.surface);
-    copied = copied || composed;
     if (trace_frames) frames_note(taken_ms, swap.queued_ns / 1000000);
     // The surfaces of the swap before are off the glass.
     for (const SwapEvent& e : shown) gpu::event_signal(e.name, e.value);
@@ -1826,7 +1881,9 @@ void update_cursor_layer(const std::string& inband, uint32_t sid) {
   const uint32_t panel_w = static_cast<uint32_t>(kPanelWidth);
   const uint32_t panel_h = static_cast<uint32_t>(kPanelHeight);
   int32_t dst[4] = {};
-  memcpy(dst, inband.data() + 0x11c, sizeof dst);
+  const size_t delta = (inband.size() >= 0x830) ? 0x40 : 0;
+  if (inband.size() >= 0x11c + delta + sizeof dst)
+    memcpy(dst, inband.data() + 0x11c + delta, sizeof dst);
   if (!sid || dst[2] <= 0 || dst[3] <= 0) {
     hostlink::cursor_pos(0, 0, 0, 0, panel_w, panel_h, false);
     return;
@@ -3576,6 +3633,39 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           inband_out = static_cast<uint32_t>(so.size());
         }
       } else if (cls == "AppleM2ScalerCSCDriver" && !async) {
+        // CPU scaler::transfer does not wait on or signal IOSurfaceSharedEvent ports carried in
+        // IOSurfaceAccelerator requests. Returning success without signaling leaves CARenderServer
+        // (backboardd virtualframebuffer / external displays) deadlocked in
+        // commitAndWaitUntilSubmitted on the unsignaled event while holding the render server
+        // mutex, freezing the display. Refuse calls that reference any GPU shared-event port, or
+        // come from backboardd when Metal is available to it (so it falls back to Metal GPU blit,
+        // while main-display YCbCr composition uses Composer::shown directly and --gpu-not
+        // backboardd retains CPU scaler transfers).
+        const char* exe_base = strrchr(g_exe_path, '/');
+        bool has_event_port = gpu::present() && !gpu::kept_from_here() &&
+                              strcmp(exe_base ? exe_base + 1 : g_exe_path, "backboardd") == 0;
+        if (!has_event_port) {
+          for (uint64_t s : scalars) {
+            if (s && s <= 0xffffffffu && swap_event_name(static_cast<uint32_t>(s))) {
+              has_event_port = true;
+              break;
+            }
+          }
+        }
+        if (!has_event_port && selector == 1 && inband.size() >= 0x1b0) {
+          for (size_t o = 0x70; o + 4 <= inband.size(); o += 4) {
+            uint32_t w = 0;
+            memcpy(&w, inband.data() + o, 4);
+            if (w && swap_event_name(w)) {
+              has_event_port = true;
+              break;
+            }
+          }
+        }
+        if (has_event_port) {
+          out.ret = kIOReturnUnsupported;
+          return true;
+        }
         out.ret = scaler::method(selector, inband);
         if (out.ret) return true;
       } else if (cls == "IOSurfaceRoot" && async) {
@@ -3664,13 +3754,16 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           // Where it names events (its 5 slots of them: the value to wait for at 0x50 and
           // the value to signal at 0x78, 8 bytes each; the two events' ports at 0x2a8 and
           // 0x2bc, 4 bytes each), the swap is shown once those it waits on are there.
+          // On macOS 27.3 (sz >= 0x830), swap id / layer ids / rects / active_mask / event ports
+          // are shifted by +0x40 relative to 27.2.1 (sz < 0x830).
+          const size_t delta = (inband.size() >= 0x830) ? 0x40 : 0;
           uint32_t ids[5];
-          memcpy(ids, inband.data() + 0x98, sizeof ids);
+          memcpy(ids, inband.data() + 0x98 + delta, sizeof ids);
           const bool mac = identity::mac();
           constexpr uint32_t kCursorLayer = 1u << 1;
           uint32_t active_mask = 0;
-          if (mac && inband.size() >= 0x150) {
-            memcpy(&active_mask, inband.data() + 0x14c, sizeof active_mask);
+          if (mac && inband.size() >= 0x150 + delta) {
+            memcpy(&active_mask, inband.data() + 0x14c + delta, sizeof active_mask);
           }
           // A cursor-only update can still name the previous desktop surface. Leave it
           // on screen instead of submitting another present for it. Keep the existing
@@ -3699,13 +3792,13 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           }
           // Each layer's rectangles: the part of its surface shown at 0xac and where on the
           // panel at 0x10c, 16 bytes a layer (x, y, width, height).
-          if (!cursor_only && inband.size() >= 0x14c)
+          if (!cursor_only && inband.size() >= 0x14c + delta)
             for (int l = 0; l < 4; ++l) {
               if (!ids[l + 1]) continue;
               if (mac && l == 1) continue;
               SwapLayer layer{ids[l + 1], {}, {}, nullptr, false};
-              memcpy(layer.src, inband.data() + 0xac + 0x10 * l, 16);
-              memcpy(layer.dst, inband.data() + 0x10c + 0x10 * l, 16);
+              memcpy(layer.src, inband.data() + 0xac + delta + 0x10 * l, 16);
+              memcpy(layer.dst, inband.data() + 0x10c + delta + 0x10 * l, 16);
               iosurface::Props lp;
               void* base;
               const uint32_t id = layer.surface;
@@ -3715,12 +3808,12 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               }
               swap.layers.push_back(layer);
             }
-          if (inband.size() >= 0x2d0) {
+          if (inband.size() >= 0x2d0 + delta) {
             for (int slot = 0; slot < 5; ++slot) {
               uint32_t ports[2];
               uint64_t values[2];
-              memcpy(&ports[0], inband.data() + 0x2a8 + 4 * slot, 4);
-              memcpy(&ports[1], inband.data() + 0x2bc + 4 * slot, 4);
+              memcpy(&ports[0], inband.data() + 0x2a8 + delta + 4 * slot, 4);
+              memcpy(&ports[1], inband.data() + 0x2bc + delta + 4 * slot, 4);
               memcpy(&values[0], inband.data() + 0x50 + 8 * slot, 8);
               memcpy(&values[1], inband.data() + 0x78 + 8 * slot, 8);
               if (uint64_t name = swap_event_name(ports[0])) swap.waits.push_back({name, values[0]});

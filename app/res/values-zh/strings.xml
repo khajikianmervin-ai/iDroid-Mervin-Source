@@ -41,7 +41,7 @@
     <string name="device_unsupported">这台设备无法运行 iOS。</string>
 
     <string name="gpu_title">图形</string>
-    <string name="gpu_body">iOS 尽量用这台设备的 GPU 绘制。没有 GPU 时 iOS 用处理器绘制：能用，但很慢。</string>
+    <string name="gpu_body">iOS 用这台设备的 GPU 绘制。GPU 无法为 iOS 绘制的设备不受支持。</string>
     <string name="gpu_checking">正在检测 GPU…</string>
     <string name="gpu_ok">GPU 可以为 iOS 绘制。</string>
     <string name="gpu_experimental">实验性 GPU 支持（PanVK）：GPU 可以为 iOS 绘制。</string>
@@ -124,13 +124,6 @@
     <string name="staging_changed">所选设备或安装状态已变化，未删除任何文件。</string>
     <string name="staging_failed">部分临时文件未能清理，请重试。</string>
 
-    <string name="notice_title">iPhone 运行可能较慢</string>
-    <string name="notice_banner_title">这台设备未达到 iDroid 的推荐配置</string>
-    <string name="notice_banner_body">iOS 可以启动并使用。受设备性能限制，有些操作会比较慢。</string>
-    <string name="notice_cpu">iOS 使用处理器代替 GPU 绘制画面。动画和滚动会卡顿，部分界面或应用可能显示异常。</string>
-    <string name="notice_memory">这台设备有 %1$s 内存，推荐 8 GB。同时打开多个应用时，部分应用可能会退出。内存不足时，Android 也可能会结束 iOS。</string>
-    <string name="notice_expected">这些情况符合这台设备的性能表现。反馈问题时，请注明设备型号和内存容量，方便我们判断是否另有故障。</string>
-    <string name="notice_continue">我知道了</string>
 
     <string name="first_boot_title">首次启动</string>
     <string name="first_boot_body">iOS 的首次启动会建立应用注册库和主屏幕，<b>大约需要一分钟</b>，以后启动会更快。\n\n• 保持 iDroid 在前台、屏幕常亮。不要从最近任务里划掉它：这可能会中断设置。\n• 最好接上充电器：处理器会满负荷工作。\n• 从左边缘滑动的 Android 返回手势就是 iOS 的返回；音量键就是 iPhone 的音量键。</string>
@@ -182,6 +175,9 @@
 
     <string name="pad_zoom_guest">将双指手势交给 iPadOS</string>
     <string name="pad_zoom_panel">用双指缩放 iPad 屏幕</string>
+    <string name="settings_pad_zoom">面板缩放</string>
+    <string name="settings_pad_zoom_on">用双指缩放和平移 iPad 屏幕。关闭后将捏合手势交给 iPadOS</string>
+    <string name="settings_pad_zoom_off">双指作为捏合手势交给 iPadOS。开启后可缩放和平移 iPad 屏幕</string>
 
     <string name="local_open">打开本地 IPSW</string>
     <string name="local_install">正在从本地 IPSW 准备系统</string>
@@ -196,7 +192,18 @@
     <string name="settings_beta">接收测试版</string>
     <string name="settings_beta_detail">同时提示由最新代码构建的测试版（每次代码更新都会构建）</string>
     <string name="settings_beta_note">测试版发布前未经测试。关闭后，已安装的测试版会保留到下一个正式版：安卓不能用旧版本覆盖安装新版本。</string>
+    <string name="settings_language">语言</string>
+    <string name="settings_language_app">应用语言</string>
+    <string name="settings_language_system">跟随系统</string>
+    <string name="settings_language_note">iDroid 界面使用此语言。</string>
+    <string name="settings_language_guest">客体系统语言</string>
+    <string name="settings_language_guest_system">跟随 Android</string>
+    <string name="settings_language_guest_note">客体系统将在下次启动时使用此语言。</string>
     <string name="settings_device">设备</string>
+    <string name="settings_download_connections">固件下载连接数</string>
+    <string name="settings_download_connections_help">Apple 的服务器会限制单个连接的速度，因此固件会同时通过多个分段下载。如果网络阻止或限速并行下载，请选择 1 个连接。连接越少，占用的 CPU、内存和电量越少，但下载可能更慢。更改会在下次开始下载时生效；下载进行中时，请暂停后再继续。</string>
+    <string name="settings_download_connections_one">1 个连接</string>
+    <string name="settings_download_connections_many">%1$d 个连接</string>
     <string name="settings_device_current">当前运行</string>
     <string name="settings_device_switch">切换到 %1$s？</string>
     <string name="settings_device_switch_detail">%1$s 会关机，里面的数据保留。还没有固件的设备会先下载自己的固件。</string>
@@ -208,6 +215,7 @@
     <string name="location_denied">未允许。如需在地图中定位，请点按此处，进入“权限 → 位置信息”，允许仅在使用 iDroid 时访问。</string>
     <string name="settings_camera">iPhone 相机</string>
     <string name="settings_camera_detail">不使用相机时可关闭此功能，减少内存和 GPU 占用。下次启动 iOS 时生效。</string>
+    <string name="camera_permission_off">请在 Android 的 iDroid 应用设置中允许使用相机。</string>
     <string name="camera_wide">优先使用超广角</string>
     <string name="camera_wide_detail">下次打开 iPhone 后置相机时使用最广视角。iOS 中的变焦标签保持不变。</string>
     <string name="settings_pip">画中画</string>
@@ -249,7 +257,9 @@
     <string name="settings_mac_trackpad">触控板</string>
     <string name="settings_mac_touch_external">macOS 显示在外接屏幕上时，本机会作为触控板。</string>
     <string name="settings_mac_keyboard_button">悬浮键盘按钮</string>
-    <string name="settings_mac_keyboard_button_detail">在右下角显示 ⌨ 按钮。关闭后仍可从顶部下拉栏打开键盘。</string>
+    <string name="settings_mac_keyboard_button_detail">在右下角显示 ⌨ 按钮。开启顶部快捷栏下拉条时仍可从顶部栏打开键盘；若两者都关闭，需回设置重新开启其一。</string>
+    <string name="settings_mac_top_handle">顶部快捷栏下拉条</string>
+    <string name="settings_mac_top_handle_detail">在菜单栏顶部居中显示下拉快捷键条。若同时关闭此项与悬浮键盘按钮，需回设置重新开启其一才能打开屏幕键盘。</string>
     <string name="mac_bar_handle_desc">展开 Mac 控制栏</string>
     <string name="settings_refresh">刷新率</string>
     <string name="settings_refresh_auto">自动</string>

@@ -163,7 +163,7 @@ func TestDNSJob(t *testing.T) {
 // and Find My services, v17 bookassetd, v18 the Wallet and Screen Time widgets' data
 // services, and v19 dmd (which ScreenTimeAgent connects to).
 func TestJobRepruneOldRoot(t *testing.T) {
-	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", "p1-2-v16\n", "p1-2-v17\n", "p1-2-v18\n", "p1-2-v19\n", "p1-2-v20\n", ""} {
+	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", "p1-2-v16\n", "p1-2-v17\n", "p1-2-v18\n", "p1-2-v19\n", "p1-2-v20\n", "p1-2-v21\n", ""} {
 		name := strings.TrimSpace(stamp)
 		if name == "" {
 			name = "unstamped"
@@ -219,6 +219,7 @@ func repruneRoot(t *testing.T, stamp string, fresh bool) {
 		"com.apple.findmy.findmylocated", "com.apple.icloud.findmydeviced",
 		"com.apple.icloud.searchpartyd",
 		"com.apple.financed", "com.apple.ScreenTimeAgent", "com.apple.dmd", "com.apple.homed",
+		"com.apple.biomed", "com.apple.spotlight.IndexAgent",
 	}
 	jobKey := func(label string) string { return "/System/Library/LaunchDaemons/" + label + ".plist" }
 	original := map[string]any{
@@ -493,7 +494,7 @@ func TestCachePatchesAreRefreshedOnce(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(old), 0755); err != nil {
 		t.Fatal(err)
 	}
-	for _, previous := range []string{"phone-1\n", "phone-2\n", "phone-3\n", "phone-4\n"} {
+	for _, previous := range []string{"phone-1\n", "phone-2\n", "phone-3\n", "phone-4\n", "phone-5\n", "phone-6\n"} {
 		if err := os.WriteFile(old, []byte(previous), 0644); err != nil {
 			t.Fatal(err)
 		}
@@ -2324,5 +2325,115 @@ func TestEnsureMacDisplayOverride(t *testing.T) {
 	}
 	if _, err := os.Stat(ovrPath); err != nil {
 		t.Errorf("jobCmd did not create override: %v", err)
+	}
+}
+
+func TestPruneMacSystemLibraryTreeState(t *testing.T) {
+	root := t.TempDir()
+	xpcDir := filepath.Join(root, "System/Library/xpc")
+	if err := os.MkdirAll(xpcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	makeSB := func(bid, serviceType string) map[string]any {
+		return map[string]any{
+			"_executablePath": "/System/Library/XPC/" + bid,
+			"_infoPlist": map[string]any{
+				"CFBundleIdentifier": bid,
+				"XPCService":         map[string]any{"ServiceType": serviceType},
+			},
+		}
+	}
+	cache := filepath.Join(xpcDir, "launchd.plist")
+	doc := map[string]any{
+		"LaunchDaemons": map[string]any{},
+		"SystemLibraryTreeState": map[string]any{
+			"/System/Library/PrivateFrameworks/CascadeSets.framework/Versions/A/CascadeSets": map[string]any{
+				"_serviceBundles": []any{
+					makeSB("com.apple.SetStoreUpdateService", "Application"),
+				},
+			},
+			"/System/Library/Frameworks/AudioToolbox.framework/Versions/A/AudioToolbox": map[string]any{
+				"_serviceBundles": []any{
+					makeSB("com.apple.audio.CarbonComponentScanner.x86-64", "Application"),
+					makeSB("com.apple.audio.AUHostingService.x86-64", "Application"),
+					makeSB("com.apple.audio.AUHostingService.arm64e", "Application"),
+					makeSB("com.apple.audio.SandboxHelper", "Application"),
+					makeSB("com.apple.audio.ComponentTagHelper", "Application"),
+					makeSB("com.apple.audio.InfoHelper", "Application"),
+				},
+			},
+			"/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit": map[string]any{
+				"_serviceBundles": []any{
+					makeSB("com.apple.appkit.xpc.LegacyExternalColorPickerService.x86_64", "Application"),
+				},
+			},
+		},
+	}
+	if err := writePlist(cache, doc); err != nil {
+		t.Fatal(err)
+	}
+	// Also seed one on-disk Info.plist to verify mirror consolidation.
+	diskPlist := filepath.Join(root, "System/Library/Frameworks/AudioToolbox.framework/XPCServices/com.apple.audio.SandboxHelper.xpc/Contents/Info.plist")
+	if err := os.MkdirAll(filepath.Dir(diskPlist), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeXMLPlist(diskPlist, map[string]any{
+		"CFBundleIdentifier": "com.apple.audio.SandboxHelper",
+		"XPCService":         map[string]any{"ServiceType": "Application"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := applyMacLaunchdPruning(root); err != nil {
+		t.Fatalf("applyMacLaunchdPruning: %v", err)
+	}
+	raw, err := os.ReadFile(cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out map[string]any
+	if _, err := plist.Unmarshal(raw, &out); err != nil {
+		t.Fatal(err)
+	}
+	tree := out["SystemLibraryTreeState"].(map[string]any)
+	gotType := map[string]string{}
+	for _, rawEntry := range tree {
+		for _, rawSB := range rawEntry.(map[string]any)["_serviceBundles"].([]any) {
+			ip := rawSB.(map[string]any)["_infoPlist"].(map[string]any)
+			gotType[ip["CFBundleIdentifier"].(string)] = ip["XPCService"].(map[string]any)["ServiceType"].(string)
+		}
+	}
+	for _, consolidated := range []string{
+		"com.apple.SetStoreUpdateService",
+		"com.apple.audio.SandboxHelper",
+		"com.apple.audio.ComponentTagHelper",
+		"com.apple.audio.InfoHelper",
+	} {
+		if gotType[consolidated] != "User" {
+			t.Errorf("%s ServiceType = %q, want User", consolidated, gotType[consolidated])
+		}
+	}
+	for _, dropped := range []string{
+		"com.apple.audio.CarbonComponentScanner.x86-64",
+		"com.apple.audio.AUHostingService.x86-64",
+		"com.apple.appkit.xpc.LegacyExternalColorPickerService.x86_64",
+	} {
+		if _, exists := gotType[dropped]; exists {
+			t.Errorf("x86-64 XPC %s should have been dropped", dropped)
+		}
+	}
+	if gotType["com.apple.audio.AUHostingService.arm64e"] != "Application" {
+		t.Errorf("unrelated arm64e XPC ServiceType = %q, want Application", gotType["com.apple.audio.AUHostingService.arm64e"])
+	}
+	diskRaw, err := os.ReadFile(diskPlist)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var diskDoc map[string]any
+	if _, err := plist.Unmarshal(diskRaw, &diskDoc); err != nil {
+		t.Fatal(err)
+	}
+	if st := diskDoc["XPCService"].(map[string]any)["ServiceType"]; st != "User" {
+		t.Errorf("on-disk Info.plist ServiceType = %v, want User", st)
 	}
 }

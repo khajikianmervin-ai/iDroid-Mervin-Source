@@ -41,6 +41,13 @@ final class Kernel {
 
     enum State { NO_FIRMWARE, RUNNING, FAILED }
 
+    /** The last boot did not start because the GPU cannot draw for iOS (Gpu.cpuAllowed). */
+    private static volatile boolean gpuRequired;
+
+    static boolean gpuRequired() {
+        return gpuRequired;
+    }
+
     private Kernel() { }
 
     /** The directory of the device the app is now (Device): files/ for the phone. */
@@ -65,6 +72,10 @@ final class Kernel {
             throw new IOException(c.getString(R.string.settings_device_busy));
         if (Installer.busy())
             throw new IOException(c.getString(R.string.settings_delete_system_installing));
+        // Safe mode draws on the CPU: a way around a GPU setting that went wrong, not a way
+        // to run iOS where the GPU cannot draw for it.
+        if (!Gpu.cpuAllowed(c, home(c)) && Gpu.probe(c).cpuRendering())
+            throw new IOException(c.getString(R.string.gpu_required));
         offline(c);
         return boot(c, true);
     }
@@ -72,6 +83,7 @@ final class Kernel {
     private static State boot(Context c, boolean safe) {
         if (!hasFirmware(c)) return State.NO_FIRMWARE;
         if (process != null && process.isAlive()) return State.RUNNING;
+        gpuRequired = false;
         ExitReport.finish();
         NetworkLink.start(c, home(c));
         AndroidFolder.start(c, Device.current(c));
@@ -161,8 +173,18 @@ final class Kernel {
             cmd.add("0");
         }
         java.util.List<String> gpu = safe ? java.util.Collections.emptyList() : Gpu.start(c, home, display, camera);
-        cmd.addAll(gpu);
         boolean cpuDisplay = gpu.isEmpty() || gpu.contains("--gpu-only");
+        if (cpuDisplay && !safe && program.isEmpty() && !Gpu.cpuAllowed(c, home)
+                && !BootStats.requestsGpu(withProgram(extra))) {
+            // No boot drawn on the CPU that was not chosen (Gpu.cpuAllowed): the app says why
+            // iOS did not start, and opens the guide's GPU step, where it can be. Not an
+            // exit to report: nothing was started.
+            synchronized (boot) { boot.failed = true; }
+            gpuRequired = true;
+            Log.e(TAG, "the GPU cannot draw for " + device.system + " (files/gpu-host.log): not started");
+            return State.FAILED;
+        }
+        cmd.addAll(gpu);
         if (cpuDisplay) {
             // Drawn on the CPU there are no GPU options, --refresh included: Settings' refresh
             // rate is passed here, so that it holds for either way of drawing.
@@ -242,6 +264,15 @@ final class Kernel {
             video.close();
             video = null;
         }
+    }
+
+    /** ikernel.args as requestsGpu reads a command: after the program's name. */
+    private static java.util.List<String> withProgram(java.util.List<String> args) {
+        java.util.List<String> command = new java.util.ArrayList<>();
+        command.add("ikernel");
+        command.addAll(args);
+        command.add("/sbin/launchd");
+        return command;
     }
 
     private static State launchFailed(Context c, BootStats boot, String reason, Exception e) {

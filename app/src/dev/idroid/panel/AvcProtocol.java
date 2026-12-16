@@ -57,19 +57,35 @@ final class AvcProtocol {
         }
     }
 
+    // Only a full-range Main 10 stream needs the two 1024-entry tables.
+    private static final class P010 {
+        static final short[] Y = levels(876), UV = levels(896);
+
+        private static short[] levels(int span) {
+            short[] table = new short[1024];
+            for (int i = 0; i < table.length; i++)
+                table[i] = (short) ((64 + (i * span + 511) / 1023) << 6);
+            return table;
+        }
+
+        // P010 and x420 use the high ten bits of each little-endian word.
+        static void convert(byte[] data, int start, int end, short[] table) {
+            for (int i = start; i < end; i += 2) {
+                int sample = ((data[i] & 255) >> 6) | ((data[i + 1] & 255) << 2);
+                short word = table[sample];
+                data[i] = (byte) word;
+                data[i + 1] = (byte) (word >> 8);
+            }
+        }
+    }
+
     // The guest publishes 420v or x420. Only rescale explicitly full-range decoder output.
     void toVideoRange(byte[] nv12, boolean fullRange) {
         if (!fullRange) return;
         int chroma = width * height;
         if (tenBit) {
-            // P010 and x420 both store the ten bits in the high bits of each little-endian word.
-            for (int i = 0; i < nv12.length; i += 2) {
-                int sample = ((nv12[i] & 255) >> 6) | ((nv12[i + 1] & 255) << 2);
-                int span = i < 2 * chroma ? 876 : 896;
-                int word = (64 + (sample * span + 511) / 1023) << 6;
-                nv12[i] = (byte) word;
-                nv12[i + 1] = (byte) (word >> 8);
-            }
+            P010.convert(nv12, 0, 2 * chroma, P010.Y);
+            P010.convert(nv12, 2 * chroma, nv12.length, P010.UV);
             return;
         }
         for (int i = 0; i < chroma; i++) nv12[i] = VIDEO_Y[nv12[i] & 255];
