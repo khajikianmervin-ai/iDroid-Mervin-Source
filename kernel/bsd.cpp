@@ -1319,20 +1319,6 @@ std::atomic<int> g_ulock_waiters_lock{0};
 
 }  // namespace
 
-void reset_fd_slots_after_fork() {
-  for (auto& slot : fd_slots) new (&slot) Lock();
-}
-
-int close_guest_slot(int fd) {
-  Hold guard(fd_slot(fd));
-  return close(fd);
-}
-
-int replace_guest_slot(int from, int to, int flags) {
-  Hold guard(fd_slot(to));
-  return flags ? dup3(from, to, flags) : dup2(from, to);
-}
-
 void init_status_lock() { g_status_lock = new (shm::alloc(sizeof(shm::Lock))) shm::Lock(); }
 
 void reset_sync_after_fork() {
@@ -1347,6 +1333,20 @@ void reset_sync_after_fork() {
   }
   for (auto& q : g_rw_queues) q = RwQueue{};
   g_rw_lock.store(0);
+}
+
+void reset_fd_slots_after_fork() {
+  for (auto& slot : fd_slots) new (&slot) Lock();
+}
+
+int close_guest_slot(int fd) {
+  Hold guard(fd_slot(fd));
+  return close(fd);
+}
+
+int replace_guest_slot(int from, int to, int flags) {
+  Hold guard(fd_slot(to));
+  return flags ? dup3(from, to, flags) : dup2(from, to);
 }
 
 namespace {
