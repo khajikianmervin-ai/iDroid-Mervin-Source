@@ -67,6 +67,9 @@ void necp_reset(NecpReset how);
 // is absent or false; otherwise out gets its first string, or "true".
 bool entitlement(const char* guest_path, const char* key, char* out, size_t cap);
 
+// Shared lock for file status flag changes, initialized before the first fork.
+void init_status_lock();
+
 // Shared (fsid, inode) -> guest path cache in shm (bsd_fs.cpp), used by fsgetpath /
 // openbyid_np to resolve file-reference URLs and bookmarks across processes.
 void init_ino_cache();

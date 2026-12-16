@@ -49,6 +49,7 @@
 #include "log.h"
 #include "memobj.h"
 #include "path.h"
+#include "shm.h"
 #include "signals.h"
 #include "threads.h"
 #include "ipc.h"
@@ -585,6 +586,10 @@ Sys duplicated(int from, int to, bool clofork = false) {
   return host(to);
 }
 
+// All three read-modify-write paths (F_SETFL, F_SETNOSIGPIPE and FIONBIO)
+// share this lock across fork and descriptor passing. Never hold it over a write.
+shm::Lock* g_status_lock;
+
 // F_SETNOSIGPIPE belongs to the open file description. On anonymous pipes there
 // is no file access time to maintain, so a Linux flag hidden from Darwin keeps
 // the bit across dup, fork and descriptor passing, and drops it on last close.
@@ -610,7 +615,9 @@ ssize_t pipe_write(int fd, Write op) {
   bool had = sigpending(&pending) != 0 || sigismember(&pending, SIGPIPE);
   ssize_t result = op();
   int saved = errno;
-  if (result < 0 && saved == EPIPE && !had) {
+  // Linux can signal after copying some bytes when the reader closes during
+  // a blocking write. In that case the syscall returns progress, not EPIPE.
+  if (!had && (result > 0 || (result < 0 && saved == EPIPE))) {
     timespec zero{};
     while (sigtimedwait(&set, nullptr, &zero) < 0 && errno == EINTR) {}
   }
@@ -626,6 +633,7 @@ Sys do_fcntl(const uint64_t* a) {
   switch (cmd) {
     case 73:  // F_SETNOSIGPIPE (Darwin sys/fcntl.h)
     case 74: {  // F_GETNOSIGPIPE
+      shm::Hold hold(*g_status_lock);
       int flags = fcntl(fd, F_GETFL);
       if (flags < 0) return host(flags);
       if (!anonymous_pipe(fd)) return Sys::fail(d::EINVAL_);
@@ -648,6 +656,7 @@ Sys do_fcntl(const uint64_t* a) {
       return r < 0 ? host(r) : Sys::ok(fcntl_flags_from_linux(r));
     }
     case 4: {
+      shm::Hold hold(*g_status_lock);
       int cur = fcntl(fd, F_GETFL);
       if (cur < 0) return host(cur);
       int next = d::open_flags_to_linux(static_cast<int>(arg)) & (O_NONBLOCK | O_APPEND);
@@ -1278,6 +1287,8 @@ std::atomic<int> g_ulock_waiters_lock{0};
 
 }  // namespace
 
+void init_status_lock() { g_status_lock = new (shm::alloc(sizeof(shm::Lock))) shm::Lock(); }
+
 void reset_sync_after_fork() {
   bsd_aio::reset();
   memobj::reset_lock_after_fork();
@@ -1863,6 +1874,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         case 0x8004667eu: {  // FIONBIO
           int fd = static_cast<int>(a[0]), on = 0;
           memcpy(&on, gp<void>(a[2]), 4);
+          shm::Hold hold(*g_status_lock);
           int fl = fcntl(fd, F_GETFL);
           if (fl < 0) return Sys::fail(d::err(errno));
           return host(fcntl(fd, F_SETFL, on ? fl | O_NONBLOCK : fl & ~O_NONBLOCK));

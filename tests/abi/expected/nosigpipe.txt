@@ -1,3 +1,7 @@
+write reader got data: 1
+writev reader got data: 1
+reader shutdown: exit 0
+concurrent flags: exit 0
 default: 0
 set: 0
 alias: 1
