@@ -262,11 +262,13 @@ jobs:
             await markTriageError({ github, context, core });
 
   # Reports without logs, closed without the model; on a sweep, also the open ones labelled
-  # needs-logs that still have none, and the stale rule. A release's run has none of these.
+  # needs-logs that still have none, and the stale rule. A release's run (its event, or a run by
+  # hand with release_tag, as apk.yml starts one) has none of these.
   logs:
     needs: discover
     if: >-
-      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+      github.event_name == 'schedule'
+      || (github.event_name == 'workflow_dispatch' && inputs.release_tag == '')
       || (needs.discover.outputs.no_logs != '' && needs.discover.outputs.no_logs != '[]')
     runs-on: ubuntu-latest
     concurrency:
@@ -286,7 +288,7 @@ jobs:
         uses: actions/github-script@v7
         env:
           NO_LOGS: ${{ needs.discover.outputs.no_logs || '[]' }}
-          SWEEP: ${{ github.event_name != 'issues' }}
+          SWEEP: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.release_tag == '') }}
           TRIAGE_BOT_LOGINS: ${{ vars.REVIEW_BOT_LOGINS }}
         with:
           script: |
@@ -294,7 +296,7 @@ jobs:
             await handleLogs({ github, context, core });
 
       - name: Close what waits too long for its reporter
-        if: ${{ !cancelled() && github.event_name != 'issues' }}
+        if: ${{ !cancelled() && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.release_tag == '')) }}
         uses: actions/github-script@v7
         env:
           STALE_DAYS: ${{ vars.ISSUE_TRIAGE_STALE_DAYS }}

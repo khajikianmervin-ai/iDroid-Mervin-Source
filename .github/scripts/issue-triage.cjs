@@ -16,6 +16,7 @@ const MARKER = 'idroid-issue-triage';
 const DEFAULT_MAX_TRIAGES = 10;
 const DEFAULT_SWEEP_HOURS = 6;
 const DEFAULT_MAX_RELEASE_TRIAGES = 30;
+const RELEASE_CLOSES = ['fixed', 'duplicate'];
 // How long a report labelled triage:needs-info waits for its author before it is closed.
 const DEFAULT_STALE_DAYS = 7;
 // A thread the bot has answered this often needs a person, not another round.
@@ -261,12 +262,14 @@ function sameLogin(left, right) {
 // - reopenedByPerson: the last closing was the bot's (a triage, or the week without logs),
 //   and someone other than the bot reopened it since.
 // - authorTitle: the title as its author last wrote it, through any renaming by others.
-// - canonical: the issue this one was last marked a duplicate of, if any.
+// - canonical: the issue this one was closed as a duplicate of (Issue.duplicateOf), if it is
+//   in this repository. Only the canonical issue's timeline has the MarkedAsDuplicateEvent.
 // - labeled: for each label, when it was last added and whether the bot added it.
 async function readTimeline(github, request, issue, env) {
     const data = await github.graphql(`query($owner: String!, $repo: String!, $number: Int!) {
         repository(owner: $owner, name: $repo) {
             issue(number: $number) {
+                duplicateOf { number repository { nameWithOwner } }
                 timelineItems(last: 100, itemTypes: [MARKED_AS_DUPLICATE_EVENT, CLOSED_EVENT, REOPENED_EVENT, RENAMED_TITLE_EVENT, LABELED_EVENT]) {
                     nodes {
                         __typename
@@ -281,20 +284,20 @@ async function readTimeline(github, request, issue, env) {
         }
     }`, { owner: request.owner, repo: request.repo, number: request.issue_number });
     const nodes = data?.repository?.issue?.timelineItems?.nodes ?? [];
+    const duplicateOf = data?.repository?.issue?.duplicateOf;
+    const canonical = duplicateOf?.repository?.nameWithOwner?.toLowerCase() === `${request.owner}/${request.repo}`.toLowerCase()
+        ? duplicateOf.number : null;
     const bot = login => botLogins(env).some(name => sameLogin(name, login));
     let tracking = false;
     let closedByBotLast = false;
     let reopenedByPerson = false;
     let authorTitle = null;
-    let canonical = null;
     const labeled = {};
     for (const node of nodes) {
         if (node?.__typename === 'LabeledEvent') {
             if (node.label?.name) labeled[node.label.name] = { at: node.createdAt, byBot: bot(node.actor?.login) };
         } else if (node?.__typename === 'MarkedAsDuplicateEvent') {
-            const number = node.canonical?.number;
-            if (number === request.issue_number) tracking = true;
-            else if (number) canonical = number;
+            tracking ||= node.canonical?.number === request.issue_number;
         } else if (node?.__typename === 'ClosedEvent') {
             closedByBotLast = bot(node.actor?.login);
             reopenedByPerson = false;
@@ -448,7 +451,8 @@ function releaseReason(issue, comments, release, env) {
     if (!version) return 'its form gives no readable version';
     if (!olderThan(version, release.tag)) return `it was reported on ${release.tag} or later`;
     if (!hasLogs(issue, comments)) return 'it has no logs';
-    const triaged = answers(comments, env);
+    // A pending comment is an attempt whose closing failed, not an answer: a retry finishes it.
+    const triaged = answers(comments, env).filter(comment => !/:pending -->/.test(comment.body));
     if (!triaged.length) return 'the bot never triaged it';
     const published = Date.parse(release.published_at || 0);
     if (triaged.some(comment => Date.parse(comment.created_at || 0) >= published)) return `it was triaged since ${release.tag}`;
@@ -469,7 +473,9 @@ async function discoverRelease({ github, context, core, env, release, select }) 
         return select([], [], []);
     }
     const limit = parsePositiveInt(env.MAX_TRIAGES_PER_RELEASE, DEFAULT_MAX_RELEASE_TRIAGES, 'MAX_TRIAGES_PER_RELEASE');
-    const only = parseNumber(String(env.ISSUE_NUMBER ?? '').trim());
+    const raw = String(env.ISSUE_NUMBER ?? '').trim();
+    const only = raw ? parseNumber(raw) : null;
+    if (raw && !only) throw new Error('Invalid issue number');
     const candidates = [];
     if (only) {
         candidates.push((await github.rest.issues.get({ ...context.repo, issue_number: only })).data);
@@ -896,9 +902,10 @@ async function publishTriage({ github, context, core, env = process.env }) {
     const named = result.category === 'duplicate' ? await loadTarget(github, context.repo, result.duplicate_of) : null;
     const target = named && await resolveTarget(github, context.repo, named, request.issue_number, env);
     const decision = decide(result, live, target, env);
-    // A release's second look says something only when it closes: the reporter has had the
+    // A release's second look says something only when it closes, and closes only what the
+    // release can have changed (a fix, or a duplicate opened since): the reporter has had the
     // rest of the answer already.
-    if (release && !decision.close) {
+    if (release && !(decision.close && RELEASE_CLOSES.includes(result.category))) {
         await core.summary.addRaw(`#${request.issue_number}: ${result.category} (${result.confidence}) for ${release.tag}, unchanged\n\n${result.summary}`).write();
         return skip(core, `${release.tag} closes nothing here (${result.category}, ${result.confidence})`);
     }
@@ -923,8 +930,11 @@ async function publishTriage({ github, context, core, env = process.env }) {
         // comment stays pending (it says nothing of closing), the run fails and is marked
         // triage:error, and a run by hand finishes it.
         comment = await write(renderComment(result, decision, parts, { pending: true }), pending);
-        await syncLabels(github, request, core, latest.issue, decision);
+        // A release's closing keeps the label it found (triage:bug, triage:needs-info) until it
+        // has closed, so a failed one stays among what a retry for that release looks at.
+        if (!release) await syncLabels(github, request, core, latest.issue, decision);
         await closeIssue(github, latest.issue, decision.stateReason, target);
+        if (release) await syncLabels(github, request, core, latest.issue, decision);
         comment = await write(body, comment);
     } else {
         comment = await write(body, pending);
@@ -1093,15 +1103,17 @@ async function closeStale(github, request, thread, env, days) {
     await github.rest.issues.updateComment({ ...repo, comment_id: comment.id, body: reply(true) });
 }
 
-// A reply to what the stale rule closed reopens it. Where the bot alone answered, triage takes
-// the reply up (and reopens it itself); a thread the project answered is reopened here, for the
-// project to read.
+// A reply to what the stale rule closed reopens it. Where triage takes the reply up (the bot
+// alone answered, with rounds left, and the logs are there), triage reopens it itself; the
+// rest (a thread the project answered, one at the round limit) is reopened here, for a person.
 function reopenReason(thread, env) {
     const { issue, comments, timeline } = thread;
     if (!closedByBot(issue, env)) return 'the bot did not close it';
     const last = triageComments(comments, env)[0];
     if (!last || !isStaleComment(last)) return 'the stale rule did not close it';
-    if (!projectAnswered(comments)) return 'triage answers the reply';
+    if (!projectAnswered(comments) && answers(comments, env).length < MAX_ROUNDS && hasLogs(issue, comments)) {
+        return 'triage answers the reply';
+    }
     const exempt = exemptReason(issue, comments, timeline, { projectThreads: true });
     if (exempt) return exempt;
     const closedAt = Date.parse(issue.closed_at || 0);
@@ -1127,10 +1139,15 @@ async function handleStale({ github, context, core, env = process.env, now = Dat
     const reopened = [];
     const failures = [];
     for (const issue of await list({ state: 'open' })) {
-        // Every ask and reply updates the issue: one updated lately has not waited long enough.
-        if (issue.pull_request || now - Date.parse(issue.updated_at || 0) < days * DAY) continue;
+        if (issue.pull_request) continue;
         const request = { ...context.repo, issue_number: issue.number };
         try {
+            // The comments alone tell most that have not waited long enough: the label (in the
+            // timeline) can only start the wait later than the last ask among them.
+            const comments = await listComments(github, context.repo, issue.number);
+            const lastAsk = Math.max(Date.parse(issue.created_at || 0),
+                ...asks(comments, env).map(comment => Date.parse(comment.created_at || 0)));
+            if (now - lastAsk < days * DAY) continue;
             const thread = await loadIssue(github, request, env);
             const reason = waitReason(thread, env, now, days);
             if (reason) {
