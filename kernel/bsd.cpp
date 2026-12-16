@@ -39,6 +39,7 @@
 #include "commpage.h"
 #include "cpu_topo.h"
 #include "fileport.h"
+#include "lock.h"
 #include "hostlink.h"
 #include "identity.h"
 #include "iokit.h"
@@ -306,6 +307,49 @@ Sys open_microphone(int dflags, bool demand) {
   return host(fd);
 }
 
+// An open waiting in flock must not expose a descriptor which a concurrent
+// close or dup2 could redirect before truncation. Move it to a private slot
+// before releasing the table lock. Never hold that lock while waiting in flock.
+Lock g_open_lock;
+std::vector<int> g_pending_opens;
+
+template<class F>
+int change_fd(int fd, F change) {
+  Hold hold(g_open_lock);
+  for (int pending : g_pending_opens) {
+    if (pending == fd) {
+      errno = EBADF;
+      return -1;
+    }
+  }
+  return change();
+}
+
+int pending_open(const char* name, int flags, mode_t mode) {
+  Hold hold(g_open_lock);
+  int fd = open(name, (flags & ~O_TRUNC) | O_CLOEXEC, mode);
+  if (fd < 0) return -1;
+  int pending = fcntl(fd, F_DUPFD_CLOEXEC, fileport::kPrivate);
+  int error = errno;
+  close(fd);
+  if (pending >= 0) g_pending_opens.push_back(pending);
+  else errno = error;
+  return pending;
+}
+
+int finish_open(int pending, int flags, int error) {
+  Hold hold(g_open_lock);
+  int fd = -1;
+  if (!error) {
+    fd = fcntl(pending, (flags & O_CLOEXEC) ? F_DUPFD_CLOEXEC : F_DUPFD, 0);
+    if (fd < 0) error = errno;
+  }
+  std::erase(g_pending_opens, pending);
+  close(pending);
+  if (error) errno = error;
+  return fd;
+}
+
 Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   const char* gpth = gstr(p);
   if (!gpth) return Sys::fail(d::EFAULT_);
@@ -428,9 +472,10 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
                                    (lflags & O_NONBLOCK) != 0));
   // Darwin sys/fcntl.h: O_SHLOCK and O_EXLOCK acquire a flock before
   // truncating. A failed nonblocking open must leave existing data alone.
-  int lock = (dflags & 0x20) ? LOCK_EX : (dflags & 0x10) ? LOCK_SH : 0;
+  int lock = (dflags & d::O_EXLOCK_) ? LOCK_EX : (dflags & d::O_SHLOCK_) ? LOCK_SH : 0;
   bool truncate_after_lock = lock && (lflags & O_TRUNC);
-  int fd = open(host_path, lock ? lflags & ~O_TRUNC : lflags, narrow ? (want | 0600) : want);
+  mode_t create_mode = narrow ? (want | 0600) : want;
+  int fd = lock ? pending_open(host_path, lflags, create_mode) : open(host_path, lflags, create_mode);
   if (fd >= 0 && lock) {
     int rc = flock(fd, lock | ((lflags & O_NONBLOCK) ? LOCK_NB : 0));
     if (!rc && truncate_after_lock) {
@@ -444,11 +489,7 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
         rc = ftruncate(fd, 0);
       }
     }
-    if (rc) {
-      int error = errno;
-      close(fd);
-      return Sys::fail(d::err(error));
-    }
+    fd = finish_open(fd, lflags, rc ? errno : 0);
   }
   if (fd >= 0 && download::writer(g_exe_path, host_path, lflags)) {
     if (int error = download::lock_writer(fd, host_path)) {
@@ -1318,6 +1359,15 @@ std::atomic<int> g_ulock_waiters_lock{0};
 
 }  // namespace
 
+void open_before_fork() { g_open_lock.lock(); }
+void open_after_fork(bool child) {
+  if (child) {
+    for (int fd : g_pending_opens) close(fd);
+    g_pending_opens.clear();
+  }
+  g_open_lock.unlock();
+}
+
 void init_status_lock() { g_status_lock = new (shm::alloc(sizeof(shm::Lock))) shm::Lock(); }
 
 void reset_sync_after_fork() {
@@ -1657,7 +1707,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         net_fd_closed(fd);
       }
       int lo = fd >= 0 ? net_lo_closing(fd) : -1;
-      Sys r = host(close(fd));
+      Sys r = host(change_fd(fd, [&] { return close(fd); }));
       net_lo_closed(lo);
       return r;
     }
@@ -1704,7 +1754,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         net_fd_closed(to);
         lo = net_lo_closing(to);
       }
-      Sys r = duplicated(from, dup2(from, to));
+      Sys r = duplicated(from, change_fd(to, [&] { return dup2(from, to); }));
       net_lo_closed(lo);
       return r;
     }
@@ -1718,8 +1768,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         net_fd_closed(to);
         lo = net_lo_closing(to);
       }
-      Sys r = duplicated(from, dup3(from, to, (flags & d::O_CLOEXEC_) ? O_CLOEXEC : 0),
-                         flags & d::O_CLOFORK_);
+      int result = change_fd(to, [&] { return dup3(from, to, (flags & d::O_CLOEXEC_) ? O_CLOEXEC : 0); });
+      Sys r = duplicated(from, result, flags & d::O_CLOFORK_);
       net_lo_closed(lo);
       return r;
     }
