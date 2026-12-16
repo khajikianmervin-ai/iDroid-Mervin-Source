@@ -39,7 +39,9 @@ Sys do_fcntl_lock(int fd, int cmd, uint64_t arg) {
     case 1: lf.l_type = F_RDLCK; break;
     case 2: lf.l_type = (cmd == 7 || cmd == 92) ? F_RDLCK : F_UNLCK; break;
     case 3: lf.l_type = F_WRLCK; break;
-    default: return Sys::fail(d::EINVAL_);
+    default:
+      if (fcntl(fd, F_GETFD) < 0) return Sys::fail(d::err(errno));
+      return Sys::fail(d::EINVAL_);
   }
   lf.l_whence = df.whence;
   lf.l_start = df.start;

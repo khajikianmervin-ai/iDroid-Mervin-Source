@@ -26,7 +26,9 @@ int main(void) {
   struct flock lock = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
   if (fcntl(fd, F_SETLK, &lock)) return 1;
   lock.l_type = 0;
-  int rc = fcntl(fd, F_SETLK, &lock);
+  int rc = fcntl(-1, F_SETLK, &lock);
+  REC("invalid fd and type", "rc %d errno %d", rc, rc < 0 ? errno : 0);
+  rc = fcntl(fd, F_SETLK, &lock);
   REC("unknown type", "rc %d errno %d", rc, rc < 0 ? errno : 0);
   expected = F_WRLCK;
   abi_child("writer survives invalid request", check_owner);

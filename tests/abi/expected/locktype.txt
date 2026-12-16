@@ -1,3 +1,4 @@
+invalid fd and type: rc -1 errno 9
 unknown type: rc -1 errno 22
 writer survives invalid request: exit 0
 reader does not conflict: exit 0
