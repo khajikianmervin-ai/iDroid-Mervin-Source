@@ -133,11 +133,16 @@ struct RetiredHold {
 
 bool thread_gone(int32_t tid) { return syscall(SYS_tgkill, getpid(), tid, 0) != 0 && errno == ESRCH; }
 
-// A retired block whose thread is gone (0: none).
+bool retired_reclaimable(const Retired& r) {
+  auto* th = reinterpret_cast<ThreadHost*>(r.base);
+  return thread_gone(r.tid) && th->active_refs.load(std::memory_order_acquire) == 0;
+}
+
+// A retired block whose thread is gone and unpinned (0: none).
 uint64_t take_retired() {
   RetiredHold h;
   for (int i = 0; i < g_nretired; ++i)
-    if (thread_gone(g_retired[i].tid)) {
+    if (retired_reclaimable(g_retired[i])) {
       uint64_t base = g_retired[i].base;
       g_retired[i] = g_retired[--g_nretired];
       return base;
@@ -145,28 +150,43 @@ uint64_t take_retired() {
   return 0;
 }
 
-// The threads that can run guest code, for thread_suspend_port to find by their ports.
+// The threads that can run guest code, for thread_suspend_port and policy ops to find by port.
+// g_live stays atomic so signal-handler scans stay lock-free; non-signal mutations and pinned
+// lookups serialize on g_live_lock so a thread cannot leave g_live before active_refs is raised.
 constexpr int kMaxLive = 1024;
 std::atomic<ThreadHost*> g_live[kMaxLive];
+std::atomic<int> g_live_lock{0};
+
+struct LiveHold {
+  LiveHold() { while (g_live_lock.exchange(1, std::memory_order_acquire)) sched_yield(); }
+  ~LiveHold() { g_live_lock.store(0, std::memory_order_release); }
+};
 
 void live_add(ThreadHost* th) {
+  LiveHold h;
   for (auto& slot : g_live) {
-    ThreadHost* none = nullptr;
-    if (slot.compare_exchange_strong(none, th)) return;
+    if (!slot.load(std::memory_order_relaxed)) {
+      slot.store(th, std::memory_order_release);
+      return;
+    }
   }
   logf("ikernel: more than %d threads: thread_suspend will not find thread %d", kMaxLive, th->host_tid);
 }
 
 void live_remove(ThreadHost* th) {
+  LiveHold h;
   for (auto& slot : g_live) {
-    ThreadHost* was = th;
-    if (slot.compare_exchange_strong(was, nullptr)) return;
+    if (slot.load(std::memory_order_relaxed) == th) {
+      slot.store(nullptr, std::memory_order_release);
+      return;
+    }
   }
 }
 
 bool live_has(const ThreadHost* th) {
+  LiveHold h;
   for (auto& slot : g_live)
-    if (slot.load(std::memory_order_acquire) == th) return true;
+    if (slot.load(std::memory_order_relaxed) == th) return true;
   return false;
 }
 
@@ -861,9 +881,9 @@ void thread_retire() {
   live_remove(th);
   RetiredHold h;
   if (g_nretired == kMaxRetired) {
-    // Full: give back the ones whose threads are gone.
+    // Full: give back the ones whose threads are gone and unpinned.
     for (int i = 0; i < g_nretired;) {
-      if (thread_gone(g_retired[i].tid)) {
+      if (retired_reclaimable(g_retired[i])) {
         munmap(reinterpret_cast<void*>(g_retired[i].base), ThreadHost::kStackSize);
         g_retired[i] = g_retired[--g_nretired];
       } else {
@@ -878,9 +898,22 @@ void threads_retired_reset() {
   // After fork: the list's lock may have been held by a thread that is not here. The
   // blocks listed are threads' of the parent, gone here: the next new threads take them.
   new (&g_retired_lock) Lock();
+  g_live_lock.store(0, std::memory_order_relaxed);
+  for (int i = 0; i < g_nretired; ++i)
+    reinterpret_cast<ThreadHost*>(g_retired[i].base)->active_refs.store(0, std::memory_order_relaxed);
+  if (g_tls_th) g_tls_th->active_refs.store(0, std::memory_order_relaxed);
   // The threads of the parent but this one are not here.
   for (auto& slot : g_live)
     if (slot.load() != g_tls_th) slot.store(nullptr);
+}
+
+void threads_live_reset_on_exec() {
+  // kill_others() does not stop surviving threads, so keep locks and active_refs intact
+  // and only drop non-self slots under LiveHold.
+  LiveHold h;
+  for (auto& slot : g_live)
+    if (slot.load(std::memory_order_relaxed) != g_tls_th)
+      slot.store(nullptr, std::memory_order_release);
 }
 
 bool thread_registered(const ThreadHost* th) { return live_has(th); }
@@ -906,6 +939,62 @@ uint32_t live_threads(LiveThread* out, uint32_t max) {
   return n;
 }
 
+ThreadHost* current_guest_thread() { return g_tls_th; }
+
+bool thread_with_port(uint32_t port, uint64_t key, void (*fn)(ThreadHost*, void*), void* ctx) {
+  if (!fn) return false;
+  if (!port && !key) {
+    if (!g_tls_th) return false;
+    fn(g_tls_th, ctx);
+    return true;
+  }
+  if (port != 0 && key == 0) return false;
+  auto matches = [port, key](const ThreadHost* th) -> bool {
+    const uint64_t tk = __atomic_load_n(&th->thread_port_key, __ATOMIC_ACQUIRE);
+    if (tk != 0) return tk == key;
+    return __atomic_load_n(&th->thread_port, __ATOMIC_ACQUIRE) == port;
+  };
+  if (g_tls_th && matches(g_tls_th)) {
+    fn(g_tls_th, ctx);
+    return true;
+  }
+  ThreadHost* found = nullptr;
+  {
+    LiveHold h;
+    for (auto& slot : g_live) {
+      ThreadHost* th = slot.load(std::memory_order_relaxed);
+      if (th && matches(th)) {
+        th->active_refs.fetch_add(1, std::memory_order_acq_rel);
+        found = th;
+        break;
+      }
+    }
+  }
+  if (!found) return false;
+  fn(found, ctx);
+  found->active_refs.fetch_sub(1, std::memory_order_acq_rel);
+  return true;
+}
+
+void thread_for_each_live(void (*fn)(ThreadHost*, void*), void* ctx) {
+  if (!fn) return;
+  ThreadHost* snap[kMaxLive];
+  int n = 0;
+  {
+    LiveHold h;
+    for (auto& slot : g_live) {
+      if (ThreadHost* th = slot.load(std::memory_order_relaxed)) {
+        th->active_refs.fetch_add(1, std::memory_order_acq_rel);
+        snap[n++] = th;
+      }
+    }
+  }
+  for (int i = 0; i < n; ++i) {
+    fn(snap[i], ctx);
+    snap[i]->active_refs.fetch_sub(1, std::memory_order_acq_rel);
+  }
+}
+
 ThreadHost* thread_prepare() {
   // 256 KiB, aligned to its size so the handler finds the block from sp.
   constexpr uint64_t kSize = ThreadHost::kStackSize;
@@ -920,7 +1009,7 @@ ThreadHost* thread_prepare() {
     if (end > base + kSize) munmap(reinterpret_cast<void*>(base + kSize), end - base - kSize);
   }
   auto* th = reinterpret_cast<ThreadHost*>(base);
-  memset(th, 0, offsetof(ThreadHost, fast_q));
+  memset(static_cast<void*>(th), 0, offsetof(ThreadHost, fast_q));
   th->fast_uc.uc_mcontext.fault_address = 0;
   th->magic = ThreadHost::kMagic;
   uint64_t x18;
@@ -929,7 +1018,7 @@ ThreadHost* thread_prepare() {
   uint64_t tpidr;
   asm volatile("mrs %0, tpidr_el0" : "=r"(tpidr));
   th->host_tpidr = tpidr;
-  th->host_tid = static_cast<int32_t>(gettid());
+  __atomic_store_n(&th->host_tid, static_cast<int32_t>(gettid()), __ATOMIC_RELEASE);
   th->suspend_count = 0;
   th->stopped = 0;
   th->stopped_uc = nullptr;
@@ -943,7 +1032,9 @@ ThreadHost* thread_prepare() {
   th->altstack_size = 0;
   th->altstack_flags = kDarwinSsDisable;
   th->can_restart = 0;
-  th->thread_port_key = 0;
+  __atomic_store_n(&th->thread_port_key, 0ull, __ATOMIC_RELEASE);
+  th->active_refs.store(0, std::memory_order_relaxed);
+  th->policy.reset_unlocked();
   g_tls_th = th;
   live_add(th);
   stack_t ss{};
@@ -1975,7 +2066,7 @@ void guest_signals_on_fork(ThreadHost* th) {
     th->pending_sigs = 0;
     th->has_sigsuspend_restore = 0;
     th->can_restart = 0;
-    th->thread_port_key = 0;
+    __atomic_store_n(&th->thread_port_key, 0ull, __ATOMIC_RELEASE);
   }
 }
 
@@ -2008,7 +2099,7 @@ void guest_signals_on_exec(ThreadHost* th) {
     th->altstack_sp = 0;
     th->altstack_size = 0;
     th->altstack_flags = kDarwinSsDisable;
-    th->thread_port_key = 0;
+    __atomic_store_n(&th->thread_port_key, 0ull, __ATOMIC_RELEASE);
   }
 }
 

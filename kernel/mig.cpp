@@ -1529,37 +1529,42 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       return 0;
     }
     case gen::MIG_thread_policy_get: {
-      // (flavor, count, get_default) -> policy_info[count], get_default. Policies set
-      // are not kept (thread_policy_set is a hint here), so every thread is a timeshare
-      // thread with nothing set. get_default comes back true where XNU sets it: for a
-      // policy the thread does not have (CoreAudio reads "this is a real-time thread"
-      // from THREAD_EXTENDED_POLICY coming back as a default).
-      uint32_t flavor = arg<uint32_t>(rq, 0), want = arg<uint32_t>(rq, 4), get_default = arg<uint32_t>(rq, 8);
-      uint32_t info[5] = {};
-      uint32_t cnt;
-      switch (flavor) {
-        case 1: cnt = 1; info[0] = 1; break;  // THREAD_EXTENDED_POLICY: timeshare
-        case 2: case 10:  // THREAD_TIME_CONSTRAINT(_WITH_PRIORITY)_POLICY: not real-time, the defaults
-          cnt = flavor == 2 ? 4 : 5;
-          get_default = 1;
-          info[1] = 120000;  // half a quantum (10 ms) of computation, in timebase units
-          info[2] = 240000;
-          info[3] = 1;  // preemptible
-          info[4] = 97;  // BASEPRI_RTQUEUES
-          break;
-        case 3: case 4: case 5: case 7: case 8: cnt = 1; break;  // PRECEDENCE, AFFINITY, BACKGROUND, LATENCY_QOS, THROUGHPUT_QOS
-        case 9: cnt = 2; break;  // THREAD_QOS_POLICY: unspecified
-        default: cnt = 0; break;
-      }
-      if (!cnt || (want < cnt && flavor != 1)) {
-        n = r.simple(4 /*KERN_INVALID_ARGUMENT*/);
+      // (flavor, count, get_default) -> policy_info[count], get_default.
+      if (kind != Kobj::kThread || rq.data_size < 12) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
         return 0;
       }
-      if (want < cnt) cnt = want;
+      uint32_t flavor = arg<uint32_t>(rq, 0), cnt = arg<uint32_t>(rq, 4), is_def = arg<uint32_t>(rq, 8);
+      if (cnt > 5) cnt = 5;
+      uint32_t info[5] = {};
+      const uint64_t key = ipc::kobject_key(rq.remote, Kobj::kThread);
+      int kr = threads::thread_policy_get(rq.remote, key, /*known_kthread=*/true, flavor, info, &cnt, &is_def);
+      if (kr) {
+        n = r.simple(kr);
+        return 0;
+      }
       uint32_t reply[7] = {cnt};
-      memcpy(reply + 1, info, 4 * cnt);
-      reply[1 + cnt] = get_default;
+      if (cnt) memcpy(reply + 1, info, 4 * cnt);
+      reply[1 + cnt] = is_def;
       n = r.simple(KERN_SUCCESS, reply, 4 * (cnt + 2));
+      return 0;
+    }
+    case gen::MIG_thread_policy_set: {
+      // (flavor, policy_infoCnt, policy_info[...])
+      if (kind != Kobj::kThread || rq.data_size < 8) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      uint32_t flavor = arg<uint32_t>(rq, 0), cnt = arg<uint32_t>(rq, 4);
+      uint32_t avail = (rq.data_size - 8) / 4;
+      if (cnt > avail || cnt > 16) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      uint32_t info[16] = {};
+      if (cnt) memcpy(info, rq.data + 8, 4 * cnt);
+      const uint64_t key = ipc::kobject_key(rq.remote, Kobj::kThread);
+      n = r.simple(threads::thread_policy_set(rq.remote, key, /*known_kthread=*/true, flavor, info, cnt));
       return 0;
     }
     default:
@@ -1569,7 +1574,6 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
   switch (rq.id) {
     case gen::MIG_mach_port_assert_attributes:  // launchd checks its service ports' attributes
     case gen::MIG_task_policy_set:
-    case gen::MIG_thread_policy_set:
     case gen::MIG_thread_set_policy:
     case gen::MIG_thread_policy:
     case gen::MIG_thread_wire:

@@ -88,6 +88,7 @@ HOST_TESTS="
   clipboardrestoretest
   coalitionpolicytest
   systemeventtest
+  qostest
 "
 
 have_prebuilt_tests() {
@@ -147,9 +148,9 @@ if [ -x "$CXX" ]; then
   # Compile each shared kernel source once in parallel, then build all host tests in parallel.
   # --gc-sections: each test calls into the kernel's own files and drops what it does not use.
   KFLAGS="--target=aarch64-linux-android33 -std=gnu++20 -O2 -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections -pthread"
-  for k in bsd_aio bsd_fd bsd_fs bsd_lock bsd_net commpage counter cred darwin fileport hostlink \
+  for k in bsd_aio bsd_fd bsd_fs bsd_lock bsd_misc bsd_net commpage counter cred darwin fileport hostlink \
            identity iokit iosurface ipc kevent log memobj mig path proc scaler sem sensors shm signals \
-           torch vm wifi; do
+           threads torch vm wifi; do
     # shellcheck disable=SC2086
     spawn "$CXX" $KFLAGS -c "kernel/$k.cpp" -o "$OBJ/$k.o"
   done
@@ -208,7 +209,7 @@ if [ -x "$CXX" ]; then
   link_test commpagetest   tests/host/commpagetest.cpp "$OBJ/commpage.o" "$OBJ/counter.o"
   link_test aiotest        tests/host/aiotest.cpp "$OBJ/bsd_aio.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o"
   link_test shareabletest  tests/host/shareabletest.cpp "$OBJ/vm.o" "$OBJ/shm.o" "$OBJ/counter.o"
-  link_test threadinfotest tests/host/threadinfotest.cpp "$OBJ/mig.o" "$OBJ/signals.o"
+  link_test threadinfotest tests/host/threadinfotest.cpp "$OBJ/mig.o" "$OBJ/signals.o" "$OBJ/threads.o"
   link_test shmtest        tests/host/shmtest.cpp "$OBJ/shm.o" "$OBJ/counter.o"
   link_test inocachetest   tests/host/inocachetest.cpp "$OBJ/bsd_fs.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o"
   link_test procpathtest   tests/host/procpathtest.cpp "$OBJ/proc.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/commpage.o"
@@ -218,6 +219,7 @@ if [ -x "$CXX" ]; then
   link_test clipboardrestoretest tests/host/clipboardrestoretest.cpp
   link_test coalitionpolicytest tests/host/coalitionpolicytest.cpp "$OBJ/proc.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/commpage.o"
   link_test systemeventtest tests/host/systemeventtest.cpp
+  link_test qostest        tests/host/qostest.cpp "$OBJ/threads.o" "$OBJ/mig.o" "$OBJ/bsd_fs.o" "$OBJ/bsd_misc.o" "$OBJ/proc.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/commpage.o" "$OBJ/darwin.o" "$OBJ/path.o"
   wait_pool
   rm -rf "$OBJ"
 elif [ "$1" = build ] || [ "$TARGET" != local ]; then
@@ -434,6 +436,30 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/systemeventtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/systemeventtest.cpp -o build/host/systemeventtest
+fi
+if [ "$TARGET" = local ]; then
+  qos_rebuild=0
+  [ ! -x build/host/qostest ] && qos_rebuild=1
+  if [ "$qos_rebuild" = 0 ]; then
+    for src in tests/host/qostest.cpp \
+               kernel/threads.cpp kernel/threads.h kernel/signals.h kernel/mig.cpp kernel/mig.h \
+               kernel/bsd_fs.cpp kernel/bsd_misc.cpp kernel/trap.h kernel/proc.cpp kernel/proc.h \
+               kernel/shm.cpp kernel/shm.h kernel/counter.cpp \
+               kernel/commpage.cpp kernel/commpage.h kernel/darwin.cpp kernel/darwin.h \
+               kernel/path.cpp kernel/path.h; do
+      if [ -f "$src" ] && [ "$src" -nt build/host/qostest ]; then
+        qos_rebuild=1
+        break
+      fi
+    done
+  fi
+  if [ "$qos_rebuild" = 1 ]; then
+    "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+      -ffunction-sections -fdata-sections -Wl,--gc-sections \
+      tests/host/qostest.cpp kernel/threads.cpp kernel/mig.cpp kernel/bsd_fs.cpp kernel/bsd_misc.cpp \
+      kernel/proc.cpp kernel/shm.cpp kernel/counter.cpp kernel/commpage.cpp kernel/darwin.cpp kernel/path.cpp \
+      -o build/host/qostest
+  fi
 fi
 # Exercise the native Linux workqueue and its guest upcall, with no firmware.
 if [ "$TARGET" = local ] && [ ! -x build/host/workqtest ]; then

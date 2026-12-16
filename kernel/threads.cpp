@@ -16,8 +16,10 @@
 #include <cstring>
 #include <ctime>
 
+#include "commpage.h"
 #include "darwin.h"
 #include "log.h"
+#include "proc.h"
 #include "signals.h"
 #include "vm.h"
 #include "ipc.h"
@@ -31,15 +33,159 @@ Registration g_reg;
 bool g_qos_nice = true;
 
 namespace {
-int g_base_nice = 0;           // the process's niceness at its start (inherited by forks)
-bool g_nice_usable = false;    // qos_nice_init found it may go back to g_base_nice
-thread_local int t_nice = INT_MIN;  // the delta this thread has (INT_MIN: not set here)
+int g_base_nice = 0;         // the process's niceness at its start (inherited by forks)
+bool g_nice_usable = false;  // qos_nice_init found it may go back to g_base_nice
 
-void set_nice_delta(int delta) {
-  if (!g_nice_usable || delta == t_nice) return;
-  if (setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), g_base_nice + delta) == 0) t_nice = delta;
+// Milder than Android's own background (+10): XNU lends a waiter's QoS to the thread it waits
+// on, which nothing here does, so a screen thread waiting on background work still gets it
+// done at a third of a processor's share under full load, not a tenth.
+constexpr int kNiceBackground = 6, kNiceUtility = 2;
+constexpr uint32_t kPrioSchedPriFlag = 0x20000000u, kPrioCooperativeFlag = 0x08000000u,
+                   kPrioEventManagerFlag = 0x02000000u, kPrioOverrideQosFlag = 0x00800000u,
+                   kPthreadStartQosClass = 0x08000000u;
+constexpr uint32_t kMinRtQuantum = static_cast<uint32_t>((commpage::kFrequency * 50ull) / 1000000ull),
+                   kMaxRtQuantum = static_cast<uint32_t>((commpage::kFrequency * 50ull) / 1000ull);
+constexpr uint64_t kQosOverrideWildcard = ~uint64_t{0};
+
+struct PolicyLock {
+  std::atomic<int>& lock;
+  explicit PolicyLock(ThreadPolicy& p) : lock(p.lock) {
+    while (lock.exchange(1, std::memory_order_acquire)) sched_yield();
+  }
+  ~PolicyLock() { lock.store(0, std::memory_order_release); }
+};
+
+uint8_t decode_qos_mask(uint64_t pp, int shift) {
+  if (pp & (kPrioSchedPriFlag | kPrioEventManagerFlag)) return 0;
+  const uint32_t bits = static_cast<uint32_t>((pp >> shift) & 0x3fu);
+  if (!bits) return 0;
+  // XNU _pthread_priority_thread_qos_fast uses ffs (lowest set QoS bit).
+  const uint32_t q = static_cast<uint32_t>(__builtin_ffs(static_cast<int>(bits)));
+  return q <= 6 ? static_cast<uint8_t>(q) : 0;
+}
+
+bool decode_priority_to_qos(uint64_t pp, uint8_t* qos_out, int32_t* relpri_out) {
+  const uint8_t qos = decode_qos_mask(pp, 8);
+  if (!qos) return false;
+  const int32_t rel = static_cast<int32_t>(static_cast<int8_t>(pp & 0xffu)) + 1;
+  if (rel > 0 || rel < -15) return false;
+  *qos_out = qos;
+  *relpri_out = rel;
+  return true;
+}
+
+void apply_nice_locked(ThreadHost* th) {
+  if (!g_nice_usable || !th || th->policy.dead) return;
+  const int delta = effective_nice_delta(th->policy, proc::bg_clamp_self());
+  if (delta == th->policy.applied_nice) return;
+  const int32_t tid = (th == current_guest_thread())
+                          ? static_cast<int32_t>(syscall(SYS_gettid))
+                          : __atomic_load_n(&th->host_tid, __ATOMIC_ACQUIRE);
+  if (tid <= 0) return;
+  if (setpriority(PRIO_PROCESS, static_cast<id_t>(tid), g_base_nice + delta) == 0)
+    th->policy.applied_nice = delta;
+}
+
+void override_add_locked(ThreadPolicy& p, uint64_t resource, uint8_t qos) {
+  if (qos < 1 || qos > 6) return;
+  int free_idx = -1;
+  for (int i = 0; i < ThreadPolicy::kMaxOverrides; ++i) {
+    auto& e = p.overrides[i];
+    if (e.count > 0) {
+      if (e.resource == resource) {
+        if (e.count < UINT16_MAX) ++e.count;
+        if (qos > e.qos) e.qos = qos;
+        return;
+      }
+    } else if (free_idx < 0) {
+      free_idx = i;
+    }
+  }
+  if (free_idx >= 0) p.overrides[free_idx] = {resource, 1, qos, 0, 0};
+}
+
+void override_end_locked(ThreadPolicy& p, uint64_t resource) {
+  const bool wild = resource == kQosOverrideWildcard;
+  for (auto& e : p.overrides) {
+    if (e.count == 0) continue;
+    if (wild || e.resource == resource) {
+      if (--e.count == 0) e = {};
+      if (!wild) return;
+    }
+  }
+}
+
+void reset_worker_policy(ThreadHost* th, uint32_t qos, bool apply_nice = true) {
+  trap::iopol_reset_thread_after_fork();
+  if (!th) return;
+  PolicyLock h(th->policy);
+  th->policy.base_qos = qos <= 6 ? static_cast<uint8_t>(qos) : 0;
+  th->policy.dispatch_override_qos = th->policy.thread_bg = th->policy.rt_policy = 0;
+  th->policy.timeshare = 1;
+  th->policy.importance = th->policy.qos_relpri = 0;
+  th->policy.latency_qos = th->policy.throughput_qos = 0;
+  th->policy.rt_priority = ThreadPolicy::kDefaultRtPriority;
+  memset(th->policy.overrides, 0, sizeof th->policy.overrides);
+  if (apply_nice) apply_nice_locked(th);
+}
+
+void fill_default_policy(uint32_t flavor, uint32_t* info, uint32_t out_cnt) {
+  switch (flavor) {
+    case 1:
+      if (out_cnt) info[0] = 1u;
+      break;
+    case 2: case 10:
+      info[0] = 0; info[1] = 120000; info[2] = 240000; info[3] = 1;
+      if (flavor == 10) info[4] = ThreadPolicy::kDefaultRtPriority;
+      break;
+    case 3: case 5: case 7: case 8:
+      info[0] = 0;
+      break;
+    case 9:
+      info[0] = 0; info[1] = 0;
+      break;
+  }
 }
 }  // namespace
+
+uint8_t decode_pthread_priority_qos(uint64_t pp) { return decode_qos_mask(pp, 8); }
+
+int32_t decode_pthread_priority_relpri(uint64_t pp) {
+  if (pp & (kPrioSchedPriFlag | kPrioEventManagerFlag)) return 0;
+  const uint8_t raw = static_cast<uint8_t>(pp & 0xffu);
+  if (!raw) return 0;
+  const int32_t rel = static_cast<int32_t>(static_cast<int8_t>(raw)) + 1;
+  if (rel > 0) return 0;
+  return rel < -15 ? -15 : rel;
+}
+
+uint32_t encode_pthread_priority_qos(uint8_t qos, int32_t relpri) {
+  if (qos < 1 || qos > 6) return 0u;
+  if (relpri > 0) relpri = 0;
+  if (relpri < -15) relpri = -15;
+  return (1u << (8u + qos - 1u)) | static_cast<uint32_t>(static_cast<uint8_t>(relpri - 1));
+}
+
+uint32_t workq_upcall_flags(uint64_t pp) {
+  const uint8_t decoded = decode_pthread_priority_qos(pp);
+  const uint32_t qos = decoded ? decoded : 4u;  // default
+  uint32_t f = 0x00040000 /*NEWSPI*/ | 0x00004000 /*PRIO_QOS*/ | qos;
+  if (pp & 0x80000000ull) f |= 0x00010000;  // OVERCOMMIT
+  // The cooperative pool (Swift concurrency): the worker must come up marked as such,
+  // or libdispatch drains the ordinary root queue of that QoS and the tasks never run.
+  if (pp & kPrioCooperativeFlag) f |= 0x01000000;  // _PTHREAD_PRIORITY_COOPERATIVE_FLAG -> WQ_FLAG_THREAD_COOPERATIVE
+  return f;
+}
+
+int effective_nice_delta(const ThreadPolicy& p, bool proc_bg_clamp) {
+  // Process and thread DARWIN_BG always clamp to +6; overrides lift base QoS only within [0, +6].
+  if (proc_bg_clamp || p.thread_bg) return kNiceBackground;
+  uint8_t ovr = p.dispatch_override_qos;
+  for (const auto& e : p.overrides)
+    if (e.count > 0 && e.qos > ovr) ovr = e.qos;
+  const uint8_t eff = ovr > p.base_qos ? ovr : p.base_qos;
+  return (eff == 1 || eff == 2) ? kNiceBackground : eff == 3 ? kNiceUtility : 0;
+}
 
 void qos_nice_init() {
   errno = 0;
@@ -56,16 +202,323 @@ void qos_nice_init() {
          static_cast<long>(rl.rlim_cur), base);
 }
 
-// Milder than Android's own background (+10): XNU lends a waiter's QoS to the thread it waits
-// on, which nothing here does, so a screen thread waiting on background work still gets it
-// done at a third of a processor's share under full load, not a tenth.
-constexpr int kNiceBackground = 6, kNiceUtility = 2;
-
-void qos_nice_apply(uint32_t qos) {
-  set_nice_delta(qos == 1 || qos == 2 ? kNiceBackground : qos == 3 ? kNiceUtility : 0);
+void qos_nice_apply(uint32_t qos, int32_t relpri) {
+  if (ThreadHost* th = current_guest_thread()) {
+    PolicyLock h(th->policy);
+    th->policy.base_qos = qos <= 6 ? static_cast<uint8_t>(qos) : 0;
+    th->policy.qos_relpri = qos ? (relpri > 0 ? 0 : relpri < -15 ? -15 : relpri) : 0;
+    apply_nice_locked(th);
+  }
 }
 
-void qos_nice_background(bool background) { set_nice_delta(background ? kNiceBackground : 0); }
+void qos_nice_background(bool background) {
+  if (ThreadHost* th = current_guest_thread()) {
+    PolicyLock h(th->policy);
+    th->policy.thread_bg = background ? 1 : 0;
+    apply_nice_locked(th);
+  }
+}
+
+bool qos_nice_is_background() {
+  ThreadHost* th = current_guest_thread();
+  if (!th) return false;
+  PolicyLock h(th->policy);
+  return th->policy.thread_bg != 0;
+}
+
+void qos_nice_refresh() {
+  if (ThreadHost* th = current_guest_thread()) { PolicyLock h(th->policy); apply_nice_locked(th); }
+}
+
+void qos_nice_refresh_process() {
+  if (!g_nice_usable) return;
+  thread_for_each_live([](ThreadHost* th, void*) { PolicyLock h(th->policy); apply_nice_locked(th); },
+                       nullptr);
+}
+
+void qos_nice_on_exec() {
+  if (ThreadHost* th = current_guest_thread()) {
+    PolicyLock h(th->policy);
+    th->policy.reset_fields();
+    apply_nice_locked(th);
+  }
+}
+
+void qos_nice_on_exit() {
+  if (ThreadHost* th = current_guest_thread()) {
+    PolicyLock h(th->policy);
+    th->policy.reset_fields();
+    th->policy.dead = 1;
+  }
+}
+
+void qos_nice_worker_reset(uint32_t qos) { reset_worker_policy(current_guest_thread(), qos); }
+
+trap::Sys bsdthread_ctl(const uint64_t* a) {
+  namespace d = darwin;
+  auto resolve_key = [](uint64_t port, uint32_t* kp_out, uint64_t* key_out) -> bool {
+    const uint32_t kp = static_cast<uint32_t>(port);
+    if (!kp) return false;
+    const uint64_t key = ipc::kobject_key(kp, mig::Kobj::kThread);
+    if (!key) return false;
+    *kp_out = kp;
+    *key_out = key;
+    return true;
+  };
+  switch (a[0]) {
+    case 0x010:  // BSDTHREAD_CTL_SET_QOS (retired in XNU)
+    case 0x401:  // BSDTHREAD_CTL_QOS_DISPATCH_ASYNCHRONOUS_OVERRIDE_ADD (retired in XNU)
+    case 0x402:  // BSDTHREAD_CTL_QOS_DISPATCH_ASYNCHRONOUS_OVERRIDE_RESET (retired in XNU)
+      return trap::Sys::fail(d::ENOTSUP_);
+    case 0x020:  // BSDTHREAD_CTL_GET_QOS (removed from XNU switch)
+      return trap::Sys::fail(d::EINVAL_);
+    case 0x040: {  // BSDTHREAD_CTL_QOS_OVERRIDE_START(kport, priority, resource)
+      const uint8_t qos = decode_pthread_priority_qos(a[2]);
+      if (!qos) return trap::Sys::fail(d::EINVAL_);
+      uint32_t kp = 0; uint64_t key = 0;
+      if (!resolve_key(a[1], &kp, &key)) return trap::Sys::fail(d::ESRCH_);
+      struct Ctx { uint64_t res; uint8_t qos; } ctx{a[3], qos};
+      const bool ok = thread_with_port(
+          kp, key,
+          [](ThreadHost* th, void* p) {
+            auto* c = static_cast<Ctx*>(p);
+            PolicyLock h(th->policy);
+            override_add_locked(th->policy, c->res, c->qos);
+            apply_nice_locked(th);
+          },
+          &ctx);
+      return ok ? trap::Sys::ok() : trap::Sys::fail(d::ESRCH_);
+    }
+    case 0x080: {  // BSDTHREAD_CTL_QOS_OVERRIDE_END(kport, resource, 0)
+      uint32_t kp = 0; uint64_t key = 0;
+      if (!resolve_key(a[1], &kp, &key)) return trap::Sys::fail(d::ESRCH_);
+      uint64_t res = a[2];
+      const bool ok = thread_with_port(
+          kp, key,
+          [](ThreadHost* th, void* p) {
+            PolicyLock h(th->policy);
+            override_end_locked(th->policy, *static_cast<uint64_t*>(p));
+            apply_nice_locked(th);
+          },
+          &res);
+      return ok ? trap::Sys::ok() : trap::Sys::fail(d::ESRCH_);
+    }
+    case 0x100: {  // BSDTHREAD_CTL_SET_SELF(priority, voucher, flags)
+      const uint64_t pp = a[1], flags = a[3];
+      if (!flags) return trap::Sys::ok();
+      if ((flags & 0x4ull /*FIXEDPRIORITY*/) && (flags & 0x8ull /*TIMESHARE*/))
+        return trap::Sys::fail(d::EINVAL_);
+      const bool want_qos = (flags & (0x1ull /*QOS*/ | 0x40ull /*QOS_OVERRIDE*/)) != 0;
+      const bool want_ovr = (flags & 0x40ull /*QOS_OVERRIDE*/) != 0;
+      uint8_t new_qos = 0, new_ovr = 0;
+      int32_t new_relpri = 0;
+      if (want_qos) {
+        if (!decode_priority_to_qos(pp, &new_qos, &new_relpri))
+          return trap::Sys::fail(d::EINVAL_);
+        if (want_ovr) {
+          new_ovr = decode_qos_mask(pp, 14);
+          if (!(pp & kPrioCooperativeFlag) || !(pp & kPrioOverrideQosFlag) || !new_ovr)
+            return trap::Sys::fail(d::EINVAL_);
+        } else if (pp & kPrioOverrideQosFlag) {
+          return trap::Sys::fail(d::EINVAL_);
+        }
+      }
+      ThreadHost* th = current_guest_thread();
+      if (!th) return trap::Sys::ok();
+      PolicyLock h(th->policy);
+      if (want_qos) {
+        th->policy.base_qos = new_qos;
+        th->policy.qos_relpri = new_relpri;
+        // Cooperative override updates are monotonic so they never clobber a concurrent 0x400 override.
+        if (want_ovr && new_ovr > th->policy.dispatch_override_qos)
+          th->policy.dispatch_override_qos = new_ovr;
+      }
+      if (flags & (0x8ull /*TIMESHARE*/ | 0x4ull /*FIXEDPRIORITY*/)) {
+        th->policy.rt_policy = 0;
+        th->policy.timeshare = (flags & 0x8ull) ? 1 : 0;
+      }
+      apply_nice_locked(th);
+      return trap::Sys::ok();
+    }
+    case 0x200: {  // BSDTHREAD_CTL_QOS_OVERRIDE_RESET(0, 0, 0)
+      if (ThreadHost* th = current_guest_thread()) {
+        PolicyLock h(th->policy);
+        th->policy.dispatch_override_qos = 0;
+        apply_nice_locked(th);
+      }
+      return trap::Sys::ok();
+    }
+    case 0x400: {  // BSDTHREAD_CTL_QOS_OVERRIDE_DISPATCH(kport, priority, resource)
+      const uint8_t qos = decode_pthread_priority_qos(a[2]);
+      if (!qos) return trap::Sys::fail(d::EINVAL_);
+      uint32_t kp = 0; uint64_t key = 0;
+      if (!resolve_key(a[1], &kp, &key)) return trap::Sys::fail(d::ESRCH_);
+      uint8_t q = qos;
+      const bool ok = thread_with_port(
+          kp, key,
+          [](ThreadHost* th, void* p) {
+            const uint8_t v = *static_cast<uint8_t*>(p);
+            PolicyLock h(th->policy);
+            if (v > th->policy.dispatch_override_qos) th->policy.dispatch_override_qos = v;
+            apply_nice_locked(th);
+          },
+          &q);
+      return ok ? trap::Sys::ok() : trap::Sys::fail(d::ESRCH_);
+    }
+    default:
+      return trap::Sys::ok();
+  }
+}
+
+int thread_policy_set(uint32_t thread_port, uint64_t thread_key, bool known_kthread, uint32_t flavor,
+                      const uint32_t* info, uint32_t count) {
+  if (!thread_port) return 4;  // KERN_INVALID_ARGUMENT
+  // Validate flavor and parameters before touching the target thread.
+  // Release XNU rejects THREAD_QOS_POLICY (flavor 9) with KERN_INVALID_ARGUMENT.
+  uint32_t rt_comp = 0, rt_cons = 0, rt_prio = ThreadPolicy::kDefaultRtPriority;
+  switch (flavor) {
+    case 1:  // THREAD_STANDARD_POLICY (count 0) / THREAD_EXTENDED_POLICY (count 1)
+      if (count > 0 && !info) return 4;
+      break;
+    case 2: case 10: {  // THREAD_TIME_CONSTRAINT(_WITH_PRIORITY)_POLICY
+      if (!info || count < (flavor == 2 ? 4u : 5u)) return 4;
+      if (flavor == 10 && info[4] != ThreadPolicy::kDefaultRtPriority) return 4;
+      rt_comp = info[1];
+      rt_cons = info[2];
+      if (rt_cons < rt_comp || rt_comp < kMinRtQuantum || rt_comp > kMaxRtQuantum) return 4;
+      if (rt_comp < rt_cons / 2) rt_comp = rt_cons / 2 > kMaxRtQuantum ? kMaxRtQuantum : rt_cons / 2;
+      break;
+    }
+    case 4:  // THREAD_AFFINITY_POLICY: unsupported on arm64 XNU
+      break;
+    case 3: case 5:
+      if (!info || count < 1) return 4;
+      break;
+    case 7:  // THREAD_LATENCY_QOS_POLICY
+      if (!info || count < 1) return 4;
+      if (info[0] != 0 && (info[0] < 0x00ff0001u || info[0] > 0x00ff0006u)) return 4;
+      break;
+    case 8:  // THREAD_THROUGHPUT_QOS_POLICY
+      if (!info || count < 1) return 4;
+      if (info[0] != 0 && (info[0] < 0x00fe0001u || info[0] > 0x00fe0006u)) return 4;
+      break;
+    default:
+      return 4;
+  }
+  if (flavor == 4) {
+    const bool live = thread_with_port(thread_port, thread_key, [](ThreadHost*, void*) {}, nullptr);
+    if (live || (known_kthread && thread_key == 0)) return 46;  // KERN_NOT_SUPPORTED
+    return 4;
+  }
+  struct Ctx {
+    uint32_t flavor, count, rt_comp, rt_cons, rt_prio;
+    const uint32_t* info;
+  } ctx{flavor, count, rt_comp, rt_cons, rt_prio, info};
+  const bool found = thread_with_port(
+      thread_port, thread_key,
+      [](ThreadHost* th, void* p) {
+        auto* c = static_cast<Ctx*>(p);
+        PolicyLock h(th->policy);
+        // XNU strips thread QoS when another Mach thread policy is applied successfully.
+        th->policy.base_qos = 0;
+        th->policy.qos_relpri = 0;
+        switch (c->flavor) {
+          case 1:
+            th->policy.rt_policy = 0;
+            th->policy.timeshare = (c->count == 0 || c->info[0] != 0) ? 1 : 0;
+            break;
+          case 2: case 10:
+            th->policy.rt_period = c->info[0];
+            th->policy.rt_computation = c->rt_comp;
+            th->policy.rt_constraint = c->rt_cons;
+            th->policy.rt_preemptible = c->info[3];
+            th->policy.rt_priority = c->rt_prio;
+            th->policy.rt_policy = 1;
+            th->policy.timeshare = 0;
+            break;
+          case 3: th->policy.importance = static_cast<int32_t>(c->info[0]); break;
+          case 5: th->policy.thread_bg = c->info[0] == 0x1000u ? 1 : 0; break;
+          case 7: th->policy.latency_qos = c->info[0]; break;
+          case 8: th->policy.throughput_qos = c->info[0]; break;
+        }
+        apply_nice_locked(th);
+      },
+      &ctx);
+  if (found) return 0;
+  // Valid remote-task kThread port (kobject_key == 0 for foreign owner): preserve base behavior
+  // while denying cross-task THREAD_BACKGROUND_POLICY (KERN_PROTECTION_FAILURE = 2).
+  if (known_kthread && thread_key == 0) return flavor == 5 ? 2 : 0;
+  return 4;
+}
+
+int thread_policy_get(uint32_t thread_port, uint64_t thread_key, bool known_kthread, uint32_t flavor,
+                      uint32_t* info, uint32_t* count, uint32_t* is_default) {
+  if (!thread_port || !info || !count || !is_default) return 4;
+  if (flavor == 4) {  // THREAD_AFFINITY_POLICY: unsupported on arm64 XNU
+    const bool live = thread_with_port(thread_port, thread_key, [](ThreadHost*, void*) {}, nullptr);
+    if (live || (known_kthread && thread_key == 0)) return 46;  // KERN_NOT_SUPPORTED
+    return 4;
+  }
+  uint32_t need = (flavor == 2) ? 4u : (flavor == 10) ? 5u : (flavor == 9) ? 2u
+                : (flavor == 1 || flavor == 3 || flavor == 5 || flavor == 7 || flavor == 8) ? 1u : 0u;
+  if (!need || (*count < need && flavor != 1)) return 4;
+  const uint32_t out_cnt = *count < need ? *count : need;
+  const bool req_def = *is_default != 0;
+  struct Ctx {
+    uint32_t flavor, out_cnt, def;
+    bool req_def;
+    uint32_t* info;
+  } ctx{flavor, out_cnt, req_def ? 1u : 0u, req_def, info};
+  const bool found = thread_with_port(
+      thread_port, thread_key,
+      [](ThreadHost* th, void* p) {
+        auto* c = static_cast<Ctx*>(p);
+        PolicyLock h(th->policy);
+        if (c->req_def) {
+          fill_default_policy(c->flavor, c->info, c->out_cnt);
+          c->def = 1;
+          return;
+        }
+        switch (c->flavor) {
+          case 1:
+            if (c->out_cnt) c->info[0] = th->policy.rt_policy ? 1u : (th->policy.timeshare ? 1u : 0u);
+            c->def = th->policy.rt_policy ? 1u : 0u;
+            break;
+          case 2: case 10:
+            if (th->policy.rt_policy) {
+              c->info[0] = th->policy.rt_period;
+              c->info[1] = th->policy.rt_computation;
+              c->info[2] = th->policy.rt_constraint;
+              c->info[3] = th->policy.rt_preemptible;
+              if (c->flavor == 10) c->info[4] = th->policy.rt_priority;
+              c->def = 0;
+            } else {
+              fill_default_policy(c->flavor, c->info, c->out_cnt);
+              c->def = 1;
+            }
+            break;
+          case 3: c->info[0] = static_cast<uint32_t>(th->policy.importance); break;
+          case 5: c->info[0] = th->policy.thread_bg ? 0x1000u : 0u; break;
+          case 7: c->info[0] = th->policy.latency_qos; break;
+          case 8: c->info[0] = th->policy.throughput_qos; break;
+          case 9:
+            c->info[0] = th->policy.base_qos;
+            c->info[1] = static_cast<uint32_t>(th->policy.qos_relpri);
+            break;
+        }
+      },
+      &ctx);
+  if (!found) {
+    if (!(known_kthread && thread_key == 0)) return 4;
+    fill_default_policy(flavor, info, out_cnt);
+    *count = out_cnt;
+    *is_default = (req_def || flavor == 2 || flavor == 10) ? 1u : 0u;
+    return 0;
+  }
+  *count = out_cnt;
+  *is_default = ctx.def;
+  return 0;
+}
 
 namespace {
 
@@ -84,6 +537,8 @@ struct Start {
   uint32_t sigmask = 0;       // creator's Darwin signal mask (0 for workqueue threads)
   sem_t* ready = nullptr;     // only bsdthread_create waits for a live thread port
   bool suspended = false;     // PTHREAD_START_SUSPENDED: held until thread_resume
+  uint8_t initial_qos = 0;    // XNU THREAD_QOS_* from bsdthread_create flags
+  int32_t initial_relpri = 0;
 };
 void park_until_request(Worker* w);
 bool wq_start_regs(Worker* w, uint32_t flags, GuestRegs* r);
@@ -94,12 +549,12 @@ void* host_thread_main(void* arg) {
   delete static_cast<Start*>(arg);
   ThreadHost* th = thread_prepare();
   guest_signals_set_mask(th, s.sigmask);
-  th->thread_port_key = s.port_key;
+  __atomic_store_n(&th->thread_port_key, s.port_key, __ATOMIC_RELEASE);
   __atomic_store_n(&th->thread_port, s.port, __ATOMIC_RELEASE);
   ILOG(kTrap, "  thread port %#x is host tid %d", s.port, th->host_tid);
-  // A thread made by a background worker has its niceness: a plain thread starts at the
-  // process's own (a worker's is set as it takes its work).
-  if (!s.worker) qos_nice_apply(0);
+  // A thread made by a background worker has its niceness: a plain thread starts at its
+  // requested QoS or the process's own (a worker's is set as it takes its work).
+  if (!s.worker) qos_nice_apply(s.initial_qos, s.initial_relpri);
   if (s.worker) {
     t_worker = s.worker;
     // A new workqueue thread: build its upcall here, where waiting is allowed.
@@ -174,16 +629,7 @@ bool is_constrained(const Request& rq) {
   return !(rq.upcall_flags & (0x00010000 /*OVERCOMMIT*/ | kFlagKevent | kFlagWorkloop | kFlagManager));
 }
 
-uint32_t upcall_from_priority(uint64_t pp) {
-  uint32_t qos_bits = static_cast<uint32_t>((pp >> 8) & 0x3fff);
-  uint32_t qos = qos_bits ? static_cast<uint32_t>(__builtin_ctz(qos_bits)) + 1 : 4;  // default
-  uint32_t f = 0x00040000 /*NEWSPI*/ | 0x00004000 /*PRIO_QOS*/ | (qos & 0xfff);
-  if (pp & 0x80000000ull) f |= 0x00010000;  // OVERCOMMIT
-  // The cooperative pool (Swift concurrency): the worker must come up marked as such,
-  // or libdispatch drains the ordinary root queue of that QoS and the tasks never run.
-  if (pp & 0x08000000ull) f |= 0x01000000;  // _PTHREAD_PRIORITY_COOPERATIVE_FLAG -> WQ_FLAG_THREAD_COOPERATIVE
-  return f;
-}
+uint32_t upcall_from_priority(uint64_t pp) { return workq_upcall_flags(pp); }
 
 // Registers for entering _pthread_wqthread on a worker's stack. For a KEVENT upcall the
 // events go below the pthread_t, their message data below them (xnu's layout), and
@@ -258,9 +704,9 @@ bool wq_regs(const Worker& w, uint32_t flags, bool reuse, GuestRegs* out, uint64
   r.x[4] = flags | 0x00200000 /*TSD_BASE_SET*/ | (reuse ? 0x00020000 /*REUSE*/ : 0);
   r.x18 = self + g_reg.tsd_offset;
   *out = r;
-  // (On the worker's own thread: its start, or its return for more work.) The manager
-  // thread carries no QoS: the process's own niceness.
-  qos_nice_apply((flags & 0x00004000 /*PRIO_QOS*/) ? (flags & 0xfff) : 0);
+  // (On the worker's own thread: its start, or its return for more work.) Clear any
+  // transient override or BG state from the previous work item and apply the new QoS.
+  reset_worker_policy(current_guest_thread(), (flags & 0x00004000 /*PRIO_QOS*/) ? (flags & 0xfff) : 0);
   return true;
 }
 
@@ -339,7 +785,7 @@ void sync_worker_port(ThreadHost* th, Worker* w) {
         w->port_key = ipc::kobject_key(cur, mig::Kobj::kThread);
       }
     }
-    th->thread_port_key = w->port_key;
+    __atomic_store_n(&th->thread_port_key, w->port_key, __ATOMIC_RELEASE);
     __atomic_store_n(&th->thread_port, cur, __ATOMIC_RELEASE);
   }
   if (old_port != cur) {
@@ -407,6 +853,7 @@ bool park_worker(trap::Ctx& c, uint64_t changes, int nchanges, bool kevent_threa
       return true;
     }
     w->serving_wl = 0;
+    reset_worker_policy(c.th, 0, /*apply_nice=*/false);
     while (true) {
       park_until_request(w);
       sync_worker_port(c.th, w);
@@ -423,6 +870,8 @@ bool park_worker(trap::Ctx& c, uint64_t changes, int nchanges, bool kevent_threa
   if (!kevent_thread && nchanges) {
     GuestRegs ignored;
     wq_regs(*w, 0, true, &ignored, changes, nchanges);
+  } else {
+    reset_worker_policy(c.th, 0, /*apply_nice=*/false);
   }
   while (true) {
     park_until_request(w);
@@ -438,9 +887,8 @@ bool park_worker(trap::Ctx& c, uint64_t changes, int nchanges, bool kevent_threa
 void workloop_request(uint64_t id, int32_t qos) {
   // Called with the kevent lock held; one request per idle workloop (it is marked as
   // being served when a thread collects it).
-  uint32_t q = 4;
-  uint32_t qos_bits = static_cast<uint32_t>((static_cast<uint32_t>(qos) >> 8) & 0x3fff);
-  if (qos_bits) q = static_cast<uint32_t>(__builtin_ctz(qos_bits)) + 1;
+  const uint8_t decoded = decode_pthread_priority_qos(static_cast<uint32_t>(qos));
+  const uint32_t q = decoded ? decoded : 4u;
   ILOG(kTrap, "  workq: workloop %#llx request qos %u", (unsigned long long)id, q);
   Hold h(g_wq_lock);
   Request rq{0x00040000 | 0x00004000 | q | kFlagKevent | kFlagWorkloop, id};
@@ -449,9 +897,14 @@ void workloop_request(uint64_t id, int32_t qos) {
 
 void reset_after_fork() {
   t_worker = nullptr;
-  // The child's one thread may be a background worker's copy: the process's own niceness.
-  t_nice = INT_MIN;
-  qos_nice_apply(0);
+  // The child's one thread may be a background worker's copy: reset thread policy and
+  // re-apply niceness from the child's inherited process BG state.
+  if (ThreadHost* th = current_guest_thread()) {
+    __atomic_store_n(&th->host_tid, static_cast<int32_t>(syscall(SYS_gettid)), __ATOMIC_RELEASE);
+    th->policy.reset_unlocked();
+    PolicyLock h(th->policy);
+    apply_nice_locked(th);
+  }
   new (&g_wq_lock) Lock();
   g_idle = nullptr;
   g_nworkers = 0;
@@ -461,6 +914,21 @@ void reset_after_fork() {
   g_kevent_requested[1].store(false);
   g_manager_busy.store(false);  // The parent's event manager cannot collect for the child.
   threads_retired_reset();
+}
+
+void reset_on_exec() {
+  t_worker = nullptr;
+  {
+    Hold h(g_wq_lock);
+    g_idle = nullptr;
+    g_nworkers = 0;
+    g_constrained = 0;
+    g_npending = 0;
+    g_kevent_requested[0].store(false);
+    g_kevent_requested[1].store(false);
+    g_manager_busy.store(false);
+  }
+  threads_live_reset_on_exec();
 }
 
 void kill_others() {
@@ -478,12 +946,14 @@ void kevent_request(bool manager) {
                                : (0x00040000 | 0x00004000 | 4 | kFlagKevent)});
 }
 
-int spawn(const GuestRegs& r, uint32_t port, bool suspended) {
+int spawn(const GuestRegs& r, uint32_t port, bool suspended, uint8_t initial_qos, int32_t initial_relpri) {
   sem_t ready;
   if (sem_init(&ready, 0, 0)) return errno;
   auto* s = new Start{r, port, ipc::kobject_key(port, mig::Kobj::kThread)};
   s->ready = &ready;
   s->suspended = suspended;
+  s->initial_qos = initial_qos;
+  s->initial_relpri = initial_relpri;
   if (ThreadHost* cur = current_thread()) s->sigmask = cur->guest_sigmask;
   pthread_attr_t attr;
   pthread_attr_init(&attr);
@@ -509,6 +979,10 @@ int spawn(const GuestRegs& r, uint32_t port, bool suspended) {
 trap::Sys bsdthread_create(trap::Ctx& c, const uint64_t* a) {
   uint32_t flags = static_cast<uint32_t>(a[4]);
   if (!(flags & 0x01000000)) return trap::Sys::fail(darwin::EINVAL_);  // PTHREAD_START_CUSTOM
+  const uint8_t initial_qos =
+      (flags & kPthreadStartQosClass) ? decode_pthread_priority_qos(flags & 0x00ffffffu) : 0;
+  const int32_t initial_relpri =
+      initial_qos ? decode_pthread_priority_relpri(flags & 0x00ffffffu) : 0;
   const bool suspended = flags & 0x20000000u;                          // PTHREAD_START_SUSPENDED
   flags &= ~0x20000000u;
   flags |= 0x10000000;                                                 // TSD_BASE_SET
@@ -525,7 +999,7 @@ trap::Sys bsdthread_create(trap::Ctx& c, const uint64_t* a) {
   r.x18 = a[3] + g_reg.tsd_offset;
   ILOG(kTrap, "  bsdthread_create: port %#x pthread %#llx sig %#llx flags %#x", port,
        (unsigned long long)a[3], (unsigned long long)*reinterpret_cast<uint64_t*>(a[3]), flags);
-  if (int err = spawn(r, port, suspended)) {
+  if (int err = spawn(r, port, suspended, initial_qos, initial_relpri)) {
     ipc::kobject_destroy(port);
     ipc::port_deallocate(port);
     return trap::Sys::fail(darwin::err(err));
@@ -537,6 +1011,7 @@ trap::Sys bsdthread_create(trap::Ctx& c, const uint64_t* a) {
 trap::Sys bsdthread_terminate(trap::Ctx& c, const uint64_t* a) {
   if (a[0] && a[1]) vm::deallocate(a[0], a[1]);
   if (a[3]) ipc::semaphore_signal(static_cast<uint32_t>(a[3]), false);
+  qos_nice_on_exit();
   // The thread is gone: so is its port, and the right libpthread kept for it (a[2]) is
   // released, as XNU does here.
   if (a[2]) {

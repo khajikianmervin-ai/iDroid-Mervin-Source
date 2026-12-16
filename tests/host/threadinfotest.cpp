@@ -150,6 +150,7 @@ int task_of_pid(int32_t) { return -1; }
 int32_t memorystatus_level() { return 0; }
 bool host_mem_available_bytes(uint64_t*) { return false; }
 int task_suspend_resume(int, bool) { return 0; }
+bool bg_clamp_self() { return false; }
 bool crash_report(int, int, uint64_t, uint64_t, uint64_t, uint64_t) { return false; }
 int darwin_signal_to_linux(int s) { return s; }
 void note_exit(int) {}
@@ -193,6 +194,7 @@ int translate_signal(int s) { return s; }
 bool deliver_signal(int, const siginfo_t*, ucontext_t*) { return false; }
 AuditIdentity audit_identity_of_pid(int32_t pid) { return {proc::asid_of_pid(pid), -1}; }
 bool entitlement(const char*, const char*, char*, size_t) { return false; }
+void iopol_reset_thread_after_fork() {}
 }  // namespace trap
 
 namespace loader {

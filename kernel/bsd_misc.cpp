@@ -45,6 +45,8 @@ template <typename T>
 T* gp(uint64_t addr) { return reinterpret_cast<T*>(addr); }
 
 std::atomic<uint64_t> g_next_coalition{100};
+std::atomic<int32_t> g_iopol[3][32]{};
+thread_local int32_t t_iopol[32]{};
 
 // Personas (usermanagerd registers them; others look them up). Kept in the shared arena so
 // every process sees the same set; no process is ever in a persona (PIDINFO/GET: ESRCH).
@@ -567,30 +569,7 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           return true;
       }
     }
-    case B_iopolicysys: {
-      // (cmd, struct _iopol_param_t* {iop_scope, iop_iotype, iop_policy}):
-      // IOPOL_CMD_GET 1, IOPOL_CMD_SET 2.
-      // Scope: IOPOL_SCOPE_PROCESS 0, IOPOL_SCOPE_THREAD 1, IOPOL_SCOPE_DARWIN_BG 2.
-      static std::atomic<int32_t> g_iopol[3][32]{};
-      thread_local int32_t t_iopol[32]{};
-      if (!a[1]) { *out = Sys::fail(d::EFAULT_); return true; }
-      int32_t p[3];
-      memcpy(p, gp<uint8_t>(a[1]), sizeof p);
-      int32_t scope = p[0], type = p[1], policy = p[2];
-      if (scope < 0 || scope > 2 || type < 0 || type >= 32) { *out = Sys::fail(d::EINVAL_); return true; }
-      if (a[0] == 2) {
-        if (scope == 1) t_iopol[type] = policy;
-        else g_iopol[scope][type].store(policy, std::memory_order_relaxed);
-      } else if (a[0] == 1) {
-        int32_t v = scope == 1 ? t_iopol[type] : g_iopol[scope][type].load(std::memory_order_relaxed);
-        memcpy(gp<uint8_t>(a[1]) + 8, &v, 4);
-      } else {
-        *out = Sys::fail(d::EINVAL_);
-        return true;
-      }
-      *out = Sys::ok(0);
-      return true;
-    }
+    case B_iopolicysys: *out = bsd_iopolicysys(a); return true;
     case B_coalition: {
       // (operation, uint64_t* cid, flags): CREATE 1 returns a new id
       if (a[0] == 1 && a[1]) {
@@ -840,6 +819,45 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     default:
       return false;
   }
+}
+
+// Process-scoped disk I/O policy survives exec (as taskpolicy(8) expects); only thread scope resets.
+void iopol_reset_on_exec() { memset(t_iopol, 0, sizeof t_iopol); }
+
+void iopol_reset_thread_after_fork() { memset(t_iopol, 0, sizeof t_iopol); }
+
+Sys bsd_iopolicysys(const uint64_t* a) {
+  // (cmd, struct _iopol_param_t* {iop_scope, iop_iotype, iop_policy}):
+  // IOPOL_CMD_GET 1, IOPOL_CMD_SET 2; scope PROCESS 0, THREAD 1, DARWIN_BG 2.
+  // IOPOL_TYPE_DISK (0): DEFAULT 0, IMPORTANT 1, PASSIVE 2, THROTTLE 3, UTILITY 4, STANDARD 5.
+  if (!a[1]) return Sys::fail(d::EFAULT_);
+  int32_t p[3];
+  if (!copy_in(p, a[1], sizeof p)) return Sys::fail(d::EFAULT_);
+  const int cmd = static_cast<int>(a[0]);
+  const int32_t scope = p[0], type = p[1];
+  int32_t policy = p[2];
+  if (scope < 0 || scope > 2 || type < 0 || type >= 32) return Sys::fail(d::EINVAL_);
+  if (cmd != 1 && cmd != 2) return Sys::fail(d::EINVAL_);
+  if (scope == 2 /*IOPOL_SCOPE_DARWIN_BG*/ && !identity::mac()) return Sys::fail(d::ENOTSUP_);
+  if (cmd == 2 /*IOPOL_CMD_SET*/) {
+    if (type == 0 /*IOPOL_TYPE_DISK*/) {
+      const bool valid = scope == 2 ? (policy == 0 || policy == 3 || policy == 4)
+                                    : (policy >= 0 && policy <= 5);
+      if (!valid) return Sys::fail(d::EINVAL_);
+      if (scope == 2) {
+        if (policy == 0) policy = 4 /*IOPOL_UTILITY*/;
+      } else if (policy == 1 /*IOPOL_IMPORTANT*/) {
+        // XNU maps both IOPOL_DEFAULT and IOPOL_IMPORTANT to tier 0 and reads tier 0 back as 0.
+        policy = 0;
+      }
+    }
+    if (scope == 1) t_iopol[type] = policy;
+    else g_iopol[scope][type].store(policy, std::memory_order_relaxed);
+    return Sys::ok(0);
+  }
+  int32_t v = scope == 1 ? t_iopol[type] : g_iopol[scope][type].load(std::memory_order_relaxed);
+  if (!copy_out(a[1] + 8, &v, 4)) return Sys::fail(d::EFAULT_);
+  return Sys::ok(0);
 }
 
 }  // namespace idroid::trap

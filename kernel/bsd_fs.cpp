@@ -1933,13 +1933,8 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (a[0] && a[1] >= 5) memcpy(gp<char>(a[0]), "root", 5);
       *out = Sys::ok();
       return true;
-    case B_getpriority: *out = Sys::ok(0); return true;
-    case B_setpriority:
-      // (PRIO_DARWIN_THREAD, 0, PRIO_DARWIN_BG or 0): the calling thread's background state,
-      // as the host's niceness (threads.h). Anything else is accepted and does nothing.
-      if (a[0] == 3 && a[1] == 0) threads::qos_nice_background(a[2] & 0x1000);
-      *out = Sys::ok();
-      return true;
+    case B_getpriority: *out = bsd_getpriority(a); return true;
+    case B_setpriority: *out = bsd_setpriority(a); return true;
     case B_mount: case B_unmount: case B_fmount: case B_funmount:
       if (n == B_mount || n == B_unmount)
         ILOG(kMissing, "%s %s: pretended", bsd_name(n), n == B_mount ? gstr(a[1]) : gstr(a[0]));
@@ -1949,6 +1944,77 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       return true;
     default:
       return false;
+  }
+}
+
+Sys bsd_getpriority(const uint64_t* a) {
+  const int which = static_cast<int>(a[0]);
+  const uint32_t raw_who = static_cast<uint32_t>(a[1]);
+  if (raw_who > static_cast<uint32_t>(INT32_MAX)) return Sys::fail(d::EINVAL_);
+  const int32_t who = static_cast<int32_t>(raw_who);
+  switch (which) {
+    case 0: case 1: case 2:  // PRIO_PROCESS, PRIO_PGRP, PRIO_USER
+      return Sys::ok(0);
+    case 3:  // PRIO_DARWIN_THREAD
+      if (who != 0) return Sys::fail(d::EINVAL_);
+      return Sys::ok(threads::qos_nice_is_background() ? 1u : 0u);
+    case 4: {  // PRIO_DARWIN_PROCESS
+      int r = proc::bg_clamp_of(who);
+      return r < 0 ? Sys::fail(d::ESRCH_) : Sys::ok(static_cast<uint64_t>(r));
+    }
+    case 5: case 7: case 8:  // PRIO_DARWIN_GPU, PRIO_DARWIN_GAME_MODE, PRIO_DARWIN_CARPLAY_MODE
+      if (who != 0 && proc::bg_clamp_of(who) < 0) return Sys::fail(d::ESRCH_);
+      return Sys::ok(0);
+    case 6: {  // PRIO_DARWIN_ROLE
+      int r = proc::darwin_role_of(who);
+      return r < 0 ? Sys::fail(d::ESRCH_) : Sys::ok(static_cast<uint64_t>(r));
+    }
+    default:
+      return Sys::fail(d::EINVAL_);
+  }
+}
+
+Sys bsd_setpriority(const uint64_t* a) {
+  const int which = static_cast<int>(a[0]);
+  const uint32_t raw_who = static_cast<uint32_t>(a[1]);
+  if (raw_who > static_cast<uint32_t>(INT32_MAX)) return Sys::fail(d::EINVAL_);
+  const int32_t who = static_cast<int32_t>(raw_who);
+  const int32_t prio = static_cast<int32_t>(a[2]);
+  switch (which) {
+    case 0: case 1: case 2:  // PRIO_PROCESS, PRIO_PGRP, PRIO_USER
+      return Sys::ok();
+    case 3:  // PRIO_DARWIN_THREAD
+      if (who != 0 || (prio != 0 && prio != 0x1000 /*PRIO_DARWIN_BG*/))
+        return Sys::fail(d::EINVAL_);
+      threads::qos_nice_background(prio == 0x1000);
+      return Sys::ok();
+    case 4: {  // PRIO_DARWIN_PROCESS
+      if (prio != 0 && prio != 0x1000 && prio != 0x1001 /*PRIO_DARWIN_NONUI*/)
+        return Sys::fail(d::EINVAL_);
+      if (prio == 0x1001) {
+        int err = proc::check_priority_access(who);
+        return err ? Sys::fail(err) : Sys::ok();
+      }
+      int err = proc::set_bg_clamp(who, prio == 0x1000);
+      if (err) return Sys::fail(err);
+      if (proc::is_self_pid(who)) threads::qos_nice_refresh_process();
+      return Sys::ok();
+    }
+    case 5:  // PRIO_DARWIN_GPU
+      if (who == 0) return Sys::fail(d::EINVAL_);
+      if (proc::bg_clamp_of(who) < 0) return Sys::fail(d::ESRCH_);
+      return Sys::ok();
+    case 7: case 8:  // PRIO_DARWIN_GAME_MODE, PRIO_DARWIN_CARPLAY_MODE
+      if (who != 0 && proc::bg_clamp_of(who) < 0) return Sys::fail(d::ESRCH_);
+      return Sys::ok();
+    case 6: {  // PRIO_DARWIN_ROLE
+      int err = proc::set_darwin_role(who, prio);
+      if (err) return Sys::fail(err);
+      if (proc::is_self_pid(who)) threads::qos_nice_refresh_process();
+      return Sys::ok();
+    }
+    default:
+      return Sys::fail(d::EINVAL_);
   }
 }
 

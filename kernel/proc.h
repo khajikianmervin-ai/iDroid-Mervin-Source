@@ -275,6 +275,23 @@ trap::Sys suspend_resume(int32_t pid, bool suspend);
 // task_suspend/task_resume on a task port (MIG), by task index.
 int task_suspend_resume(int task, bool suspend);
 
+// Process-wide Darwin background clamp and PRIO_DARWIN_ROLE state.
+inline constexpr uint8_t kBgSpawn = 1u << 0;
+inline constexpr uint8_t kBgProcessSelf = 1u << 1;
+inline constexpr uint8_t kBgProcessExt = 1u << 2;
+inline constexpr uint8_t kBgRole = 1u << 3;
+inline constexpr uint8_t kBgInheritMask = kBgProcessSelf | kBgProcessExt | kBgSpawn;
+bool bg_clamp_self();
+bool is_self_pid(int32_t pid);
+int bg_clamp_of(int32_t pid);                    // 0 or 1, or -1 if ESRCH
+int set_bg_clamp(int32_t pid, bool on);          // 0 or Darwin errno
+int darwin_role_of(int32_t pid);                 // PRIO_DARWIN_ROLE_*, or -1 if ESRCH
+int set_darwin_role(int32_t pid, int32_t role);  // 0 or Darwin errno
+int check_priority_access(int32_t pid);          // 0, ESRCH, or EPERM
+uint8_t inherited_bg_clamp(uint8_t parent_bg, uint8_t spawn_bg = 0);
+void parse_spawn_apptype(uint64_t attr, uint64_t attr_size, bool* has_apptype, uint8_t* spawn_bg);
+void apply_spawn_bg_on_exec(bool has_apptype, uint8_t spawn_bg);
+
 int darwin_signal_to_linux(int sig);
 int linux_signal_to_darwin(int sig);
 

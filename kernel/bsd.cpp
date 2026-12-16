@@ -3072,7 +3072,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         if (n == -2) return Sys::fail(d::ENOTSUP_);
         return n < 0 ? Sys::fail(d::EINVAL_) : Sys::ok(static_cast<uint64_t>(n));
       }
-      return Sys::ok();
+      return threads::bsdthread_ctl(a);
     }
     case B___semwait_signal: case B___semwait_signal_nocancel: {
       // (cond_sem, mutex_sem, timeout, relative, tv_sec, tv_nsec): nanosleep and the

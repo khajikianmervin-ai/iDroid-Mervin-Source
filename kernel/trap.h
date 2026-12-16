@@ -10,6 +10,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <sys/types.h>
 #include <ucontext.h>
 
 namespace idroid {
@@ -120,6 +121,13 @@ AuditIdentity audit_identity_of_pid(int32_t pid);
 // descriptor together, an id or a mode of -1 leaving it alone, ACLs not kept; the superuser
 // moves the owner and the owner moves the group to one of its own. 0 or an errno.
 int fchmod_extended(int fd, uint32_t uid, uint32_t gid, int32_t mode);
+
+// Darwin priority and I/O policy syscalls (bsd_fs.cpp, bsd_misc.cpp).
+Sys bsd_getpriority(const uint64_t* a);
+Sys bsd_setpriority(const uint64_t* a);
+Sys bsd_iopolicysys(const uint64_t* a);
+void iopol_reset_on_exec();
+void iopol_reset_thread_after_fork();
 
 const char* bsd_name(int num);
 const char* mach_name(int num);

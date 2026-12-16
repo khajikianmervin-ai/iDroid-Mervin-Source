@@ -1,11 +1,52 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #pragma once
+#include <atomic>
+#include <climits>
 #include <cstdint>
+#include <cstring>
 #include <pthread.h>
+#include <sched.h>
 #include <ucontext.h>
 
 namespace idroid {
+
+struct ThreadOverride {
+  uint64_t resource;
+  uint16_t count;
+  uint8_t qos, _pad0;
+  uint32_t _pad1;
+};
+
+// Per-thread Darwin policy and QoS override state inside ThreadHost (shares g_live).
+struct ThreadPolicy {
+  static constexpr int kMaxOverrides = 32;
+  static constexpr uint32_t kDefaultRtPriority = 97u;  // BASEPRI_RTQUEUES
+  std::atomic<int> lock;
+  int32_t applied_nice, importance, qos_relpri;
+  uint32_t rt_period, rt_computation, rt_constraint, rt_preemptible, rt_priority;
+  uint32_t latency_qos, throughput_qos;
+  uint8_t base_qos, dispatch_override_qos, thread_bg, rt_policy, timeshare, dead, _pad[2];
+  ThreadOverride overrides[kMaxOverrides];
+
+  void reset_fields() {
+    applied_nice = INT_MIN;
+    importance = qos_relpri = 0;
+    rt_period = latency_qos = throughput_qos = 0;
+    rt_computation = 120000;
+    rt_constraint = 240000;
+    rt_preemptible = timeshare = 1;
+    rt_priority = kDefaultRtPriority;
+    base_qos = dispatch_override_qos = thread_bg = rt_policy = dead = 0;
+    memset(overrides, 0, sizeof overrides);
+  }
+  void reset_unlocked() { lock.store(0, std::memory_order_relaxed); reset_fields(); }
+  void reset_locked() {
+    while (lock.exchange(1, std::memory_order_acquire)) sched_yield();
+    reset_fields();
+    lock.store(0, std::memory_order_release);
+  }
+};
 
 // At the base of every guest thread's 256 KiB-aligned alternate signal stack.
 // [base, base + kAltStackOffset) sits below sigaltstack so signals can never overwrite
@@ -58,6 +99,10 @@ struct ThreadHost {
   // fast_q, and thread_get_state reads both for flavor 17 (ARM_NEON_STATE64).
   uint32_t fast_fpsr;
   uint32_t fast_fpcr;
+  // Cross-thread pin count held while thread_with_port / thread_for_each_live inspect this block.
+  // Prevents take_retired() and thread_retire() munmap from recycling or unmapping it in use.
+  std::atomic<uint32_t> active_refs;
+  ThreadPolicy policy;
 };
 static_assert(__builtin_offsetof(ThreadHost, host_x18) == 8);
 static_assert(__builtin_offsetof(ThreadHost, host_tpidr) == 48);
@@ -94,8 +139,16 @@ uint32_t live_threads(LiveThread* out, uint32_t max);
 // The calling thread is about to end (pthread_exit follows): its block may be reused once
 // it is gone.
 void thread_retire();
-void threads_retired_reset();  // in a forked child
+void threads_retired_reset();       // in a forked child (single-threaded)
+void threads_live_reset_on_exec();  // on execve (other threads may still be winding down)
 ThreadHost* current_thread();  // valid inside the signal handler
+// Calling thread's own ThreadHost block (null before thread_prepare or after thread_retire).
+ThreadHost* current_guest_thread();
+// Pins a live thread of this process by its Mach port (and IPC kobject key when non-zero)
+// so it cannot be recycled or unmapped during `fn(th, ctx)`. Returns false if not found.
+bool thread_with_port(uint32_t port, uint64_t key, void (*fn)(ThreadHost*, void*), void* ctx);
+// Pins and visits every currently live thread of this process safely across retirement.
+void thread_for_each_live(void (*fn)(ThreadHost*, void*), void* ctx);
 
 // kill -PWR PID from outside: every thread of the process logs where its guest code is
 // (the program counter and the frames' return addresses; in a system call, the call's).
