@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <stdlib.h>
 
 #include "abi.h"
@@ -21,6 +23,13 @@ int main(void) {
   result("unknown", fpathconf(fd, 9999));
   close(fd);
   result("closed", fpathconf(fd, _PC_NAME_MAX));
+  if (mkfifo(name, 0600)) return 1;
+  fd = open(name, O_RDONLY | O_NONBLOCK);
+  if (fd < 0) return 1;
+  result("fifo path", pathconf(name, _PC_LINK_MAX));
+  result("fifo fd", fpathconf(fd, _PC_LINK_MAX));
+  close(fd);
+  unlink(name);
   int p[2];
   if (pipe(p)) return 1;
   result("atomic writes", fpathconf(p[1], _PC_PIPE_BUF));

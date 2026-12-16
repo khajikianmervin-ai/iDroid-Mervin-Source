@@ -1405,7 +1405,13 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           *out = Sys::fail(e);
           return true;
         }
-        if (stat(hp, &st)) { *out = Sys::fail(d::err(errno)); return true; }
+        if (stat(hp, &st)) {
+          int error = errno;
+          if (error != ENOENT || !synthetic_device(hp)) {
+            *out = Sys::fail(d::err(error));
+            return true;
+          }
+        }
       } else if (fstat(static_cast<int>(a[0]), &st)) {
         *out = Sys::fail(d::err(errno));
         return true;
@@ -1420,7 +1426,8 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       unsigned name = static_cast<unsigned>(a[1]);
       // Pipes and sockets only have an atomic write limit (_PC_PIPE_BUF).
       if (name >= std::size(limits) || limits[name] < 0 ||
-          (n == B_fpathconf && (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode)) && name != 6))
+          (n == B_fpathconf && name != 6 &&
+           (S_ISSOCK(st.st_mode) || (S_ISFIFO(st.st_mode) && is_anonymous_pipe(static_cast<int>(a[0]))))))
         *out = Sys::fail(d::EINVAL_);
       else
         *out = Sys::ok(static_cast<uint64_t>(limits[name]));
