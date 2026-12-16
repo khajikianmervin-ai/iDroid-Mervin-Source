@@ -666,16 +666,10 @@ Sys handle_set_a80211(const A80211Req& req) {
       }
       return Sys::ok();
     }
-    case 19: {  // POWER
-      if (g_shared) {
-        {
-          shm::Hold hold(g_shared->lock);
-          push_80211_event_locked(kEvtPowerChanged);
-        }
-        shm::futex_wake_all(&g_shared->event_seq);
-      }
+    case 19:  // POWER
+      // Android owns the radio. Only report() can observe a power change.
+      // Echoing the request as POWER_CHANGED makes wifid reassert power in a loop.
       return Sys::ok();
-    }
     case 20: {  // ASSOCIATE: report current host state
       Report r{};
       current(&r);
