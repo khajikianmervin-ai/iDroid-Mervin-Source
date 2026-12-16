@@ -76,6 +76,10 @@ bool entitlement(const char* guest_path, const char* key, char* out, size_t cap)
 
 // Shared lock for file status flag changes, initialized before the first fork.
 void init_status_lock();
+int close_guest_fd(int fd);
+int dup2_guest_fd(int from, int to);
+bool begin_open_exec();
+void end_open_exec();
 void open_before_fork();
 void open_after_fork(bool child);
 

@@ -312,6 +312,34 @@ Sys open_microphone(int dflags, bool demand) {
 // closing a temporary duplicate would release this process's record locks.
 Lock g_open_lock;
 std::vector<int> g_pending_opens;
+bool g_execing;
+unsigned g_opening;
+
+struct LockedOpen {
+  bool active;
+  explicit LockedOpen(bool requested) : active(requested) {
+    if (!requested) return;
+    Hold hold(g_open_lock);
+    if (g_execing) active = false;
+    else ++g_opening;
+  }
+  ~LockedOpen() {
+    if (!active) return;
+    Hold hold(g_open_lock);
+    --g_opening;
+  }
+};
+
+// On Linux even closing a failed open releases all POSIX record locks
+// owned by this process on that inode. Keep a failed description until a
+// guest close on the same inode, reusing it on repeated lock attempts.
+struct DeferredOpen {
+  int fd, flags;
+  dev_t dev;
+  ino_t ino;
+  bool matches(const struct stat& st) const { return dev == st.st_dev && ino == st.st_ino; }
+};
+std::vector<DeferredOpen> g_deferred_opens;
 
 template<class F>
 int change_fd(int fd, F change) {
@@ -322,11 +350,40 @@ int change_fd(int fd, F change) {
       return -1;
     }
   }
-  return change();
+  if (g_deferred_opens.empty()) return change();
+  for (const auto& item : g_deferred_opens) {
+    if (fd == item.fd) { errno = EBADF; return -1; }
+  }
+  struct stat st;
+  bool known = !fstat(fd, &st);
+  int result = change();
+  if (known && result >= 0) {
+    std::erase_if(g_deferred_opens, [&](const DeferredOpen& item) {
+      if (!item.matches(st)) return false;
+      close(item.fd);
+      return true;
+    });
+  }
+  return result;
 }
 
 int pending_open(const char* name, int flags, mode_t mode) {
   Hold hold(g_open_lock);
+  if (!g_deferred_opens.empty() && !(flags & O_EXCL)) {
+    struct stat st;
+    if (!lstat(name, &st)) {
+      for (auto it = g_deferred_opens.begin(); it != g_deferred_opens.end(); ++it) {
+        if (!it->matches(st) || it->flags != flags) continue;
+        int mode_needed = (flags & O_ACCMODE) == O_RDWR ? R_OK | W_OK :
+                          (flags & O_ACCMODE) == O_WRONLY ? W_OK : R_OK;
+        if (access(name, mode_needed)) return -1;
+        int fd = it->fd;
+        g_deferred_opens.erase(it);
+        g_pending_opens.push_back(fd);
+        return fd;
+      }
+    }
+  }
   // Even if the path has changed to a FIFO, never rendezvous under the
   // table lock. Restore blocking mode before taking the advisory lock.
   int fd = open(name, (flags & ~O_TRUNC) | O_NONBLOCK, mode);
@@ -334,11 +391,21 @@ int pending_open(const char* name, int flags, mode_t mode) {
   return fd;
 }
 
-int finish_open(int fd, int error) {
+int finish_open(int fd, int flags, int error) {
   Hold hold(g_open_lock);
   std::erase(g_pending_opens, fd);
   if (!error) return fd;
-  close(fd);
+  struct flock64 probe{};
+  probe.l_type = F_WRLCK;
+  probe.l_whence = SEEK_SET;
+  struct stat st;
+  if (!fstat(fd, &st) && S_ISREG(st.st_mode) &&
+      !fcntl(fd, F_OFD_GETLK, &probe) && probe.l_type != F_UNLCK && probe.l_pid == getpid()) {
+    flock(fd, LOCK_UN);
+    g_deferred_opens.push_back({fd, flags, st.st_dev, st.st_ino});
+  } else {
+    close(fd);
+  }
   errno = error;
   return -1;
 }
@@ -466,6 +533,8 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   // Darwin sys/fcntl.h: O_SHLOCK and O_EXLOCK acquire a flock before
   // truncating. A failed nonblocking open must leave existing data alone.
   int lock = (dflags & d::O_EXLOCK_) ? LOCK_EX : (dflags & d::O_SHLOCK_) ? LOCK_SH : 0;
+  LockedOpen reservation(lock != 0);
+  if (lock && !reservation.active) return Sys::fail(d::EBUSY_);
   bool truncate_after_lock = lock && (lflags & O_TRUNC);
   mode_t create_mode = narrow ? (want | 0600) : want;
   // A named pipe has no data extent to truncate. Its two ends must be
@@ -473,10 +542,13 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   struct stat node;
   if (lock && !(lflags & O_NONBLOCK) && !lstat(host_path, &node) && S_ISFIFO(node.st_mode)) {
     int pipe = open(host_path, lflags & ~O_TRUNC, create_mode);
-    if (pipe < 0 || !flock(pipe, lock)) return host(pipe);
-    int error = errno;
-    close(pipe);
-    return Sys::fail(d::err(error));
+    if (pipe < 0) return host(pipe);
+    {
+      Hold hold(g_open_lock);
+      g_pending_opens.push_back(pipe);
+    }
+    int rc = flock(pipe, lock);
+    return host(finish_open(pipe, lflags, rc ? errno : 0));
   }
   int fd = lock ? pending_open(host_path, lflags, create_mode) : open(host_path, lflags, create_mode);
   if (fd >= 0 && lock) {
@@ -497,7 +569,7 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
         rc = ftruncate(fd, 0);
       }
     }
-    fd = finish_open(fd, rc ? errno : 0);
+    fd = finish_open(fd, lflags, rc ? errno : 0);
   }
   if (fd >= 0 && download::writer(g_exe_path, host_path, lflags)) {
     if (int error = download::lock_writer(fd, host_path)) {
@@ -1367,11 +1439,33 @@ std::atomic<int> g_ulock_waiters_lock{0};
 
 }  // namespace
 
+int close_guest_fd(int fd) { return change_fd(fd, [&] { return close(fd); }); }
+int dup2_guest_fd(int from, int to) {
+  if (from == to) return dup2(from, to);
+  return change_fd(to, [&] { return dup2(from, to); });
+}
+
+// SETEXEC can otherwise replace a descriptor under an outstanding flock
+// and unmap the waiting thread's stack before the syscall returns.
+bool begin_open_exec() {
+  Hold hold(g_open_lock);
+  if (g_opening || g_execing) return false;
+  g_execing = true;
+  return true;
+}
+void end_open_exec() {
+  Hold hold(g_open_lock);
+  g_execing = false;
+}
 void open_before_fork() { g_open_lock.lock(); }
 void open_after_fork(bool child) {
   if (child) {
     for (int fd : g_pending_opens) close(fd);
     g_pending_opens.clear();
+    g_opening = 0;
+    g_execing = false;
+    for (const auto& item : g_deferred_opens) close(item.fd);
+    g_deferred_opens.clear();
   }
   g_open_lock.unlock();
 }
@@ -1715,7 +1809,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         net_fd_closed(fd);
       }
       int lo = fd >= 0 ? net_lo_closing(fd) : -1;
-      Sys r = host(change_fd(fd, [&] { return close(fd); }));
+      Sys r = host(close_guest_fd(fd));
       net_lo_closed(lo);
       return r;
     }
@@ -1762,7 +1856,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         net_fd_closed(to);
         lo = net_lo_closing(to);
       }
-      Sys r = duplicated(from, change_fd(to, [&] { return dup2(from, to); }));
+      Sys r = duplicated(from, dup2_guest_fd(from, to));
       net_lo_closed(lo);
       return r;
     }
