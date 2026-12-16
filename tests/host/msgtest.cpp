@@ -260,6 +260,25 @@ static void* xtask_self(void* arg) {
   return nullptr;
 }
 
+// Sends an empty message to `port` (a receive right here: MAKE_SEND).
+static bool send_empty(uint32_t port, uint32_t id) {
+  uint8_t msg[24] = {};
+  uint32_t bits = 20, sz = sizeof msg;
+  memcpy(msg, &bits, 4);
+  memcpy(msg + 4, &sz, 4);
+  memcpy(msg + 8, &port, 4);
+  memcpy(msg + 20, &id, 4);
+  trap::Ctx ctx{};
+  ipc::MsgArgs a{};
+  a.options = 1;  // MACH_SEND_MSG
+  a.bits = bits;
+  a.send_size = sz;
+  a.remote = port;
+  a.id = id;
+  a.buf = reinterpret_cast<uint64_t>(msg);
+  return ipc::mach_msg(ctx, a) == ipc::MACH_MSG_SUCCESS;
+}
+
 int main() {
   shm::init();
   ipc::init(static_cast<int32_t>(getpid()));
@@ -1309,6 +1328,109 @@ int main() {
     ipc::task_destroy(next, npid);
     ipc::port_deallocate(ntp);
     ipc::port_deallocate(tp);
+  }
+
+
+  // A broker (a fresh task, so that its names and its child's both start at index 0x10) works
+  // on names in its child's space: the name-taking calls act there and never on the broker's
+  // own port of the same number. Then a receive right extracted from the child leaves the
+  // child's port set with it.
+  {
+    const int me = ipc::current_task();
+    const int32_t bpid = 601, cpid = 602;
+    uint32_t refs = 0, type = 0, out = 0, disp = 0;
+    int broker = ipc::task_create_for_spawn(bpid, me);
+    int child = ipc::task_create_for_spawn(cpid, me);
+    check(broker >= 0 && child >= 0, "xname: a broker and its child");
+    ipc::become_task(broker);
+    // The broker's own: 0x1003 (receive + send) and 0x1103 (receive + send).
+    uint32_t own1 = ipc::port_allocate(1), own2 = ipc::port_allocate(1);
+    check(ipc::port_insert_right(own1, own1, 20 /*MAKE_SEND*/) == 0 &&
+              ipc::port_insert_right(own2, own2, 20 /*MAKE_SEND*/) == 0,
+          "xname: the broker's own ports");
+    uint32_t tp = ipc::task_port_name(child, cpid);
+    uint32_t c_recv = 0, c_dead = 0;
+    check(ipc::port_allocate_task(tp, 1, &c_recv) == 0 && ipc::port_allocate_task(tp, 4, &c_dead) == 0,
+          "xname: a receive right and a dead name in the child");
+    check(c_recv == own1 && c_dead == own2, "xname: the child's names are the broker's own numbers");
+
+    check(ipc::port_type_task(tp, c_recv, &type) == 0 && type == ipc::TYPE_RECEIVE,
+          "xname: mach_port_type reads the child's name");
+    check(ipc::port_type_task(ipc::kTaskName, own1, &type) == 0 &&
+              type == (ipc::TYPE_RECEIVE | ipc::TYPE_SEND),
+          "xname: mach_port_type on mach_task_self reads the broker's own");
+    check(ipc::port_deallocate_task(tp, c_dead) == 0 && ipc::port_get_refs(child, c_dead, 4, &refs) == 15,
+          "xname: mach_port_deallocate frees the child's dead name");
+    check(ipc::port_get_refs(broker, own2, 0, &refs) == 0 && refs == 1 &&
+              ipc::port_get_refs(broker, own2, 1, &refs) == 0 && refs == 1,
+          "xname: the broker's port of the same name keeps its send and receive rights");
+    check(ipc::port_mod_refs_task(tp, c_recv, 1 /*RECEIVE*/, -1) == 0 &&
+              ipc::port_get_refs(child, c_recv, 1, &refs) == 15,
+          "xname: mach_port_mod_refs(RECEIVE, -1) destroys the child's port");
+    check(ipc::port_get_refs(broker, own1, 1, &refs) == 0 && refs == 1 &&
+              ipc::port_type(own1, &type) == 0 && type == (ipc::TYPE_RECEIVE | ipc::TYPE_SEND),
+          "xname: the broker's port of the same name keeps its receive right");
+    check(ipc::port_mod_refs_task(ipc::kTaskName, own1, 0 /*SEND*/, +1) == 0 &&
+              ipc::port_get_refs(broker, own1, 0, &refs) == 0 && refs == 2 &&
+              ipc::port_get_refs(child, own1, 0, &refs) == 15,
+          "xname: mach_port_mod_refs on mach_task_self acts on the broker's own");
+
+    // insert_right: a right from the broker's space goes in at the child's name.
+    const uint32_t at = 0x5003;
+    check(ipc::port_insert_right_task(tp, at, own1, 19 /*COPY_SEND*/) == 0 &&
+              ipc::port_get_refs(child, at, 0, &refs) == 0 && refs == 1 &&
+              ipc::port_get_refs(broker, own1, 0, &refs) == 0 && refs == 2 &&
+              ipc::port_get_refs(broker, at, 0, &refs) == 15,
+          "xname: mach_port_insert_right puts a send right at the child's name");
+    check(ipc::port_insert_right_task(tp, at, own1, 20 /*MAKE_SEND*/) == 0 &&
+              ipc::port_get_refs(child, at, 0, &refs) == 0 && refs == 2,
+          "xname: another send right to the same port adds a reference there");
+    check(ipc::port_insert_right_task(tp, at, own2, 20) == 13 &&
+              ipc::port_insert_right_task(tp, 0x6003, own1, 20) == 14 &&
+              ipc::port_insert_right_task(tp, 0x6003, 0x7703, 20) == 15,
+          "xname: insert_right errors (name taken, right has a name, no such poly)");
+    uint32_t prev = 0;
+    check(ipc::port_request_notification_task(tp, at, 72 /*DEAD_NAME*/, 0, own2, 21 /*MAKE_SEND_ONCE*/, &prev) == 0 &&
+              prev == 0,
+          "xname: mach_port_request_notification arms on the child's name");
+    check(ipc::port_deallocate_task(tp, at) == 0 && ipc::port_deallocate_task(tp, at) == 0 &&
+              ipc::port_get_refs(child, at, 0, &refs) == 15 &&
+              ipc::port_get_refs(broker, own1, 0, &refs) == 0 && refs == 2,
+          "xname: deallocating the child's send rights leaves the broker's alone");
+
+    // The child's port set: a member extracted MOVE_RECEIVE leaves it.
+    ipc::become_task(child);
+    uint32_t cset = ipc::port_allocate(3), cmem = ipc::port_allocate(1);
+    check(ipc::port_insert_member(cmem, cset) == 0, "xset: a port in the child's set");
+    ipc::become_task(broker);
+    check(ipc::port_extract_right(child, cpid, cmem, 16 /*MOVE_RECEIVE*/, &out, &disp) == 0 && disp == 16,
+          "xset: the broker extracts the member's receive right");
+    int32_t attr[10] = {};
+    uint32_t cnt = 10;
+    check(ipc::port_get_attributes(out, 2 /*MACH_PORT_RECEIVE_STATUS*/, reinterpret_cast<uint64_t>(attr),
+                                   reinterpret_cast<uint64_t>(&cnt)) == 0 && attr[0] == 0,
+          "xset: the extracted port is in no set");
+    check(send_empty(out, 0x7171), "xset: a message to the extracted port");
+    ipc::become_task(child);
+    uint8_t rcv[128] = {};
+    uint32_t osz = 0;
+    check(!ipc::peek(cset, nullptr) &&
+              ipc::receive_into(cset, 2, reinterpret_cast<uint64_t>(rcv), sizeof rcv, &osz) ==
+                  ipc::MACH_RCV_TIMED_OUT,
+          "xset: the child's set no longer receives the extracted port's messages");
+    ipc::become_task(broker);
+    check(ipc::receive_into(out, 2, reinterpret_cast<uint64_t>(rcv), sizeof rcv, &osz) == 0,
+          "xset: the broker receives it");
+
+    // The child ends: its old task port is KERN_INVALID_TASK, and nothing of the broker's goes.
+    ipc::task_destroy(child, cpid);
+    check(ipc::port_deallocate_task(tp, own2) == 16 && ipc::port_mod_refs_task(tp, own1, 1, -1) == 16 &&
+              ipc::port_insert_right_task(tp, at, own1, 20) == 16 && ipc::port_type_task(tp, own1, &type) == 16 &&
+              ipc::port_get_refs(broker, own1, 1, &refs) == 0 && refs == 1 &&
+              ipc::port_get_refs(broker, own2, 1, &refs) == 0 && refs == 1,
+          "xname: the ended child's task port is KERN_INVALID_TASK");
+    ipc::become_task(me);
+    ipc::task_destroy(broker, bpid);
   }
 
   if (failures) {

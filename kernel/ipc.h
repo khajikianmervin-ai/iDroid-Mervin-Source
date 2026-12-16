@@ -132,6 +132,20 @@ int port_allocate_task(uint32_t task, uint32_t right, uint32_t* name);
 // unless the task is still the one with expected_pid (mig::Request::kobj_pid).
 int port_extract_right(int task, int32_t expected_pid, uint32_t name, uint32_t disposition,
                        uint32_t* out_name, uint32_t* out_disposition);
+// The task whose space a task-taking call naming `task` (a name in this task's space) acts
+// on: another task's through its live task port; this task's for its own task port and for
+// names that are no task port. -1 (KERN_INVALID_TASK): a dead name, or a task port whose task
+// ended or whose slot another task has taken since.
+int task_target(uint32_t task);
+// The *_task forms act in that space (KERN_INVALID_TASK for -1), resolved under the same lock
+// hold as the operation: `name` is a name there, rights passed in (poly, notify) come from
+// this space and rights handed back (previous) arrive in it.
+int port_deallocate_task(uint32_t task, uint32_t name);
+int port_mod_refs_task(uint32_t task, uint32_t name, uint32_t right, int32_t delta);
+int port_insert_right_task(uint32_t task, uint32_t name, uint32_t poly, uint32_t disposition);
+int port_type_task(uint32_t task, uint32_t name, uint32_t* type);
+int port_request_notification_task(uint32_t task, uint32_t name, int32_t msgid, uint32_t sync,
+                                   uint32_t notify, uint32_t disposition, uint32_t* previous);
 uint32_t port_construct(uint64_t options_ptr, uint64_t context);
 int port_destruct(uint32_t name, int32_t srdelta, uint64_t guard);
 int port_destroy(int task, uint32_t name, int32_t expected_pid = -1);

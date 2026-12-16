@@ -1434,14 +1434,22 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       return 0;
     }
     case gen::MIG_mach_port_get_context_from_user: {
-      // (name) -> context (this task's own ports)
+      // (name) -> context (this task's own ports: another task's names are other ports here)
+      if (kind == Kobj::kTask && static_cast<int>(rq.kobj_data) != ipc::current_task()) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
       uint64_t ctx = 0;
       int kr = ipc::port_get_context(arg<uint32_t>(rq, 0), &ctx);
       n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, &ctx, 8);
       return 0;
     }
     case gen::MIG_mach_port_set_context: {
-      // (name: u32, context: u64 at offset 4 after NDR)
+      // (name: u32, context: u64 at offset 4 after NDR); this task's own ports, as above
+      if (kind == Kobj::kTask && static_cast<int>(rq.kobj_data) != ipc::current_task()) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
       n = r.simple(ipc::port_set_context(arg<uint32_t>(rq, 0), arg<uint64_t>(rq, 4)));
       return 0;
     }
