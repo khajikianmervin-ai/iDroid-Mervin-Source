@@ -1317,10 +1317,15 @@ int collect(int kq, Kev* out, int max, uint64_t* data_top, uint64_t data_bottom,
   int cands[128];
   int nc = 0;
   int n = 0;
-  // A full batch whose descriptors were all drained since they became readable (produce
-  // looks again and leaves them out) delivers nothing; the knotes after it may still be
-  // ready, and their wakeup is already spent. Those left out are no longer active, so the
-  // next batch starts past them.
+  // A full batch can deliver nothing: descriptors drained since they became readable (produce
+  // looks again), a port found empty, a process watch with no notes, a stale workloop thread
+  // request. The knotes after it may still be ready, and their wakeup is already spent, so
+  // the scan goes on while a batch empties itself. A pass counts the candidates it took out
+  // of the scan (no longer active, enabled or there); the next batch starts past them. One
+  // that stays active undelivered (a port that a message reached meanwhile, a workloop
+  // request held by a foreign drain owner) is no progress, so a batch of those alone stops
+  // the loop: each further pass has taken knotes out, which only a new activation, from
+  // another thread while produce dropped g_lock, puts back.
   bool again;
   do {
     nc = 0;
@@ -1331,7 +1336,7 @@ int collect(int kq, Kev* out, int max, uint64_t* data_top, uint64_t data_bottom,
       if (manager >= 0 && is_manager(k.kev.qos) != (manager == 1)) continue;
       cands[nc++] = i;
     }
-    int stale = 0;
+    int progress = 0;
     for (int ci = 0; ci < nc && n < max; ++ci) {
       int i = cands[ci];
       Knote& k = g_knotes[i];
@@ -1343,9 +1348,8 @@ int collect(int kq, Kev* out, int max, uint64_t* data_top, uint64_t data_bottom,
       bool got = produce(i, &out[n], data_top, data_bottom, stack_data);
       g_knotes[i].busy = false;
       if (got) { g_knotes[i].delivered++; record('E', kq, out[n]); ++n; }
-      else if (g_knotes[i].used && !g_knotes[i].active &&
-               (g_knotes[i].kev.filter == EVFILT_READ || g_knotes[i].kev.filter == EVFILT_WRITE))
-        ++stale;
+      else if (!g_knotes[i].used || g_knotes[i].dying || !g_knotes[i].enabled || !g_knotes[i].active)
+        ++progress;
       if (g_knotes[i].used && g_knotes[i].dying) {
         drop(i);
         try_reclaim_closed_kq(kq);
@@ -1355,7 +1359,7 @@ int collect(int kq, Kev* out, int max, uint64_t* data_top, uint64_t data_bottom,
         queue_wake(&g_busy_seq, true);
       }
     }
-    again = n == 0 && nc == 128 && stale > 0;
+    again = n == 0 && nc == 128 && progress > 0;
   } while (again);
   return n;
 }

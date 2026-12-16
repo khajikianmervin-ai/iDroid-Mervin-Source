@@ -149,6 +149,22 @@ void workq() {
   check(drain(false) == 16 && kevent::workq_pending(false), "full batch with work remaining");
   check(drain(false) == 1 && !kevent::workq_pending(false), "last worker drains remainder");
 }
+// A full batch (128) of ports that are found empty delivers nothing; the event behind it,
+// whose wakeup is spent, is still delivered by the same collection.
+void batch() {
+  Event user{200, -10, 0x11, 0x400, 0, 0x01000000, 0, 0, {}};
+  kevent::workq_apply(reinterpret_cast<uint64_t>(&user), 1);  // head-inserted: last scanned
+  Event ports[130]{};
+  for (unsigned i = 0; i < 130; ++i) ports[i] = {300 + i, -8, 1, 0x400, 0, 0, 0, 0, {}};
+  kevent::workq_apply(reinterpret_cast<uint64_t>(ports), 130);
+  Event events[16]{};
+  uint64_t left;
+  int n = kevent::workq_collect(0, 0, reinterpret_cast<uint64_t>(events), 0, 0, &left, false, nullptr);
+  check(n == 1 && events[0].id == 200, "event behind a batch of empty ports");
+  for (auto& port : ports) port.flags = 2;
+  kevent::workq_apply(reinterpret_cast<uint64_t>(ports), 130);
+  check(!kevent::workq_pending(false), "batch drained");
+}
 }  // namespace
 
 namespace idroid {
@@ -202,6 +218,7 @@ int main() {
   ownership(0, true, true);
   handoff();
   workq();
+  batch();
   if (failures) return 1;
-  puts("kevent: workloop ownership and workqueue rescan passed");
+  puts("kevent: workloop ownership, workqueue rescan and batches passed");
 }
