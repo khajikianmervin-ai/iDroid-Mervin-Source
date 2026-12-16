@@ -334,8 +334,13 @@ static void blocked_receiver_wakes() {
     if (write(done[1], &r, sizeof r) != sizeof r) _exit(2);
     _exit(0);
   }
+  // Only the child writes: a child that ends early is an end of file here, not a hang.
+  close(named[1]);
+  close(done[1]);
   uint32_t name = 0, out = 0, disp = 0;
-  check(pid > 0 && read(named[0], &name, sizeof name) == sizeof name && name, "xwake: the child names its port");
+  struct pollfd np = {named[0], POLLIN, 0};
+  check(pid > 0 && poll(&np, 1, 2000) == 1 && read(named[0], &name, sizeof name) == sizeof name && name,
+        "xwake: the child names its port");
   bool asleep = false;
   for (int i = 0; i < 400 && !asleep; ++i) {
     asleep = ipc::port_receive_waiters(child, name) > 0;
@@ -360,7 +365,7 @@ static void blocked_receiver_wakes() {
   }
   ipc::port_destroy(me, out);
   ipc::task_destroy(child, cpid);
-  close(named[0]); close(named[1]); close(done[0]); close(done[1]);
+  close(named[0]); close(done[0]);
 }
 
 // The state letter of process `pid` in /proc (R running, S sleeping, T stopped), 0 if unknown.
@@ -388,8 +393,27 @@ static void blocked_receiver_round_trip() {
     check(false, "xtrip: a child task and pipes");
     return;
   }
+  auto cleanup = [&](pid_t pid) {
+    if (pid > 0) {
+      int st = 0;
+      kill(pid, SIGKILL);  // no-op once it has exited; it is reaped either way
+      waitpid(pid, &st, 0);
+    }
+    ipc::task_destroy(child, cpid);
+    close(named[0]);
+    close(done[0]);
+  };
   pid_t pid = fork();
+  if (pid < 0) {
+    check(false, "xtrip: fork");
+    close(named[1]);
+    close(done[1]);
+    cleanup(pid);
+    return;
+  }
   if (pid == 0) {
+    close(named[0]);
+    close(done[0]);
     ipc::become_task(child);
     uint32_t name = ipc::port_allocate(1);
     if (ipc::port_insert_right(name, name, 20 /*MAKE_SEND*/) != 0) _exit(2);
@@ -405,8 +429,17 @@ static void blocked_receiver_round_trip() {
     if (write(done[1], &r, sizeof r) != sizeof r) _exit(2);
     _exit(0);
   }
+  // Only the child writes: a child that ends early is an end of file here, not a hang.
+  close(named[1]);
+  close(done[1]);
   uint32_t name = 0, out = 0, disp = 0, refs = 0;
-  check(pid > 0 && read(named[0], &name, sizeof name) == sizeof name && name, "xtrip: the child names its port");
+  struct pollfd np = {named[0], POLLIN, 0};
+  bool named_ok = poll(&np, 1, 2000) == 1 && read(named[0], &name, sizeof name) == sizeof name && name;
+  check(named_ok, "xtrip: the child names its port");
+  if (!named_ok) {
+    cleanup(pid);
+    return;
+  }
   // Asleep in its receive: counted as a waiter (under the IPC lock), then sleeping (past it).
   bool asleep = false;
   for (int i = 0; i < 400 && !asleep; ++i) {
@@ -415,7 +448,12 @@ static void blocked_receiver_round_trip() {
   }
   check(asleep, "xtrip: the child's receiver is asleep on the port");
   int st = 0;
-  check(kill(pid, SIGSTOP) == 0 && waitpid(pid, &st, WUNTRACED) == pid && WIFSTOPPED(st), "xtrip: the child is stopped");
+  bool stopped = asleep && kill(pid, SIGSTOP) == 0 && waitpid(pid, &st, WUNTRACED) == pid && WIFSTOPPED(st);
+  check(stopped, "xtrip: the child is stopped");
+  if (!stopped) {
+    cleanup(pid);
+    return;
+  }
   const uint32_t tp = ipc::task_port_name(child, cpid);
   check(ipc::port_extract_right(child, cpid, name, 16 /*MOVE_RECEIVE*/, &out, &disp) == 0 && disp == 16 &&
             ipc::port_insert_right_task(tp, name, out, 16 /*MOVE_RECEIVE*/) == 0 &&
@@ -427,11 +465,8 @@ static void blocked_receiver_round_trip() {
   bool woke = poll(&pf, 1, 2000) == 1 && read(done[0], &r, sizeof r) == sizeof r;
   check(woke && r == ipc::MACH_RCV_PORT_CHANGED,
         "xtrip: the child's blocked receiver returns MACH_RCV_PORT_CHANGED after the round trip");
-  if (!woke) kill(pid, SIGKILL);
-  waitpid(pid, &st, 0);
   ipc::port_deallocate(tp);
-  ipc::task_destroy(child, cpid);
-  close(named[0]); close(named[1]); close(done[0]); close(done[1]);
+  cleanup(pid);
 }
 
 int main() {
