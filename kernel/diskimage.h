@@ -36,6 +36,9 @@
 
 namespace idroid::diskimage {
 
+// These are called from traps, which run on the signal stack: their buffers stay in their own
+// frames (diskimage.cpp defines them noinline), not in their callers'.
+
 // Attaches the image at guest path `image`. `mount_point`: where (a guest path), or null for
 // /Volumes/NAME. 0 and the mount point in `on` (an image attached already gives its
 // volume's), or a Darwin errno and a message in `error`.

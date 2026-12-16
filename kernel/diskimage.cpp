@@ -286,7 +286,7 @@ bool volumes_child(const char* guest) {
 
 }  // namespace
 
-int attach(const char* image, const char* mount_point, bool browse, char* on, size_t on_cap, char* error,
+[[gnu::noinline]] int attach(const char* image, const char* mount_point, bool browse, char* on, size_t on_cap, char* error,
            size_t error_cap) {
   char img_host[path::kMax], img_guest[path::kMax];
   error[0] = 0;
@@ -402,7 +402,7 @@ int attach(const char* image, const char* mount_point, bool browse, char* on, si
   return 0;
 }
 
-int detach(const char* on, bool force) {
+[[gnu::noinline]] int detach(const char* on, bool force) {
   char host[path::kMax];
   if (path::resolve(on, false, host) != 0 || !trap::is_volume(on)) return d::EINVAL_;
   // Busy, as a mounted volume is: its files would go from under the programs using them.
@@ -476,7 +476,7 @@ std::string info(bool plist) {
   return out;
 }
 
-bool exec_hook(char* exe, char*** argvp) {
+[[gnu::noinline]] bool exec_hook(char* exe, char*** argvp) {
   if (!d::g_macos_ssv || strcmp(exe, "/usr/bin/hdiutil") != 0) return false;
   char** argv = *argvp;
   if (!argv[0] || !argv[1]) return false;
@@ -583,7 +583,7 @@ bool exec_hook(char* exe, char*** argvp) {
   return true;
 }
 
-void opening(const char* host_path, int linux_flags) {
+[[gnu::noinline]] void opening(const char* host_path, int linux_flags) {
   if (!d::g_macos_ssv || (linux_flags & O_ACCMODE) != O_RDONLY ||
       !ends_with(g_exe_path, "/CoreServices/DiskImageMounter.app/Contents/MacOS/DiskImageMounter"))
     return;
@@ -610,7 +610,7 @@ void opening(const char* host_path, int linux_flags) {
   proc::exec_replace("/bin/sh", argv);
 }
 
-bool root_exec(const char* exe, char* const* argv) {
+[[gnu::noinline]] bool root_exec(const char* exe, char* const* argv) {
   if (!d::g_macos_ssv || strcmp(exe, "/usr/bin/notifyutil") != 0 || !argv[0] || !argv[1] || !argv[2] || argv[3]) return false;
   return strcmp(argv[1], "-p") == 0 && (strcmp(argv[2], "com.apple.system.kernel.mount") == 0 ||
                                         strcmp(argv[2], "com.apple.system.kernel.unmount") == 0);

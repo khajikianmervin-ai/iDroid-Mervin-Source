@@ -229,16 +229,25 @@ bool is_read_only_host_path(const char* host_path) {
                        (g_on_attached_volume && g_on_attached_volume(host_path)));
 }
 
-bool is_read_only_fd(int fd) {
-  if (fd < 0) return false;
-  if (is_macos_sealed_fd(fd)) return true;
-  if (!g_volumes_attached || !g_on_attached_volume || !g_volumes_attached()) return false;
+namespace {
+// Whether fd's file is on an attached volume. Out of line: its path buffer would otherwise
+// be in the frame of every caller of is_read_only_fd (set_guest_mode, under clonefile's deep
+// recursion on the signal stack, among them).
+[[gnu::noinline]] bool fd_on_attached_volume(int fd) {
   char proc[32], buf[4096];
   snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
   ssize_t n = readlink(proc, buf, sizeof buf - 1);
   if (n <= 0) return false;
   buf[n] = 0;
   return g_on_attached_volume(buf);
+}
+}  // namespace
+
+bool is_read_only_fd(int fd) {
+  if (fd < 0) return false;
+  if (is_macos_sealed_fd(fd)) return true;
+  if (!g_volumes_attached || !g_on_attached_volume || !g_volumes_attached()) return false;
+  return fd_on_attached_volume(fd);
 }
 
 uint32_t get_guest_flags(const char* host_path, int fd, bool follow) {
