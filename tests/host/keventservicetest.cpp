@@ -165,6 +165,9 @@ namespace threads {
 void workloop_request(uint64_t, int32_t) {}
 void kevent_request(bool manager) { ++requests[manager]; }
 }
+namespace trap {
+bool icmp_poll_err_is_readable(int) { return false; }
+}
 namespace ipc {
 void set_ready_batch_hook(ReadyBatchHook) {}
 static void post(ReadyHook hook, uint64_t cookie) {
