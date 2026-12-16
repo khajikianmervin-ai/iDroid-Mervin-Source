@@ -1,0 +1,35 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <!-- The app's own update: downloaded in the app (UpdateDownload), installed over it (UpdateActivity). -->
+    <string name="update_install">Install</string>
+    <string name="update_delete">Delete download</string>
+    <string name="update_channel">iDroid updates</string>
+    <string name="update_notification_title">Downloading iDroid %1$s</string>
+    <string name="update_connecting">Connecting to GitHub…</string>
+    <string name="update_cancel">Cancel</string>
+    <string name="update_downloaded">iDroid %1$s is downloaded</string>
+    <string name="update_downloaded_detail">Tap to install</string>
+    <string name="update_row_progress">Downloading iDroid %1$s · %2$d%%</string>
+    <string name="update_row_ready">iDroid %1$s is downloaded · Tap to install</string>
+    <string name="update_not_downloaded">iDroid %1$s was not downloaded: %2$s</string>
+    <string name="update_unavailable">A firmware is being downloaded or installed. Try again when it has finished.</string>
+    <string name="update_rate_limited">GitHub has answered as many checks from this network as it gives in an hour (shared by many behind one address, as on a VPN). Try again later.</string>
+    <string name="update_gone">GitHub no longer has the file (HTTP %1$d)</string>
+    <string name="update_changed">The file on GitHub is not the one its release lists</string>
+    <string name="update_corrupt">Twice the file that came was not the one the release lists</string>
+    <string name="update_install_title">Install iDroid %1$s?</string>
+    <string name="update_permission_body">Android installs the update only if iDroid may install apps. On the next screen, turn on ‘Install unknown apps’ for iDroid.</string>
+    <string name="update_permission_allow">Continue</string>
+    <string name="update_install_body">Android then asks you to confirm. The system that is running is shut down first, so save what you are doing in it.</string>
+    <string name="update_preparing">Shutting the system down and handing the update to Android…</string>
+    <string name="update_waiting">Waiting for Android…</string>
+    <string name="update_hand_over_failed">Android’s installer could not be given the file (%1$s).</string>
+    <string name="update_not_installed">iDroid %1$s was not installed.%2$s</string>
+    <string name="update_try_again">Try again</string>
+    <string name="update_wrong_file_title">This update cannot be installed</string>
+    <string name="update_bad_file">The downloaded file is not an app package.</string>
+    <string name="update_download_again">Download again</string>
+    <string name="update_not_newer">Version %1$s is not newer than the one installed.</string>
+    <string name="update_other_signer">The update is signed with another key than the installed app. Android installs no such update over an app, as a rule; it can be tried all the same.</string>
+    <string name="update_install_anyway">Install anyway</string>
+</resources>

@@ -141,9 +141,12 @@ public final class SettingsActivity extends Activity {
         if (lanDetail != null) lanDetail.setText(lanSummary());
         if (locationDetail != null) locationDetail.setText(locationSummary());
         resumedOnce = true;
+        updates.removeCallbacks(updateTick);
+        updates.post(updateTick);
     }
 
     @Override protected void onStop() {
+        updates.removeCallbacks(updateTick);
         diagnostics.pause();
         if (displayManager != null) displayManager.unregisterDisplayListener(desktopDisplayListener);
         if (panelPrefs != null) panelPrefs.unregisterOnSharedPreferenceChangeListener(panelPrefListener);
@@ -297,12 +300,20 @@ public final class SettingsActivity extends Activity {
     private void main() {
         title.setText(R.string.settings_title);
         LinearLayout g = group(null);
-        updateDetail = row(g, getString(R.string.settings_update), getString(R.string.settings_version, version()), v -> checkUpdate());
+        updateDetail = row(g, getString(R.string.settings_update), getString(R.string.settings_version, version()), v -> updateClicked());
+        rowColor = updateDetail.getCurrentTextColor();
         if (checking) updateDetail.setText(R.string.update_checking);
+        String download = UpdateDownload.row(this);  // the app's own update: under way, waiting to be installed, or failed
+        rowSpeaks = download != null;
+        if (download != null) updateDetail.setText(download);
         ui.switchRow(g, getString(R.string.settings_beta), getString(R.string.settings_beta_detail), UpdateCheck.beta(this),
                 (button, checked) -> {
                     UpdateCheck.setBeta(this, checked);
                     if (checked) button.post(this::checkUpdate);  // what turning it on is for
+                    else {
+                        UpdateDownload.discardBeta(this);  // and off: a pre-release build is not wanted any more
+                        render();
+                    }
                 });
         ui.footer(g, getString(R.string.settings_beta_note));
         Device current = Device.current(this);
@@ -1542,8 +1553,45 @@ public final class SettingsActivity extends Activity {
 
     // ---- what the rows do ----
 
+    /**
+     * The row of the app's own update, each second while it downloads, waits to be installed,
+     * or failed. What it said of that is taken back when there is nothing more to say of it
+     * (the download was deleted): the row is the version's again, as it was made.
+     */
+    private final Handler updates = new Handler(Looper.getMainLooper());
+    private boolean rowSpeaks;  // the row says what became of a download
+    private int rowColor;       // its detail's colour as it is made
+    private final Runnable updateTick = new Runnable() {
+        @Override public void run() {
+            if (updateDetail != null) {
+                String text = UpdateDownload.row(SettingsActivity.this);
+                if (text != null) {
+                    rowSpeaks = true;
+                    updateDetail.setText(text);
+                    updateDetail.setTextColor(UpdateDownload.status.phase == UpdateDownload.Phase.FAILED ? RED
+                            : UpdateDownload.status.phase == UpdateDownload.Phase.READY ? GREEN : GREY);
+                } else if (rowSpeaks) {
+                    rowSpeaks = false;
+                    if (!checking) {
+                        updateDetail.setText(getString(R.string.settings_version, version()));
+                        updateDetail.setTextColor(rowColor);
+                    }
+                }
+            }
+            updates.postDelayed(this, 1000);
+        }
+    };
+
+    /** A file that waits here is installed; else GitHub is asked what is the latest. */
+    private void updateClicked() {
+        UpdateDownload.Status d = UpdateDownload.status;
+        if (d.phase == UpdateDownload.Phase.READY && d.asset != null) UpdateActivity.open(this, d.asset);
+        else checkUpdate();
+    }
+
     private void checkUpdate() {
         if (checking) return;
+        UpdateDownload.forget();  // what a download said of itself gives way to what GitHub says
         checking = true;
         if (updateDetail != null) {
             updateDetail.setText(R.string.update_checking);

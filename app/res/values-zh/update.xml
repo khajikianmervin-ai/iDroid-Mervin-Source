@@ -1,0 +1,35 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <!-- 应用自身的更新：在应用内下载（UpdateDownload），覆盖安装（UpdateActivity）。 -->
+    <string name="update_install">安装</string>
+    <string name="update_delete">删除下载的更新</string>
+    <string name="update_channel">iDroid 更新</string>
+    <string name="update_notification_title">正在下载 iDroid %1$s</string>
+    <string name="update_connecting">正在连接 GitHub…</string>
+    <string name="update_cancel">取消</string>
+    <string name="update_downloaded">iDroid %1$s 已下载</string>
+    <string name="update_downloaded_detail">点按即可安装</string>
+    <string name="update_row_progress">正在下载 iDroid %1$s · %2$d%%</string>
+    <string name="update_row_ready">iDroid %1$s 已下载 · 点按即可安装</string>
+    <string name="update_not_downloaded">iDroid %1$s 未能下载：%2$s</string>
+    <string name="update_unavailable">固件正在下载或安装中，请等它完成后再试。</string>
+    <string name="update_rate_limited">GitHub 一小时内对来自这个网络的检查次数已用完（同一出口地址由很多人共用，VPN 上尤其如此），请稍后再试。</string>
+    <string name="update_gone">GitHub 上已没有这个文件（HTTP %1$d）</string>
+    <string name="update_changed">GitHub 上的文件与该版本公布的不一致</string>
+    <string name="update_corrupt">下载到的文件与该版本公布的不一致，已重试两次</string>
+    <string name="update_install_title">安装 iDroid %1$s？</string>
+    <string name="update_permission_body">只有允许 iDroid 安装应用，Android 才会安装这个更新。请在接下来的界面中为 iDroid 打开“允许安装未知应用”。</string>
+    <string name="update_permission_allow">继续</string>
+    <string name="update_install_body">随后 Android 会请你确认。在此之前会先关闭正在运行的系统，请先保存你在里面做的事。</string>
+    <string name="update_preparing">正在关闭系统并把更新交给 Android…</string>
+    <string name="update_waiting">正在等待 Android…</string>
+    <string name="update_hand_over_failed">无法把文件交给 Android 的安装器（%1$s）。</string>
+    <string name="update_not_installed">iDroid %1$s 未能安装。%2$s</string>
+    <string name="update_try_again">重试</string>
+    <string name="update_wrong_file_title">无法安装这个更新</string>
+    <string name="update_bad_file">下载到的文件不是应用安装包。</string>
+    <string name="update_download_again">重新下载</string>
+    <string name="update_not_newer">版本 %1$s 不比已安装的新。</string>
+    <string name="update_other_signer">这个更新的签名与已安装的应用不同。Android 通常不允许这样的更新覆盖安装，但可以仍然试一次。</string>
+    <string name="update_install_anyway">仍然安装</string>
+</resources>
