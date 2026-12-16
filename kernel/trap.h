@@ -93,6 +93,29 @@ bool lookup_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap);
 bool lookup_local_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap);
 bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap);
 
+// The volumes attached at run time (disk images: kernel/diskimage.cpp), kept in the mount
+// table (bsd_fs.cpp) with the fixed ones; the table is in shm (init_ino_cache makes it).
+// add_volume gives the new volume's fsid, or -1 when the table is full. Guest paths, but
+// `host`: where the volume's files are. image: the image's path. size and free: the volume's
+// (statfs), in bytes.
+int add_volume(const char* on, const char* host, const char* from, const char* type, uint32_t flags,
+               const char* image, uint64_t image_dev, uint64_t image_ino, uint64_t size, uint64_t free);
+// The attached volumes (hdiutil info): at most cap of them, and how many.
+struct AttachedVolume {
+  char on[256], image[1024];
+  int32_t fsid;
+  uint64_t size;
+};
+int list_volumes(AttachedVolume* out, int cap);
+bool remove_volume(const char* on);
+// The mount point of the volume attached from the image file (dev, ino), if there is one.
+bool volume_of_image(uint64_t image_dev, uint64_t image_ino, char* on, size_t cap);
+bool is_volume(const char* on);
+// Whether any volume is attached, and whether a host path is on one (diskimage.h: they are
+// read-only, and darwin::is_read_only_host_path says so).
+bool volumes_attached();
+bool on_attached_volume(const char* host_path);
+
 // The device number of the volume a file is on (bsd_fs.cpp): what stat's st_dev, the
 // first word of an fsid (statfs, getattrlist) and dyld's file identities all are, one per
 // guest mount. By host path (resolved, as path::resolve leaves it) or descriptor; -1 when

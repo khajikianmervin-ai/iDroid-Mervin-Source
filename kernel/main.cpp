@@ -17,6 +17,7 @@
 #include "battery.h"
 #include "cpu_topo.h"
 #include "darwin.h"
+#include "diskimage.h"
 #include "fileport.h"
 #include "sensors.h"
 #include "gpu.h"
@@ -276,6 +277,7 @@ int main(int argc, char** argv) {
   shm::init();
   trap::init_status_lock();  // serialize file status flag updates across guest processes
   trap::init_ino_cache();  // before the first fork: shared fsgetpath/openbyid inode cache
+  diskimage::boot();       // the disk images' volumes an earlier boot left: gone
   iokit::init_panel_power();
   battery::init();  // before the first fork: every guest process reads the same report
   sensors::init();  // the same for location fixes

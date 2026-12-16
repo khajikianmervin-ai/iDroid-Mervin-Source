@@ -1,0 +1,615 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include "diskimage.h"
+
+#include <dirent.h>
+#include <fcntl.h>
+#include <ftw.h>
+#include <poll.h>
+#include <signal.h>
+#include <spawn.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <cctype>
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <string_view>
+
+#include "darwin.h"
+#include "log.h"
+#include "path.h"
+#include "proc.h"
+#include "trap.h"
+
+namespace idroid { extern char g_exe_path[1024]; }
+
+namespace idroid::diskimage {
+namespace {
+
+namespace d = idroid::darwin;
+
+// MNT_RDONLY, NOSUID, NODEV, LOCAL, DOVOLFS, IGNORE_OWNERSHIP: as a disk image's volume is
+// mounted (owners ignored: its files are the user's). MNT_DONTBROWSE for -nobrowse.
+constexpr uint32_t kVolumeFlags = 0x1 | 0x8 | 0x10 | 0x1000 | 0x8000 | 0x200000;
+constexpr uint32_t kDontBrowse = 0x100000;
+
+void list_file(char* out, size_t cap) { snprintf(out, cap, "%s/../attached-volumes", path::root()); }
+
+// The list of attached volumes' host paths, one a line, for the next boot to remove: adds
+// `host` or, with remove, takes it out.
+void note_volume(const char* host, bool remove) {
+  char lf[path::kMax];
+  list_file(lf, sizeof lf);
+  int fd = open(lf, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+  if (fd < 0) return;
+  flock(fd, LOCK_EX);
+  std::string all, out;
+  char buf[4096];
+  for (ssize_t n; (n = read(fd, buf, sizeof buf)) > 0;) all.append(buf, static_cast<size_t>(n));
+  size_t pos = 0;
+  while (pos < all.size()) {
+    size_t nl = all.find('\n', pos);
+    if (nl == std::string::npos) nl = all.size();
+    std::string_view line(all.data() + pos, nl - pos);
+    if (!line.empty() && line != host) out.append(line).push_back('\n');
+    pos = nl + 1;
+  }
+  if (!remove) out.append(host).push_back('\n');
+  if (ftruncate(fd, 0) == 0 && pwrite(fd, out.data(), out.size(), 0) < 0) {}
+  close(fd);
+}
+
+int remove_one(const char* p, const struct stat*, int type, struct FTW*) {
+  if (type == FTW_DP) rmdir(p);
+  else unlink(p);
+  return 0;
+}
+
+void remove_tree(const char* host) { nftw(host, remove_one, 32, FTW_DEPTH | FTW_PHYS); }
+
+// fwprep beside ikernel: the app's libfwprep.so (its native libraries are ikernel's
+// directory), or a host build's fwprep.
+bool fwprep_path(char* out, size_t cap) {
+  char exe[path::kMax];
+  ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
+  if (n <= 0) return false;
+  exe[n] = 0;
+  char* slash = strrchr(exe, '/');
+  if (!slash) return false;
+  *slash = 0;
+  for (const char* name : {"libfwprep.so", "fwprep"}) {
+    snprintf(out, cap, "%s/%s", exe, name);
+    if (access(out, X_OK) == 0) return true;
+  }
+  return false;
+}
+
+// Runs `fwprep dmg image dest`: 0, the volume's name and its size and free space, or an errno
+// and fwprep's message.
+int unpack(const char* image, const char* dest, std::string* name, uint64_t* size, uint64_t* free,
+           std::string* error) {
+  char prog[path::kMax];
+  if (!fwprep_path(prog, sizeof prog)) {
+    *error = "no fwprep to read disk images with";
+    return d::ENXIO_;
+  }
+  int pfd[2];
+  if (pipe2(pfd, O_CLOEXEC) != 0) return d::err(errno);
+  posix_spawn_file_actions_t fa;
+  posix_spawn_file_actions_init(&fa);
+  posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
+  posix_spawn_file_actions_adddup2(&fa, pfd[1], 1);
+  posix_spawn_file_actions_adddup2(&fa, pfd[1], 2);
+  posix_spawnattr_t at;
+  posix_spawnattr_init(&at);
+  sigset_t none, all;
+  sigemptyset(&none);
+  sigfillset(&all);
+  sigdelset(&all, SIGKILL);
+  sigdelset(&all, SIGSTOP);
+  posix_spawnattr_setsigmask(&at, &none);  // not the trap handler's blocked signals
+  posix_spawnattr_setsigdefault(&at, &all);
+  posix_spawnattr_setflags(&at, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
+  char* argv[] = {const_cast<char*>("fwprep"), const_cast<char*>("dmg"), const_cast<char*>(image),
+                  const_cast<char*>(dest), nullptr};
+  char* envp[] = {const_cast<char*>("PATH=/system/bin"), nullptr};
+  pid_t pid = -1;
+  int r = posix_spawn(&pid, prog, &fa, &at, argv, envp);
+  posix_spawn_file_actions_destroy(&fa);
+  posix_spawnattr_destroy(&at);
+  close(pfd[1]);
+  if (r != 0) {
+    close(pfd[0]);
+    *error = std::string("cannot run fwprep: ") + strerror(r);
+    return d::err(r);
+  }
+  // Its output until it ends. A guest process forked meanwhile holds the pipe too, so its
+  // end is also looked for (the kernel's reaper may have collected it: ECHILD).
+  std::string out;
+  int status = -1;
+  bool ended = false;
+  for (;;) {
+    struct pollfd p{pfd[0], POLLIN, 0};
+    int pr = poll(&p, 1, ended ? 0 : 500);
+    if (pr > 0) {
+      char buf[4096];
+      ssize_t n = read(pfd[0], buf, sizeof buf);
+      if (n > 0) {
+        if (out.size() < 65536) out.append(buf, static_cast<size_t>(n));
+        continue;
+      }
+      if (n == 0) break;
+      if (errno == EINTR) continue;
+      break;
+    }
+    if (pr < 0 && errno == EINTR) continue;
+    if (ended) break;
+    int st;
+    pid_t w = waitpid(pid, &st, WNOHANG);
+    if (w == pid) {
+      status = st;
+      ended = true;
+    } else if (w < 0 && errno != EINTR && kill(pid, 0) != 0) {
+      ended = true;
+    }
+  }
+  close(pfd[0]);
+  if (!ended) {
+    int st;
+    if (waitpid(pid, &st, 0) == pid) status = st;
+  }
+  size_t cap = out.rfind("capacity ");
+  if (cap != std::string::npos && (cap == 0 || out[cap - 1] == '\n')) {
+    unsigned long long s = 0, f = 0;
+    if (sscanf(out.c_str() + cap, "capacity %llu %llu", &s, &f) == 2) *size = s, *free = f;
+  }
+  size_t v = out.rfind("volume ");
+  if (v != std::string::npos && (v == 0 || out[v - 1] == '\n')) {
+    size_t e = out.find('\n', v);
+    *name = out.substr(v + 7, e == std::string::npos ? std::string::npos : e - v - 7);
+    if (!name->empty() && status <= 0) return 0;
+  }
+  // The message: its last line ("error ..." from main.go).
+  while (!out.empty() && out.back() == '\n') out.pop_back();
+  size_t nl = out.rfind('\n');
+  *error = nl == std::string::npos ? out : out.substr(nl + 1);
+  if (error->compare(0, 6, "error ") == 0) error->erase(0, 6);
+  if (error->empty()) *error = "the image could not be read";
+  if (error->find("not enough space") != std::string::npos) return d::ENOSPC_;
+  return d::EINVAL_;
+}
+
+bool ends_with(std::string_view s, std::string_view t) { return s.size() >= t.size() && s.substr(s.size() - t.size()) == t; }
+
+bool image_name(std::string_view p) {
+  size_t dot = p.rfind('.');
+  if (dot == std::string_view::npos) return false;
+  std::string ext(p.substr(dot + 1));
+  for (char& c : ext) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+  return ext == "dmg" || ext == "cdr" || ext == "iso" || ext == "img" || ext == "toast" || ext == "udif" ||
+         ext == "sparseimage" || ext == "sparsebundle";
+}
+
+std::string xml_escape(const std::string& s) {
+  std::string r;
+  for (char c : s) {
+    if (c == '&') r += "&amp;";
+    else if (c == '<') r += "&lt;";
+    else if (c == '>') r += "&gt;";
+    else r += c;
+  }
+  return r;
+}
+
+char** make_argv(std::initializer_list<std::string> args) {
+  char** v = static_cast<char**>(calloc(args.size() + 1, sizeof(char*)));
+  size_t i = 0;
+  for (const std::string& a : args) v[i++] = strdup(a.c_str());
+  return v;
+}
+
+// The device the volume pretends to be on (hdiutil prints one): disk4 onwards, by its slot.
+int disk_number(const char* on) {
+  char host[path::kMax];
+  struct stat st;
+  if (path::resolve(on, true, host) != 0 || stat(host, &st) != 0) return 4;
+  int32_t fsid = trap::volume_dev(host);
+  return fsid >= 0x1000010 ? 4 + (fsid - 0x1000010) : 4;
+}
+
+// Whether a process has a file of the volume at host path `host` open or mapped (a program
+// running from it, a document open): a guest process is a host one, so /proc tells. Folders
+// open (a Finder window, a watcher) do not count.
+bool in_use(const char* host) {
+  size_t n = strlen(host);
+  auto under = [&](const char* p) { return strncmp(p, host, n) == 0 && (p[n] == '/' || p[n] == 0); };
+  DIR* proc = opendir("/proc");
+  if (!proc) return false;
+  bool busy = false;
+  pid_t self = getpid();
+  while (dirent* e = readdir(proc)) {
+    if (busy) break;
+    char* end;
+    long pid = strtol(e->d_name, &end, 10);
+    if (*end || pid <= 0 || pid == self) continue;
+    char dir[64];
+    snprintf(dir, sizeof dir, "/proc/%ld/fd", pid);
+    if (DIR* fds = opendir(dir)) {
+      while (dirent* f = readdir(fds)) {
+        if (f->d_name[0] == '.') continue;
+        char link[96], target[path::kMax];
+        snprintf(link, sizeof link, "%s/%s", dir, f->d_name);
+        ssize_t len = readlink(link, target, sizeof target - 1);
+        if (len <= 0) continue;
+        target[len] = 0;
+        struct stat st;
+        if (under(target) && stat(target, &st) == 0 && !S_ISDIR(st.st_mode)) {
+          busy = true;
+          break;
+        }
+      }
+      closedir(fds);
+    }
+    if (busy) break;
+    snprintf(dir, sizeof dir, "/proc/%ld/maps", pid);
+    if (FILE* maps = fopen(dir, "re")) {
+      char line[path::kMax + 128];
+      while (fgets(line, sizeof line, maps)) {
+        char* slash = strchr(line, '/');
+        if (!slash) continue;
+        slash[strcspn(slash, "\n")] = 0;
+        if (under(slash)) {
+          busy = true;
+          break;
+        }
+      }
+      fclose(maps);
+    }
+  }
+  closedir(proc);
+  return busy;
+}
+
+}  // namespace
+
+int attach(const char* image, const char* mount_point, bool browse, char* on, size_t on_cap, char* error,
+           size_t error_cap) {
+  char img_host[path::kMax], img_guest[path::kMax];
+  error[0] = 0;
+  if (int e = path::resolve(image, true, img_host, img_guest)) {
+    snprintf(error, error_cap, "%s: %s", image, strerror(e == d::ENOENT_ ? ENOENT : EINVAL));
+    return e;
+  }
+  struct stat st;
+  if (stat(img_host, &st) != 0) {
+    int e = errno;
+    snprintf(error, error_cap, "%s: %s", image, strerror(e));
+    return d::err(e);
+  }
+  if (!S_ISREG(st.st_mode) && !(S_ISDIR(st.st_mode) && ends_with(img_guest, ".sparsebundle"))) {
+    snprintf(error, error_cap, "%s: not a disk image", image);
+    return d::EINVAL_;
+  }
+  if (trap::volume_of_image(st.st_dev, st.st_ino, on, on_cap)) return 0;
+
+  char volumes[path::kMax];
+  if (path::resolve("/Volumes", true, volumes) != 0) {
+    snprintf(error, error_cap, "no /Volumes");
+    return d::ENOENT_;
+  }
+  if (mkdir(volumes, 0755) == 0) {
+    chmod(volumes, 0755);
+    d::set_guest_mode(volumes, -1, 0755);
+  }
+  char staging[path::kMax];
+  snprintf(staging, sizeof staging, "%s/.idroid-attach-%d", volumes, static_cast<int>(getpid()));
+  remove_tree(staging);
+  std::string name, msg;
+  uint64_t size = 0, free = 0;
+  logf("ikernel: disk image %s: unpacking", img_guest);
+  int e = unpack(img_host, staging, &name, &size, &free, &msg);
+  if (e) {
+    remove_tree(staging);
+    logf("ikernel: disk image %s: %s", img_guest, msg.c_str());
+    snprintf(error, error_cap, "%s", msg.c_str());
+    return e;
+  }
+  for (char& c : name)
+    if (c == '/') c = ':';
+
+  // Where: the mount point asked for (made, or an empty folder), or /Volumes/NAME, NAME 1, ...
+  char target_guest[path::kMax], target_host[path::kMax];
+  bool placed = false;
+  for (int i = 0; i < 100 && !placed; ++i) {
+    if (mount_point) {
+      if (i) break;
+      snprintf(target_guest, sizeof target_guest, "%s", mount_point);
+    } else if (i == 0) {
+      snprintf(target_guest, sizeof target_guest, "/Volumes/%s", name.c_str());
+    } else {
+      snprintf(target_guest, sizeof target_guest, "/Volumes/%s %d", name.c_str(), i);
+    }
+    char canonical[path::kMax];
+    if (path::resolve(target_guest, false, target_host, canonical) != 0) continue;
+    if (trap::is_volume(canonical)) continue;
+    rmdir(target_host);  // an empty folder: a mount point's
+    if (rename(staging, target_host) == 0) {
+      snprintf(target_guest, sizeof target_guest, "%s", canonical);
+      placed = true;
+    }
+  }
+  if (!placed) {
+    remove_tree(staging);
+    snprintf(error, error_cap, "%s: mount point not available", mount_point ? mount_point : name.c_str());
+    return d::EBUSY_;
+  }
+  // f_mntfromname: no spaces in it (with one, Finder lists no volume), %-escaped as a URL.
+  std::string from = "idroid-dmg:";
+  for (unsigned char c : name) {
+    if (isalnum(c) || c == '.' || c == '_' || c == '-' || c >= 0x80) {
+      from.push_back(static_cast<char>(c));
+    } else {
+      char esc[4];
+      snprintf(esc, sizeof esc, "%%%02X", c);
+      from += esc;
+    }
+  }
+  // Typed apfs, as every other volume here, whatever the image's file system: with "hfs",
+  // LaunchServices refuses its apps ("executable is missing", lsregister -10813: Finder shows
+  // them crossed out), and Finder takes no volume whose getattrlist says HFS+.
+  if (trap::add_volume(target_guest, target_host, from.c_str(), "apfs", kVolumeFlags | (browse ? 0 : kDontBrowse),
+                       img_guest, st.st_dev, st.st_ino, size, free) < 0) {
+    remove_tree(target_host);
+    snprintf(error, error_cap, "too many disk images attached");
+    return d::EBUSY_;
+  }
+  note_volume(target_host, false);
+  logf("ikernel: disk image %s attached at %s", img_guest, target_guest);
+  snprintf(on, on_cap, "%s", target_guest);
+  return 0;
+}
+
+int detach(const char* on, bool force) {
+  char host[path::kMax];
+  if (path::resolve(on, false, host) != 0 || !trap::is_volume(on)) return d::EINVAL_;
+  // Busy, as a mounted volume is: its files would go from under the programs using them.
+  if (!force && in_use(host)) {
+    logf("ikernel: disk image volume %s busy: not detached", on);
+    return d::EBUSY_;
+  }
+  if (!trap::remove_volume(on)) return d::EINVAL_;
+  // Out of /Volumes at once, then its files.
+  char gone[path::kMax];
+  snprintf(gone, sizeof gone, "%s/../.detached-%d", path::root(), static_cast<int>(getpid()));
+  if (rename(host, gone) == 0) remove_tree(gone);
+  else remove_tree(host);
+  note_volume(host, true);
+  logf("ikernel: disk image volume %s detached", on);
+  return 0;
+}
+
+// The exec becomes /bin/sh printing out and err, exiting with code, after posting notice
+// (notifyutil: root_exec) if there is one.
+void answer(char* exe, char*** argvp, const std::string& out, const std::string& err, int code, const char* notice) {
+  // sh -c SCRIPT sh OUT ERR CODE NOTICE
+  const char* script =
+      "[ -n \"$4\" ] && /usr/bin/notifyutil -p \"$4\" >/dev/null 2>&1; "
+      "printf '%s' \"$1\"; printf '%s' \"$2\" >&2; exit \"$3\"";
+  snprintf(exe, path::kMax, "/bin/sh");
+  *argvp = make_argv({"sh", "-c", script, "sh", out, err, std::to_string(code), notice ? notice : ""});
+}
+
+// hdiutil info: the images attached, as hdiutil lists them (text, or -plist).
+std::string info(bool plist) {
+  trap::AttachedVolume vols[16];
+  int n = trap::list_volumes(vols, 16);
+  std::string out;
+  if (plist) {
+    out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+          "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+          "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+          "<plist version=\"1.0\">\n<dict>\n\t<key>framework</key>\n\t<string>idroid</string>\n"
+          "\t<key>images</key>\n\t<array>\n";
+  } else {
+    out = "framework       : idroid (ikernel disk images: unpacked, read-only)\n";
+  }
+  for (int i = 0; i < n; ++i) {
+    const trap::AttachedVolume& v = vols[i];
+    int disk = 4 + (v.fsid - 0x1000010);
+    std::string d = "/dev/disk" + std::to_string(disk);
+    if (plist) {
+      out += "\t\t<dict>\n\t\t\t<key>image-path</key>\n\t\t\t<string>" + xml_escape(v.image) +
+             "</string>\n\t\t\t<key>image-type</key>\n\t\t\t<string>read-only disk image</string>\n"
+             "\t\t\t<key>writeable</key>\n\t\t\t<false/>\n\t\t\t<key>removable</key>\n\t\t\t<true/>\n"
+             "\t\t\t<key>system-entities</key>\n\t\t\t<array>\n\t\t\t\t<dict>\n"
+             "\t\t\t\t\t<key>content-hint</key>\n\t\t\t\t\t<string>Apple_HFS</string>\n"
+             "\t\t\t\t\t<key>dev-entry</key>\n\t\t\t\t\t<string>" + d + "s1</string>\n"
+             "\t\t\t\t\t<key>mount-point</key>\n\t\t\t\t\t<string>" + xml_escape(v.on) + "</string>\n"
+             "\t\t\t\t</dict>\n\t\t\t</array>\n\t\t</dict>\n";
+    } else {
+      out += "================================================\n"
+             "image-path      : " + std::string(v.image) + "\n"
+             "image-type      : read-only disk image\n"
+             "blockcount      : " + std::to_string(v.size / 512) + "\n"
+             "blocksize       : 512\n"
+             "writeable       : FALSE\n"
+             "removable       : TRUE\n"
+             "image-encrypted : false\n" +
+             d + "          \tApple_partition_scheme         \t\n" +
+             d + "s1        \tApple_HFS                      \t" + v.on + "\n";
+    }
+  }
+  if (plist) out += "\t</array>\n</dict>\n</plist>\n";
+  return out;
+}
+
+bool exec_hook(char* exe, char*** argvp) {
+  std::string_view p(exe);
+  if (exe[0] != '/' || !ends_with(p, "/hdiutil")) return false;
+  char** argv = *argvp;
+  if (!argv[0] || !argv[1]) return false;
+  std::string verb = argv[1];
+  bool attaching = verb == "attach" || verb == "mount";
+  bool detaching = verb == "detach" || verb == "eject" || verb == "unmount";
+  if (verb == "info") {
+    bool plist = false;
+    for (int i = 2; argv[i]; ++i) plist |= strcmp(argv[i], "-plist") == 0;
+    answer(exe, argvp, info(plist), "", 0, nullptr);
+    return true;
+  }
+  if (!attaching && !detaching) return false;
+
+  bool plist = false, quiet = false, browse = true, force = false;
+  const char* mount_point = nullptr;
+  const char* mount_root = nullptr;
+  const char* target = nullptr;
+  for (int i = 2; argv[i]; ++i) {
+    std::string a = argv[i];
+    if (a.size() > 1 && a[0] == '-') {
+      while (a.size() > 1 && a[0] == '-') a.erase(0, 1);
+      if (a == "plist") plist = true;
+      else if (a == "quiet") quiet = true;
+      else if (a == "force") force = true;
+      else if (a == "nobrowse") browse = false;
+      else if (a == "mountpoint" && argv[i + 1]) mount_point = argv[++i];
+      else if (a == "mountroot" && argv[i + 1]) mount_root = argv[++i];
+      else if ((a == "shadow" || a == "drivekey" || a == "section" || a == "owners" || a == "imagekey" ||
+                a == "recover" || a == "cacert" || a == "encryption" || a == "certificate" || a == "pubkey") &&
+               argv[i + 1] && argv[i + 1][0] != '-')
+        ++i;
+    } else if (!target) {
+      target = argv[i];
+    }
+  }
+  if (!target) return false;
+
+  std::string out, err;
+  int code = 0;
+  const char* notice = nullptr;
+  if (attaching) {
+    char on[path::kMax], msg[1024];
+    std::string mp;
+    if (!mount_point && mount_root) {
+      // NAME under the root: the volume's name is not known yet; the image's is near it.
+      std::string base = target;
+      size_t s = base.rfind('/');
+      if (s != std::string::npos) base.erase(0, s + 1);
+      size_t dot = base.rfind('.');
+      if (dot != std::string::npos && dot > 0) base.erase(dot);
+      mp = std::string(mount_root) + "/" + base;
+      mount_point = mp.c_str();
+    }
+    int e = attach(target, mount_point, browse, on, sizeof on, msg, sizeof msg);
+    if (e) {
+      err = std::string("hdiutil: attach failed - ") + msg + "\n";
+      code = 1;
+    } else {
+      notice = "com.apple.system.kernel.mount";
+      int n = disk_number(on);
+      if (plist) {
+        out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+              "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+              "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+              "<plist version=\"1.0\">\n<dict>\n\t<key>system-entities</key>\n\t<array>\n\t\t<dict>\n"
+              "\t\t\t<key>content-hint</key>\n\t\t\t<string>Apple_HFS</string>\n"
+              "\t\t\t<key>dev-entry</key>\n\t\t\t<string>/dev/disk" + std::to_string(n) + "s1</string>\n"
+              "\t\t\t<key>mount-point</key>\n\t\t\t<string>" + xml_escape(on) + "</string>\n"
+              "\t\t\t<key>potentially-mountable</key>\n\t\t\t<true/>\n"
+              "\t\t\t<key>volume-kind</key>\n\t\t\t<string>hfs</string>\n"
+              "\t\t</dict>\n\t</array>\n</dict>\n</plist>\n";
+      } else if (!quiet) {
+        char line[path::kMax + 128];
+        snprintf(line, sizeof line, "/dev/disk%d          \tApple_partition_scheme         \t\n"
+                 "/dev/disk%ds1        \tApple_HFS                      \t%s\n", n, n, on);
+        out = line;
+      }
+    }
+  } else {
+    char host[path::kMax], canonical[path::kMax] = "";
+    // By device (/dev/disk4, disk4s1: what attach printed) or by mount point.
+    int dn = -1;
+    if (sscanf(target, "/dev/disk%d", &dn) == 1 || sscanf(target, "disk%d", &dn) == 1) {
+      trap::AttachedVolume vols[16];
+      int count = trap::list_volumes(vols, 16);
+      for (int i = 0; i < count; ++i)
+        if (4 + (vols[i].fsid - 0x1000010) == dn) snprintf(canonical, sizeof canonical, "%s", vols[i].on);
+      if (!trap::is_volume(canonical)) return false;
+    } else if (path::resolve(target, false, host, canonical) != 0 || !trap::is_volume(canonical)) {
+      return false;
+    }
+    int n = disk_number(canonical);
+    if (int e = detach(canonical, force)) {
+      err = std::string("hdiutil: ") + verb + " failed - " +
+            (e == d::EBUSY_ ? "Resource busy" : canonical) + "\n";
+      code = 1;
+    } else {
+      notice = "com.apple.system.kernel.unmount";
+      if (!quiet) out = "\"disk" + std::to_string(n) + "\" ejected.\n";
+    }
+  }
+  answer(exe, argvp, out, err, code, notice);
+  return true;
+}
+
+void opening(const char* host_path, int linux_flags) {
+  if ((linux_flags & O_ACCMODE) != O_RDONLY || !ends_with(g_exe_path, "/DiskImageMounter")) return;
+  if (!image_name(host_path)) return;
+  size_t rl = path::root_len();
+  if (strncmp(host_path, path::root(), rl) != 0 || host_path[rl] != '/') return;
+  struct stat st;
+  if (stat(host_path, &st) != 0 || !S_ISREG(st.st_mode)) return;
+  const char* guest = host_path + rl;
+  char on[path::kMax], msg[1024];
+  if (attach(guest, nullptr, true, on, sizeof on, msg, sizeof msg)) return;  // its own alert says
+  // DiskImageMounter's work is done: it becomes what tells diskarbitrationd (and so Finder)
+  // of the volume, and opens it, as Finder does an image's that asks to be opened.
+  const char* argv[] = {"sh", "-c",
+                        "/usr/bin/notifyutil -p com.apple.system.kernel.mount >/dev/null 2>&1; "
+                        "sleep 1; exec /usr/bin/open \"$1\"",
+                        "sh", on, nullptr};
+  proc::exec_replace("/bin/sh", argv);
+}
+
+bool root_exec(const char* exe, char* const* argv) {
+  if (strcmp(exe, "/usr/bin/notifyutil") != 0 || !argv[0] || !argv[1] || !argv[2] || argv[3]) return false;
+  return strcmp(argv[1], "-p") == 0 && (strcmp(argv[2], "com.apple.system.kernel.mount") == 0 ||
+                                        strcmp(argv[2], "com.apple.system.kernel.unmount") == 0);
+}
+
+void boot() {
+  char lf[path::kMax];
+  list_file(lf, sizeof lf);
+  FILE* f = fopen(lf, "re");
+  if (!f) return;
+  size_t rl = path::root_len();
+  char line[path::kMax];
+  while (fgets(line, sizeof line, f)) {
+    line[strcspn(line, "\n")] = 0;
+    // Only what is in the guest's /Volumes.
+    if (strncmp(line, path::root(), rl) == 0 && strncmp(line + rl, "/Volumes/", 9) == 0 && !strstr(line, "/../"))
+      remove_tree(line);
+  }
+  fclose(f);
+  unlink(lf);
+  // An attach that a reboot cut short.
+  char volumes[path::kMax];
+  if (path::resolve("/Volumes", true, volumes) == 0) {
+    if (DIR* dir = opendir(volumes)) {
+      while (dirent* e = readdir(dir)) {
+        if (strncmp(e->d_name, ".idroid-attach-", 15) != 0) continue;
+        char p[path::kMax + 256];
+        snprintf(p, sizeof p, "%s/%s", volumes, e->d_name);
+        remove_tree(p);
+      }
+      closedir(dir);
+    }
+  }
+}
+
+}  // namespace idroid::diskimage

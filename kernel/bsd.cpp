@@ -37,6 +37,7 @@
 #include "bsd_fd.h"
 #include "commpage.h"
 #include "cpu_topo.h"
+#include "diskimage.h"
 #include "fileport.h"
 #include "hostlink.h"
 #include "identity.h"
@@ -317,9 +318,10 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   // final component to a symlink after path::resolve() cannot open or truncate its target.
   if (path::has_nofollow_prefix(gpth)) lflags |= O_NOFOLLOW;
   if (((lflags & O_ACCMODE) != O_RDONLY || (lflags & (O_CREAT | O_TRUNC | O_APPEND))) &&
-      d::is_macos_sealed_host_path(host_path)) {
+      d::is_read_only_host_path(host_path)) {
     return Sys::fail(d::EROFS_);
   }
+  diskimage::opening(host_path, lflags);  // DiskImageMounter's image: attached (no return)
   if ((lflags & O_TRUNC) && is_log_file(-1, host_path)) {
     logf("ikernel: pid %d (%s) opens the kernel log with O_TRUNC (%s): not truncated", proc::self_pid(),
          g_exe_path, host_path);
@@ -715,7 +717,7 @@ Sys do_fcntl(const uint64_t* a) {
       if (flags < 0) return Sys::fail(d::err(errno));
       if (!copy_in(&range, arg, sizeof range)) return Sys::fail(d::EFAULT_);
       if ((flags & O_ACCMODE) == O_RDONLY || range.flags || is_log_file(fd)) return Sys::fail(d::EPERM_);
-      if (d::is_macos_sealed_fd(fd)) return Sys::fail(d::EROFS_);
+      if (d::is_read_only_fd(fd)) return Sys::fail(d::EROFS_);
       struct stat st;
       if (fstat(fd, &st)) return Sys::fail(d::err(errno));
       // Use the guest volume's block size (fill_statfs), independent of
@@ -1829,7 +1831,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (!strcmp(hp, torch::kDevice)) {
         return (amode & X_OK) ? Sys::fail(d::EACCES_) : Sys::ok();
       }
-      if ((amode & W_OK) && d::is_macos_sealed_host_path(hp)) return Sys::fail(d::EROFS_);
+      if ((amode & W_OK) && d::is_read_only_host_path(hp)) return Sys::fail(d::EROFS_);
       const bool use_eff = n == B_faccessat && (a[3] & d::AT_EACCESS_);
       int r = access_guest(hp, amode, use_eff);
       return r ? Sys::fail(r) : Sys::ok();
@@ -1857,7 +1859,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           if (flags & ((1 << 9) | 4)) mode |= R_OK;
           if (flags & ((1 << 11) | 1)) mode |= X_OK;
           if (flags & (0x1ff400 | 2) & ~(1 << 11)) mode |= W_OK;
-          if ((mode & W_OK) && d::is_macos_sealed_host_path(hp)) res = d::EROFS_;
+          if ((mode & W_OK) && d::is_read_only_host_path(hp)) res = d::EROFS_;
           else res = access_guest(hp, mode, true);
         }
         if (a[2]) memcpy(gp<uint8_t>(a[2]) + i * 4, &res, 4);
@@ -2599,7 +2601,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           return static_cast<uint64_t>(st.st_ino) != ino || volume_dev(host) != fsid;
         };
         if (((lflags & O_ACCMODE) != O_RDONLY || (lflags & (O_CREAT | O_TRUNC | O_APPEND))) &&
-            d::is_macos_sealed_host_path(host)) {
+            d::is_read_only_host_path(host)) {
           *err_out = d::EROFS_;
           *stale_out = path_stale();
           return -1;

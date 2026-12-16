@@ -32,6 +32,7 @@
 #include <string_view>
 
 #include "commpage.h"
+#include "diskimage.h"
 #include "cred.h"
 #include "darwin.h"
 #include "ipc.h"
@@ -427,6 +428,9 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   char** envp = static_cast<char**>(calloc(nenv + 1, sizeof(char*)));
   for (int i = 0; i < argc; ++i) argv[i] = strdup(argv_in[i]);
   for (int i = 0; i < nenv; ++i) envp[i] = strdup(envp_in[i]);
+  // hdiutil attach/detach: done here, and hdiutil replaced by what prints its answer.
+  if (diskimage::exec_hook(path_buf, &argv))
+    for (argc = 0; argv[argc]; ++argc) {}
 
   // Support #! shebang scripts (e.g. dpkg maintainer scripts, /var/jb CLI scripts).
   for (int depth = 0; g_sileo_enabled && depth < 4; ++depth) {
@@ -647,9 +651,11 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
         Cred& cr = self().cred;
         cred::Ids uid{cr.ruid, cr.euid, cr.svuid};
         cred::Ids gid{cr.rgid, cr.egid, cr.svgid};
-        const bool setuid_exec = (mode & S_ISUID) != 0;
+        // The disk images' notifyutil (diskimage.h): as if setuid root.
+        const bool root_exec = diskimage::root_exec(resolved, argv);
+        const bool setuid_exec = (mode & S_ISUID) != 0 || root_exec;
         const bool setgid_exec = (mode & S_ISGID) != 0;
-        cred::exec_setid(uid, st.st_uid, setuid_exec);
+        cred::exec_setid(uid, root_exec ? 0 : st.st_uid, setuid_exec);
         cred::exec_setid(gid, st.st_gid, setgid_exec);
         cr.ruid = uid.real;
         cr.euid = uid.eff;
@@ -1571,6 +1577,27 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   note_exec();
   trap::necp_reset(trap::NecpReset::Exec);
   exec_image(canonical, argv, envp);
+}
+
+void exec_replace(const char* gpath_in, const char* const* argv) {
+  char hpath[path::kMax], canonical[path::kMax];
+  if (path::resolve(gpath_in, true, hpath, canonical) != 0) snprintf(canonical, sizeof canonical, "%s", gpath_in);
+  const char* env[20];
+  int n = 0;
+  env[n++] = "PATH=/usr/bin:/bin:/usr/sbin:/sbin";
+  n += guest_env(canonical, env + n);
+  env[n] = nullptr;
+  stay_if_ending();
+  threads::kill_others();
+  threads::reset_after_fork();
+  kevent::reset_after_fork();
+  gpu::reset_after_fork();
+  iosurface::reset_after_fork();
+  iokit::reset_after_fork();
+  trap::reset_sync_after_fork();
+  note_exec();
+  trap::necp_reset(trap::NecpReset::Exec);
+  exec_image(canonical, argv, env);
 }
 
 // The identity the calling thread has assumed (settid), if any: that of the process whose
