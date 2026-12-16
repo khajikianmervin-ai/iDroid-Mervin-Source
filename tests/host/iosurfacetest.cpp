@@ -666,6 +666,78 @@ int main() {
               p.planes[1].offset == 2634ull * 1216 && p.planes[1].bytes_per_row == 1216,
           "420f 1215x2633 ext_right=1 ext_bottom=1 derives 1216 bpr and 2634 rows");
   }
+  {
+    // Left-padded plane with no bottom border: full-stride GPU write-back covers
+    // [offset, offset + vis_rows * stride) = [4, 132), so an automatically placed second
+    // plane must start clear of byte 132 (at 192 with 64B alignment) for both omitted and
+    // explicit plane 0 sizes.
+    iosurface::Props p{};
+    p.width = 60;
+    p.height = 2;
+    p.plane_count = 2;
+    p.planes[0] = {60, 2, 0, 64, 0, 1, 1, 1};
+    p.planes[0].ext_left = 4;
+    p.planes[1] = {30, 1, 0, 64, 0, 2, 1, 1};
+    check(iosurface::layout(p) && p.planes[0].base == 0 && p.planes[0].offset == 4 &&
+              p.planes[0].size == 132 && p.planes[1].base == 192 && p.planes[1].offset == 192,
+          "left-padded omitted-size plane keeps next auto plane clear of full-stride GPU writes");
+
+    iosurface::Props q{};
+    q.width = 60;
+    q.height = 2;
+    q.plane_count = 2;
+    q.planes[0] = {60, 2, 0, 64, 128, 1, 1, 1};
+    q.planes[0].ext_left = 4;
+    q.planes[1] = {30, 1, 0, 64, 0, 2, 1, 1};
+    check(iosurface::layout(q) && q.planes[0].size == 128 && q.planes[0].offset == 4 &&
+              q.planes[1].base == 192 && q.planes[1].offset == 192,
+          "left-padded explicit-size plane keeps next auto plane clear of full-stride GPU writes");
+  }
+  {
+    // Omitted bytes_per_element and stride with no borders must keep accepting a tight
+    // final-row size (128 + 100 = 228) while rejecting 1 byte short.
+    iosurface::Props p{};
+    p.plane_count = 1;
+    p.planes[0] = {100, 2, 0, 0, 228, 0, 1, 1};
+    check(iosurface::layout(p) && p.planes[0].bytes_per_row == 128 && p.planes[0].size == 228,
+          "omitted stride and bpe accepts tight final-row plane size");
+
+    iosurface::Props q{};
+    q.plane_count = 1;
+    q.planes[0] = {100, 2, 0, 0, 227, 0, 1, 1};
+    check(!iosurface::layout(q), "omitted stride and bpe rejects size 1 byte short of final row");
+  }
+  {
+    // Omitted bytes_per_element with explicit stride and horizontal border must still
+    // validate that (width + ext_left + ext_right) fits in the stride, using format bpe
+    // where known (e.g. 420f chroma = 2B) and 1B minimum otherwise.
+    iosurface::Props p{};
+    p.width = 64;
+    p.height = 2;
+    p.pixel_format = 0x34323066;  // '420f'
+    p.plane_count = 1;
+    p.planes[0] = {64, 2, 0, 64, 0, 0, 1, 1};
+    p.planes[0].ext_right = 1;
+    check(!iosurface::layout(p), "omitted bpe with 64B stride rejects 64px + ext_right=1");
+
+    iosurface::Props q{};
+    q.width = 64;
+    q.height = 4;
+    q.pixel_format = 0x34323066;  // '420f'
+    q.plane_count = 2;
+    q.planes[0] = {64, 4, 0, 128, 0, 0, 1, 1};
+    q.planes[1] = {32, 2, 0, 64, 0, 0, 1, 1};
+    q.planes[1].ext_right = 1;  // chroma is 2B/el -> 33 * 2 = 66 > 64
+    check(!iosurface::layout(q), "omitted bpe derives 420f chroma 2B and rejects 64B stride for 32+1");
+
+    iosurface::Props r{};
+    r.width = 64;
+    r.height = 2;
+    r.plane_count = 1;
+    r.planes[0] = {64, 2, 0, 64, 0, 0, 1, 1};
+    r.planes[0].ext_right = 1;
+    check(!iosurface::layout(r), "omitted bpe on unknown format rejects 64B stride for 64+1");
+  }
 
   // Lead validation, 256B -> 64B alignment fallback, base recovery when IOSurfacePlaneBase is
   // omitted, and explicit zero offset with non-zero top/left extended pixels.
@@ -706,7 +778,7 @@ int main() {
     p.planes[0].ext_top = 4;
     check(iosurface::layout(p) && p.planes[0].bytes_per_row == 128 &&
               p.planes[0].base == 0 && p.planes[0].offset == 516 &&
-              p.planes[0].size == 36 * 128 && p.alloc_size == vm::round_up(36 * 128),
+              p.planes[0].size == 36 * 128 + 4 && p.alloc_size == vm::round_up(36 * 128 + 4),
           "256B -> 64B alignment fallback when explicit offset fits 64B top_lead only");
     gpu::g_rows = 64;
   }

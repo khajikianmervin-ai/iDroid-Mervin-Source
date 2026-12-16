@@ -503,14 +503,40 @@ bool layout_rows(uint64_t width, uint64_t height, uint64_t ew, uint64_t eh, uint
   return lead <= size && min_extent <= size - lead;
 }
 
+// The video formats IOSurface lays out itself as two planes: luma, then chroma.
+bool biplanar_format(uint32_t format) {
+  return format == 0x34323076 || format == 0x34323066 ||  // 420v 420f
+         format == 0x78343230 || format == 0x78663230;    // x420 xf20
+}
+
+// Element byte size for planar formats whose creator omits IOSurfacePlaneBytesPerElement.
+uint16_t plane_format_bpe(uint32_t format, uint32_t plane) {
+  if (biplanar_format(format)) {
+    bool ten = (format >> 24) == 'x';
+    if (plane == 0) return ten ? 2 : 1;
+    if (plane == 1) return ten ? 4 : 2;
+  } else if (format == 0x62336138 /*b3a8*/) {
+    if (plane == 0) return 4;
+    if (plane == 1) return 1;
+  }
+  return 0;
+}
+
 // Validates and derives one plane's stride, base/offset, and backing size, accounting for
 // extended border pixels around the visible width x height region.
-bool layout_plane(Plane& pl, uint64_t row_align, uint64_t at, bool first, uint64_t& plane_end,
-                  uint64_t& plane_backed) {
+bool layout_plane(Plane& pl, uint32_t pixel_format, uint32_t plane_index, uint64_t row_align,
+                  uint64_t at, bool first, uint64_t& plane_end, uint64_t& plane_backed) {
   if (!pl.element_width) pl.element_width = 1;
   if (!pl.element_height) pl.element_height = 1;
-  const bool bytes_known = pl.bytes_per_element != 0;
-  if (!pl.bytes_per_element) pl.bytes_per_element = 1;
+  bool bytes_known = pl.bytes_per_element != 0;
+  if (!pl.bytes_per_element) {
+    if (uint16_t inferred = plane_format_bpe(pixel_format, plane_index)) {
+      pl.bytes_per_element = inferred;
+      bytes_known = true;
+    } else {
+      pl.bytes_per_element = 1;
+    }
+  }
 
   if (pl.ext_left > INT32_MAX || pl.ext_right > INT32_MAX ||
       pl.ext_top > INT32_MAX || pl.ext_bottom > INT32_MAX) return false;
@@ -529,13 +555,13 @@ bool layout_plane(Plane& pl, uint64_t row_align, uint64_t at, bool first, uint64
   uint64_t total_row_bytes;
   if (__builtin_mul_overflow(total_cols, bpe, &total_row_bytes)) return false;
 
-  if (!pl.bytes_per_row) {
+  const bool stride_given = pl.bytes_per_row != 0;
+  if (!stride_given) {
     if (total_row_bytes > UINT64_MAX - (row_align - 1)) return false;
     pl.bytes_per_row = align(total_row_bytes, row_align);
-  } else if (!bytes_known) {
-    total_row_bytes = pl.bytes_per_row;
-  } else if (total_rows && pl.bytes_per_row < total_row_bytes) {
-    return false;
+  } else {
+    if (total_rows && (bytes_known || ext_w) && pl.bytes_per_row < total_row_bytes) return false;
+    if (!bytes_known) total_row_bytes = pl.bytes_per_row;
   }
   const uint64_t stride = pl.bytes_per_row;
 
@@ -565,10 +591,15 @@ bool layout_plane(Plane& pl, uint64_t row_align, uint64_t at, bool first, uint64
   }
   const uint64_t lead = pl.offset - pl.base;
 
+  const uint64_t vis_rows = pl.height / eh + (pl.height % eh != 0);
+  uint64_t vis_extent;
+  if (__builtin_mul_overflow(vis_rows, stride, &vis_extent)) return false;
+
   if (!pl.size) {
     const uint64_t extra_lead = lead - top_lead;
     if (extra_lead > UINT64_MAX - total_extent) return false;
-    pl.size = total_extent + extra_lead;
+    if (lead > UINT64_MAX - vis_extent) return false;
+    pl.size = std::max(total_extent + extra_lead, lead + vis_extent);
   } else {
     const uint64_t min_total_extent = total_rows ? (total_rows - 1) * stride + total_row_bytes : 0;
     if (pl.size < min_total_extent) return false;
@@ -577,14 +608,11 @@ bool layout_plane(Plane& pl, uint64_t row_align, uint64_t at, bool first, uint64
     const uint64_t vis_bottom_h = pl.height + pl.ext_bottom;
     const uint64_t vis_right_cols = vis_right_w / ew + (vis_right_w % ew != 0);
     const uint64_t vis_bottom_rows = vis_bottom_h / eh + (vis_bottom_h % eh != 0);
-    const uint64_t vis_right_bytes = bytes_known ? vis_right_cols * bpe : stride - left_bytes;
+    const uint64_t vis_right_bytes =
+        (bytes_known || !stride_given) ? vis_right_cols * bpe : stride - left_bytes;
     const uint64_t min_from_offset = vis_bottom_rows ? (vis_bottom_rows - 1) * stride + vis_right_bytes : 0;
     if (lead > pl.size || min_from_offset > pl.size - lead) return false;
   }
-
-  const uint64_t vis_rows = pl.height / eh + (pl.height % eh != 0);
-  uint64_t vis_extent;
-  if (__builtin_mul_overflow(vis_rows, stride, &vis_extent)) return false;
 
   if (pl.base > (1ull << 31) || pl.size > (1ull << 31) - pl.base) return false;
   if (total_extent > (1ull << 31) - pl.base) return false;
@@ -944,12 +972,6 @@ void compress_normalize(Props& p) {
   }
 }
 
-// The video formats IOSurface lays out itself as two planes: luma, then chroma.
-bool biplanar_format(uint32_t format) {
-  return format == 0x34323076 || format == 0x34323066 ||  // 420v 420f
-         format == 0x78343230 || format == 0x78663230;    // x420 xf20
-}
-
 // layout() with the strides and plane offsets it derives aligned to `row_align`.
 bool layout_at(Props& p, uint64_t row_align) {
   compress_normalize(p);
@@ -968,15 +990,17 @@ bool layout_at(Props& p, uint64_t row_align) {
   uint64_t backed = 0;
   if (p.plane_count) {
     p.offset = 0;  // top-level IOSurfaceOffset applies only to non-planar surfaces
-    uint64_t at = 0;
+    uint64_t next_at = 0, min_alloc = 0;
     for (uint32_t i = 0; i < p.plane_count; ++i) {
       uint64_t plane_end, plane_backed;
-      if (!layout_plane(p.planes[i], row_align, at, i == 0, plane_end, plane_backed)) return false;
-      at = std::max(at, plane_end);
+      if (!layout_plane(p.planes[i], p.pixel_format, i, row_align, next_at, i == 0, plane_end, plane_backed))
+        return false;
+      min_alloc = std::max(min_alloc, plane_end);
+      next_at = std::max(next_at, plane_backed);
       backed = std::max(backed, plane_backed);
     }
-    if (!p.alloc_size) p.alloc_size = at;
-    if (p.alloc_size < at) return false;
+    if (!p.alloc_size) p.alloc_size = min_alloc;
+    if (p.alloc_size < min_alloc) return false;
     if (!p.bytes_per_row) p.bytes_per_row = p.planes[0].bytes_per_row;
     if (!p.bytes_per_element) p.bytes_per_element = p.planes[0].bytes_per_element;
   } else {
