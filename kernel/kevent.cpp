@@ -126,6 +126,7 @@ constexpr uint32_t NOTE_WL_THREAD_REQUEST = 0x1, NOTE_WL_SYNC_WAIT = 0x4, NOTE_W
 std::atomic<uint32_t> g_wl_seq[kMaxKnotes];
 uint32_t g_wl_waiters[kMaxKnotes];
 Knote g_knotes[kMaxKnotes];
+std::vector<int> g_replacing;  // one entry per concurrent dup2/dup3, under g_lock
 // One past the highest knote slot this process has used (slots are handed out lowest
 // first, so the used ones sit at the bottom): what a scan of the table has to cover. The
 // table is megabytes; a process has tens to hundreds of knotes.
@@ -926,6 +927,13 @@ int apply(int kq, const Kev& c) {
   ILOG(kTrap, "  kev change kq %d ident %#llx filter %d flags %#x fflags %#x qos %#x data %lld ext %#llx/%#llx",
        kq, (unsigned long long)c.ident, c.filter, c.flags, c.fflags, c.qos, (long long)c.data,
        (unsigned long long)c.ext[0], (unsigned long long)c.ext[1]);
+  // The old host fd is still open between fd_closed and dup2. A private
+  // edge duplicate taken there would keep watching the old file indefinitely.
+  if ((c.flags & EV_ADD) &&
+      (c.filter == EVFILT_READ || c.filter == EVFILT_WRITE || c.filter == EVFILT_SOCK)) {
+    for (int fd : g_replacing)
+      if (c.ident == static_cast<uint64_t>(fd)) return d::EBADF_;
+  }
   bool udata_specific = c.flags & EV_UDATA_SPECIFIC;
   int i = find(kq, c.ident, c.filter, c.udata, udata_specific);
   record((c.flags & EV_DELETE) ? (i < 0 ? 'd' : 'D') : 'C', kq, c, i < 0 && (c.flags & EV_DELETE) ? 2 : 0);
@@ -1862,6 +1870,25 @@ void fd_replaced(int fd) {
   }
 }
 
+// Network cleanup can acquire locks ordered before g_lock. Reserve the
+// number instead of holding g_lock across that cleanup or the host syscall.
+FdReplacement::FdReplacement(int fd) : fd_(fd) {
+  if (fd < 0) return;
+  KevHold h;
+  g_replacing.push_back(fd);
+}
+
+FdReplacement::~FdReplacement() {
+  if (fd_ < 0) return;
+  KevHold h;
+  for (int& fd : g_replacing) {
+    if (fd != fd_) continue;
+    fd = g_replacing.back();
+    g_replacing.pop_back();
+    break;
+  }
+}
+
 int fd_closed(int fd) {
   if (fd < 0) return 0;
   if (fd < kEdgeFdMin && fd < kSockBits && !ever_tracked_fd(fd)) return 0;
@@ -1926,6 +1953,7 @@ void reset_after_fork() {
   g_free_knote_hint = 0;
   for (auto entry : g_queue_fds) close(entry.fd);
   g_queue_fds.clear();
+  g_replacing.clear();
   for (int i = 0; i < g_kq_end; ++i) {
     Kq& q = g_kqs[i];
     if (!q.used) continue;
