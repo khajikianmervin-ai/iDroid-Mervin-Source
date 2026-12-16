@@ -44,3 +44,5 @@ A-declared-heap-that-no-command-reaches-by-address-i.patch
 Refresh-the-runtime-fingerprint-API-and-shader-table.patch
 Lower-threadgroup-global-addresses-on-phi-edges.patch
 Runtime-align-narrowed-renderArea-to-at-least-64x32.patch
+Shader-blend-two-plane-XR10-and-BGR10_XR-through-fet.patch
+Blend-BGRA10-XR-destination-alpha-per-sample.patch
