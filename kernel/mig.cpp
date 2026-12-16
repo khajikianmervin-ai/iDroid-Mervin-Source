@@ -1344,6 +1344,19 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, &refs, sizeof refs);
       return 0;
     }
+    case gen::MIG_mach_port_peek: {
+      // XNU mach_port.defs: name, trailer type, sequence, trailer byte capacity.
+      if (kind != Kobj::kTask || rq.data_size != 16) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      ipc::PortPeekReply reply{};
+      int kr = ipc::port_peek(static_cast<int>(rq.kobj_data), arg<uint32_t>(rq, 0),
+                              arg<uint32_t>(rq, 4), arg<uint32_t>(rq, 8), arg<uint32_t>(rq, 12), reply);
+      n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, &reply,
+                                      offsetof(ipc::PortPeekReply, trailer) + reply.trailer_count);
+      return 0;
+    }
     case gen::MIG_mach_port_extract_right: {
       // (name, msgt_name) -> the right, taken from the caller's space as a message would
       // (MOVE_RECEIVE, MAKE_SEND, COPY_SEND, ...) and handed back in the reply.

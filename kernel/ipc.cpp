@@ -1282,6 +1282,17 @@ CopyoutMeta prepare_copyout_msg(Msg* m, uint32_t dest_id) {
   return meta;
 }
 
+// Sender credentials are captured at send time and stay with the queued message.
+void write_message_trailer(const Msg& m, uint8_t* trailer, uint32_t size, uint32_t seqno) {
+  memcpy(trailer + 4, &size, 4);
+  memcpy(trailer + 8, &seqno, 4);
+  int32_t asid = m.sender_asid ? m.sender_asid : 100000;
+  int32_t audit[8] = {m.sender_auid, static_cast<int32_t>(m.sender_uid),
+                      static_cast<int32_t>(m.sender_gid), static_cast<int32_t>(m.sender_ruid),
+                      static_cast<int32_t>(m.sender_rgid), m.sender_pid, asid, 1};
+  memcpy(trailer + 20, audit, sizeof audit);
+}
+
 // Phase 2 of copyout (outside g->lock): write header/descriptors/body/trailer into guest
 // buffer, map/copy OOL buffers, and free arena storage.
 void finish_copyout_msg(Msg* m, const CopyoutMeta& meta, uint8_t* out, uint64_t options) {
@@ -1338,13 +1349,7 @@ void finish_copyout_msg(Msg* m, const CopyoutMeta& meta, uint8_t* out, uint64_t 
   if (m->body_len) memcpy(p, m->body, m->body_len);
   uint8_t tr[68] = {};
   uint32_t tsize = trailer_size(options);
-  memcpy(tr + 4, &tsize, 4);
-  memcpy(tr + 8, &meta.seqno, 4);
-  int32_t euid = static_cast<int32_t>(m->sender_uid), egid = static_cast<int32_t>(m->sender_gid);
-  int32_t ruid = static_cast<int32_t>(m->sender_ruid), rgid = static_cast<int32_t>(m->sender_rgid);
-  int32_t asid = m->sender_asid ? m->sender_asid : 100000;
-  int32_t audit[8] = {m->sender_auid, euid, egid, ruid, rgid, m->sender_pid, asid, 1};
-  memcpy(tr + 20, audit, 32);
+  write_message_trailer(*m, tr, tsize, meta.seqno);
   memcpy(tr + 52, &meta.context, 8);
   memcpy(out + meta.size, tr, tsize);
   if (log_on(Log::kTrap)) {
@@ -2918,6 +2923,37 @@ bool peek(uint32_t name, uint32_t* size, uint32_t* member_name) {
     *member_name = idx ? name_of(idx) : name;
   }
   return true;
+}
+
+int port_peek(int task, uint32_t name, uint32_t trailer_type, uint32_t seqno,
+              uint32_t trailer_capacity, PortPeekReply& out) {
+  IpcHold h;
+  if (task < 0 || task >= kMaxTasks || !g->tasks[task].used) return 16;  // KERN_INVALID_TASK
+  if (!name || name == kDead) return 17;  // KERN_INVALID_RIGHT
+  // The XNU interface permits NULL, SEQNO, SENDER and AUDIT elements.
+  uint32_t count = trailer_size(trailer_type);
+  if (((trailer_type >> 24) & 0xf) > 3 || trailer_capacity < count) return 18;  // KERN_INVALID_VALUE
+  const Entry* e = entry_in(task, name);
+  if (!e) return 15;  // KERN_INVALID_NAME
+  if (!e->recv || !port_alive(e->port, e->port_gen)) return 17;  // KERN_INVALID_RIGHT
+
+  const Port& p = g->ports[e->port];
+  const uint32_t offset = seqno ? seqno - p.seqno : 0;
+  if (offset >= p.count) return 5;  // KERN_FAILURE: no message at that sequence
+  const Msg* m = p.head;
+  for (uint32_t i = 0; i < offset && m; ++i) m = m->next;
+  if (!m) return 5;
+
+  out.seqno = p.seqno + offset;
+  // Peek reports the kernel-form size (32-byte header and 16-byte descriptors).
+  out.size = 32 + m->body_len + ((m->bits & 0x80000000u) ? 4 + 16 * m->ndesc : 0);
+  out.id = m->id;
+  out.trailer_count = count;
+  // XNU preserves the queued trailer's minimum size field even when more bytes are requested.
+  write_message_trailer(*m, out.trailer, 8, out.seqno);
+  uint32_t sender[2] = {m->sender_uid, m->sender_gid};
+  memcpy(out.trailer + 12, sender, sizeof sender);
+  return 0;
 }
 
 uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t size, uint32_t* out_size,

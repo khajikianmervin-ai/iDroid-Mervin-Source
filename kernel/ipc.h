@@ -141,6 +141,17 @@ int port_get_context(uint32_t name, uint64_t* context);
 int port_set_context(uint32_t name, uint64_t context);
 bool port_is_receive(uint32_t name);
 
+// mach_port_peek's inline MIG reply, as defined by the XNU mach_port interface.
+struct PortPeekReply {
+  uint32_t seqno;
+  uint32_t size;
+  uint32_t id;
+  uint32_t trailer_count;
+  uint8_t trailer[52];  // up through the format-0 audit trailer
+};
+int port_peek(int task, uint32_t name, uint32_t trailer_type, uint32_t seqno,
+              uint32_t trailer_capacity, PortPeekReply& out);
+
 // --- messages ----------------------------------------------------------------------
 // mach_msg2 in scalar form: the header comes in registers, the rest from `buf`.
 struct MsgArgs {
