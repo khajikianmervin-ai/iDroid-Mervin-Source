@@ -233,6 +233,8 @@ const Entry kEntries[] = {
     {"machdep.wake_abstime", {0}, [] { return i64(0); }},
     {"machdep.wake_conttime", {0}, [] { return i64(0); }},
     {"security.mac.amfi.developer_mode_status", {0}, [] { return i32(1); }},
+    // The package tree survives disabling Sileo. Only the boot option authorizes its service.
+    {"kern.idroid.packages", {0}, [] { return i32(proc::g_sileo_enabled); }},
     {"security.mac.sandbox.sentinel", {0}, [] { return str(".sb-00000000"); }},
 };
 constexpr int kCount = sizeof kEntries / sizeof kEntries[0];

@@ -37,6 +37,7 @@ final class HomeReady {
     private final PanelView panel;
     private final GuestShare share;
     private final Runnable onHomeReady;
+    private final android.app.Activity activity;
     private FileObserver observer;
     private long lastNotifiedStamp = -1L;
 
@@ -49,6 +50,7 @@ final class HomeReady {
         this.panel = panel;
         this.share = share;
         this.onHomeReady = onHomeReady;
+        this.activity = c instanceof android.app.Activity ? (android.app.Activity) c : null;
     }
 
     /** Tells the panel now, and when the file comes. */
@@ -60,6 +62,9 @@ final class HomeReady {
             @Override
             public void onEvent(int event, String path) {
                 if (NAME.equals(path)) check();
+                else if (SafeModeNotice.NAME.equals(path)
+                        && (event & (FileObserver.MOVED_TO | FileObserver.CLOSE_WRITE)) != 0)
+                    SafeModeNotice.checkAndShow(activity);
             }
         };
         observer.startWatching();
@@ -78,6 +83,7 @@ final class HomeReady {
         boolean ready = f.exists();
         long stamp = ready ? f.lastModified() : 0L;
         panel.onReady(ready, stamp);
+        SafeModeNotice.checkAndShow(activity);
         if (ready) {
             share.start();
             if (stamp != lastNotifiedStamp) {

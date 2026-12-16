@@ -46,13 +46,15 @@ final class BootStats {
 
     synchronized void endRestart() { restarting = false; }
 
-    // 解码开关由 Kernel 单独提取。其余选项中 --no-qos-nice 不带值，不能跳过下一项。
+    // Decoder flags are extracted by Kernel. The remaining valueless flags must not
+    // consume the next option when parsing the command.
     static int optionWidth(String arg) {
-        return "--no-qos-nice".equals(arg) ? 1 : 2;
+        return "--no-qos-nice".equals(arg) || "--sileo".equals(arg)
+                || "--tweaks".equals(arg) ? 1 : 2;
     }
 
     // ikernel takes option/value pairs up to the guest executable (kernel/main.cpp).
-    // The only exception is --no-qos-nice, which takes no value.
+    // Skip flags that do not take a value.
     static boolean requestsGpu(java.util.List<String> command) {
         boolean gpu = false;
         for (int i = 1; i + 1 < command.size(); ) {

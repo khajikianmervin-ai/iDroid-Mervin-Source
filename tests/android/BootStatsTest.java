@@ -56,6 +56,10 @@ public class BootStatsTest {
             throw new AssertionError("GPU host");
         if (!BootStats.requestsGpu(java.util.Arrays.asList("ikernel", "--no-qos-nice", "--gpu", "@host")))
             throw new AssertionError("GPU host after a flag without a value");
+        if (!BootStats.requestsGpu(java.util.Arrays.asList("ikernel", "--sileo", "--gpu", "@host")))
+            throw new AssertionError("GPU after package flag");
+        if (!BootStats.requestsGpu(java.util.Arrays.asList("ikernel", "--sileo", "--tweaks", "--gpu", "@host")))
+            throw new AssertionError("GPU after tweak flag");
         for (String[] command : new String[][]{
                 {"ikernel", "--no-qos-nice", "--only", "--gpu", "--refresh", "60"},
                 {"ikernel", "--only", "--no-qos-nice", "/bin/example", "--gpu", "socket"},
