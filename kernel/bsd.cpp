@@ -701,6 +701,23 @@ Sys do_fcntl(const uint64_t* a) {
       gp<char>(arg)[len] = '\0';
       return Sys::ok();
     }
+    case 99: {  // F_PUNCHHOLE, fpunchhole_t from Darwin sys/fcntl.h
+      struct Range { uint32_t flags, reserved; int64_t offset, length; } range;
+      int flags = fcntl(fd, F_GETFL);
+      if (flags < 0) return Sys::fail(d::err(errno));
+      if (!copy_in(&range, arg, sizeof range)) return Sys::fail(d::EFAULT_);
+      if ((flags & O_ACCMODE) == O_RDONLY || range.flags || is_log_file(fd)) return Sys::fail(d::EPERM_);
+      if (d::is_macos_sealed_fd(fd)) return Sys::fail(d::EROFS_);
+      struct stat st;
+      if (fstat(fd, &st)) return Sys::fail(d::err(errno));
+      // Use the guest volume's block size (fill_statfs), independent of
+      // the host page size. Linux would silently zero a partial block.
+      if (!S_ISREG(st.st_mode) || range.reserved || range.offset < 0 || range.length < 0 ||
+          range.offset > INT64_MAX - range.length || (range.offset | range.length) % 4096)
+        return Sys::fail(d::EINVAL_);
+      if (!range.length || range.offset >= st.st_size) return Sys::ok();
+      return host(fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, range.offset, range.length));
+    }
     case 48:   // F_NOCACHE
     case 44:   // F_RDADVISE
     case 45:   // F_RDAHEAD
