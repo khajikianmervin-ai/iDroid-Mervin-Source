@@ -1665,7 +1665,18 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         return true;
       }
       auto list = [&](char* buf, size_t size) {
-        if (n == B_flistxattr) return flistxattr(static_cast<int>(a[0]), buf, size);
+        if (n == B_flistxattr) {
+          int fd = static_cast<int>(a[0]);
+          ssize_t result = flistxattr(fd, buf, size);
+          if (result >= 0 || errno != EBADF) return result;
+          // O_SYMLINK uses O_PATH. Follow the proc magic link directly
+          // to the held inode, never resolve the original pathname.
+          int flags = fcntl(fd, F_GETFL);
+          if (flags < 0 || !(flags & O_PATH)) return result;
+          char proc[64];
+          snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+          return listxattr(proc, buf, size);
+        }
         return follow ? listxattr(hp, buf, size) : llistxattr(hp, buf, size);
       };
       // Fetch the host list even for size queries: only guest attributes

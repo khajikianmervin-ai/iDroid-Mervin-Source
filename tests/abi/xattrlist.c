@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <errno.h>
+#include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/xattr.h>
@@ -29,6 +30,17 @@ int main(void) {
     if (!strcmp(names + i, b)) found |= 2;
   }
   REC("names", "bytes %zd both %d", n - initial, found == 3);
+  char link[128];
+  snprintf(link, sizeof link, "%s-link", name);
+  if (symlink(name, link)) return 1;
+  int saved = open(link, O_RDONLY | O_SYMLINK);
+  if (saved < 0 || unlink(link)) return 1;
+  n = flistxattr(saved, names, sizeof names, 0);
+  int target = 0;
+  for (ssize_t i = 0; i < n; i += strlen(names + i) + 1)
+    if (!strcmp(names + i, a)) target = 1;
+  REC("held link", "ok %d target %d", n >= 0, target);
+  close(saved);
   if (unlink(name) || fremovexattr(fd, a, 0)) return 1;
   n = flistxattr(fd, NULL, 0, 0);
   REC("one left", "bytes %zd", n - initial);
