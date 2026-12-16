@@ -91,6 +91,32 @@ static inline float display_choose_refresh_hz(float mode_hz, float live_hz, floa
   return mode_hz;
 }
 
+struct DisplayRefreshState {
+  int32_t display_id;
+  int has_display;
+  float rate_hz;
+};
+
+// Updates refresh-selection state for the active physical display. Switching displays discards
+// the previous display's accepted rate and ignores stale frame-flow state so a slower external
+// display never carries into a faster panel. Sets *switched to 1 when the display ID changes.
+static inline float display_update_refresh_state(struct DisplayRefreshState* st, int32_t display_id,
+                                                 float mode_hz, float live_hz, int capped,
+                                                 int frames_flowing, int* switched) {
+  const int changed = !st->has_display || st->display_id != display_id;
+  if (switched) *switched = changed;
+  const float prev_hz = changed ? 0.0f : st->rate_hz;
+  const int flowing = changed ? 0 : frames_flowing;
+  const float hz = display_choose_refresh_hz(mode_hz, live_hz, prev_hz, capped, flowing);
+  if (changed) {
+    st->display_id = display_id;
+    st->has_display = 1;
+    st->rate_hz = 0.0f;
+  }
+  if (display_refresh_period_ns(hz) > 0) st->rate_hz = hz;
+  return hz;
+}
+
 static inline struct DisplayPacket display_make_refresh_packet(int64_t period_ns) {
   const uint64_t v = period_ns > 0 ? (uint64_t)period_ns : 0;
   struct DisplayPacket p = {

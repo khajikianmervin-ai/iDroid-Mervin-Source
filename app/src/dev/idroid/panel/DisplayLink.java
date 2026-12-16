@@ -101,8 +101,8 @@ final class DisplayLink {
     }
 
     /** The physical display's live presented refresh rate (bounded by its active mode), for ADPF targets. */
-    static void displayRefreshRate(float modeHz, float liveHz, boolean capped) {
-        if (LOADED && (modeHz > 0f || liveHz > 0f)) setDisplayRefreshRate(modeHz, liveHz, capped);
+    static void displayRefreshRate(int displayId, float modeHz, float liveHz, boolean capped) {
+        if (LOADED && (modeHz > 0f || liveHz > 0f)) setDisplayRefreshRate(displayId, modeHz, liveHz, capped);
     }
 
     /**
@@ -165,7 +165,7 @@ final class DisplayLink {
     private static native void setCursorPos(
             int x, int y, int w, int h, int panelW, int panelH, boolean visible);
 
-    private static native void setDisplayRefreshRate(float modeHz, float liveHz, boolean capped);
+    private static native void setDisplayRefreshRate(int displayId, float modeHz, float liveHz, boolean capped);
 
     private DisplayLink() {}
 }

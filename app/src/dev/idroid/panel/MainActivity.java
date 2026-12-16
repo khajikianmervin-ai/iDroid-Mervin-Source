@@ -145,7 +145,9 @@ public final class MainActivity extends Activity {
         android.view.Display.Mode mode = d.getMode();
         float modeHz = mode != null ? mode.getRefreshRate() : 0f;
         float liveHz = d.getRefreshRate();
-        if (modeHz > 0f || liveHz > 0f) DisplayLink.displayRefreshRate(modeHz, liveHz, isDisplayRateCapped());
+        if (modeHz > 0f || liveHz > 0f) {
+            DisplayLink.displayRefreshRate(d.getDisplayId(), modeHz, liveHz, isDisplayRateCapped());
+        }
     }
 
     private Kernel.EndListener end;  // Kernel.onEnd while this activity is the one

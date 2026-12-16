@@ -87,6 +87,33 @@ void test_refresh_rate_selection() {
         "invalid mode and live rate return 0");
 }
 
+void test_display_switch_transitions() {
+  DisplayRefreshState st{};
+  int switched = 0;
+
+  // Active 30 Hz external display (id 2).
+  check(display_update_refresh_state(&st, 2, 30.0f, 30.0f, 0, 1, &switched) == 30.0f && switched == 1,
+        "external 30 Hz display initializes refresh state");
+
+  // Switching back to 120 Hz phone (id 0) while LTPO is idle at 60 Hz must discard 30 Hz and stale flow.
+  check(display_update_refresh_state(&st, 0, 120.0f, 60.0f, 0, 1, &switched) == 120.0f && switched == 1,
+        "switching from 30 Hz external to idle 120 Hz phone restores 120 Hz mode");
+  check(display_update_refresh_state(&st, 0, 120.0f, 60.0f, 0, 0, &switched) == 120.0f && switched == 0,
+        "subsequent idle polls on phone stay at 120 Hz");
+
+  // Same-display active-frame cap relaxes to 60 Hz and holds across a brief idle pause.
+  check(display_update_refresh_state(&st, 0, 120.0f, 60.0f, 0, 1, &switched) == 60.0f && switched == 0,
+        "same-display active-frame cap relaxes to 60 Hz");
+  check(display_update_refresh_state(&st, 0, 120.0f, 60.0f, 0, 0, &switched) == 60.0f && switched == 0,
+        "same-display idle pause keeps 60 Hz cap");
+
+  // Switching from 60 Hz external display to an explicitly capped 120 Hz phone still accepts 60 Hz.
+  check(display_update_refresh_state(&st, 3, 60.0f, 60.0f, 0, 0, &switched) == 60.0f && switched == 1,
+        "60 Hz external display updates state");
+  check(display_update_refresh_state(&st, 0, 120.0f, 60.0f, 1, 0, &switched) == 60.0f && switched == 1,
+        "switching to capped 120 Hz phone accepts 60 Hz");
+}
+
 void test_packet_encoding_and_validation() {
   int64_t parsed = -1;
   const DisplayPacket p60 = display_make_refresh_packet(16666666);
@@ -154,6 +181,7 @@ void test_period_clamping() {
 int main() {
   test_refresh_rate_conversion();
   test_refresh_rate_selection();
+  test_display_switch_transitions();
   test_packet_encoding_and_validation();
   test_period_clamping();
   if (failures) {

@@ -236,9 +236,10 @@ static void send_showing(void) {  // g_lock held
 }
 
 enum { kFlowFrames = 6 };
-static int64_t g_display_sent_ns;           // last kDisplayRefresh period sent on g_client (g_client_lock)
-static int64_t g_frame_times[kFlowFrames];  // recent frame arrival timestamps (g_client_lock)
-static int g_frame_idx;                     // next slot in g_frame_times (g_client_lock)
+static struct DisplayRefreshState g_display_state;  // active display refresh selection state (g_client_lock)
+static int64_t g_display_sent_ns;                   // last kDisplayRefresh period sent on g_client (g_client_lock)
+static int64_t g_frame_times[kFlowFrames];          // recent frame arrival timestamps (g_client_lock)
+static int g_frame_idx;                             // next slot in g_frame_times (g_client_lock)
 
 // True when frames are arriving continuously (>= kFlowFrames in 250 ms, newest within 100 ms).
 static int frames_flowing_locked(int64_t now_ns) {  // g_client_lock held
@@ -1254,13 +1255,18 @@ JNIEXPORT jboolean JNICALL Java_dev_idroid_panel_DisplayLink_listeningNative(JNI
 // Live presented refresh rate of the physical Android display (bounded by its active mode),
 // used to relax ADPF targets under thermal or power caps without reacting to idle LTPO dips.
 JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setDisplayRefreshRate(
-    JNIEnv* env, jclass cls, jfloat mode_hz, jfloat live_hz, jboolean capped) {
+    JNIEnv* env, jclass cls, jint display_id, jfloat mode_hz, jfloat live_hz, jboolean capped) {
   (void)env;
   (void)cls;
   pthread_mutex_lock(&g_client_lock);
-  const float current = atomic_load_explicit(&g_display_rate, memory_order_relaxed);
-  const float hz = display_choose_refresh_hz(mode_hz, live_hz, current, capped ? 1 : 0,
-                                             frames_flowing_locked(mono_ns()));
+  int switched = 0;
+  const float hz = display_update_refresh_state(&g_display_state, display_id, mode_hz, live_hz,
+                                                capped ? 1 : 0, frames_flowing_locked(mono_ns()),
+                                                &switched);
+  if (switched) {
+    memset(g_frame_times, 0, sizeof g_frame_times);
+    g_frame_idx = 0;
+  }
   if (display_refresh_period_ns(hz) > 0) {
     atomic_store_explicit(&g_display_rate, hz, memory_order_relaxed);
     send_display_refresh_locked();
