@@ -90,7 +90,44 @@ static void aliases(void) {
   if (waitpid(child, &st, 0) != child || st) _exit(8);
 }
 
+static volatile sig_atomic_t received;
+static void on_pipe(int sig) { received = 1; }
+
+// A full write to a live pipe must leave a separately sent SIGPIPE alone.
+static void external(void) {
+  signal(SIGPIPE, on_pipe);
+  sigset_t set, old;
+  sigemptyset(&set);
+  sigaddset(&set, SIGPIPE);
+  if (sigprocmask(SIG_BLOCK, &set, &old)) _exit(1);
+  int p[2];
+  char block[4096] = {0};
+  if (pipe(p) || fcntl(p[1], F_SETNOSIGPIPE, 1) || fcntl(p[1], F_SETFL, O_NONBLOCK)) _exit(2);
+  while (write(p[1], block, sizeof block) > 0) {}
+  if (errno != EAGAIN || fcntl(p[1], F_SETFL, 0)) _exit(3);
+  pid_t writer = getpid();
+  pid_t reader = fork();
+  if (reader < 0) _exit(4);
+  if (!reader) {
+    close(p[1]);
+    usleep(30000);
+    if (kill(writer, SIGPIPE)) _exit(5);
+    while (read(p[0], block, sizeof block) > 0) {}
+    _exit(0);
+  }
+  close(p[0]);
+  struct iovec v[] = {{block, 1}, {block, sizeof block - 1}};
+  ssize_t n = writev(p[1], v, 2);
+  close(p[1]);
+  int st;
+  if (waitpid(reader, &st, 0) != reader || st) _exit(6);
+  if (sigprocmask(SIG_SETMASK, &old, NULL)) _exit(7);
+  REC("live writev", "%zd", n);
+  REC("external signal", "%d", (int)received);
+}
+
 int main(void) {
+  abi_child("live pipe", external);
   abi_child("reader shutdown", partial);
   abi_child("concurrent flags", aliases);
   abi_child("write after clear", broken);

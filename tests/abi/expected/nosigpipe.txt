@@ -1,3 +1,6 @@
+live writev: 4096
+external signal: 1
+live pipe: exit 0
 write reader got data: 1
 writev reader got data: 1
 reader shutdown: exit 0

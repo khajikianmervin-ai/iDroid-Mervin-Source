@@ -600,8 +600,8 @@ bool anonymous_pipe(int fd) {
 
 // A broken pipe still reports EPIPE. Block SIGPIPE only for this writer and
 // consume only a newly pending signal before restoring the thread's mask.
-template <typename Write>
-ssize_t pipe_write(int fd, Write op) {
+template <typename Write, typename ShortWrite>
+ssize_t pipe_write(int fd, Write op, ShortWrite short_write) {
   int flags = fcntl(fd, F_GETFL);
   if (flags < 0 || !(flags & O_NOATIME) || !anonymous_pipe(fd)) return op();
   sigset_t set, old, pending;
@@ -617,7 +617,10 @@ ssize_t pipe_write(int fd, Write op) {
   int saved = errno;
   // Linux can signal after copying some bytes when the reader closes during
   // a blocking write. In that case the syscall returns progress, not EPIPE.
-  if (!had && (result > 0 || (result < 0 && saved == EPIPE))) {
+  // A full write cannot generate SIGPIPE: leave any external signal pending.
+  if (!had && ((result < 0 && saved == EPIPE) ||
+               (result > 0 && !sigpending(&pending) && sigismember(&pending, SIGPIPE) &&
+                short_write(static_cast<size_t>(result))))) {
     timespec zero{};
     while (sigtimedwait(&set, nullptr, &zero) < 0 && errno == EINTR) {}
   }
@@ -1532,7 +1535,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         iovec iov{buf, len};
         return net_dgram_write(fd, &iov, 1);
       }
-      long r = pipe_write(fd, [&] { return write(fd, buf, len); });
+      long r = pipe_write(fd, [&] { return write(fd, buf, len); },
+                          [len](size_t written) { return written < len; });
       if (!guarded && r < 0 && errno == EBADF && (fd == 1 || fd == 2)) {
         // stdout/stderr closed by the guest's setup: keep the text in the kernel log.
         logf("[pid %d fd %d] %.*s", proc::self_pid(), fd,
@@ -1603,7 +1607,18 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         }
       }
       if (dgram) return net_dgram_write(fd, v, count);
-      return transfer(fd, true, host(pipe_write(fd, [&] { return writev(fd, v, count); })));
+      auto short_write = [&](size_t written) {
+        // Only consulted on a pending SIGPIPE. The guest may have unmapped the
+        // vector by now. Do not fault or consume a signal on an unreadable one.
+        for (int i = 0; i < count; ++i) {
+          iovec part;
+          if (!copy_in(&part, args[0] + i * sizeof part, sizeof part)) return false;
+          if (part.iov_len > written) return true;
+          written -= part.iov_len;
+        }
+        return false;
+      };
+      return transfer(fd, true, host(pipe_write(fd, [&] { return writev(fd, v, count); }, short_write)));
     }
     case B_guarded_close_np:
     case B_close: case B_close_nocancel: {
