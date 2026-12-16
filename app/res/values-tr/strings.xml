@@ -127,14 +127,6 @@
     <string name="staging_changed">Seçili aygıt veya kurulumu değişti. Hiçbir şey silinmedi.</string>
     <string name="staging_failed">Bazı geçici dosyalar kaldı. Yeniden temizlemeyi deneyin.</string>
 
-    <string name="notice_title">Yavaş bir iPhone bekleyin</string>
-    <string name="notice_banner_title">Bu aygıt iDroid\'in önerdiklerinin altında</string>
-    <string name="notice_banner_body">iOS başlatılır ve kullanılabilir, ancak bazı yerlerde yavaş olur. Bu aygıtta bu beklenen bir durumdur.</string>
-    <string name="notice_cpu">iOS GPU yerine işlemci üzerinde çizer: animasyonlar ve kaydırma takılır, bazı ekranlar veya uygulamalar doğru çizilmeyebilir.</string>
-    <string name="notice_memory">%1$s. 8 GB önerilir: birkaç uygulama açıkken uygulamalar kapanabilir ve bellek azaldığında Android iOS\'u durdurabilir.</string>
-    <string name="notice_expected">Bunlar bu aygıtta beklenen durumlardır, hata değildir. Bir sorun bildirirseniz aygıtın modelini ve belleğini belirtin; böylece gerçek bir hata bunlardan ayırt edilebilir.</string>
-    <string name="notice_continue">Anladım</string>
-
     <string name="first_boot_title">İlk başlatma</string>
     <string name="first_boot_body">iOS\'un ilk başlatması uygulama kayıt defterini ve Ana Ekran\'ı oluşturur. Bu <b>yaklaşık bir dakika</b> sürer. Sonraki başlatmalar daha hızlıdır.\n\n• iDroid\'i açık ve ekranı açık tutun. Son uygulamalardan kaydırarak kapatmayın: bu iOS\'u durdurur.\n• Şarja takmanız daha iyidir: işlemciyi yoğun kullanır.\n• Sol kenardan Android\'in geri hareketi iOS\'un geri hareketidir. Ses tuşları iPhone\'un ses tuşlarıdır.</string>
     <string name="first_boot_body_mac">macOS\'un ilk başlatması LoginWindow\'a önyüklenir ve masaüstü oturumunu oluşturur. Bu <b>yaklaşık bir dakika</b> sürer. Sonraki başlatmalar daha hızlıdır.\n\n• LoginWindow\'da <b>darwin</b> hesabı ve başlangıç parolası <b>darwin</b> ile oturum açın.\n• Dokunma varsayılan olarak doğrudan ekranda çalışır. Üst ortadaki küçük çentik sekmesini aşağı çekin (veya dokunun), Mac çubuğu açılır ve yerel dokunma ile <b>İzleme dörtgeni</b> modu arasında anında geçiş yapabilirsiniz (bir parmak işaretçiyi hareket ettirir, tıklamak için dokunun, sürüklemek için yarım saniye basılı tutup kaydırın, sağ tıklamak veya kaydırmak için iki parmak kullanın).\n• Android klavyesini ve Mac değiştirici tuşlarını üst çubuktan veya sağ alt köşedeki yüzen <b>⌨</b> düğmesinden açın (Ayarlar\'da gizlenebilir).\n• iDroid\'i açık ve ekranı açık tutun. Şarja takmanız daha iyidir: işlemciyi yoğun kullanır.</string>
