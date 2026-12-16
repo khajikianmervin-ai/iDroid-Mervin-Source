@@ -19,6 +19,9 @@ inline constexpr uint32_t kHostPrivName = 0x303;
 inline constexpr uint32_t kClockName = 0x403;
 
 inline constexpr int kMaxTasks = 512;
+// Per-task cap on live Kind::kNormal receive ports for non-launchd tasks (pid != 1):
+// contains a leaking daemon to a quarter of the global port table instead of killing the system.
+inline constexpr uint32_t kMaxTaskRecvPorts = 16384;
 void processor_set_counts(uint32_t& tasks, uint32_t& threads);
 bool port_space_basic_info(int t, uint32_t& table_size, uint32_t& inuse);
 
@@ -33,6 +36,7 @@ void notify_fileport_drop(int task);
 // switch to it in the new process, and its teardown when the process ends.
 // The guest pid of task t (-1: none).
 int32_t pid_of_task(int t);
+void set_task_comm(int task, const char* path_or_comm);
 int task_create_for_spawn(int32_t pid, int parent_task, bool inherit_vm = false);
 void become_task(int task);
 // A late reaper must not destroy another process that reused the slot.
@@ -122,8 +126,8 @@ enum : uint32_t {
 };
 
 // --- name space -------------------------------------------------------------------
-uint32_t port_allocate(uint32_t right);  // MACH_PORT_RIGHT_RECEIVE 1, PORT_SET 3, DEAD_NAME 4
-uint32_t port_construct(uint64_t options_ptr, uint64_t context);
+uint32_t port_allocate(uint32_t right, int* kr_out = nullptr);  // MACH_PORT_RIGHT_RECEIVE 1, PORT_SET 3, DEAD_NAME 4
+uint32_t port_construct(uint64_t options_ptr, uint64_t context, int* kr_out = nullptr);
 int port_destruct(uint32_t name, int32_t srdelta, uint64_t guard);
 int port_destroy(int task, uint32_t name, int32_t expected_pid = -1);
 int port_deallocate(uint32_t name);

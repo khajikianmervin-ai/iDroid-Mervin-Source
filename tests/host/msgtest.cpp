@@ -647,6 +647,344 @@ int main() {
     }
   }
 
+  // mig::kKobjCount must include mig::Kobj::kTaskName (the last kernel-object kind).
+  static_assert(static_cast<int>(mig::Kobj::kTaskName) < mig::kKobjCount,
+                "mig::kKobjCount must cover mig::Kobj::kTaskName");
+  static_assert(mig::kKobjCount == static_cast<int>(mig::Kobj::kCount));
+
+  // MACH_NOTIFY_PORT_DESTROYED (69): replacing or cancelling returns the previous send-once right
+  // (or MACH_PORT_DEAD if the previous notify port died).
+  {
+    const int orig = ipc::current_task();
+    uint32_t tsz = 0, base_inuse = 0, inuse = 0, type = 0;
+    check(ipc::port_space_basic_info(orig, tsz, base_inuse), "port_destroyed previous baseline");
+
+    uint32_t target = ipc::port_allocate(1);
+    uint32_t np1 = ipc::port_allocate(1);
+    uint32_t np2 = ipc::port_allocate(1);
+    uint32_t np3 = ipc::port_allocate(1);
+    uint32_t prev = 0x1234u;
+    check(ipc::port_request_notification(target, 69 /*PORT_DESTROYED*/, 0, np1, 21 /*MAKE_SEND_ONCE*/,
+                                         &prev) == 0 &&
+              prev == 0,
+          "PORT_DESTROYED initial arm returns previous == MACH_PORT_NULL");
+
+    // Replacing returns the previous send-once right to np1.
+    prev = 0;
+    check(ipc::port_request_notification(target, 69, 0, np2, 21 /*MAKE_SEND_ONCE*/, &prev) == 0 &&
+              prev != 0 && prev != ~0u && ipc::port_type(prev, &type) == 0 && type == ipc::TYPE_SEND_ONCE,
+          "PORT_DESTROYED replace returns previous send-once right");
+    check(ipc::port_deallocate(prev) == 0, "deallocate previous PORT_DESTROYED send-once right");
+    uint8_t nbuf[64] = {};
+    uint32_t nsz = 0, nid = 0;
+    check(ipc::receive_into(np1, 2, reinterpret_cast<uint64_t>(nbuf), sizeof nbuf, &nsz) == 0 &&
+              nsz >= 24 && (memcpy(&nid, nbuf + 20, 4), nid == 71 /*MACH_NOTIFY_SEND_ONCE*/),
+          "deallocating replaced PORT_DESTROYED previous notifies np1 with SEND_ONCE");
+    check(ipc::receive_into(np2, 2, reinterpret_cast<uint64_t>(nbuf), sizeof nbuf, &nsz) ==
+              ipc::MACH_RCV_TIMED_OUT,
+          "np2 remains empty while armed as current PORT_DESTROYED target");
+
+    // Cancelling with MACH_PORT_NULL returns the previous send-once right to np2.
+    prev = 0;
+    check(ipc::port_request_notification(target, 69, 0, 0, 18 /*MOVE_SEND_ONCE*/, &prev) == 0 &&
+              prev != 0 && prev != ~0u && ipc::port_type(prev, &type) == 0 && type == ipc::TYPE_SEND_ONCE,
+          "PORT_DESTROYED cancel returns previous send-once right");
+    check(ipc::port_deallocate(prev) == 0, "deallocate cancelled PORT_DESTROYED send-once right");
+    check(ipc::receive_into(np2, 2, reinterpret_cast<uint64_t>(nbuf), sizeof nbuf, &nsz) == 0 &&
+              nsz >= 24 && (memcpy(&nid, nbuf + 20, 4), nid == 71 /*MACH_NOTIFY_SEND_ONCE*/),
+          "deallocating cancelled PORT_DESTROYED previous notifies np2 with SEND_ONCE");
+
+    // Cancelling again when disarmed returns MACH_PORT_NULL.
+    prev = 0x5678u;
+    check(ipc::port_request_notification(target, 69, 0, 0, 18 /*MOVE_SEND_ONCE*/, &prev) == 0 &&
+              prev == 0,
+          "PORT_DESTROYED cancel when unarmed returns MACH_PORT_NULL");
+
+    // If the armed notify port died before cancel, previous is MACH_PORT_DEAD.
+    prev = 0;
+    check(ipc::port_request_notification(target, 69, 0, np3, 21 /*MAKE_SEND_ONCE*/, &prev) == 0 &&
+              prev == 0,
+          "PORT_DESTROYED arm np3");
+    check(ipc::port_destruct(np3, 0, 0) == 0, "destroy np3 while armed for PORT_DESTROYED");
+    check(ipc::port_request_notification(target, 69, 0, 0, 18 /*MOVE_SEND_ONCE*/, &prev) == 0 &&
+              prev == ~0u,
+          "PORT_DESTROYED cancel after notify port died returns MACH_PORT_DEAD");
+    check(ipc::port_deallocate(prev) == 0, "deallocate MACH_PORT_DEAD previous");
+
+    // Target is disarmed: destroying it kills it instead of rescuing to np1/np2.
+    check(ipc::port_destruct(target, 0, 0) == 0, "destroy disarmed target port");
+    check(ipc::receive_into(np1, 2, reinterpret_cast<uint64_t>(nbuf), sizeof nbuf, &nsz) ==
+                  ipc::MACH_RCV_TIMED_OUT &&
+              ipc::receive_into(np2, 2, reinterpret_cast<uint64_t>(nbuf), sizeof nbuf, &nsz) ==
+                  ipc::MACH_RCV_TIMED_OUT,
+          "disarmed target destruction sends no stray PORT_DESTROYED");
+    check(ipc::port_destruct(np1, 0, 0) == 0 && ipc::port_destruct(np2, 0, 0) == 0,
+          "cleanup PORT_DESTROYED test ports");
+    check(ipc::port_space_basic_info(orig, tsz, inuse) && inuse == base_inuse,
+          "PORT_DESTROYED previous tests restore inuse");
+  }
+
+  // Per-task Kind::kNormal receive-port containment (kMaxTaskRecvPorts): non-pid-1 tasks hit
+  // KERN_NO_SPACE (3) without leaking names or ports, other tasks and pid 1 (launchd) keep
+  // allocating, and every receive-right destroy/transfer path decrements recv_ports accurately.
+  {
+    const int orig = ipc::current_task();
+    uint32_t tsz = 0, orig_base = 0, inuse = 0, type = 0;
+    check(ipc::port_space_basic_info(orig, tsz, orig_base), "recv-cap baseline inuse");
+
+    int kr = -1;
+    check(ipc::port_allocate(99, &kr) == 0 && kr == 4 /*KERN_INVALID_ARGUMENT*/,
+          "port_allocate unknown right returns KERN_INVALID_ARGUMENT");
+
+    auto send_port_desc = [](uint32_t dest_tx, uint32_t right_name, uint32_t disp, uint32_t msgid) {
+      uint8_t buf[24 + 4 + 12] = {};
+      uint32_t bits = 0x80000000u | 19 /*COPY_SEND*/;
+      uint32_t sz = sizeof buf, count = 1;
+      memcpy(buf, &bits, 4);
+      memcpy(buf + 4, &sz, 4);
+      memcpy(buf + 8, &dest_tx, 4);
+      memcpy(buf + 20, &msgid, 4);
+      memcpy(buf + 24, &count, 4);
+      memcpy(buf + 28, &right_name, 4);
+      buf[28 + 10] = static_cast<uint8_t>(disp);
+      buf[28 + 11] = 0;  // MACH_MSG_PORT_DESCRIPTOR
+      trap::Ctx ctx{};
+      ipc::MsgArgs a{};
+      a.options = 1;
+      a.bits = bits;
+      a.send_size = sz;
+      a.remote = dest_tx;
+      a.id = msgid;
+      a.buf = reinterpret_cast<uint64_t>(buf);
+      return ipc::mach_msg(ctx, a) == ipc::MACH_MSG_SUCCESS;
+    };
+    auto recv_port_desc = [](uint32_t rx, uint32_t* out_id, uint32_t* out_port) {
+      uint8_t rcv[96] = {};
+      uint32_t osz = 0;
+      if (ipc::receive_into(rx, 2, reinterpret_cast<uint64_t>(rcv), sizeof rcv, &osz) != 0 || osz < 40)
+        return false;
+      if (out_id) memcpy(out_id, rcv + 20, 4);
+      memcpy(out_port, rcv + 28, 4);
+      return *out_port != 0;
+    };
+
+    const int32_t pid_a = 401, pid_b = 402;
+    int task_a = ipc::task_create_for_spawn(pid_a, orig);
+    int task_b = ipc::task_create_for_spawn(pid_b, orig);
+    int task_init = ipc::task_create_for_spawn(1 /*launchd*/, orig);
+    check(task_a >= 0 && task_b >= 0 && task_init >= 0, "create tasks for recv-port cap test");
+    if (task_a >= 0 && task_b >= 0 && task_init >= 0) {
+      ipc::set_task_comm(task_a, "/usr/libexec/homed");
+      ipc::set_task_comm(task_b, "/usr/libexec/peer");
+      ipc::set_task_comm(task_init, "/sbin/launchd");
+
+      static uint32_t a_ports[ipc::kMaxTaskRecvPorts];
+      static uint32_t b_ports[ipc::kMaxTaskRecvPorts];
+
+      // 1. Fill task_a (pid 401) to exact kMaxTaskRecvPorts using port_allocate + port_construct.
+      ipc::become_task(task_a);
+      uint32_t a_base = 0;
+      check(ipc::port_space_basic_info(task_a, tsz, a_base), "task_a baseline inuse");
+      bool fill_a_ok = true;
+      for (uint32_t i = 0; i < ipc::kMaxTaskRecvPorts - 1; ++i) {
+        kr = -1;
+        a_ports[i] = ipc::port_allocate(1, &kr);
+        if (!a_ports[i] || kr != 0) { fill_a_ok = false; break; }
+      }
+      uint32_t cflags = 0x10u;  // MPO_INSERT_SEND_RIGHT
+      kr = -1;
+      a_ports[ipc::kMaxTaskRecvPorts - 1] =
+          ipc::port_construct(reinterpret_cast<uint64_t>(&cflags), 0x1234ull, &kr);
+      if (!a_ports[ipc::kMaxTaskRecvPorts - 1] || kr != 0) fill_a_ok = false;
+      check(fill_a_ok, "non-pid-1 task allocates up to kMaxTaskRecvPorts normal receive ports");
+      check(ipc::port_space_basic_info(task_a, tsz, inuse) &&
+                inuse == a_base + ipc::kMaxTaskRecvPorts,
+            "task_a namespace count matches kMaxTaskRecvPorts");
+
+      // Next port_allocate(1) and port_construct fail with KERN_NO_SPACE (3) and leak no names.
+      kr = -1;
+      check(ipc::port_allocate(1, &kr) == 0 && kr == 3 /*KERN_NO_SPACE*/,
+            "port_allocate(1) at cap returns KERN_NO_SPACE");
+      kr = -1;
+      check(ipc::port_construct(0, 0, &kr) == 0 && kr == 3 /*KERN_NO_SPACE*/,
+            "port_construct at cap returns KERN_NO_SPACE");
+      check(ipc::port_space_basic_info(task_a, tsz, inuse) &&
+                inuse == a_base + ipc::kMaxTaskRecvPorts,
+            "rejected port_allocate/port_construct leave zero leaked names");
+
+      // Port sets and dead names remain allowed when Kind::kNormal receive ports are capped.
+      kr = -1;
+      uint32_t a_pset = ipc::port_allocate(3, &kr);
+      check(a_pset != 0 && kr == 0, "port set allocation still succeeds when receive ports are capped");
+      kr = -1;
+      uint32_t a_dead = ipc::port_allocate(4, &kr);
+      check(a_dead != 0 && kr == 0, "dead name allocation still succeeds when receive ports are capped");
+      check(ipc::port_destroy(task_a, a_pset) == 0 && ipc::port_destroy(task_a, a_dead) == 0,
+            "cleanup task_a port set and dead name");
+
+      // 2. Another non-pid-1 task (task_b) can still allocate while task_a is capped.
+      ipc::become_task(task_b);
+      kr = -1;
+      uint32_t b_bridge = ipc::port_allocate(1, &kr);
+      check(b_bridge != 0 && kr == 0, "sibling task allocates receive port while task_a is capped");
+      kr = -1;
+      uint32_t b_pd = ipc::port_construct(0, 0, &kr);
+      check(b_pd != 0 && kr == 0, "sibling task constructs receive port while task_a is capped");
+
+      // 3. pid 1 (launchd) is exempt from the per-task cap.
+      ipc::become_task(task_init);
+      bool init_ok = true;
+      for (uint32_t i = 0; i < ipc::kMaxTaskRecvPorts + 16; ++i) {
+        kr = -1;
+        uint32_t p = ipc::port_allocate(1, &kr);
+        if (!p || kr != 0) { init_ok = false; break; }
+      }
+      check(init_ok, "pid 1 (launchd) is exempt and allocates past kMaxTaskRecvPorts");
+      ipc::become_task(orig);
+      ipc::task_destroy(task_init, 1);
+      check(ipc::pid_of_task(task_init) == -1, "task_destroy reclaims pid 1 test ports");
+
+      // Helper: while task_a is 1 below cap, allocating 1 succeeds and the next fails KERN_NO_SPACE.
+      auto refill_exact = [&](uint32_t& slot, bool use_construct, const char* label) {
+        int r1 = -1, r2 = -1;
+        slot = use_construct ? ipc::port_construct(0, 0, &r1) : ipc::port_allocate(1, &r1);
+        uint32_t extra = use_construct ? ipc::port_construct(0, 0, &r2) : ipc::port_allocate(1, &r2);
+        check(slot != 0 && r1 == 0 && extra == 0 && r2 == 3 /*KERN_NO_SPACE*/, label);
+      };
+
+      // 4. port_destruct decrements recv_ports by exactly 1.
+      ipc::become_task(task_a);
+      check(ipc::port_destruct(a_ports[0], 0, 0) == 0, "task_a port_destruct frees one slot");
+      refill_exact(a_ports[0], false, "port_destruct decremented recv_ports by exactly 1");
+
+      // 5. port_mod_refs(RECEIVE, -1) decrements recv_ports by exactly 1.
+      check(ipc::port_mod_refs(a_ports[1], 1 /*RECEIVE*/, -1) == 0,
+            "task_a port_mod_refs(RECEIVE, -1) frees one slot");
+      refill_exact(a_ports[1], true, "port_mod_refs(RECEIVE, -1) decremented recv_ports by exactly 1");
+
+      // 6. Same-task port_destroy decrements recv_ports by exactly 1.
+      check(ipc::port_destroy(task_a, a_ports[2]) == 0, "task_a port_destroy frees one slot");
+      refill_exact(a_ports[2], false, "same-task port_destroy decremented recv_ports by exactly 1");
+
+      // 7. Cross-task port_destroy decrements target task's recv_ports by exactly 1.
+      ipc::become_task(task_b);
+      check(ipc::port_destroy(task_a, a_ports[3], pid_a) == 0,
+            "cross-task port_destroy frees one slot in task_a");
+      ipc::become_task(task_a);
+      refill_exact(a_ports[3], false, "cross-task port_destroy decremented recv_ports by exactly 1");
+
+      // 8. MOVE_RECEIVE transfer task_a -> task_b decrements task_a immediately (while in transit)
+      //    and increments task_b upon receive.
+      ipc::become_task(task_b);
+      check(ipc::special_port_set(task_a, 4, b_bridge) == 0, "publish b_bridge to task_a");
+      ipc::become_task(task_a);
+      uint32_t a_to_b = 0;
+      check(ipc::special_port_get(task_a, 4, &a_to_b) == 0 && a_to_b != 0 &&
+                ipc::special_port_set(task_a, 4, 0) == 0,
+            "task_a retrieves b_bridge send right");
+      check(send_port_desc(a_to_b, a_ports[4], 16 /*MOVE_RECEIVE*/, 0x7001),
+            "task_a moves receive right in transit to task_b");
+      refill_exact(a_ports[4], false, "in-transit MOVE_RECEIVE decremented task_a recv_ports by 1");
+      ipc::become_task(task_b);
+      uint32_t got_id = 0, moved_b = 0;
+      check(recv_port_desc(b_bridge, &got_id, &moved_b) && got_id == 0x7001 &&
+                ipc::port_type(moved_b, &type) == 0 && type == ipc::TYPE_RECEIVE,
+            "task_b receives transferred receive right");
+
+      // 9. MOVE_RECEIVE destroyed unread in transit does not double-decrement task_a.
+      kr = -1;
+      uint32_t b_drop = ipc::port_allocate(1, &kr);
+      check(b_drop != 0 && kr == 0 && ipc::special_port_set(task_a, 4, b_drop) == 0,
+            "publish transient drop queue to task_a");
+      ipc::become_task(task_a);
+      uint32_t a_to_drop = 0;
+      check(ipc::special_port_get(task_a, 4, &a_to_drop) == 0 && a_to_drop != 0 &&
+                ipc::special_port_set(task_a, 4, 0) == 0,
+            "task_a retrieves drop queue send right");
+      check(send_port_desc(a_to_drop, a_ports[5], 16 /*MOVE_RECEIVE*/, 0x7002),
+            "task_a moves receive right to soon-destroyed queue");
+      check(ipc::port_deallocate(a_to_drop) == 0, "task_a releases drop queue send right");
+      ipc::become_task(task_b);
+      check(ipc::port_destruct(b_drop, 0, 0) == 0,
+            "task_b destroys queue holding unread MOVE_RECEIVE message");
+      ipc::become_task(task_a);
+      refill_exact(a_ports[5], false,
+                   "destroying unread MOVE_RECEIVE does not double-decrement task_a recv_ports");
+
+      // 10. PORT_DESTROYED rescue from task_a to task_b decrements task_a and increments task_b.
+      // Use a_ports[6] itself to receive a send-once right to task_b's b_pd.
+      check(ipc::special_port_set(task_b, 4, a_ports[6]) == 0, "publish a_ports[6] to task_b");
+      ipc::become_task(task_b);
+      uint32_t b_to_a6 = 0;
+      check(ipc::special_port_get(task_b, 4, &b_to_a6) == 0 && b_to_a6 != 0 &&
+                ipc::special_port_set(task_b, 4, 0) == 0,
+            "task_b retrieves send right to a_ports[6]");
+      check(send_port_desc(b_to_a6, b_pd, 21 /*MAKE_SEND_ONCE*/, 0x7003),
+            "task_b sends MAKE_SEND_ONCE of b_pd to task_a");
+      check(ipc::port_deallocate(b_to_a6) == 0, "task_b drops send right to a_ports[6]");
+      ipc::become_task(task_a);
+      uint32_t a_pd_so = 0, prev_pd = 0;
+      check(recv_port_desc(a_ports[6], &got_id, &a_pd_so) && got_id == 0x7003,
+            "task_a receives send-once right to b_pd");
+      check(ipc::port_request_notification(a_ports[6], 69 /*PORT_DESTROYED*/, 0, a_pd_so,
+                                           18 /*MOVE_SEND_ONCE*/, &prev_pd) == 0 &&
+                prev_pd == 0,
+            "task_a arms PORT_DESTROYED targeting task_b's b_pd");
+      check(ipc::port_destruct(a_ports[6], 0, 0) == 0,
+            "task_a destroys port with PORT_DESTROYED rescue");
+      refill_exact(a_ports[6], false, "PORT_DESTROYED rescue decremented task_a recv_ports by 1");
+      check(ipc::port_deallocate(a_to_b) == 0, "task_a drops b_bridge send right");
+
+      // Verify task_b receives the rescued port and BOTH moved_b + rescued_b count toward task_b's cap.
+      ipc::become_task(task_b);
+      uint32_t rescued_b = 0;
+      check(recv_port_desc(b_pd, &got_id, &rescued_b) && got_id == 69 &&
+                ipc::port_type(rescued_b, &type) == 0 && type == ipc::TYPE_RECEIVE,
+            "task_b receives rescued receive right via PORT_DESTROYED");
+      // task_b currently holds 4 live Kind::kNormal receive ports: b_bridge, b_pd, moved_b, rescued_b.
+      constexpr uint32_t kExistingB = 4;
+      bool fill_b_ok = true;
+      for (uint32_t i = 0; i < ipc::kMaxTaskRecvPorts - kExistingB; ++i) {
+        kr = -1;
+        b_ports[i] = ipc::port_allocate(1, &kr);
+        if (!b_ports[i] || kr != 0) { fill_b_ok = false; break; }
+      }
+      kr = -1;
+      uint32_t b_over = ipc::port_allocate(1, &kr);
+      check(fill_b_ok && b_over == 0 && kr == 3 /*KERN_NO_SPACE*/,
+            "transferred and rescued receive rights count accurately toward receiver's cap");
+      check(ipc::port_destruct(rescued_b, 0, 0) == 0, "task_b destroys rescued port");
+      kr = -1;
+      uint32_t b_after = ipc::port_allocate(1, &kr);
+      int kr2 = -1;
+      uint32_t b_over2 = ipc::port_allocate(1, &kr2);
+      check(b_after != 0 && kr == 0 && b_over2 == 0 && kr2 == 3 /*KERN_NO_SPACE*/,
+            "destroying rescued port frees exactly 1 slot in receiver");
+      check(ipc::port_destruct(moved_b, 0, 0) == 0 && ipc::port_destruct(b_after, 0, 0) == 0 &&
+                ipc::port_destruct(b_bridge, 0, 0) == 0 && ipc::port_destruct(b_pd, 0, 0) == 0,
+            "cleanup task_b named ports");
+
+      // 11. task_destroy reclaims all ports and resets slot state for reuse.
+      ipc::become_task(orig);
+      ipc::task_destroy(task_a, pid_a);
+      ipc::task_destroy(task_b, pid_b);
+      check(ipc::pid_of_task(task_a) == -1 && ipc::pid_of_task(task_b) == -1,
+            "task_destroy tears down capped tasks cleanly");
+      int task_reused = ipc::task_create_for_spawn(403, orig);
+      check(task_reused >= 0, "create task reusing retired slot");
+      if (task_reused >= 0) {
+        ipc::become_task(task_reused);
+        kr = -1;
+        uint32_t rp = ipc::port_allocate(1, &kr);
+        check(rp != 0 && kr == 0, "reused task slot starts with recv_ports == 0 and allocates cleanly");
+        ipc::become_task(orig);
+        ipc::task_destroy(task_reused, 403);
+      }
+    }
+    check(ipc::port_space_basic_info(orig, tsz, inuse) && inuse == orig_base,
+          "recv-port containment tests restore orig inuse");
+  }
+
   // A signal has given the wait its answer by the time the semaphore is destroyed, whether or
   // not the waiter has run since. Only who was not signaled is terminated.
   check_sem_rounds(1, [](uint32_t sem) { ipc::semaphore_signal(sem, false); ipc::semaphore_destroy(sem); }, 1, 0,

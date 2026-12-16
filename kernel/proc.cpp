@@ -428,6 +428,7 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
     const char* base = strrchr(resolved, '/');
     prctl(PR_SET_NAME, base ? base + 1 : resolved, 0, 0, 0);
     log_program(base ? base + 1 : resolved);
+    ipc::set_task_comm(ipc::current_task(), base ? base + 1 : resolved);
   }
 
   ILOG(kLoad, "exec %s: fd0 %s", resolved, fcntl(0, F_GETFD) >= 0 ? "open" : "closed");
@@ -1068,6 +1069,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     snprintf(p.path, sizeof p.path, "%s", spawn_path);
     set_comm(p, spawn_path);
   }
+  if (!setexec) ipc::set_task_comm(slot, spawn_path);
 
   // Port actions: special ports for the child (TASK_BOOTSTRAP_PORT, ...).
   if (pa) {
