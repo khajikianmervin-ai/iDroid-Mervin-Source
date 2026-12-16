@@ -94,8 +94,23 @@ struct Local {
   bool in_ram;
   uint64_t ram_at;
 };
+struct OrphanMapping {
+  uint64_t addr, len;
+};
 std::mutex g_local_lock;
 std::vector<Local> g_local;
+std::vector<OrphanMapping> g_fork_orphans;
+
+void collect_fork_orphans_locked() {
+  for (size_t i = g_local.size(); i > 0; --i) {
+    Local& l = g_local[i - 1];
+    l.busy = 0;
+    if (l.refs <= 0) {
+      g_fork_orphans.push_back({l.addr, l.len});
+      g_local.erase(g_local.begin() + static_cast<long>(i - 1));
+    }
+  }
+}
 
 void file_of(uint32_t id, char* out, size_t cap) {
   snprintf(out, cap, "%s/ios-%u", path::shm_dir(), id);
@@ -724,8 +739,8 @@ struct SurfacePin {
     if (pinned) drop_global(id);
   }
 
+  // Callers check state_addr != 0 before updating or reading attachment metadata.
   uint32_t bump_attach_state(uint32_t size) const {
-    if (!state_addr) return 3;
     uint32_t cur = word(state_addr, kStAttachSeed)->load();
     uint32_t seed = (cur | 1u) + 2u;
     word(state_addr, kStAttachSize)->store(size);
@@ -734,7 +749,6 @@ struct SurfacePin {
   }
 
   uint32_t read_attach_seed() const {
-    if (!state_addr) return 3;
     uint32_t s = word(state_addr, kStAttachSeed)->load();
     return s ? s : 3;
   }
@@ -951,23 +965,41 @@ static std::atomic<uint32_t> g_fallbacks_logged{0};
 void reset() {
   new (&g_local_lock) std::mutex();
   g_local.clear();
+  g_fork_orphans.clear();
   g_fails_logged = 0;
   g_fallbacks_logged = 0;
 }
 
+void before_fork() {
+  g_local_lock.lock();
+  size_t orphans = 0;
+  for (const auto& l : g_local)
+    if (l.refs <= 0) ++orphans;
+  if (orphans > 0) g_fork_orphans.reserve(g_fork_orphans.size() + orphans);
+}
+
+void after_fork(bool child) {
+  if (child) collect_fork_orphans_locked();
+  g_local_lock.unlock();
+}
+
 void reset_after_fork() {
-  // Held, perhaps, by a thread of the parent's that is not here.
+  // Held, perhaps, by another thread on execve (which does not run before_fork).
+  // Never call vm::release() here: inherited VM/memobj locks are not reset until
+  // trap::reset_sync_after_fork(), and spawn/exec paths drop the address space in reset().
   new (&g_local_lock) std::mutex();
-  for (size_t i = g_local.size(); i > 0; --i) {
-    Local& l = g_local[i - 1];
-    l.busy = 0;
-    if (l.refs <= 0) {
-      vm::release(l.addr, l.len);
-      g_local.erase(g_local.begin() + static_cast<long>(i - 1));
-    }
-  }
+  collect_fork_orphans_locked();
   g_fails_logged = 0;
   g_fallbacks_logged = 0;
+}
+
+void finish_fork_cleanup() {
+  std::vector<OrphanMapping> orphans;
+  {
+    std::lock_guard<std::mutex> hold(g_local_lock);
+    orphans.swap(g_fork_orphans);
+  }
+  for (const auto& o : orphans) vm::release(o.addr, o.len);
 }
 
 // A surface that could not be made: a picture that stays blank (a wallpaper, a widget, a
@@ -1129,6 +1161,7 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       {
         SurfacePin pin(id);
         if (!pin.pinned) return kIOReturnNotFound;
+        if (!pin.state_addr) return kIOReturnNoMemory;
         shm::Hold kh(kv_lock_for(id));
         std::vector<KvEntry> entries;
         if (kv_load(id, entries) == KvLoadStatus::kError) return kIOReturnNoMemory;
@@ -1160,6 +1193,7 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       {
         SurfacePin pin(id);
         if (!pin.pinned) return kIOReturnNotFound;
+        if (!pin.state_addr) return kIOReturnNoMemory;
         shm::Hold kh(kv_lock_for(id));
         seed = pin.read_attach_seed();
         if (kv_load(id, entries) == KvLoadStatus::kError) return kIOReturnNoMemory;
@@ -1193,6 +1227,7 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       {
         SurfacePin pin(id);
         if (!pin.pinned) return kIOReturnNotFound;
+        if (!pin.state_addr) return kIOReturnNoMemory;
         shm::Hold kh(kv_lock_for(id));
         std::vector<KvEntry> entries;
         if (!key.empty()) {

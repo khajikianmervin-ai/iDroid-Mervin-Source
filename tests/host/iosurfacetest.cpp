@@ -9,6 +9,7 @@
 #include <pthread.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -80,11 +81,19 @@ void Lock::unlock() {
 }
 }  // namespace shm
 namespace vm {
+static std::atomic<int> g_release_calls{0};
+static std::atomic<uint64_t> g_last_released_addr{0};
+static std::atomic<uint64_t> g_last_released_len{0};
 uint64_t allocate(uint64_t len, uint64_t, uint64_t) {
   void* p = mmap(nullptr, len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   return p == MAP_FAILED ? 0 : reinterpret_cast<uint64_t>(p);
 }
-void release(uint64_t addr, uint64_t len) { munmap(reinterpret_cast<void*>(addr), len); }
+void release(uint64_t addr, uint64_t len) {
+  g_last_released_addr.store(addr, std::memory_order_relaxed);
+  g_last_released_len.store(len, std::memory_order_relaxed);
+  g_release_calls.fetch_add(1, std::memory_order_relaxed);
+  munmap(reinterpret_cast<void*>(addr), len);
+}
 }  // namespace vm
 namespace ipc {
 uint32_t g_next_port = 0;
@@ -1527,6 +1536,273 @@ int main() {
               check(gone_final && kv_gone, "releasing final surviving port cleans up surface and KV file");
             }
           }
+        }
+      }
+    }
+
+    // Forking while an in-flight KV op keeps an orphaned (refs == 0, busy > 0) mapping in
+    // g_local must defer vm::release() in the child until finish_fork_cleanup() runs after
+    // VM/memobj locks are reset, and skip vm::release() completely on spawn/exec reset().
+    {
+      iosurface::Props p{};
+      p.width = p.height = 16;
+      p.pixel_format = 0x42475241;
+      std::vector<uint64_t> out;
+      std::vector<uint8_t> made, looked;
+      check(iosurface::method(0, {}, "", &p, out, made) == 0 && made.size() >= 0x28,
+            "create surface for fork orphan mapping cleanup check");
+      if (made.size() >= 0x28) {
+        uint64_t state_addr = 0, alloc_size = 0;
+        uint32_t fid = 0;
+        memcpy(&state_addr, made.data() + 0x08, 8);
+        memcpy(&fid, made.data() + 0x18, 4);
+        memcpy(&alloc_size, made.data() + 0x20, 8);
+        const uint64_t expected_len = vm::kPage + alloc_size;
+        const uint64_t rel[6] = {fid};
+        char fifo_path[320];
+        snprintf(fifo_path, sizeof fifo_path, "%s/ios-%u-kv", path::g_shm_dir, fid);
+        unlink(fifo_path);
+        alarm(30);
+        const bool fifo_ok = mkfifo(fifo_path, 0600) == 0;
+        check(fifo_ok, "create FIFO for fork orphan mapping cleanup check");
+        if (!fifo_ok) {
+          alarm(0);
+          iosurface::trap(5, rel);
+        } else {
+          const uint64_t base_acq = shm::g_lock_acquires.load(std::memory_order_relaxed);
+          struct ForkArg {
+            std::string arg;
+            std::atomic<bool> done{false};
+            int32_t rc = -1;
+          } fa{make_set_one(fid, "ForkK", "ForkV")};
+          auto fn = +[](void* vp) -> void* {
+            auto* a = static_cast<ForkArg*>(vp);
+            std::vector<uint64_t> lo;
+            std::vector<uint8_t> lrep;
+            a->rc = iosurface::method(9, {}, a->arg, nullptr, lo, lrep);
+            a->done.store(true, std::memory_order_release);
+            return nullptr;
+          };
+          pthread_t th;
+          const bool th_ok = pthread_create(&th, nullptr, fn, &fa) == 0;
+          if (!th_ok) {
+            unlink(fifo_path);
+            alarm(0);
+            iosurface::trap(5, rel);
+            check(false, "fork child defers orphaned mapping release until finish_fork_cleanup");
+          } else {
+            bool entered_kv = false;
+            for (int i = 0; i < 2000; ++i) {
+              if (shm::g_lock_acquires.load(std::memory_order_relaxed) >= base_acq + 2 &&
+                  shm::g_locks_held.load(std::memory_order_relaxed) >= 1) {
+                entered_kv = true;
+                break;
+              }
+              usleep(1000);
+            }
+            usleep(5000);
+
+            constexpr uint64_t kNotFound = 0xe00002f0u;
+            const int rel_before = vm::g_release_calls.load(std::memory_order_relaxed);
+            const uint64_t trap5_rc = iosurface::trap(5, rel);
+            const uint64_t trap4_rc = iosurface::trap(4, rel);
+            const bool detach_deferred = vm::g_release_calls.load(std::memory_order_relaxed) == rel_before;
+
+            fflush(stdout);
+            fflush(stderr);
+            iosurface::before_fork();
+            pid_t plain_child = ::fork();
+            iosurface::after_fork(plain_child == 0);
+            if (plain_child == 0) {
+              alarm(15);
+              bool cok = vm::g_release_calls.load(std::memory_order_relaxed) == rel_before;
+              iosurface::reset_after_fork();
+              cok = cok && vm::g_release_calls.load(std::memory_order_relaxed) == rel_before;
+              cok = cok && iosurface::trap(4, rel) == kNotFound && iosurface::trap(5, rel) == kNotFound;
+              iosurface::finish_fork_cleanup();
+              cok = cok && vm::g_release_calls.load(std::memory_order_relaxed) == rel_before + 1 &&
+                    vm::g_last_released_addr.load(std::memory_order_relaxed) == state_addr &&
+                    vm::g_last_released_len.load(std::memory_order_relaxed) == expected_len;
+              iosurface::finish_fork_cleanup();
+              cok = cok && vm::g_release_calls.load(std::memory_order_relaxed) == rel_before + 1;
+              _exit(cok ? 0 : 1);
+            }
+            int st1 = 0;
+            bool plain_ok = false;
+            if (plain_child > 0) {
+              while (waitpid(plain_child, &st1, 0) < 0 && errno == EINTR) {}
+              plain_ok = WIFEXITED(st1) && WEXITSTATUS(st1) == 0;
+            }
+
+            fflush(stdout);
+            fflush(stderr);
+            iosurface::before_fork();
+            pid_t spawn_child = ::fork();
+            iosurface::after_fork(spawn_child == 0);
+            if (spawn_child == 0) {
+              alarm(15);
+              iosurface::reset_after_fork();
+              bool cok = vm::g_release_calls.load(std::memory_order_relaxed) == rel_before;
+              iosurface::reset();
+              cok = cok && vm::g_release_calls.load(std::memory_order_relaxed) == rel_before;
+              iosurface::finish_fork_cleanup();
+              cok = cok && vm::g_release_calls.load(std::memory_order_relaxed) == rel_before;
+              _exit(cok ? 0 : 1);
+            }
+            int st2 = 0;
+            bool spawn_ok = false;
+            if (spawn_child > 0) {
+              while (waitpid(spawn_child, &st2, 0) < 0 && errno == EINTR) {}
+              spawn_ok = WIFEXITED(st2) && WEXITSTATUS(st2) == 0;
+            }
+
+            const bool parent_still_pinned =
+                vm::g_release_calls.load(std::memory_order_relaxed) == rel_before &&
+                !fa.done.load(std::memory_order_acquire);
+            const bool unblocked = unblock_fifo(fifo_path);
+            pthread_join(th, nullptr);
+            alarm(0);
+
+            const bool parent_released =
+                vm::g_release_calls.load(std::memory_order_relaxed) == rel_before + 1 &&
+                vm::g_last_released_addr.load(std::memory_order_relaxed) == state_addr &&
+                vm::g_last_released_len.load(std::memory_order_relaxed) == expected_len;
+            const bool gone_after =
+                iosurface::method(4, {fid}, "", nullptr, out, looked) == static_cast<int32_t>(0xe00002f0);
+            const bool kv_cleaned = access(fifo_path, F_OK) != 0 && errno == ENOENT;
+            const bool quiesce_released = shm::g_quiesce_active.load(std::memory_order_relaxed) == 0;
+            check(entered_kv && trap5_rc == 0 && trap4_rc == kNotFound && detach_deferred && plain_ok &&
+                      spawn_ok && parent_still_pinned && unblocked && fa.rc == 0 && parent_released &&
+                      gone_after && kv_cleaned && quiesce_released,
+                  "fork child defers orphaned mapping release until finish_fork_cleanup and skips it on reset");
+          }
+        }
+      }
+    }
+
+    // When a surviving port keeps a surface alive without a local mapping and the fallback
+    // state-page mapping fails, selectors 9, 10, and 11 must fail with kIOReturnNoMemory
+    // without touching the KV file, kStAttachSeed, kStAttachSize, or leaking global refs.
+    {
+      auto read_all_bytes = [](const char* path, std::vector<uint8_t>& dst) {
+        dst.clear();
+        int fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return false;
+        uint8_t buf[512];
+        while (true) {
+          ssize_t n = read(fd, buf, sizeof buf);
+          if (n < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return false;
+          }
+          if (n == 0) break;
+          dst.insert(dst.end(), buf, buf + n);
+        }
+        close(fd);
+        return true;
+      };
+
+      iosurface::Props p{};
+      p.width = p.height = 16;
+      p.pixel_format = 0x42475241;
+      std::vector<uint64_t> out(1, 0);
+      std::vector<uint8_t> made, looked, rep;
+      check(iosurface::method(0, {}, "", &p, out, made) == 0 && made.size() >= 0x1c,
+            "create surface for failed fallback state-mapping check");
+      if (made.size() >= 0x1c) {
+        uint64_t st0 = 0;
+        uint32_t msid = 0;
+        memcpy(&st0, made.data() + 0x08, 8);
+        memcpy(&msid, made.data() + 0x18, 4);
+        const uint64_t rel[6] = {msid};
+        const bool set_v1 =
+            iosurface::method(9, {}, make_set_one(msid, "PersistK", "PersistV1"), nullptr, out, rep) == 0;
+        const bool set_v2 =
+            iosurface::method(9, {}, make_set_one(msid, "PersistK", "PersistV2"), nullptr, out, rep) == 0;
+        uint32_t seed_before = 0, size_before = 0;
+        if (st0) {
+          memcpy(&seed_before, reinterpret_cast<const uint8_t*>(st0 + 0x20), 4);
+          memcpy(&size_before, reinterpret_cast<const uint8_t*>(st0 + 0x28), 4);
+        }
+        ipc::g_next_port = 13;
+        const bool port_ok = iosurface::method(35, {msid}, "", nullptr, out, looked) == 0 && out[0] == 13;
+        ipc::g_next_port = 0;
+        const bool dropped_local = port_ok && iosurface::trap(5, rel) == 0;
+
+        if (!dropped_local) {
+          if (!port_ok) iosurface::trap(5, rel);
+          else iosurface::port_gone(msid);
+          check(false, "failed fallback state-page mapping rejects KV calls without mutating KV or state");
+        } else {
+          // Confirm unmapped selector 10 succeeds and sees the real seed while ios-<id> is intact.
+          rep.clear();
+          const bool get_unmapped_ok =
+              iosurface::method(10, {}, make_key_arg(msid, "PersistK"), nullptr, out, rep) == 0 &&
+              reply_has(rep, "PersistV2");
+          uint32_t unmapped_seed = 0;
+          if (rep.size() >= 4) memcpy(&unmapped_seed, rep.data(), 4);
+
+          char state_path[320], bak_path[320], kv_path[320];
+          snprintf(state_path, sizeof state_path, "%s/ios-%u", path::g_shm_dir, msid);
+          snprintf(bak_path, sizeof bak_path, "%s/ios-%u.bak", path::g_shm_dir, msid);
+          snprintf(kv_path, sizeof kv_path, "%s/ios-%u-kv", path::g_shm_dir, msid);
+
+          std::vector<uint8_t> kv_before, kv_after;
+          const bool read_before = read_all_bytes(kv_path, kv_before) && !kv_before.empty();
+          const bool moved_aside = rename(state_path, bak_path) == 0;
+
+          constexpr int32_t kNoMemory = static_cast<int32_t>(0xe00002bd);
+          constexpr int32_t kNotFound = static_cast<int32_t>(0xe00002f0);
+          bool rejected_ok = false;
+          if (moved_aside) {
+            const int32_t rc_set1 =
+                iosurface::method(9, {}, make_set_one(msid, "BlockedK", "BlockedV"), nullptr, out, rep);
+            const int32_t rc_set_dict =
+                iosurface::method(9, {}, make_set_dict(msid, {{"PersistK", "Corrupted"}}), nullptr, out, rep);
+            const int32_t rc_get1 = iosurface::method(10, {}, make_key_arg(msid, "PersistK"), nullptr, out, rep);
+            const int32_t rc_get_all = iosurface::method(10, {}, make_key_arg(msid, ""), nullptr, out, rep);
+            const int32_t rc_rm1 = iosurface::method(11, {}, make_key_arg(msid, "PersistK"), nullptr, out, rep);
+            const int32_t rc_rm_all = iosurface::method(11, {}, make_key_arg(msid, ""), nullptr, out, rep);
+            const bool read_after = read_all_bytes(kv_path, kv_after);
+            rejected_ok = rc_set1 == kNoMemory && rc_set_dict == kNoMemory && rc_get1 == kNoMemory &&
+                          rc_get_all == kNoMemory && rc_rm1 == kNoMemory && rc_rm_all == kNoMemory &&
+                          read_after && kv_after == kv_before;
+            rename(bak_path, state_path);
+          }
+
+          looked.clear();
+          const bool relooked =
+              iosurface::method(4, {msid}, "", nullptr, out, looked) == 0 && looked.size() >= 0x1c;
+          uint64_t st1 = 0;
+          uint32_t seed_after = 0, size_after = 0;
+          if (relooked) {
+            memcpy(&st1, looked.data() + 0x08, 8);
+            if (st1) {
+              memcpy(&seed_after, reinterpret_cast<const uint8_t*>(st1 + 0x20), 4);
+              memcpy(&size_after, reinterpret_cast<const uint8_t*>(st1 + 0x28), 4);
+            }
+          }
+          std::vector<uint8_t> keep_rep, blocked_rep;
+          const bool keep_ok =
+              iosurface::method(10, {}, make_key_arg(msid, "PersistK"), nullptr, out, keep_rep) == 0 &&
+              reply_has(keep_rep, "PersistV2");
+          uint32_t keep_seed = 0;
+          if (keep_rep.size() >= 4) memcpy(&keep_seed, keep_rep.data(), 4);
+          const bool blocked_absent =
+              iosurface::method(10, {}, make_key_arg(msid, "BlockedK"), nullptr, out, blocked_rep) == 0 &&
+              blocked_rep.empty();
+
+          if (relooked) iosurface::trap(5, rel);
+          iosurface::port_gone(msid);
+          const bool gone_final = iosurface::method(4, {msid}, "", nullptr, out, looked) == kNotFound;
+          const bool files_gone = access(state_path, F_OK) != 0 && errno == ENOENT &&
+                                  access(kv_path, F_OK) != 0 && errno == ENOENT;
+          check(set_v1 && set_v2 && seed_before == 5 && size_before > 0 && get_unmapped_ok &&
+                    unmapped_seed == seed_before && read_before && moved_aside && rejected_ok &&
+                    relooked && seed_after == seed_before && size_after == size_before && keep_ok &&
+                    keep_seed == seed_before && blocked_absent && gone_final && files_gone,
+                "failed fallback state-page mapping rejects KV calls without mutating KV or state");
         }
       }
     }
