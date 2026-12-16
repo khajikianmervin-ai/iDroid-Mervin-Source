@@ -241,14 +241,17 @@ final class UpdateCheck {
             int code = h.getResponseCode();
             if (code == 304 && etag != null) return null;
             if (code != 200) throw new IOException("HTTP " + code);
-            prefs(c).edit().putString(FEED_ETAG, h.getHeaderField("ETag")).apply();
+            UpdateFeed feed;
             try (InputStream in = h.getInputStream()) {
-                return UpdateFeed.read(in);
+                feed = UpdateFeed.read(in);
             } catch (IOException e) {
                 throw e;
             } catch (Exception e) {  // the parser's word for a feed that is not one
                 throw new IOException("the feed is not read", e);
             }
+            // Only once the feed is read: the ETag then names the entry that is kept of it.
+            prefs(c).edit().putString(FEED_ETAG, h.getHeaderField("ETag")).apply();
+            return feed;
         } finally {
             h.disconnect();
         }
@@ -422,7 +425,7 @@ final class UpdateCheck {
         h.setRequestProperty("User-Agent", "iDroid/" + current);
         try {
             int code = h.getResponseCode();
-            if (code == 403 && "0".equals(h.getHeaderField("X-RateLimit-Remaining"))) throw new Limited();
+            if ((code == 403 || code == 429) && "0".equals(h.getHeaderField("X-RateLimit-Remaining"))) throw new Limited();
             if (code != 200) throw new java.io.IOException("HTTP " + code);
             JSONObject j = new JSONObject(read(h.getInputStream()));
             String tag = j.getString("tag_name");
