@@ -6,7 +6,9 @@
 // sets it: deallocate is true for a virtual copy and false for a physical one
 // (mach_msg_destroy frees the memory only when it is true).
 //   scripts/test-host.sh
+#include <poll.h>
 #include <pthread.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -302,35 +304,67 @@ static bool send_right(uint32_t port, uint32_t right, uint8_t disposition) {
   return ipc::mach_msg(ctx, a) == ipc::MACH_MSG_SUCCESS;
 }
 
-// A thread blocked receiving on `name` (no timeout) in whatever task this process is.
-struct BlockedRecv {
-  uint32_t name;
-  std::atomic<bool> done{false};
-  std::atomic<uint64_t> result{~0ull};
-};
-
-static void* blocked_recv(void* arg) {
-  BlockedRecv& b = *static_cast<BlockedRecv*>(arg);
-  uint8_t rcv[128] = {};
-  trap::Ctx ctx{};
-  ipc::MsgArgs a{};
-  a.options = 2;  // MACH_RCV_MSG, no timeout
-  a.buf = reinterpret_cast<uint64_t>(rcv);
-  a.rcv_size = sizeof rcv;
-  a.rcv_name = b.name;
-  b.result.store(ipc::mach_msg(ctx, a), std::memory_order_release);
-  b.done.store(true, std::memory_order_release);
-  return nullptr;
-}
-
-static bool wait_flag(const std::atomic<bool>& f, int ms) {
-  for (int i = 0; i < ms / 5 && !f.load(std::memory_order_acquire); ++i) usleep(5000);
-  return f.load(std::memory_order_acquire);
+// A child process (task `child`, sharing the IPC tables) blocks receiving on a port of its
+// own with no timeout; this process, as the broker, extracts that port's receive right. The
+// child's receiver must wake, without another message, and find the name no longer its
+// receive right. Run before any helper thread starts, so the fork copies none mid-lock.
+static void blocked_receiver_wakes() {
+  const int me = ipc::current_task();
+  const int32_t cpid = 612;
+  int child = ipc::task_create_for_spawn(cpid, me);
+  int named[2], done[2];
+  if (child < 0 || pipe(named) || pipe(done)) {
+    check(false, "xwake: a child task and pipes");
+    return;
+  }
+  pid_t pid = fork();
+  if (pid == 0) {
+    ipc::become_task(child);
+    uint32_t name = ipc::port_allocate(1);
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    if (write(named[1], &name, sizeof name) != sizeof name) _exit(2);
+    uint8_t rcv[128] = {};
+    trap::Ctx ctx{};
+    ipc::MsgArgs a{};
+    a.options = 2;  // MACH_RCV_MSG, no timeout
+    a.buf = reinterpret_cast<uint64_t>(rcv);
+    a.rcv_size = sizeof rcv;
+    a.rcv_name = name;
+    uint64_t r[2] = {ipc::mach_msg(ctx, a), 0};
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    r[1] = static_cast<uint64_t>((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000);
+    if (write(done[1], r, sizeof r) != sizeof r) _exit(2);
+    _exit(0);
+  }
+  uint32_t name = 0, out = 0, disp = 0;
+  check(pid > 0 && read(named[0], &name, sizeof name) == sizeof name && name, "xwake: the child names its port");
+  usleep(300000);  // the child's receiver is asleep on the port by now
+  check(ipc::port_extract_right(child, cpid, name, 16 /*MOVE_RECEIVE*/, &out, &disp) == 0 && disp == 16,
+        "xwake: the broker extracts the receive right");
+  uint64_t r[2] = {};
+  struct pollfd pf = {done[0], POLLIN, 0};
+  bool woke = poll(&pf, 1, 2000) == 1 && read(done[0], r, sizeof r) == sizeof r;
+  check(woke && r[0] == ipc::MACH_RCV_INVALID_NAME && r[1] >= 250,
+        "xwake: the child's blocked receiver returns MACH_RCV_INVALID_NAME without a message");
+  if (!woke) {
+    send_empty(out, 0x7474);  // unblock it, to reap it
+    poll(&pf, 1, 2000);
+  }
+  if (pid > 0) {
+    int st = 0;
+    if (!woke) kill(pid, SIGKILL);
+    waitpid(pid, &st, 0);
+  }
+  ipc::port_destroy(me, out);
+  ipc::task_destroy(child, cpid);
+  close(named[0]); close(named[1]); close(done[0]); close(done[1]);
 }
 
 int main() {
   shm::init();
   ipc::init(static_cast<int32_t>(getpid()));
+  blocked_receiver_wakes();
   uint32_t port = ipc::port_allocate(1);  // MACH_PORT_RIGHT_RECEIVE
 
   Received virt = roundtrip(port, 1, 64);  // MACH_MSG_VIRTUAL_COPY
@@ -1524,41 +1558,6 @@ int main() {
               refs == 1,
           "xname: MACH_PORT_NULL as the task is KERN_INVALID_TASK");
     ipc::become_task(me);
-    ipc::task_destroy(broker, bpid);
-  }
-
-  // A child thread blocked receiving on its port when the broker extracts the receive right:
-  // it wakes and finds the port no longer its own, without another message.
-  {
-    const int me = ipc::current_task();
-    const int32_t bpid = 611, cpid = 612;
-    uint32_t out = 0, disp = 0;
-    int broker = ipc::task_create_for_spawn(bpid, me);
-    int child = ipc::task_create_for_spawn(cpid, me);
-    ipc::become_task(broker);
-    uint32_t tp = ipc::task_port_name(child, cpid);
-    ipc::become_task(child);
-    BlockedRecv b;
-    b.name = ipc::port_allocate(1);
-    pthread_t th;
-    pthread_create(&th, nullptr, blocked_recv, &b);
-    usleep(100000);
-    check(!b.done.load(std::memory_order_acquire), "xwake: the child's receiver is blocked");
-    ipc::become_task(broker);
-    check(ipc::port_extract_right(child, cpid, b.name, 16 /*MOVE_RECEIVE*/, &out, &disp) == 0 && disp == 16,
-          "xwake: the broker extracts the receive right");
-    bool woke = wait_flag(b.done, 2000);
-    check(woke && b.result.load(std::memory_order_acquire) != ipc::MACH_MSG_SUCCESS,
-          "xwake: the blocked receiver returns an error without a message");
-    if (!woke) {
-      send_empty(out, 0x7474);  // unblock it to join
-      wait_flag(b.done, 2000);
-    }
-    pthread_join(th, nullptr);
-    ipc::port_destroy(broker, out);
-    ipc::port_deallocate(tp);
-    ipc::become_task(me);
-    ipc::task_destroy(child, cpid);
     ipc::task_destroy(broker, bpid);
   }
 
