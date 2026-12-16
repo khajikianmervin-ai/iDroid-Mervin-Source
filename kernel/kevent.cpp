@@ -2120,7 +2120,7 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
       } else if (err) {
         // Without room for EV_ERROR, a failed registration (including a
         // reserved dup destination) must not look like a successful add.
-        if (!is_workq && nevents == 0) {
+        if (nevents == 0) {
           change_error = err;
           break;
         }
