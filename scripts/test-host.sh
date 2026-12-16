@@ -63,6 +63,7 @@ HOST_TESTS="
   keventservicetest
   vulkanadapttest
   gpuperftest
+  gpufdtest
   cputopotest
   iosurfacetest
   plainformtest
@@ -139,7 +140,7 @@ if [ -x "$CXX" ]; then
   # Compile each shared kernel source once in parallel, then build all host tests in parallel.
   # --gc-sections: each test calls into the kernel's own files and drops what it does not use.
   KFLAGS="--target=aarch64-linux-android33 -std=gnu++20 -O2 -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections -pthread"
-  for k in bsd_aio bsd_fd bsd_fs bsd_lock bsd_net commpage counter cred darwin fileport hostlink \
+  for k in bsd_aio bsd_fd bsd_fs bsd_lock bsd_net commpage counter cred darwin fileport gpu hostlink \
            identity iokit iosurface ipc kevent log memobj mig path proc scaler sem sensors shm signals \
            torch vm wifi; do
     # shellcheck disable=SC2086
@@ -188,6 +189,7 @@ if [ -x "$CXX" ]; then
   spawn "$(dirname "$CXX")/clang" --target=aarch64-linux-android33 -std=gnu11 -O2 -static \
     tests/host/vulkanadapttest.c -o build/host/vulkanadapttest
   link_test gpuperftest    tests/host/gpuperftest.cpp
+  link_test gpufdtest      tests/host/gpufdtest.cpp "$OBJ/gpu.o"
   link_test cputopotest    tests/host/cputopotest.cpp
   link_test iosurfacetest  tests/host/iosurfacetest.cpp "$OBJ/iosurface.o"
   link_test plainformtest  tests/host/plainformtest.cpp
@@ -316,6 +318,10 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/gpuperftest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
     tests/host/gpuperftest.cpp -o build/host/gpuperftest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/gpufdtest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    tests/host/gpufdtest.cpp kernel/gpu.cpp -o build/host/gpufdtest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/cputopotest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \

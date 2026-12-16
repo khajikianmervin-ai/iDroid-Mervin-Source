@@ -55,6 +55,25 @@ void before_fork();
 void after_fork(bool child);
 // In a fork's child: the parent's client and context are not its own.
 void reset_after_fork();
+// Whether a GPU host socket (--gpu) is active in this process.
+bool has_host();
+// Whether fd belongs to the kernel's GPU host link or backing files (not guest-closable).
+bool is_internal_fd(int fd);
+// Serializes guest close/dup2/dup3/SETEXEC checks with GPU descriptor promotion and
+// untrack-before-close. Takes a shared lock so concurrent guest close/dup calls do not
+// serialize against each other; non-GPU boots skip locking completely.
+class FdGuard {
+ public:
+  explicit FdGuard(int fd);
+  FdGuard(int fd1, int fd2);
+  ~FdGuard();
+  FdGuard(const FdGuard&) = delete;
+  FdGuard& operator=(const FdGuard&) = delete;
+  bool locked() const { return locked_; }
+
+ private:
+  bool locked_;
+};
 
 // A user-client method on a connection of `type`. struct_out_max is the size the caller
 // gave for its struct output. Returns an IOReturn; out keeps the count asked for,

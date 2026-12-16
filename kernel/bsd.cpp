@@ -44,6 +44,7 @@
 #include "commpage.h"
 #include "cpu_topo.h"
 #include "fileport.h"
+#include "gpu.h"
 #include "lock.h"
 #include "hostlink.h"
 #include "identity.h"
@@ -1156,14 +1157,37 @@ Sys do_fcntl(const uint64_t* a) {
       if (cmd == 74) return Sys::ok((flags & O_NOATIME) != 0);
       return host(fcntl(fd, F_SETFL, arg ? flags | O_NOATIME : flags & ~O_NOATIME));
     }
-    case 0: return duplicated(fd, fcntl(fd, F_DUPFD, static_cast<int>(arg)));
-    case 67: return duplicated(fd, fcntl(fd, F_DUPFD_CLOEXEC, static_cast<int>(arg)));
+    case 0:
+    case 67: {
+      int nfd = -1, err = 0;
+      {
+        gpu::FdGuard guard(fd);
+        if (gpu::is_internal_fd(fd)) {
+          err = EBADF;
+        } else {
+          nfd = fcntl(fd, cmd == 0 ? F_DUPFD : F_DUPFD_CLOEXEC, static_cast<int>(arg));
+          if (nfd < 0) err = errno;
+        }
+      }
+      if (nfd < 0) errno = err;
+      return duplicated(fd, nfd);
+    }
     case 1: {
       int flags = fcntl(fd, F_GETFD);
       return flags < 0 ? host(flags) : Sys::ok(flags | necp_clofork(fd));
     }
     case 2: {
-      int r = fcntl(fd, F_SETFD, static_cast<int>(arg));
+      int r = -1, err = 0;
+      {
+        gpu::FdGuard guard(fd);
+        if (gpu::is_internal_fd(fd)) {
+          err = EBADF;
+        } else {
+          r = fcntl(fd, F_SETFD, static_cast<int>(arg));
+          if (r < 0) err = errno;
+        }
+      }
+      if (r < 0) errno = err;
       if (!r) necp_clofork(fd, static_cast<int>(arg & 2));
       return host(r);
     }
@@ -1928,12 +1952,38 @@ void reset_fd_slots_after_fork() {
 
 int close_guest_slot(int fd) {
   Hold guard(fd_slot(fd));
-  return change_fd(fd, [&] { return close(fd); });
+  return change_fd(fd, [&] {
+    int r = -1, err = 0;
+    {
+      gpu::FdGuard gpu_guard(fd);
+      if (gpu::is_internal_fd(fd)) {
+        err = EBADF;
+      } else {
+        r = close(fd);
+        if (r < 0) err = errno;
+      }
+    }
+    if (r < 0) errno = err;
+    return r;
+  });
 }
 
 int replace_guest_slot(int from, int to, int flags) {
   Hold guard(fd_slot(to));
-  return change_fd(to, [&] { return flags ? dup3(from, to, flags) : dup2(from, to); });
+  return change_fd(to, [&] {
+    int r = -1, err = 0;
+    {
+      gpu::FdGuard gpu_guard(from, to);
+      if (gpu::is_internal_fd(from) || gpu::is_internal_fd(to)) {
+        err = EBADF;
+      } else {
+        r = flags ? dup3(from, to, flags) : dup2(from, to);
+        if (r < 0) err = errno;
+      }
+    }
+    if (r < 0) errno = err;
+    return r;
+  });
 }
 
 namespace {
@@ -2269,7 +2319,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_guarded_close_np:
     case B_close: case B_close_nocancel: {
       int fd = static_cast<int>(a[0]);
-      if (fd == kLogFd || fileport::is_endpoint(fd) || proc::is_image_fd(fd)) return Sys::fail(d::EBADF_);
+      if (fd == kLogFd || fileport::is_endpoint(fd) || proc::is_image_fd(fd) || gpu::is_internal_fd(fd))
+        return Sys::fail(d::EBADF_);
       if (fd >= 0) {
         if (int err = kevent::fd_closed(fd)) return Sys::fail(err);
         net_fd_closed(fd);
@@ -2293,15 +2344,30 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // here, but preserve XNU's FD_CLOEXEC transition and return the previous fd flags.
       int fd = static_cast<int>(a[0]);
       if (a[5] && !vm::range_in_guest(a[5], sizeof(int))) return Sys::fail(d::EFAULT_);
-      int old_flags = fcntl(fd, F_GETFD);
-      if (old_flags < 0) return Sys::fail(d::err(errno));
-      int new_flags = old_flags;
-      if (a[3] && (a[4] & 2 /*GUARD_DUP*/)) {
-        new_flags = FD_CLOEXEC;
-      } else if (!a[3]) {
-        new_flags = a[5] ? (*gp<int>(a[5]) & FD_CLOEXEC) : 0;
+      int old_flags = -1, err = 0;
+      {
+        gpu::FdGuard guard(fd);
+        if (gpu::is_internal_fd(fd)) {
+          err = EBADF;
+        } else {
+          old_flags = fcntl(fd, F_GETFD);
+          if (old_flags < 0) {
+            err = errno;
+          } else {
+            int new_flags = old_flags;
+            if (a[3] && (a[4] & 2 /*GUARD_DUP*/)) {
+              new_flags = FD_CLOEXEC;
+            } else if (!a[3]) {
+              new_flags = a[5] ? (*gp<int>(a[5]) & FD_CLOEXEC) : 0;
+            }
+            if (new_flags != old_flags && fcntl(fd, F_SETFD, new_flags) < 0) {
+              old_flags = -1;
+              err = errno;
+            }
+          }
+        }
       }
-      if (new_flags != old_flags && fcntl(fd, F_SETFD, new_flags) < 0) return Sys::fail(d::err(errno));
+      if (old_flags < 0) return Sys::fail(d::err(err));
       if (a[5]) *gp<int>(a[5]) = old_flags;
       return Sys::ok();
     }
@@ -2319,11 +2385,31 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     // No file here carries an ACL either, so xsecurity is unused, and the open is open(2)'s.
     case B_open_extended: return do_open(c.th, d::AT_FDCWD_, a[0], static_cast<int>(a[1]), static_cast<int>(a[4]));
     case B_openat: case B_openat_nocancel: return do_open(c.th, static_cast<int64_t>(a[0]), a[1], static_cast<int>(a[2]), static_cast<int>(a[3]));
-    case B_dup: return duplicated(static_cast<int>(a[0]), dup(static_cast<int>(a[0])));
+    case B_dup: {
+      int fd = static_cast<int>(a[0]), nfd = -1, err = 0;
+      {
+        gpu::FdGuard guard(fd);
+        if (gpu::is_internal_fd(fd)) {
+          err = EBADF;
+        } else {
+          nfd = dup(fd);
+          if (nfd < 0) err = errno;
+        }
+      }
+      if (nfd < 0) errno = err;
+      return duplicated(fd, nfd);
+    }
     case B_dup2: {
       int from = static_cast<int>(a[0]), to = static_cast<int>(a[1]), lo = -1;
-      if (to == kLogFd || fileport::is_endpoint(to) || proc::is_image_fd(to)) return Sys::fail(d::EBADF_);
-      bool replacing = from != to && to >= 0 && fcntl(from, F_GETFD) >= 0;
+      if (to == kLogFd || fileport::is_endpoint(to) || proc::is_image_fd(to) ||
+          gpu::is_internal_fd(to) || gpu::is_internal_fd(from))
+        return Sys::fail(d::EBADF_);
+      bool replacing = false;
+      if (from != to && to >= 0) {
+        gpu::FdGuard guard(from, to);
+        if (gpu::is_internal_fd(to) || gpu::is_internal_fd(from)) return Sys::fail(d::EBADF_);
+        replacing = fcntl(from, F_GETFD) >= 0;
+      }
       kevent::FdReplacement reserve(replacing ? to : -1);
       if (replacing) {
         if (int err = kevent::fd_closed(to)) return Sys::fail(err);
@@ -2338,8 +2424,15 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       int from = static_cast<int>(a[0]), to = static_cast<int>(a[1]), flags = static_cast<int>(a[2]), lo = -1;
       if (flags & ~(d::O_CLOEXEC_ | d::O_CLOFORK_)) return Sys::fail(d::EINVAL_);
       if (from == to) return Sys::fail(d::EINVAL_);
-      if (to == kLogFd || fileport::is_endpoint(to) || proc::is_image_fd(to)) return Sys::fail(d::EBADF_);
-      bool replacing = to >= 0 && fcntl(from, F_GETFD) >= 0;
+      if (to == kLogFd || fileport::is_endpoint(to) || proc::is_image_fd(to) ||
+          gpu::is_internal_fd(to) || gpu::is_internal_fd(from))
+        return Sys::fail(d::EBADF_);
+      bool replacing = false;
+      if (to >= 0) {
+        gpu::FdGuard guard(from, to);
+        if (gpu::is_internal_fd(to) || gpu::is_internal_fd(from)) return Sys::fail(d::EBADF_);
+        replacing = fcntl(from, F_GETFD) >= 0;
+      }
       kevent::FdReplacement reserve(replacing ? to : -1);
       if (replacing) {
         if (int err = kevent::fd_closed(to)) return Sys::fail(err);

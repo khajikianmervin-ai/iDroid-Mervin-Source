@@ -70,8 +70,8 @@ pid_t fork_guest() {
   hostlink::wifi_before_fork();
   fileport::before_fork();
   trap::necp_before_fork();
-  gpu::before_fork();
   iosurface::before_fork();
+  gpu::before_fork();
   vm::before_fork();
   trap::open_before_fork();
   probes_before_fork();
@@ -85,8 +85,8 @@ pid_t fork_guest() {
     trap::reset_fd_slots_after_fork();
     path::fork_child();
   }
-  iosurface::after_fork(child == 0);
   gpu::after_fork(child == 0);
+  iosurface::after_fork(child == 0);
   trap::necp_after_fork();
   fileport::after_fork(child == 0);
   hostlink::wifi_after_fork(child == 0);
@@ -1492,11 +1492,13 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       int type, fd;
       memcpy(&type, act, 4);
       memcpy(&fd, act + 4, 4);
-      if (type >= 0 && type <= 3 && (fileport::is_endpoint(fd) || is_image_fd(fd))) continue;
+      if (type >= 0 && type <= 3 &&
+          (fileport::is_endpoint(fd) || is_image_fd(fd) || gpu::is_internal_fd(fd)))
+        continue;
       if (type == 2) {
         int nfd;
         memcpy(&nfd, act + 8, 4);
-        if (fileport::is_endpoint(nfd) || is_image_fd(nfd)) continue;
+        if (fileport::is_endpoint(nfd) || is_image_fd(nfd) || gpu::is_internal_fd(nfd)) continue;
         if (nfd >= 0 && nfd < 1024) keep[nfd] = true;
       } else if (fd >= 0 && fd < 1024 && type != 1) keep[fd] = true;
       // POSIX_SPAWN_SETEXEC keeps this process's kevent state (no reset_after_fork): drop
@@ -1538,7 +1540,14 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
           }
           break;
         }
-        case 3: { int fl = fcntl(fd, F_GETFD); if (fl >= 0) fcntl(fd, F_SETFD, fl & ~FD_CLOEXEC); break; }
+        case 3: {
+          gpu::FdGuard guard(fd);
+          if (!gpu::is_internal_fd(fd)) {
+            int fl = fcntl(fd, F_GETFD);
+            if (fl >= 0) fcntl(fd, F_SETFD, fl & ~FD_CLOEXEC);
+          }
+          break;
+        }
         case 5:  // CHDIR
           if (path::chdir(reinterpret_cast<const char*>(act + 8)) == 0) set_cwd(path::process_cwd());
           break;
@@ -1548,7 +1557,8 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   }
   if (flags & 0x4000) {  // CLOEXEC_DEFAULT: descriptors no action named are closed
     for (int fd = 0; fd < 1024; ++fd)
-      if (!keep[fd] && fd != kLogFd) {
+      if (!keep[fd] && fd != kLogFd && !fileport::is_endpoint(fd) && !is_image_fd(fd) &&
+          !gpu::is_internal_fd(fd)) {
         if (setexec) kevent::fd_gone(fd);
         trap::net_fd_closed(fd);
         trap::close_guest_slot(fd);

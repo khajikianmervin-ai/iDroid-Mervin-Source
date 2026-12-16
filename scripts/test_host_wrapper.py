@@ -47,6 +47,7 @@ EXPECTED_HOST_ORDER = [
     "keventservicetest",
     "vulkanadapttest",
     "gpuperftest",
+    "gpufdtest",
     "cputopotest",
     "iosurfacetest",
     "plainformtest",
