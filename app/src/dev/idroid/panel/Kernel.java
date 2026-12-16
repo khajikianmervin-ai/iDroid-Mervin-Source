@@ -126,11 +126,8 @@ final class Kernel {
         // Read once so a change during startup takes effect on the next boot.
         boolean camera = device != Device.PHONE || !safe && c.getSharedPreferences("panel", Context.MODE_PRIVATE)
                 .getBoolean(CameraLink.ENABLED, true);
-        GuestFiles.install(c, new File(home, "root"), camera);
-        syncAppliedSerial(home, bootSerial);
-        // Hardware rendering, where the GPU's host starts.
+        // The display this boot has, ikernel.args counted: the guest's files go by it as well.
         PhoneDisplay display = null;
-        String macPanelSpec = null;
         if (device == Device.PHONE) {
             android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);
             int quality = prefs.getInt(PhoneDisplay.SCALE, 3);
@@ -141,6 +138,13 @@ final class Kernel {
             } catch (IllegalArgumentException e) {
                 return launchFailed(c, boot, "Invalid phone display option", e);
             }
+        }
+        GuestFiles.install(c, new File(home, "root"), camera, PhoneDisplay.island(display));
+        syncAppliedSerial(home, bootSerial);
+        // Hardware rendering, where the GPU's host starts.
+        String macPanelSpec = null;
+        if (device == Device.PHONE) {
+            android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);
             // Use the resolved scale, including Battery Saver and command-line overrides.
             // A pre-upgrade installation may have an untracked cache at either scale.
             int scale = display == null ? 3 : display.scale;

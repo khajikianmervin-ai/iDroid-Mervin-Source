@@ -55,6 +55,9 @@ final class PhoneDisplay {
      */
     PhoneDisplay withIsland() { return new PhoneDisplay(this); }
 
+    /** Whether a boot with this display (effective's: null for the standard one or a --panel) has the island. */
+    static boolean island(PhoneDisplay effective) { return effective != null && effective.island; }
+
     String spec() { return mode() + "@" + scale; }
 
     /** Snap an initial contact at the host rim to the corresponding edge of a 1:1 frame. */

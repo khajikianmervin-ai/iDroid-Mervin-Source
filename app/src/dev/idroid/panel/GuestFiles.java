@@ -30,7 +30,8 @@ final class GuestFiles {
 
     private GuestFiles() { }
 
-    static void install(Context c, File root, boolean enableCamera) {
+    /** island: the phone boots the Dynamic Island's display (PhoneDisplay.island). */
+    static void install(Context c, File root, boolean enableCamera, boolean island) {
         Device device = Device.current(c);
         if (device == Device.MAC) {
             copy(c, "assets/audio-mac/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
@@ -55,17 +56,16 @@ final class GuestFiles {
         timeZone(root, device);
         registry(c, root);
         if (enableCamera) camera(c, root);
-        if (device == Device.PHONE) island(c, root);
+        if (device == Device.PHONE) island(c, root, island);
     }
 
     /**
-     * Settings' Dynamic Island: `fwprep island` sets SpringBoard's default for it
+     * The Dynamic Island's fill: `fwprep island` sets SpringBoard's default for it
      * (tools/fwprep/island.go), or puts back what it changed. The island itself comes with the
-     * display Kernel boots (PhoneDisplay.withIsland). Nothing runs for a root it never changed.
+     * display Kernel boots, so that decides here too, and not Settings' switch: ikernel.args can
+     * name another display than the switch's. Nothing runs for a root it never changed.
      */
-    private static void island(Context c, File root) {
-        boolean on = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE)
-                .getBoolean(PhoneDisplay.ISLAND, false);
+    private static void island(Context c, File root, boolean on) {
         if (!on && !new File(root, "private/var/idroid/island.json").exists()) return;
         File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
         if (!fwprep.exists()) return;

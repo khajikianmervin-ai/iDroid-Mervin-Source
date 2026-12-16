@@ -99,7 +99,8 @@ Settings › Display › Dynamic Island turns it on for the phone with two chang
   `island-notch-location` is there (`DeviceSupportsDynamicIsland`). MobileGestalt's cache needs no
   edit: `ikernel` drops it when the display differs from the last boot's (`display-mode` beside
   the root), so it is made again from the registry at the first boot after the option changes.
-- **SpringBoard's defaults.** Before each boot `GuestFiles` runs `fwprep island -root DIR -on yes|no`
+- **SpringBoard's defaults.** Before each boot `GuestFiles`, going by the display that boots (one
+  `ikernel.args` names included), runs `fwprep island -root DIR -on yes|no`
   (`tools/fwprep/island.go`), which sets `SBAlwaysRenderSystemApertureFillOnGPU`. The idle pill is
   a `CAGainMapLayer`. On the phone's display its black comes from the display's gain map, which
   the framebuffer ikernel shows does not carry. Without this setting the pill shows only while

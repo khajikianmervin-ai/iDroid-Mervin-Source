@@ -58,6 +58,19 @@ public final class PhoneDisplayTest {
         named = tallScreen.withIsland().effective(java.util.Arrays.asList("--phone-display", tallScreen.spec()));
         if (tallScreen.standard() || named == null || named.island || !named.spec().equals(tallScreen.spec()))
             throw new AssertionError("island under a tall --phone-display");
+        // SpringBoard's fill (GuestFiles.island) goes by the display that boots, not by the switch.
+        checkFill(stock, false);
+        checkFill(stock, true, "--phone-display", "1179x2556@3");
+        checkFill(stock, false, "--phone-display", "780x1688@2");
+        checkFill(tallScreen, false);
+        checkFill(tallScreen, true, "--phone-display", "1179x2556@3");
+        checkFill(island, true);
+        checkFill(island, true, "--log", "trap");
+        checkFill(island, false, "--phone-display", "1170x2532@3");
+        checkFill(island, false, "--panel", "1170x2532@460");
+        checkFill(island, true, "--phone-display", "780x1688@2", "--phone-display", "1179x2556@3");
+        checkFill(island, false, "--phone-display", "1179x2556@3", "--phone-display", "780x1688@2");
+        checkFill(tallScreen.withIsland(), false, "--phone-display", tallScreen.spec());
         for (int w : PhoneDisplay.WIDTHS) {
             for (int side : new int[]{2600, 2670, 2800, 2801}) {
                 PhoneDisplay other = new PhoneDisplay(w, 3, false, 1200, side);
@@ -88,6 +101,13 @@ public final class PhoneDisplayTest {
             for (PhoneDisplay p : new PhoneDisplay[]{fast, full})
                 System.out.println(p.mode() + "@" + p.scale);
         }
+    }
+
+    private static void checkFill(PhoneDisplay chosen, boolean fill, String... args) {
+        PhoneDisplay boots = chosen.effective(java.util.Arrays.asList(args));
+        if (PhoneDisplay.island(boots) != fill
+                || fill && !boots.spec().equals("1179x2556@3"))
+            throw new AssertionError("fill of " + chosen.spec() + " with " + java.util.Arrays.toString(args));
     }
 
     private static void checkNativeRim() {
