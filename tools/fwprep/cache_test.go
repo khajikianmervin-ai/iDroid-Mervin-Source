@@ -1149,4 +1149,27 @@ func TestCameraPatchTransitions(t *testing.T) {
 	if got := teleStub(); got != 2.5 {
 		t.Fatalf("unverifiable legacy: stub = %g, want it left at 2.5", got)
 	}
+
+	// A dependent getter must not go in over an unverifiable stub, even where its own
+	// digest passes: the CameraUI set is applied as a group or not at all.
+	le.PutUint32(b[offsets[0x1BF3D1DA0]:], 0xD503201F) // as if the getter was never patched
+	selectCodePatches(dir)
+	state = cameraPatchTransitions(dir)
+	for i := range activePatches {
+		p := &activePatches[i]
+		if p.addr == 0x1BF3D1DA0 {
+			off := offsets[p.addr]
+			sum := sha256.Sum256(b[off : off+8])
+			p.sum = hex.EncodeToString(sum[:]) // this patch alone verifies fine
+		}
+	}
+	if _, err := applyCodePatches(b); err != nil {
+		t.Fatalf("dependent skip: %v", err)
+	}
+	if err := recordCameraPatchState(dir, state); err != nil {
+		t.Fatal(err)
+	}
+	if got := le.Uint32(b[offsets[0x1BF3D1DA0]:]); got != 0xD503201F {
+		t.Errorf("dependent patch %#08x applied over an unverifiable stub", got)
+	}
 }

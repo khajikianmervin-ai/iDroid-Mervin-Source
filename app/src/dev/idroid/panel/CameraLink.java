@@ -220,7 +220,9 @@ final class CameraLink implements Closeable {
                     ? (teleAdvertised != null ? teleAdvertised : telephotoCandidates(manager, true)) : null;
             Log.i("iDroidCamera", "tele open candidates=" + teleCandidates + " facing=" + facing);
             if (client.tele && teleCandidates.isEmpty()) { disconnect(client.socket); return; }
-            Iterable<String> candidates = client.tele ? teleCandidates
+            // Only the advertised lens itself: no fallback to another verified id, so the
+            // stream is always what the inventory promised.
+            Iterable<String> candidates = client.tele ? java.util.Collections.singletonList(teleCandidates.get(0))
                     : java.util.Arrays.asList(manager.getCameraIdList());
             for (String id : candidates) {
                 CameraCharacteristics info = manager.getCameraCharacteristics(id);
@@ -524,7 +526,22 @@ final class CameraLink implements Closeable {
         if (teleAdvertised == null) {
             // The last verified lens survives restarts and an inconclusive rediscovery.
             String saved = context.getSharedPreferences("panel", Context.MODE_PRIVATE).getString("telephoto_ids", "");
-            if (!saved.isEmpty()) teleAdvertised = java.util.Arrays.asList(saved.split(","));
+            if (!saved.isEmpty()) {
+                // A saved id can be stale (another build, a ROM change): only what still
+                // describes a usable back camera is kept; anything else is never opened.
+                java.util.List<String> valid = new java.util.ArrayList<>();
+                for (String id : saved.split(",")) {
+                    try {
+                        CameraCharacteristics c = manager.getCameraCharacteristics(id);
+                        Integer f = c.get(CameraCharacteristics.LENS_FACING);
+                        if (f != null && f == CameraCharacteristics.LENS_FACING_BACK && yuvSizes(c) != null)
+                            valid.add(id);
+                    } catch (CameraAccessException | IllegalArgumentException e) {
+                        // stale: dropped
+                    }
+                }
+                if (!valid.isEmpty()) teleAdvertised = valid;
+            }
         }
         JSONObject telephoto = null;
         for (String id : manager.getCameraIdList()) {
@@ -643,6 +660,7 @@ final class CameraLink implements Closeable {
             // advertising it, so contention never costs the lens for good.
             java.util.Set<String> enumerated = new java.util.HashSet<>(java.util.Arrays.asList(manager.getCameraIdList()));
             java.util.List<String> advertised = new java.util.ArrayList<>();
+            probePermissionDenied = false;
             for (String id : ranked) {
                 if (enumerated.contains(id)) {
                     advertised.add(id);
@@ -653,7 +671,9 @@ final class CameraLink implements Closeable {
                     Log.i("iDroidCamera", "telephoto candidate " + id + " cannot be opened directly; left out");
                     continue;
                 }
-                if (usable == Boolean.TRUE) advertised.add(id);
+                // Permission is still being granted: advertise tentatively so the first
+                // boot has the lens; the next discovery verifies it for real.
+                if (usable == Boolean.TRUE || probePermissionDenied) advertised.add(id);
             }
             if (!advertised.isEmpty() || teleAdvertised == null) teleAdvertised = advertised;
             return teleAdvertised;
@@ -693,6 +713,7 @@ final class CameraLink implements Closeable {
             // In use elsewhere is a temporary condition, not proof the id cannot open.
             return errorCode[0] == CameraDevice.StateCallback.ERROR_CAMERA_IN_USE ? null : false;
         } catch (SecurityException e) {
+            probePermissionDenied = true;
             return null; // no camera permission yet: not a refusal
         } catch (CameraAccessException | IllegalArgumentException e) {
             return null; // busy or otherwise undecided: try again at the next discovery
@@ -706,6 +727,7 @@ final class CameraLink implements Closeable {
     /** One looper for every probe, for the process's lifetime: a timed-out probe never
      * shuts down the thread a late open's callback still needs. */
     private static HandlerThread probeThread;
+    private static volatile boolean probePermissionDenied;
 
     private static synchronized Handler probeHandler() {
         if (probeThread == null) {

@@ -1198,9 +1198,13 @@ func applyCodePatches(b []byte) (int, error) {
 	}
 	var todo []located
 	done := 0
+	skipCamera := false
 	for i := range activePatches {
 		p := &activePatches[i]
 		if p.cpuSubcache != "" {
+			continue
+		}
+		if p.camera && skipCamera {
 			continue
 		}
 		for _, m := range maps {
@@ -1242,10 +1246,10 @@ func applyCodePatches(b []byte) (int, error) {
 					if !ok {
 						if p.camera {
 							// An unverifiable generated patch (a root patched by an older
-							// build, with no restore file either): leave it in place
-							// rather than stop the boot's remaining updates.
-							fmt.Fprintf(os.Stderr, "fwprep: camera patch at %#x left as found (no verified original)\n", p.addr)
-							done++
+							// build, with no restore file either): the whole CameraUI set
+							// stays as found, so a stub's dependents never point at stale
+							// code, and the boot's other updates still run.
+							skipCamera = true
 							break
 						}
 						return 0, fmt.Errorf("patch at %#x: not the code it was made for", p.addr)
@@ -1256,6 +1260,16 @@ func applyCodePatches(b []byte) (int, error) {
 			done++
 			break
 		}
+	}
+	if skipCamera {
+		kept := todo[:0]
+		for _, l := range todo {
+			if !l.p.camera {
+				kept = append(kept, l)
+			}
+		}
+		todo = kept
+		fmt.Fprintln(os.Stderr, "fwprep: CameraUI patches left as found (no verified original)")
 	}
 	replaced.Lock()
 	for _, l := range todo {
