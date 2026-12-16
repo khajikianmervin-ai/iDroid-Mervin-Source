@@ -337,13 +337,13 @@ func cameraCapabilityPatches(p cameraPatchParams) []codePatch {
 		words = append(words, dead...)
 	}
 	patches := []codePatch{{
-		addr:   slotAddr,
-		sum:    "ac6119d9de96283e19e3dd61266b837bc7ec317212b47ed137b8ad415eb8e5bc",
-		words:  words,
+		addr:  slotAddr,
+		sum:   "ac6119d9de96283e19e3dd61266b837bc7ec317212b47ed137b8ad415eb8e5bc",
+		words: words,
 	}}
 	if p.ultra {
 		patches = append(patches, codePatch{
-			addr: superWidePtr,
+			addr:  superWidePtr,
 			sum:   "18d470deca55f53a9f7139b3439516c4834bce1836ef43acfa7c1374f48f1800",
 			words: []uint32{branch(superWidePtr, slotAddr)},
 		})
@@ -366,11 +366,22 @@ func cameraCapabilityPatches(p cameraPatchParams) []codePatch {
 		// back-camera zoom for this synthesized triple-camera capability set. Return 1.0
 		// (the wide camera's native factor) so the Camera app opens at 1x: fmov d0,#1.0; ret.
 		patches = append(patches, codePatch{
-			addr: defaultZoom,
+			addr:  defaultZoom,
 			sum:   "33d616f9f5b8cb9d6a3bf723795ce65945796486185e48b3d8481b6024a710d6",
 			words: []uint32{0x1E6E1000, 0xD65F03C0},
 		})
 	}
+	// iOS 26 CameraUI drops 720p30 (raw video configuration 6) from the format menu when
+	// the device supports 4K30, unless the stored preference is already 720p30:
+	// -[CAMViewfinderViewController _shouldSwitchToVideoConfiguration:mode:device:...]
+	// ends its case 6 by comparing CAMUserPreferences videoConfiguration with 6.
+	// Keep the option selectable so the menu offers 720p30, 1080p30 and 4K30
+	// together: mov w25, #1; nop.
+	patches = append(patches, codePatch{
+		addr:  0x1BF326BC8,
+		sum:   "3c816572e3ed4c734f785d00c933e94ac57d2c712bb564142098f7e81849d960",
+		words: []uint32{0x52800039, 0xD503201F},
+	})
 	return patches
 }
 
@@ -1371,8 +1382,8 @@ func patchCache(dir string) error {
 // (`fwprep job`): the cache's files are patched in place, as `cache -patch-only` does, once for
 // each version of the list (a patch already made is left). The Data volume is not touched.
 const (
-	watchCachePatchVersion = "2\n"                  // 1: the empty face gallery; 2: appsRestoreFile
-	phoneCachePatchVersion = "phone-11-defaults\n"  // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search; 8: CameraUI telephoto capabilities; 9: 0.6x/3.2x display factors; 10: phone lenses' steps from the camera inventory; 11: three-lens CameraUI defaults (1x zoom)
+	watchCachePatchVersion = "2\n"              // 1: the empty face gallery; 2: appsRestoreFile
+	phoneCachePatchVersion = "phone-12-video\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search; 8: CameraUI telephoto capabilities; 9: 0.6x/3.2x display factors; 10: phone lenses' steps from the camera inventory; 11: three-lens CameraUI defaults (1x zoom); 12: 720p30 in the video format menu
 )
 
 func refreshCachePatches(root string) error {

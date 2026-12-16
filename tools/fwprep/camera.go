@@ -246,20 +246,48 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens) ([]byte
 			return nil, fmt.Errorf("%s has no D27 session presets", name)
 		}
 		format := fmt.Sprintf("%dx%d", lens.Width, lens.Height)
-		video := format
-		formats := map[string]any{"Common": map[string]any{}, format: map[string]any{
-			"Width": lens.Width, "Height": lens.Height, "CaptureStreamFormat": format, "MaxFrameRateOverride": 30}}
+		newFormat := func(width, height int) map[string]any {
+			return map[string]any{"Width": width, "Height": height, "CaptureStreamFormat": format, "MaxFrameRateOverride": 30}
+		}
+		// Keep the firmware's standard format names so CameraUI lists the video
+		// resolutions: 720p30, 1080p30 and UHD30 where the lens has the pixels.
+		formats := map[string]any{"Common": map[string]any{}, "12MP": newFormat(lens.Width, lens.Height)}
+		highestVideo := "12MP"
 		if lens.Width >= 1280 && lens.Height >= 720 {
-			video = "720p30"
-			formats[video] = map[string]any{"Width": 1280, "Height": 720, "CaptureStreamFormat": format, "MaxFrameRateOverride": 30}
+			highestVideo = "720p30"
+			formats["720p30"] = newFormat(1280, 720)
+		}
+		if lens.Width >= 1920 && lens.Height >= 1080 {
+			highestVideo = "1080p30"
+			formats["1080p30"] = newFormat(1920, 1080)
+		}
+		if lens.Width >= 3840 && lens.Height >= 2160 {
+			highestVideo = "UHD30"
+			formats["UHD30"] = newFormat(3840, 2160)
+		}
+		videoPresetFormat := func(p string) string {
+			for _, name := range []string{"UHD30", "1080p30", "720p30"} {
+				if _, ok := formats[name]; !ok {
+					continue
+				}
+				switch {
+				case name == "UHD30" && strings.Contains(p, "3840x2160"),
+					name == "1080p30" && (strings.Contains(p, "1920x1080") || strings.HasSuffix(p, "High60")),
+					name == "720p30" && strings.Contains(p, "1280x720"):
+					return name
+				}
+			}
+			return highestVideo
 		}
 		for p := range presets {
 			if p == "Common" {
 				continue
 			}
-			f := video
+			f := highestVideo
 			if strings.Contains(p, "Photo") {
-				f = format
+				f = "12MP"
+			} else {
+				f = videoPresetFormat(p)
 			}
 			presets[p] = map[string]any{"DeviceFormat": f, "MinFrameRate": 15, "MaxFrameRate": 30}
 		}
