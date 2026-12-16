@@ -134,7 +134,9 @@ int port_allocate_task(uint32_t task, uint32_t right, uint32_t* name);
 // name and disposition come back as they were, for the reply to carry. KERN_INVALID_VALUE: no
 // right's disposition; KERN_INVALID_NAME: a name the space does not hold; KERN_INVALID_RIGHT:
 // MACH_PORT_NULL or MACH_PORT_DEAD, or a right the name does not hold (a dead name gives
-// MACH_PORT_DEAD to COPY_SEND, MOVE_SEND and MOVE_SEND_ONCE only). KERN_INVALID_TASK unless
+// MACH_PORT_DEAD to COPY_SEND, MOVE_SEND and MOVE_SEND_ONCE only). KERN_INVALID_CAPABILITY:
+// MOVE_SEND of the last reference to the space's own task or thread port, which XNU pins
+// there. KERN_INVALID_TASK unless
 // another task is still the one with expected_pid (mig::Request::kobj_pid).
 int port_extract_right(int task, int32_t expected_pid, uint32_t name, uint32_t disposition,
                        uint32_t* out_name, uint32_t* out_disposition);
@@ -178,8 +180,8 @@ int port_set_attributes(uint32_t name, int32_t flavor, const int32_t* info, uint
 int port_get_context(uint32_t name, uint64_t* context);
 int port_set_context(uint32_t name, uint64_t context);
 bool port_is_receive(uint32_t name);
-// Threads blocked receiving on the port whose receive right `name` is in task's space
-// (-1: no such receive right); for tests, as semaphore_waiters.
+// Threads blocked receiving on the port or port set `name` is in task's space (-1: neither
+// there); for tests, as semaphore_waiters.
 int port_receive_waiters(int task, uint32_t name);
 
 // --- messages ----------------------------------------------------------------------

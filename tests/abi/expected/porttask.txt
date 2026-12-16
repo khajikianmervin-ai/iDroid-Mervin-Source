@@ -57,4 +57,10 @@ member after: kr=0 mps_pset=0
 a message to it: kr=0
 the set receives: kr=0x10004003
 the port receives: kr=0 id 0x7171
+task port, its references: 1
+extract task port, MOVE_SEND of the last reference: kr=0x14
+task port, after: type kr=0 0x10000
+thread port, its references: 1
+extract thread port, MOVE_SEND of the last reference: kr=0x14
+thread port, after: type kr=0 0x10000
 end: reached

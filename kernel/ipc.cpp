@@ -101,6 +101,7 @@ struct Port {
   Msg* interest_pending;      // latest change waiting for that reply
   bool interest_queued;       // a callback waits unread at the wake port: it says it all
   int32_t recv_task;    // task holding the receive right (-1: none, in transit or kernel)
+  uint32_t recv_moves;  // bumped each time the receive right leaves its holder (or dies)
   Msg* head;
   Msg* tail;
   uint32_t count;
@@ -872,6 +873,7 @@ void kill_port(uint32_t id, bool wake_self) {
     if (n.port != id && notify_alive(n)) {
       leave_sets(id);
       p.recv_task = -1;
+      p.recv_moves++;
       p.hook_task = -1;
       Msg* m = shm::make<Msg>();
       m->id = 69;
@@ -891,6 +893,7 @@ void kill_port(uint32_t id, bool wake_self) {
   }
   p.alive = false;
   p.recv_task = -1;
+  p.recv_moves++;
   // XNU's ipc_port_destroy turns a pending no-senders request into a send-once
   // notification; take it before draining so queued send rights cannot fire it.
   NotifyRef ns = p.ns_notify;
@@ -1044,6 +1047,7 @@ bool copyin_in(int t, uint32_t name, uint32_t disposition, uint32_t* id_out, uin
       // if the right comes back under the knote's name (hook_on_arrival).
       leave_sets(id);
       p.recv_task = -1;
+      p.recv_moves++;
       wake_receivers(id);
       if (!e->send_urefs && !e->sonce) free_name_in(t, name);
       *right_out = R_RECEIVE;
@@ -1439,8 +1443,9 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
   }
   // The port (or set) this receiver went to sleep on, once it has: when the name no longer
   // holds its receive right (moved away, destroyed, or the name freed and taken by another
-  // port meanwhile) the receive ends with MACH_RCV_PORT_CHANGED, as XNU's does.
-  uint32_t slept_on = 0, slept_gen = 0;
+  // port meanwhile), or the right has left since, even if it is back under the same name by
+  // now, the receive ends with MACH_RCV_PORT_CHANGED, as XNU's does.
+  uint32_t slept_on = 0, slept_gen = 0, slept_moves = 0;
   while (true) {
     uint32_t seq = 0;
     Port* waitp_ptr = nullptr;
@@ -1451,7 +1456,8 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
       if (slept_on) {
         const Entry* se = entry(name);
         const Port& sp = g->ports[slept_on];
-        if (!se || se->port != slept_on || !(se->recv || se->pset) || !sp.used || sp.gen != slept_gen) {
+        if (!se || se->port != slept_on || !(se->recv || se->pset) || !sp.used || sp.gen != slept_gen ||
+            sp.recv_moves != slept_moves) {
           if (out_more) *out_more = false;
           return MACH_RCV_PORT_CHANGED;
         }
@@ -1524,6 +1530,7 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
         waitp_ptr = &waitp;
         slept_on = e->port;
         slept_gen = waitp.gen;
+        slept_moves = waitp.recv_moves;
         seq = waitp.seq.load(std::memory_order_relaxed);
         waitp.waiters.fetch_add(1, std::memory_order_relaxed);
       }
@@ -2464,6 +2471,12 @@ int port_allocate_task(uint32_t task, uint32_t right, uint32_t* name) {
 }
 
 namespace {
+// A send right XNU pins in task t's space: its own task port and its threads' ports.
+bool pinned_in(int t, const Port& p) {
+  return p.kind == Kind::kKobj && ((p.kobj == mig::Kobj::kTask && p.kobj_data == static_cast<uint64_t>(t)) ||
+                                   (p.kobj == mig::Kobj::kThread && p.owner_task == t));
+}
+
 // What XNU's ipc_right_copyin answers before it takes `disposition` from `name` in task t's
 // space for mach_port_extract_right, under the IPC lock; 0: copyin_in may take it. Stricter
 // than a message's copyin, which lets this task make and copy send rights to the kernel
@@ -2478,7 +2491,11 @@ int extract_check(int t, uint32_t name, uint32_t disposition) {
   if (e->dead_urefs) return disposition == 17 || disposition == 18 || disposition == 19 ? 0 : 17;
   switch (disposition) {
     case 16: case 20: case 21: return e->recv ? 0 : 17;  // MOVE_RECEIVE, MAKE_SEND(_ONCE)
-    case 17: case 19: return e->send_urefs ? 0 : 17;     // MOVE_SEND, COPY_SEND
+    case 17:  // MOVE_SEND: not the last reference of the space's own task or thread port,
+              // which XNU pins there (KERN_INVALID_CAPABILITY, the name stays)
+      if (e->send_urefs == 1 && pinned_in(t, g->ports[e->port])) return 20;
+      return e->send_urefs ? 0 : 17;
+    case 19: return e->send_urefs ? 0 : 17;  // COPY_SEND
     default: return e->sonce ? 0 : 17;                    // MOVE_SEND_ONCE
   }
 }
@@ -3099,7 +3116,7 @@ int port_receive_waiters(int task, uint32_t name) {
   IpcHold h;
   if (task < 0 || task >= kMaxTasks || !g->tasks[task].used) return -1;
   Entry* e = entry_in(task, name);
-  if (!e || !e->recv) return -1;
+  if (!e || !(e->recv || e->pset)) return -1;
   return static_cast<int>(g->ports[e->port].waiters.load(std::memory_order_relaxed));
 }
 

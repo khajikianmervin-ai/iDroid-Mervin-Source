@@ -363,10 +363,82 @@ static void blocked_receiver_wakes() {
   close(named[0]); close(named[1]); close(done[0]); close(done[1]);
 }
 
+// The state letter of process `pid` in /proc (R running, S sleeping, T stopped), 0 if unknown.
+static char proc_state(pid_t pid) {
+  char path[64], buf[256] = {};
+  snprintf(path, sizeof path, "/proc/%d/stat", pid);
+  FILE* f = fopen(path, "re");
+  if (!f) return 0;
+  size_t n = fread(buf, 1, sizeof buf - 1, f);
+  fclose(f);
+  const char* close_paren = n ? strrchr(buf, ')') : nullptr;
+  return close_paren && close_paren[1] == ' ' ? close_paren[2] : 0;
+}
+
+// As blocked_receiver_wakes, but the receive right comes back to the child under the same
+// name (the child keeps a send right) before the child's receiver runs again: it is held
+// stopped meanwhile. The right has left, so the receiver still gets MACH_RCV_PORT_CHANGED,
+// rather than sleeping on as if nothing had happened.
+static void blocked_receiver_round_trip() {
+  const int me = ipc::current_task();
+  const int32_t cpid = 613;
+  int child = ipc::task_create_for_spawn(cpid, me);
+  int named[2], done[2];
+  if (child < 0 || pipe(named) || pipe(done)) {
+    check(false, "xtrip: a child task and pipes");
+    return;
+  }
+  pid_t pid = fork();
+  if (pid == 0) {
+    ipc::become_task(child);
+    uint32_t name = ipc::port_allocate(1);
+    if (ipc::port_insert_right(name, name, 20 /*MAKE_SEND*/) != 0) _exit(2);
+    if (write(named[1], &name, sizeof name) != sizeof name) _exit(2);
+    uint8_t rcv[128] = {};
+    trap::Ctx ctx{};
+    ipc::MsgArgs a{};
+    a.options = 2;  // MACH_RCV_MSG, no timeout
+    a.buf = reinterpret_cast<uint64_t>(rcv);
+    a.rcv_size = sizeof rcv;
+    a.rcv_name = name;
+    uint64_t r = ipc::mach_msg(ctx, a);
+    if (write(done[1], &r, sizeof r) != sizeof r) _exit(2);
+    _exit(0);
+  }
+  uint32_t name = 0, out = 0, disp = 0, refs = 0;
+  check(pid > 0 && read(named[0], &name, sizeof name) == sizeof name && name, "xtrip: the child names its port");
+  // Asleep in its receive: counted as a waiter (under the IPC lock), then sleeping (past it).
+  bool asleep = false;
+  for (int i = 0; i < 400 && !asleep; ++i) {
+    asleep = ipc::port_receive_waiters(child, name) > 0 && proc_state(pid) == 'S';
+    if (!asleep) usleep(5000);
+  }
+  check(asleep, "xtrip: the child's receiver is asleep on the port");
+  int st = 0;
+  check(kill(pid, SIGSTOP) == 0 && waitpid(pid, &st, WUNTRACED) == pid && WIFSTOPPED(st), "xtrip: the child is stopped");
+  const uint32_t tp = ipc::task_port_name(child, cpid);
+  check(ipc::port_extract_right(child, cpid, name, 16 /*MOVE_RECEIVE*/, &out, &disp) == 0 && disp == 16 &&
+            ipc::port_insert_right_task(tp, name, out, 16 /*MOVE_RECEIVE*/) == 0 &&
+            ipc::port_get_refs(child, name, 1, &refs) == 0 && refs == 1,
+        "xtrip: the receive right leaves the child and comes back under the same name");
+  kill(pid, SIGCONT);
+  uint64_t r = 0;
+  struct pollfd pf = {done[0], POLLIN, 0};
+  bool woke = poll(&pf, 1, 2000) == 1 && read(done[0], &r, sizeof r) == sizeof r;
+  check(woke && r == ipc::MACH_RCV_PORT_CHANGED,
+        "xtrip: the child's blocked receiver returns MACH_RCV_PORT_CHANGED after the round trip");
+  if (!woke) kill(pid, SIGKILL);
+  waitpid(pid, &st, 0);
+  ipc::port_deallocate(tp);
+  ipc::task_destroy(child, cpid);
+  close(named[0]); close(named[1]); close(done[0]); close(done[1]);
+}
+
 int main() {
   shm::init();
   ipc::init(static_cast<int32_t>(getpid()));
   blocked_receiver_wakes();
+  blocked_receiver_round_trip();
   uint32_t port = ipc::port_allocate(1);  // MACH_PORT_RIGHT_RECEIVE
 
   Received virt = roundtrip(port, 1, 64);  // MACH_MSG_VIRTUAL_COPY
@@ -1517,7 +1589,12 @@ int main() {
     b2.name = ipc::port_allocate(3);
     pthread_t t2;
     pthread_create(&t2, nullptr, block, &b2);
-    usleep(50000);
+    bool set_waiting = false;
+    for (int i = 0; i < 400 && !set_waiting; ++i) {
+      set_waiting = ipc::port_receive_waiters(me, b2.name) > 0;
+      if (!set_waiting) usleep(5000);
+    }
+    check(set_waiting, "rcv changed: a receiver asleep on a port set");
     check(ipc::port_mod_refs(b2.name, 3 /*PORT_SET*/, -1) == 0 && wait_result(b2) == ipc::MACH_RCV_PORT_CHANGED,
           "rcv changed: destroying a port set under a blocked receiver");
     pthread_join(t2, nullptr);
@@ -1668,6 +1745,15 @@ int main() {
     check(ipc::port_extract_right(child, cpid, ipc::kTaskName, 19, &out, &disp) == 0 && disp == 17 && out == tp &&
               ipc::port_deallocate(out) == 0,
           "xextract: COPY_SEND of it brings a send right to the child's task port");
+    uint32_t pinned_new = 0;
+    check(ipc::port_extract_right(child, cpid, ipc::kTaskName, 17 /*MOVE_SEND*/, &out, &disp) == 20 &&
+              ipc::port_get_refs(child, ipc::kTaskName, 0, &refs) == 0 && refs == 1,
+          "xextract: MOVE_SEND of the child's last reference to its own task port is KERN_INVALID_CAPABILITY");
+    ipc::become_task(child);
+    check(ipc::port_allocate_task(ipc::kTaskName, 1, &pinned_new) == 0 && pinned_new &&
+              ipc::port_destroy(child, pinned_new) == 0,
+          "xextract: and the child still allocates through it");
+    ipc::become_task(broker);
 
     // insert_right: no right's disposition is KERN_INVALID_RIGHT; a right that cannot go in
     // is destroyed, as XNU destroys it; send references peg at MACH_PORT_UREFS_MAX.

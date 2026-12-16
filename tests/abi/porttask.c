@@ -60,7 +60,8 @@ static void extract(const char* what, mach_port_t name, mach_msg_type_name_t dis
   else REC(key, "kr=0 dead %d type %u", out == MACH_PORT_DEAD, out_type);
 }
 
-// A receiver blocked on `name`, with no timeout: what it gets.
+// A receiver blocked on `name`: what it gets. Its timeout (10 s) is a safety net only, for a
+// kernel that would not wake it: MACH_RCV_TIMED_OUT is then its record, and the test goes on.
 struct blocked {
   mach_port_t name;
   thread_act_t thread;
@@ -76,19 +77,21 @@ static void* receive_on(void* arg) {
   } m;
   b->thread = mach_thread_self();
   atomic_store(&b->started, 1);
-  b->kr = mach_msg(&m.h, MACH_RCV_MSG, 0, sizeof m, b->name, MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL);
+  b->kr = mach_msg(&m.h, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, sizeof m, b->name, 10000, MACH_PORT_NULL);
   return NULL;
 }
 
-// Starts a receiver on `name` and waits until it sleeps in its receive.
-static pthread_t block_on(struct blocked* b, mach_port_t name) {
+// Starts a receiver on `name` and waits (5 s at most) until it sleeps in its receive; one
+// that is never seen asleep is recorded, under `what`.
+static pthread_t block_on(const char* what, struct blocked* b, mach_port_t name) {
   pthread_t t;
   b->name = name;
   b->kr = -1;
   atomic_store(&b->started, 0);
   pthread_create(&t, NULL, receive_on, b);
-  while (!atomic_load(&b->started)) usleep(1000);
-  for (int waiting = 0; waiting < 3;) {
+  int waiting = 0;
+  for (int i = 0; i < 500 && !atomic_load(&b->started); ++i) usleep(10000);
+  for (int i = 0; i < 500 && atomic_load(&b->started) && waiting < 3; ++i) {
     struct thread_basic_info info;
     mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
     if (thread_info(b->thread, THREAD_BASIC_INFO, (thread_info_t)&info, &count) == KERN_SUCCESS &&
@@ -97,6 +100,11 @@ static pthread_t block_on(struct blocked* b, mach_port_t name) {
     else
       waiting = 0;
     usleep(10000);
+  }
+  if (waiting < 3) {
+    char key[96];
+    snprintf(key, sizeof key, "blocked receiver, %s, never seen asleep", what);
+    REC(key, "started %d", atomic_load(&b->started));
   }
   return t;
 }
@@ -196,24 +204,24 @@ int main(void) {
   // the right leaves in a message (with or without a send right to keep its name) or dies.
   mach_port_t carrier = receive_right();
   struct blocked b;
-  pthread_t t = block_on(&b, receive_right());
+  pthread_t t = block_on("sent away", &b, receive_right());
   REC("send the receive right away", "kr=%#x", send_receive_right(carrier, b.name));
   blocked_gets("its receive right sent away", &b, t);
-  t = block_on(&b, with_send(receive_right()));
+  t = block_on("sent away, send kept", &b, with_send(receive_right()));
   REC("send the receive right away, its send right kept", "kr=%#x", send_receive_right(carrier, b.name));
   blocked_gets("its receive right sent away, a send right kept", &b, t);
   mach_port_deallocate(self, b.name);
-  t = block_on(&b, receive_right());
+  t = block_on("destroyed", &b, receive_right());
   REC("destroy the receive right", "kr=%#x", mach_port_mod_refs(self, b.name, MACH_PORT_RIGHT_RECEIVE, -1));
   blocked_gets("its receive right destroyed", &b, t);
-  t = block_on(&b, with_send(receive_right()));
+  t = block_on("destroyed, send kept", &b, with_send(receive_right()));
   REC("destroy the receive right, a send right kept", "kr=%#x",
       mach_port_mod_refs(self, b.name, MACH_PORT_RIGHT_RECEIVE, -1));
   blocked_gets("its receive right destroyed, a send right kept", &b, t);
   mach_port_deallocate(self, b.name);
   mach_port_t bset = MACH_PORT_NULL;
   mach_port_allocate(self, MACH_PORT_RIGHT_PORT_SET, &bset);
-  t = block_on(&b, bset);
+  t = block_on("set destroyed", &b, bset);
   REC("destroy the port set", "kr=%#x", mach_port_mod_refs(self, bset, MACH_PORT_RIGHT_PORT_SET, -1));
   blocked_gets("its port set destroyed", &b, t);
   mach_port_mod_refs(self, carrier, MACH_PORT_RIGHT_RECEIVE, -1);  // and the rights it holds
@@ -244,6 +252,27 @@ int main(void) {
       mach_msg(&m.h, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, sizeof m, set, 0, MACH_PORT_NULL));
   REC("the port receives", "kr=%#x id %#x",
       mach_msg(&m.h, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, sizeof m, member, 0, MACH_PORT_NULL), m.h.msgh_id);
+
+  // MOVE_SEND of the last reference to this task's own task port or thread port: XNU pins
+  // those in their task's space, and the name stays.
+  mach_port_t pinned[2] = {self, mach_thread_self()};
+  const char* pinned_what[2] = {"task port", "thread port"};
+  for (int i = 0; i < 2; ++i) {
+    char key[96];
+    mach_port_urefs_t urefs = 0;
+    mach_port_get_refs(self, pinned[i], MACH_PORT_RIGHT_SEND, &urefs);
+    if (urefs > 1) mach_port_mod_refs(self, pinned[i], MACH_PORT_RIGHT_SEND, -(mach_port_delta_t)(urefs - 1));
+    urefs = 0;
+    mach_port_get_refs(self, pinned[i], MACH_PORT_RIGHT_SEND, &urefs);
+    snprintf(key, sizeof key, "%s, its references", pinned_what[i]);
+    REC(key, "%u", urefs);
+    snprintf(key, sizeof key, "%s, MOVE_SEND of the last reference", pinned_what[i]);
+    extract(key, pinned[i], MACH_MSG_TYPE_MOVE_SEND);
+    type = 0;
+    kr = mach_port_type(self, pinned[i], &type);
+    snprintf(key, sizeof key, "%s, after", pinned_what[i]);
+    REC(key, "type kr=%#x %#x", kr, type);
+  }
   ABI_END();
   return 0;
 }
