@@ -526,11 +526,14 @@ final class CameraLink implements Closeable {
         if (teleAdvertised == null) {
             // The last verified lens survives restarts and an inconclusive rediscovery.
             String saved = context.getSharedPreferences("panel", Context.MODE_PRIVATE).getString("telephoto_ids", "");
+            String rejected = context.getSharedPreferences("panel", Context.MODE_PRIVATE).getString("telephoto_rejected", "");
+            if (!rejected.isEmpty()) teleRejected.addAll(java.util.Arrays.asList(rejected.split(",")));
             if (!saved.isEmpty()) {
                 // A saved id can be stale (another build, a ROM change, an id reassigned
                 // to a wide lens): only what is still a telephoto is kept.
                 java.util.List<String> valid = new java.util.ArrayList<>();
                 for (String id : saved.split(",")) {
+                    if (teleRejected.contains(id)) continue; // a definite refusal is final
                     try {
                         CameraCharacteristics c = manager.getCameraCharacteristics(id);
                         Integer f = c.get(CameraCharacteristics.LENS_FACING);
@@ -603,7 +606,8 @@ final class CameraLink implements Closeable {
         if (telephoto != null) lenses.put(TELEPHOTO, telephoto);
         if (teleVerifiedSaved != null) {
             context.getSharedPreferences("panel", Context.MODE_PRIVATE).edit()
-                    .putString("telephoto_ids", String.join(",", teleVerifiedSaved)).apply();
+                    .putString("telephoto_ids", String.join(",", teleVerifiedSaved))
+                    .putString("telephoto_rejected", String.join(",", teleRejected)).apply();
         }
         return lenses;
     }
@@ -644,7 +648,7 @@ final class CameraLink implements Closeable {
                 if (facing == null || facing != CameraCharacteristics.LENS_FACING_BACK) continue;
                 if (yuvSizes(c) == null) continue;
                 double zoom = telephotoOpticalZoom(manager, c);
-                if (zoom > 1.4) {
+                if (zoom > 1.4 && !teleRejected.contains(id)) {
                     zooms.put(id, zoom);
                     ranked.add(id);
                 }
@@ -669,17 +673,18 @@ final class CameraLink implements Closeable {
                 }
                 Boolean usable = probeOpenable(manager, id);
                 if (usable == Boolean.FALSE) {
+                    teleRejected.add(id);
                     Log.i("iDroidCamera", "telephoto candidate " + id + " cannot be opened directly; left out");
                     continue;
                 }
                 if (usable == Boolean.TRUE) verified.add(id);
             }
-            // Only verified ids are persisted. Permission still pending: this boot's
-            // list is tentative (ranked), kept in memory alone; a later discovery
-            // verifies or drops it. Temporary contention keeps the last verified list.
+            // Only verified ids are advertised or persisted. Permission still pending
+            // means the lens is not in this boot's inventory; a later discovery
+            // verifies it. Temporary contention keeps the last verified list. A
+            // definite refusal is remembered, so a rejected id never comes back.
             if (!verified.isEmpty() || teleVerifiedSaved == null) teleVerifiedSaved = verified;
             teleAdvertised = verified;
-            if (teleAdvertised.isEmpty() && probePermissionDenied) teleAdvertised = ranked;
             if (teleAdvertised.isEmpty()) teleAdvertised = teleVerifiedSaved;
             return teleAdvertised;
         }
@@ -691,6 +696,7 @@ final class CameraLink implements Closeable {
     private static volatile java.util.List<String> teleAdvertised;
     /** Only the verified subset is persisted, never a tentative one. */
     private static volatile java.util.List<String> teleVerifiedSaved;
+    private static final java.util.Set<String> teleRejected = new java.util.HashSet<>();
 
     /** Whether Camera2 lets this app open the camera directly, or null where it cannot be
      * told (no permission yet, a busy camera, a timed-out probe). */
