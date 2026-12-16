@@ -8,6 +8,7 @@
 #include <pthread.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -1159,6 +1160,16 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
     case EVFILT_READ:
     case EVFILT_WRITE: {
       int fd = static_cast<int>(k.kev.ident);
+      // Readiness looked at again at delivery, as XNU's filters do (filt_soread): the
+      // activation is from an epoll wakeup that another thread may have consumed since
+      // (libinfo's shared mDNSResponder connection read by a sibling search thread, then
+      // DNSServiceProcessResult blocked in read until the daemon's 30 s timeout).
+      struct pollfd pf{fd, static_cast<short>(k.kev.filter == EVFILT_READ ? (POLLIN | POLLRDHUP) : POLLOUT), 0};
+      if (poll(&pf, 1, 0) == 0) {
+        k.active = false;
+        epoll_arm(i);  // not delivered: still enabled, waits for the next readiness
+        return false;
+      }
       int avail = 0;
       if (k.kev.filter == EVFILT_READ) {
         if (ioctl(fd, FIONREAD, &avail) != 0) {
