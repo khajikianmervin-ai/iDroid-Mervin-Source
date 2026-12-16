@@ -503,7 +503,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
       case 0x100: o.put32(0); break;
       case 0x200: {  // CRTIME: the recorded one (setattrlist), else the change time
         int64_t v[2];
-        if (d::get_guest_crtime(fd >= 0 ? nullptr : host_path, fd, !nofollow, &v[0], &v[1])) o.put(v, 16);
+        if (d::get_guest_crtime(host_path, fd, !nofollow, &v[0], &v[1])) o.put(v, 16);
         else ts(st.st_ctim);
         break;
       }
@@ -682,10 +682,11 @@ bool guest_may_write(const struct stat& st, const proc::Cred& cr) {
 // link, which is what O_SYMLINK opens, is the link: nothing here follows, and what Linux
 // refuses such a descriptor directly it does through its name.)
 //
-// Kept: the owner, the group, the mode, the flags, the access and the modification time.
-// The other attributes that can be set (creation, change and backup time, Finder info, an
-// ACL, the protection class, ...) have no place on the host: they are validated, unpacked
-// and dropped, which is what XNU's vnode_setattr does on a file system that has none.
+// Kept: the owner, the group, the mode, the flags, the access, modification and creation
+// time (the last in an xattr, darwin.h set_guest_crtime). The other attributes that can be
+// set (change and backup time, Finder info, an ACL, the protection class, ...) have no place
+// on the host: they are validated, unpacked and dropped, which is what XNU's vnode_setattr
+// does on a file system that has none.
 Sys do_setattrlist(int held, uint64_t alist, uint64_t buf, uint64_t size, uint64_t options) {
   char host_path[32];
   snprintf(host_path, sizeof host_path, "/proc/self/fd/%d", held);

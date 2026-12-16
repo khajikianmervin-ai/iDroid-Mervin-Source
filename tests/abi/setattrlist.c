@@ -435,6 +435,16 @@ int main(void) {
   set_at("beneath, from the root", up, ATTR_CMN_MODTIME, &one, sizeof one, FSOPT_RESOLVE_BENEATH);
 #endif
 
+  // A creation time read through a descriptor whose file was unlinked since: the open file
+  // keeps it.
+  int gone = openat(g_dir, "gone", O_CREAT | O_RDWR, 0644);
+  struct timespec born = {1500000000, 7};
+  set_at("the creation time of a file to unlink", "gone", ATTR_CMN_CRTIME, &born, sizeof born, 0);
+  unlinkat(g_dir, "gone", 0);
+  if (fstat(gone, &st) != 0) REC("fstat of the unlinked file", "errno=%d", errno);
+  else REC("fstat of the unlinked file", "creation %lld.%09ld", (long long)st.st_birthtimespec.tv_sec, st.st_birthtimespec.tv_nsec);
+  close(gone);
+
   close(fd);
   unlinkat(g_dir, "sub/inner", 0);
   unlinkat(g_dir, "sublink", 0);

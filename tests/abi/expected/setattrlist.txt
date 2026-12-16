@@ -119,4 +119,6 @@ beneath, through a link inside: r=0 errno=0
 beneath, out and back: r=-1 errno=107
 beneath, the directory above: r=-1 errno=107
 beneath, from the root: r=-1 errno=107
+the creation time of a file to unlink: r=0 errno=0
+fstat of the unlinked file: creation 1500000000.000000007
 end: reached

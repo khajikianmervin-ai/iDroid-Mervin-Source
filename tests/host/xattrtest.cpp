@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Host test of set_owner and set_guest_flags (kernel/darwin.cpp) on special files: Linux
+// Host test of set_owner and set_guest_flags (kernel/darwin.cpp) on special files, and of
+// where and how the creation time is kept (set_guest_crtime/get_guest_crtime). Linux
 // forbids user.* extended attributes (EPERM) on anything other than regular files and
 // directories (Unix domain sockets, FIFOs, symbolic links). Callers that forward helper
 // errors (such as setattrlist() with ATTR_CMN_OWNERID/GRPID/FLAGS and chflags()/fchflags())
@@ -149,6 +150,63 @@ int main() {
   check(darwin::set_owner(missing, -1, 0, 1, false) == darwin::ENOENT_, "set_owner ENOENT on missing path");
   check(darwin::set_owner(nullptr, 9999, 0, 1) == darwin::EBADF_, "set_owner EBADF on bad fd");
   check(darwin::set_guest_flags(missing, -1, 0x20, false) == darwin::ENOENT_, "set_guest_flags ENOENT on missing path");
+
+  // The creation time (set_guest_crtime/get_guest_crtime): kept on a macOS guest's writable
+  // /Applications and /System/Volumes/Data, refused on its sealed System volume, and read
+  // through a descriptor after the file is unlinked or opened with O_PATH.
+  darwin::g_macos_ssv = true;
+  char apps[512], app[512], sys[512], data[512], datafile[512], sealed[512];
+  snprintf(apps, sizeof apps, "%s/Applications", dir);
+  snprintf(app, sizeof app, "%s/Applications/a", dir);
+  snprintf(sys, sizeof sys, "%s/System", dir);
+  snprintf(sealed, sizeof sealed, "%s/System/s", dir);
+  snprintf(data, sizeof data, "%s/System/Volumes", dir);
+  mkdir(apps, 0755);
+  mkdir(sys, 0755);
+  mkdir(data, 0755);
+  snprintf(data, sizeof data, "%s/System/Volumes/Data", dir);
+  mkdir(data, 0755);
+  snprintf(datafile, sizeof datafile, "%s/System/Volumes/Data/d", dir);
+  close(open(app, O_CREAT | O_RDWR, 0644));
+  close(open(datafile, O_CREAT | O_RDWR, 0644));
+  close(open(sealed, O_CREAT | O_RDWR, 0644));
+  int64_t sec = 0, nsec = 0;
+  check(darwin::set_guest_crtime(app, -1, 1600000000, 5) == 0 && darwin::get_guest_crtime(app, -1, true, &sec, &nsec) &&
+            sec == 1600000000 && nsec == 5,
+        "creation time round trip under /Applications on macOS");
+  check(darwin::set_guest_crtime(datafile, -1, 1600000001, 6) == 0 &&
+            darwin::get_guest_crtime(datafile, -1, true, &sec, &nsec) && sec == 1600000001 && nsec == 6,
+        "creation time round trip under /System/Volumes/Data on macOS");
+  check(darwin::set_guest_crtime(sealed, -1, 1, 0) == darwin::EROFS_, "creation time refused on the sealed System volume");
+  int afd = open(app, O_RDONLY);
+  check(afd >= 0 && darwin::get_guest_crtime(nullptr, afd, true, &sec, &nsec) && sec == 1600000000,
+        "creation time by descriptor alone under /Applications on macOS");
+  if (afd >= 0) close(afd);
+  darwin::g_macos_ssv = false;
+  check(!darwin::get_guest_crtime(app, -1, true, &sec, &nsec), "no creation time lookup under /Applications on iOS");
+
+  int cfd = open(reg, O_CREAT | O_RDWR, 0644);
+  int pfd = open(reg, O_PATH);
+  check(cfd >= 0 && pfd >= 0 && darwin::set_guest_crtime(nullptr, cfd, 1500000000, 7) == 0, "set creation time by descriptor");
+  unlink(reg);
+  char gone[600];
+  snprintf(gone, sizeof gone, "%s (deleted)", reg);
+  sec = nsec = 0;
+  check(darwin::get_guest_crtime(gone, cfd, true, &sec, &nsec) && sec == 1500000000 && nsec == 7,
+        "creation time through the descriptor of an unlinked file");
+  sec = nsec = 0;
+  check(darwin::get_guest_crtime(gone, pfd, true, &sec, &nsec) && sec == 1500000000 && nsec == 7,
+        "creation time through an O_PATH descriptor of an unlinked file");
+  if (cfd >= 0) close(cfd);
+  if (pfd >= 0) close(pfd);
+  unlink(app);
+  unlink(datafile);
+  unlink(sealed);
+  rmdir(data);
+  snprintf(data, sizeof data, "%s/System/Volumes", dir);
+  rmdir(data);
+  rmdir(sys);
+  rmdir(apps);
 
   unlink(reg);
   unlink(sock);

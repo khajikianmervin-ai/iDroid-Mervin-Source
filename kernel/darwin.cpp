@@ -210,13 +210,42 @@ int set_guest_crtime(const char* host_path, int fd, int64_t sec, int64_t nsec, b
   return 0;
 }
 
+// Where no creation time is looked up: on a macOS guest the sealed System volume only (its
+// /Applications and /System/Volumes/Data are writable), on iOS the immutable trees.
+static bool crtime_never_kept(const char* host_path) {
+  return g_macos_ssv ? is_macos_sealed_host_path(host_path) : is_immutable_system_path(host_path);
+}
+
 bool get_guest_crtime(const char* host_path, int fd, bool follow, int64_t* sec, int64_t* nsec) {
-  if (fd < 0 && !host_path) return false;
-  if (host_path && is_immutable_system_path(host_path)) return false;  // no xattr lookups there
+  // The policy goes by the name (the descriptor's, where only it is given); the value is read
+  // from the descriptor where there is one, so that a file unlinked or renamed since keeps its.
+  char fd_buf[4096];
+  const char* p = host_path;
+  if (!p && fd >= 0) {
+    char proc[32];
+    snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(proc, fd_buf, sizeof fd_buf - 1);
+    if (n > 0) {
+      fd_buf[n] = 0;
+      p = fd_buf;
+    }
+  }
+  if (!p && fd < 0) return false;
+  if (p && crtime_never_kept(p)) return false;  // no xattr lookups there
   int64_t v[2];
-  ssize_t n = fd >= 0 ? fgetxattr(fd, kCrtimeAttr, v, sizeof v)
-                      : (follow ? getxattr(host_path, kCrtimeAttr, v, sizeof v)
-                                : lgetxattr(host_path, kCrtimeAttr, v, sizeof v));
+  ssize_t n;
+  if (fd >= 0) {
+    n = fgetxattr(fd, kCrtimeAttr, v, sizeof v);
+    // An O_PATH descriptor has no xattrs of its own (EBADF): its /proc/self/fd/N name leads
+    // to the same open file. (A link's, unfollowed, carries no user.* xattr.)
+    if (n < 0 && errno == EBADF && follow) {
+      char proc[32];
+      snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+      n = getxattr(proc, kCrtimeAttr, v, sizeof v);
+    }
+  } else {
+    n = follow ? getxattr(host_path, kCrtimeAttr, v, sizeof v) : lgetxattr(host_path, kCrtimeAttr, v, sizeof v);
+  }
   if (n != static_cast<ssize_t>(sizeof v)) return false;
   *sec = v[0];
   *nsec = v[1];
