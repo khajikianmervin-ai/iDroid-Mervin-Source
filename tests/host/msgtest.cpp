@@ -321,8 +321,6 @@ static void blocked_receiver_wakes() {
   if (pid == 0) {
     ipc::become_task(child);
     uint32_t name = ipc::port_allocate(1);
-    struct timespec t0, t1;
-    clock_gettime(CLOCK_MONOTONIC, &t0);
     if (write(named[1], &name, sizeof name) != sizeof name) _exit(2);
     uint8_t rcv[128] = {};
     trap::Ctx ctx{};
@@ -331,21 +329,24 @@ static void blocked_receiver_wakes() {
     a.buf = reinterpret_cast<uint64_t>(rcv);
     a.rcv_size = sizeof rcv;
     a.rcv_name = name;
-    uint64_t r[2] = {ipc::mach_msg(ctx, a), 0};
-    clock_gettime(CLOCK_MONOTONIC, &t1);
-    r[1] = static_cast<uint64_t>((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000);
-    if (write(done[1], r, sizeof r) != sizeof r) _exit(2);
+    uint64_t r = ipc::mach_msg(ctx, a);
+    if (write(done[1], &r, sizeof r) != sizeof r) _exit(2);
     _exit(0);
   }
   uint32_t name = 0, out = 0, disp = 0;
   check(pid > 0 && read(named[0], &name, sizeof name) == sizeof name && name, "xwake: the child names its port");
-  usleep(300000);  // the child's receiver is asleep on the port by now
+  bool asleep = false;
+  for (int i = 0; i < 400 && !asleep; ++i) {
+    asleep = ipc::port_receive_waiters(child, name) > 0;
+    if (!asleep) usleep(5000);
+  }
+  check(asleep, "xwake: the child's receiver is asleep on the port");
   check(ipc::port_extract_right(child, cpid, name, 16 /*MOVE_RECEIVE*/, &out, &disp) == 0 && disp == 16,
         "xwake: the broker extracts the receive right");
-  uint64_t r[2] = {};
+  uint64_t r = 0;
   struct pollfd pf = {done[0], POLLIN, 0};
-  bool woke = poll(&pf, 1, 2000) == 1 && read(done[0], r, sizeof r) == sizeof r;
-  check(woke && r[0] == ipc::MACH_RCV_INVALID_NAME && r[1] >= 250,
+  bool woke = poll(&pf, 1, 2000) == 1 && read(done[0], &r, sizeof r) == sizeof r;
+  check(woke && r == ipc::MACH_RCV_INVALID_NAME,
         "xwake: the child's blocked receiver returns MACH_RCV_INVALID_NAME without a message");
   if (!woke) {
     send_empty(out, 0x7474);  // unblock it, to reap it

@@ -3026,6 +3026,14 @@ int port_set_context(uint32_t name, uint64_t context) {
   return 0;
 }
 
+int port_receive_waiters(int task, uint32_t name) {
+  IpcHold h;
+  if (task < 0 || task >= kMaxTasks || !g->tasks[task].used) return -1;
+  Entry* e = entry_in(task, name);
+  if (!e || !e->recv) return -1;
+  return static_cast<int>(g->ports[e->port].waiters.load(std::memory_order_relaxed));
+}
+
 bool port_is_receive(uint32_t name) {
   IpcHold h;
   Entry* e = entry(name);

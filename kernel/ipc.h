@@ -165,6 +165,9 @@ int port_set_attributes(uint32_t name, int32_t flavor, const int32_t* info, uint
 int port_get_context(uint32_t name, uint64_t* context);
 int port_set_context(uint32_t name, uint64_t context);
 bool port_is_receive(uint32_t name);
+// Threads blocked receiving on the port whose receive right `name` is in task's space
+// (-1: no such receive right); for tests, as semaphore_waiters.
+int port_receive_waiters(int task, uint32_t name);
 
 // --- messages ----------------------------------------------------------------------
 // mach_msg2 in scalar form: the header comes in registers, the rest from `buf`.
