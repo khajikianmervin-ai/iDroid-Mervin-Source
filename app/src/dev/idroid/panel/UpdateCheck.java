@@ -176,7 +176,7 @@ final class UpdateCheck {
         if (version == null || version.isEmpty()) throw new IOException("the latest release is not named");
         Release newer = null;
         if (compare(version, current) > 0) {
-            UpdateFeed.Entry e = kept(c, tag);
+            UpdateFeed.Entry e = kept(c, tag) == null ? null : kept(c, tag).entry;
             if (e == null) {  // a new release: what the feed says of it is read once
                 FeedAnswer answer = feed(c, null, current);
                 e = answer == null ? null : answer.feed.of(tag);
@@ -187,9 +187,9 @@ final class UpdateCheck {
         if (beta) {
             // The ETag is read from the file before the request, not from preferences after it:
             // what the request asks about is the entry that file holds.
-            UpdateFeed.Entry before = kept(c, BETA_TAG);
-            FeedAnswer answer = feed(c, before == null ? null : etag(c), current);  // again: a new build is a changed feed
-            UpdateFeed.Entry e = answer != null ? answer.feed.of(BETA_TAG) : before;
+            Cached before = kept(c, BETA_TAG);
+            FeedAnswer answer = feed(c, before == null ? null : before.etag, current);  // again: a new build is a changed feed
+            UpdateFeed.Entry e = answer != null ? answer.feed.of(BETA_TAG) : before == null ? null : before.entry;
             if (answer == null && e == null) {  // said to be as read before, of which nothing was kept
                 answer = feed(c, null, current);
                 e = answer == null ? null : answer.feed.of(BETA_TAG);
@@ -275,8 +275,19 @@ final class UpdateCheck {
     /** One lock for the cache's reads and writes: a reader sees the entry and its ETag whole. */
     private static final Object cacheLock = new Object();
 
+    /** The cached entry and the ETag it was read with, in one critical section. */
+    private static final class Cached {
+        final UpdateFeed.Entry entry;
+        final String etag;
+
+        Cached(UpdateFeed.Entry entry, String etag) {
+            this.entry = entry;
+            this.etag = etag;
+        }
+    }
+
     /** What the feed said of the release of a tag, as it was read (keep); null where nothing was. */
-    private static UpdateFeed.Entry kept(Context c, String tag) throws IOException {
+    private static Cached kept(Context c, String tag) throws IOException {
         synchronized (cacheLock) {
             File f = new File(new File(Kernel.home(c), "update-feed"), tag.replace('/', '_') + ".txt");
             if (!f.isFile()) return null;
@@ -284,18 +295,8 @@ final class UpdateCheck {
             int etag = all.indexOf('\n'), title = all.indexOf('\n', etag + 1), link = all.indexOf('\n', title + 1);
             if (etag < 0 || title < 0 || link < 0) return null;
             // The ETag is kept with the entry it was read with, so a 304 names the same thing.
-            return new UpdateFeed.Entry(all.substring(title + 1, link), all.substring(etag + 1, title), all.substring(link + 1));
-        }
-    }
-
-    /** The ETag of the entry the file holds, before the request is made. */
-    private static String etag(Context c) throws IOException {
-        synchronized (cacheLock) {
-            File f = new File(new File(Kernel.home(c), "update-feed"), BETA_TAG + ".txt");
-            if (!f.isFile()) return null;
-            String all = new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8);
-            int end = all.indexOf('\n');
-            return end < 0 ? null : all.substring(0, end);
+            return new Cached(new UpdateFeed.Entry(all.substring(title + 1, link), all.substring(etag + 1, title), all.substring(link + 1)),
+                    all.substring(0, etag));
         }
     }
 
