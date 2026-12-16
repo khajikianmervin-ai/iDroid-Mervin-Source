@@ -73,6 +73,7 @@ HOST_TESTS="
   inocachetest
   procpathtest
   fchmodexttest
+  diskimagetest
 "
 
 have_prebuilt_tests() {
@@ -132,7 +133,7 @@ if [ -x "$CXX" ]; then
   # Compile each shared kernel source once in parallel, then build all host tests in parallel.
   # --gc-sections: each test calls into the kernel's own files and drops what it does not use.
   KFLAGS="--target=aarch64-linux-android33 -std=gnu++20 -O2 -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections -pthread"
-  for k in bsd_aio bsd_fd bsd_fs bsd_lock bsd_net commpage counter cred darwin fileport hostlink \
+  for k in bsd_aio bsd_fd bsd_fs bsd_lock bsd_net commpage counter cred darwin diskimage fileport hostlink \
            iokit iosurface ipc kevent log memobj mig path proc scaler sem sensors shm signals \
            torch vm wifi; do
     # shellcheck disable=SC2086
@@ -188,6 +189,7 @@ if [ -x "$CXX" ]; then
   link_test inocachetest   tests/host/inocachetest.cpp "$OBJ/bsd_fs.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o"
   link_test procpathtest   tests/host/procpathtest.cpp "$OBJ/proc.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/commpage.o"
   link_test fchmodexttest  tests/host/fchmodexttest.cpp "$OBJ/bsd_fs.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/proc.o" "$OBJ/cred.o" "$OBJ/commpage.o"
+  link_test diskimagetest  tests/host/diskimagetest.cpp "$OBJ/diskimage.o" "$OBJ/bsd_fs.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/proc.o" "$OBJ/cred.o" "$OBJ/commpage.o"
   wait_pool
   rm -rf "$OBJ"
 elif [ "$1" = build ] || [ "$TARGET" != local ]; then
@@ -345,6 +347,13 @@ if [ "$TARGET" = local ] && [ ! -x build/host/fchmodexttest ]; then
     tests/host/fchmodexttest.cpp kernel/bsd_fs.cpp kernel/path.cpp kernel/darwin.cpp \
     kernel/shm.cpp kernel/counter.cpp kernel/proc.cpp kernel/cred.cpp kernel/commpage.cpp \
     -o build/host/fchmodexttest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/diskimagetest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/diskimagetest.cpp kernel/diskimage.cpp kernel/bsd_fs.cpp kernel/path.cpp kernel/darwin.cpp \
+    kernel/shm.cpp kernel/counter.cpp kernel/proc.cpp kernel/cred.cpp kernel/commpage.cpp \
+    -o build/host/diskimagetest
 fi
 # Exercise the native Linux workqueue and its guest upcall, with no firmware.
 if [ "$TARGET" = local ] && [ ! -x build/host/workqtest ]; then

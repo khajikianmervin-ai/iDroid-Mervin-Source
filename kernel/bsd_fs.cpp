@@ -87,7 +87,7 @@ const Mount kMacMounts[] = {
 constexpr int kMaxVolumes = 8;
 struct Volume {
   bool used;
-  char on[256], from[128], name[256];  // mount point, f_mntfromname, the volume's own name
+  char on[diskimage::kMountPointMax], from[diskimage::kSourceMax], name[256];  // mount point, f_mntfromname, the volume's own name
   char image[1024];                    // the image's guest path
   uint32_t flags;
   int32_t fsid;

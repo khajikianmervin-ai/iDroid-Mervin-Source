@@ -48,6 +48,9 @@ func dmgCmd(args []string) error {
 	if len(args) != 2 {
 		usage()
 	}
+	if err := endWithParent(); err != nil {
+		return err
+	}
 	disk, size, closer, err := openDiskImage(args[0])
 	if err != nil {
 		return err
@@ -152,8 +155,15 @@ func apfsUsed(img *image) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
+	return apfsNeed(r, top.ID)
+}
+
+// apfsNeed counts the folder `top` of a volume as apfsUsed does: each entry, and each
+// regular file's contents for every name it has. A file's further names are hard links,
+// which extract makes with linkOrCopy: where Android refuses the link, each is a copy.
+func apfsNeed(r volumeReader, top uint64) (int64, error) {
 	var total int64
-	seen := map[uint64]bool{}
+	sizes := map[uint64]int64{} // each file opened once, however many names it has
 	var walk func(id uint64, depth int) error
 	walk = func(id uint64, depth int) error {
 		if depth > 256 {
@@ -171,18 +181,20 @@ func apfsUsed(img *image) (int64, error) {
 					return err
 				}
 			case uint16(types.DT_REG):
-				if seen[e.ID] {
-					continue
+				size, ok := sizes[e.ID]
+				if !ok {
+					if f, err := r.OpenFileID(e.ID); err == nil && f != nil {
+						size = (f.Size + 4095) &^ 4095
+					}
+					sizes[e.ID] = size
 				}
-				seen[e.ID] = true
-				if f, err := r.OpenFileID(e.ID); err == nil {
-					total += (f.Size + 4095) &^ 4095
-				}
+				total += size
 			}
 		}
 		return nil
 	}
-	return total, walk(top.ID, 0)
+	err := walk(top, 0)
+	return total, err
 }
 
 // The HFS+ partition types: the Apple Partition Map's names, the GPT's GUID (as stored), the

@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 
+	apfs "github.com/blacktop/go-apfs"
+	"github.com/blacktop/go-apfs/types"
 	"github.com/blacktop/lzfse-cgo"
 	"golang.org/x/sys/unix"
 )
@@ -171,6 +173,25 @@ func TestHFSNeedCountsLinks(t *testing.T) {
 	want := int64(4*4096 + 2*(4096+1<<20) + 2*8192)
 	if got := u.need(nil); got != want {
 		t.Errorf("need %d, want %d", got, want)
+	}
+}
+
+// An APFS file's every name counts its contents: extract's linkOrCopy copies the file where
+// Android refuses the hard link.
+func TestAPFSNeedCountsLinks(t *testing.T) {
+	reg := func(name string, id uint64) apfs.Entry {
+		return apfs.Entry{Name: name, ID: id, Type: uint16(types.DT_REG)}
+	}
+	v := testVolume{
+		dirs: map[uint64][]apfs.Entry{
+			2:  {reg("big", 20), reg("link1", 20), {Name: "dir", ID: 10, Type: uint16(types.DT_DIR)}},
+			10: {reg("link2", 20), reg("small", 21)},
+		},
+		files: map[uint64]*apfs.File{20: {Size: 1 << 20}, 21: {Size: 100}},
+	}
+	want := int64(5*4096 + 3*(1<<20) + 4096)
+	if got, err := apfsNeed(v, 2); err != nil || got != want {
+		t.Errorf("need %d, %v; want %d", got, err, want)
 	}
 }
 

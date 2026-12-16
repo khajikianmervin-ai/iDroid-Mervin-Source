@@ -13,6 +13,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <cstdio>
@@ -39,6 +40,12 @@ namespace d = idroid::darwin;
 // mounted (owners ignored: its files are the user's). MNT_DONTBROWSE for -nobrowse.
 constexpr uint32_t kVolumeFlags = 0x1 | 0x8 | 0x10 | 0x1000 | 0x8000 | 0x200000;
 constexpr uint32_t kDontBrowse = 0x100000;
+constexpr int kMaxListed = 16;  // hdiutil info's and detach's look at the volumes attached
+
+// /Volumes' hidden folders of an attach unpacking (.idroid-attach-PID) and of an eject
+// deleting (.idroid-detach-PID-N): what a boot finds of them was cut short, and goes.
+constexpr char kAttachPrefix[] = ".idroid-attach-";
+constexpr char kDetachPrefix[] = ".idroid-detach-";
 
 void list_file(char* out, size_t cap) { snprintf(out, cap, "%s/../attached-volumes", path::root()); }
 
@@ -119,7 +126,11 @@ int unpack(const char* image, const char* dest, std::string* name, uint64_t* siz
   posix_spawnattr_setflags(&at, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
   char* argv[] = {const_cast<char*>("fwprep"), const_cast<char*>("dmg"), const_cast<char*>(image),
                   const_cast<char*>(dest), nullptr};
-  char* envp[] = {const_cast<char*>("PATH=/system/bin"), nullptr};
+  // FWPREP_PARENT: fwprep ends with this thread (parent_linux.go), so an extraction does not
+  // go on after the guest is powered off or the program asking is killed.
+  char parent[32];
+  snprintf(parent, sizeof parent, "FWPREP_PARENT=%d", static_cast<int>(getpid()));
+  char* envp[] = {const_cast<char*>("PATH=/system/bin"), parent, nullptr};
   pid_t pid = -1;
   int r = posix_spawn(&pid, prog, &fa, &at, argv, envp);
   posix_spawn_file_actions_destroy(&fa);
@@ -324,7 +335,7 @@ bool volumes_child(const char* guest) {
     d::set_guest_mode(volumes, -1, 0755);
   }
   char staging[path::kMax];
-  snprintf(staging, sizeof staging, "%s/.idroid-attach-%d", volumes, static_cast<int>(getpid()));
+  snprintf(staging, sizeof staging, "%s/%s%d", volumes, kAttachPrefix, static_cast<int>(getpid()));
   remove_tree(staging);
   std::string name, msg;
   uint64_t size = 0, free = 0;
@@ -368,32 +379,18 @@ bool volumes_child(const char* guest) {
              mount_point ? mount_point : name.c_str());
     return d::EBUSY_;
   }
-  // f_mntfromname: no spaces in it (with one, Finder lists no volume), %-escaped as a URL.
-  std::string from = "idroid-dmg:";
-  for (unsigned char c : name) {
-    if (isalnum(c) || c == '.' || c == '_' || c == '-' || c >= 0x80) {
-      from.push_back(static_cast<char>(c));
-    } else {
-      char esc[4];
-      snprintf(esc, sizeof esc, "%%%02X", c);
-      from += esc;
-    }
-  }
-  // f_mntfromname has room for so much: cut, but not in the middle of an escape.
-  constexpr size_t kFromMax = 127;
-  if (from.size() > kFromMax) {
-    size_t cut = kFromMax;
-    if (from[cut - 1] == '%') cut -= 1;
-    else if (from[cut - 2] == '%') cut -= 2;
-    from.resize(cut);
-  }
+  // f_mntfromname: the name %-escaped, cut at a whole character (mount_source). On the heap:
+  // this runs on the signal stack.
+  std::string from(kSourceMax, '\0');
+  mount_source(name.c_str(), from.data(), from.size());
   // Typed apfs, as every other volume here, whatever the image's file system: with "hfs",
   // LaunchServices refuses its apps ("executable is missing", lsregister -10813: Finder shows
   // them crossed out), and Finder takes no volume whose getattrlist says HFS+.
   if (trap::add_volume(target_guest, from.c_str(), name.c_str(), kVolumeFlags | (browse ? 0 : kDontBrowse),
                        img_guest, st.st_dev, st.st_ino, size, free) < 0) {
     remove_tree(target_host);
-    snprintf(error, error_cap, "too many disk images attached");
+    snprintf(error, error_cap, "%s", strlen(target_guest) >= kMountPointMax ? "the volume's name is too long"
+                                                                             : "too many disk images attached");
     return d::EBUSY_;
   }
   note_volume(target_host, false);
@@ -411,10 +408,17 @@ bool volumes_child(const char* guest) {
     return d::EBUSY_;
   }
   if (!trap::remove_volume(on)) return d::EINVAL_;
-  // Out of /Volumes at once, then its files.
+  // Out of its mount point at once, then its files. Into a hidden folder of /Volumes beside it
+  // (the guest's root: a system's deletion takes it too), which the next boot removes if this
+  // is cut short (the guest powered off meanwhile).
+  static std::atomic<unsigned> detaches;
   char gone[path::kMax];
-  snprintf(gone, sizeof gone, "%s/../.detached-%d", path::root(), static_cast<int>(getpid()));
-  if (rename(host, gone) == 0) remove_tree(gone);
+  snprintf(gone, sizeof gone, "%s", host);
+  if (char* slash = strrchr(gone, '/')) {
+    snprintf(slash + 1, sizeof gone - static_cast<size_t>(slash + 1 - gone), "%s%d-%u", kDetachPrefix,
+             static_cast<int>(getpid()), detaches.fetch_add(1, std::memory_order_relaxed));
+  }
+  if (strcmp(gone, host) != 0 && rename(host, gone) == 0) remove_tree(gone);
   else remove_tree(host);
   note_volume(host, true);
   logf("ikernel: disk image volume %s detached", on);
@@ -434,8 +438,8 @@ void answer(char* exe, char*** argvp, const std::string& out, const std::string&
 
 // hdiutil info: the images attached, as hdiutil lists them (text, or -plist).
 std::string info(bool plist) {
-  trap::AttachedVolume vols[16];
-  int n = trap::list_volumes(vols, 16);
+  std::vector<trap::AttachedVolume> vols(kMaxListed);  // not on the signal stack: 1.3 KB each
+  int n = trap::list_volumes(vols.data(), kMaxListed);
   std::string out;
   if (plist) {
     out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
@@ -561,8 +565,8 @@ std::string info(bool plist) {
     // By device (/dev/disk4, disk4s1: what attach printed) or by mount point.
     int dn = -1;
     if (sscanf(target, "/dev/disk%d", &dn) == 1 || sscanf(target, "disk%d", &dn) == 1) {
-      trap::AttachedVolume vols[16];
-      int count = trap::list_volumes(vols, 16);
+      std::vector<trap::AttachedVolume> vols(kMaxListed);
+      int count = trap::list_volumes(vols.data(), kMaxListed);
       for (int i = 0; i < count; ++i)
         if (4 + (vols[i].fsid - 0x1000010) == dn) snprintf(canonical, sizeof canonical, "%s", vols[i].on);
       if (!trap::is_volume(canonical)) return false;
@@ -631,12 +635,14 @@ void boot() {
     fclose(f);
     unlink(lf);
   }
-  // An attach that a reboot cut short, the first one included (no list yet).
+  // An attach (the first one included: no list yet) or an eject that a reboot cut short.
   char volumes[path::kMax];
   if (path::resolve("/Volumes", true, volumes) == 0) {
     if (DIR* dir = opendir(volumes)) {
       while (dirent* e = readdir(dir)) {
-        if (strncmp(e->d_name, ".idroid-attach-", 15) != 0) continue;
+        if (strncmp(e->d_name, kAttachPrefix, strlen(kAttachPrefix)) != 0 &&
+            strncmp(e->d_name, kDetachPrefix, strlen(kDetachPrefix)) != 0)
+          continue;
         char p[path::kMax + 256];
         snprintf(p, sizeof p, "%s/%s", volumes, e->d_name);
         remove_tree(p);

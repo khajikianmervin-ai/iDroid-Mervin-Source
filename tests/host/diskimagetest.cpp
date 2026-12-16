@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Host test of the disk images' volumes (kernel/diskimage.cpp):
+// - the f_mntfromname a volume gets (mount_source) is cut to the mount table's room at a whole
+//   character, never inside a UTF-8 sequence or a %-escape, so statfs and
+//   ATTR_VOL_MOUNTEDDEVICE give no malformed UTF-8 for a long non-ASCII name;
+// - an eject moves the volume's files into a hidden folder of /Volumes before deleting them,
+//   and a boot removes such a folder that an eject cut short (the guest powered off during
+//   the deletion), as it does an attach's staging folder and the volumes still attached.
+//   scripts/test-host.sh
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstdarg>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+
+#include "../../kernel/diskimage.h"
+#include "../../kernel/path.h"
+#include "../../kernel/shm.h"
+#include "../../kernel/trap.h"
+
+namespace idroid {
+uint32_t g_log_mask = 0;
+char g_exe_path[1024];
+void logf(const char* fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  vfprintf(stderr, fmt, ap);
+  va_end(ap);
+  fputc('\n', stderr);
+}
+[[noreturn]] void fatal(const char* fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  vfprintf(stderr, fmt, ap);
+  va_end(ap);
+  fputc('\n', stderr);
+  abort();
+}
+}  // namespace idroid
+
+using namespace idroid;
+
+static int failures;
+
+static void check(bool ok, const char* what) {
+  if (!ok) {
+    fprintf(stderr, "FAIL %s\n", what);
+    ++failures;
+  } else {
+    printf("ok %s\n", what);
+  }
+}
+
+// Whether s is well-formed UTF-8 (no cut sequence at its end).
+static bool valid_utf8(const char* s) {
+  for (const unsigned char* p = reinterpret_cast<const unsigned char*>(s); *p;) {
+    size_t len = *p < 0x80 ? 1 : (*p & 0xe0) == 0xc0 ? 2 : (*p & 0xf0) == 0xe0 ? 3 : (*p & 0xf8) == 0xf0 ? 4 : 0;
+    if (!len) return false;
+    for (size_t i = 1; i < len; ++i)
+      if ((p[i] & 0xc0) != 0x80) return false;
+    p += len;
+  }
+  return true;
+}
+
+// Whether every '%' of s starts a whole escape.
+static bool whole_escapes(const char* s) {
+  for (const char* p = strchr(s, '%'); p; p = strchr(p + 1, '%'))
+    if (!p[1] || !p[2]) return false;
+  return true;
+}
+
+static std::string source(const std::string& name) {
+  char out[diskimage::kSourceMax];
+  diskimage::mount_source(name.c_str(), out, sizeof out);
+  return out;
+}
+
+static void test_mount_source() {
+  check(source("Firefox") == "idroid-dmg:Firefox", "an ASCII name is kept");
+  check(source("My Disk/1") == "idroid-dmg:My%20Disk%2F1", "spaces and slashes are escaped");
+  check(source("Caf\xc3\xa9") == "idroid-dmg:Caf\xc3\xa9", "a whole UTF-8 character is kept");
+  check(source("a\xff" "b") == "idroid-dmg:a%FFb", "a byte of no character is escaped");
+  check(source("a\xe4\xb8") == "idroid-dmg:a%E4%B8", "a cut character in the name is escaped");
+
+  // 39 three-byte characters: 11 + 117 bytes, one more than the room. The last one goes whole.
+  std::string han;
+  for (int i = 0; i < 39; ++i) han += "\xe4\xb8\xad";  // U+4E2D
+  std::string s = source(han);
+  check(s.size() == 11 + 38 * 3, "39 CJK characters: 38 fit");
+  check(valid_utf8(s.c_str()), "39 CJK characters: valid UTF-8");
+
+  // Four-byte characters at each offset from the end of the room.
+  for (int pad = 0; pad < 4; ++pad) {
+    std::string name(static_cast<size_t>(pad), 'x');
+    for (int i = 0; i < 40; ++i) name += "\xf0\x9f\x98\x80";  // U+1F600
+    s = source(name);
+    char what[64];
+    snprintf(what, sizeof what, "four-byte characters after %d bytes: valid UTF-8, fits", pad);
+    check(valid_utf8(s.c_str()) && s.size() < diskimage::kSourceMax && s.size() + 4 >= diskimage::kSourceMax - 1,
+          what);
+  }
+
+  // Escapes at each offset from the end of the room.
+  for (int pad = 0; pad < 3; ++pad) {
+    std::string name(static_cast<size_t>(pad), 'x');
+    name += std::string(60, ' ');
+    s = source(name);
+    char what[64];
+    snprintf(what, sizeof what, "escapes after %d bytes: whole, fits", pad);
+    check(whole_escapes(s.c_str()) && s.size() < diskimage::kSourceMax && s.size() + 3 >= diskimage::kSourceMax - 1,
+          what);
+  }
+
+  // A name that fills the room exactly is not cut.
+  std::string exact(diskimage::kSourceMax - 1 - 11, 'a');
+  check(source(exact) == "idroid-dmg:" + exact, "a name that fits exactly is whole");
+}
+
+static void put_file(const std::string& p, size_t size) {
+  int fd = open(p.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  if (fd < 0) fatal("open %s: %s", p.c_str(), strerror(errno));
+  std::string data(size, 'd');
+  if (write(fd, data.data(), data.size()) != static_cast<ssize_t>(data.size())) fatal("write %s", p.c_str());
+  close(fd);
+}
+
+static void make_tree(const std::string& dir) {
+  mkdir(dir.c_str(), 0755);
+  mkdir((dir + "/App.app").c_str(), 0755);
+  put_file(dir + "/App.app/binary", 1 << 16);
+  put_file(dir + "/readme", 100);
+}
+
+static bool exists(const std::string& p) {
+  struct stat st;
+  return lstat(p.c_str(), &st) == 0;
+}
+
+// The names in dir that start with prefix.
+static int count_prefixed(const std::string& dir, const char* prefix) {
+  int n = 0;
+  if (DIR* d = opendir(dir.c_str())) {
+    while (dirent* e = readdir(d))
+      if (strncmp(e->d_name, prefix, strlen(prefix)) == 0) ++n;
+    closedir(d);
+  }
+  return n;
+}
+
+static void test_eject_and_boot(const std::string& top) {
+  std::string root = top + "/root", volumes = root + "/Volumes";
+  mkdir(root.c_str(), 0755);
+  mkdir(volumes.c_str(), 0755);
+  path::set_root(root.c_str());
+  trap::init_ino_cache();
+
+  // An eject: the volume's files go, and nothing of them is left anywhere.
+  make_tree(volumes + "/Vol");
+  check(trap::add_volume("/Volumes/Vol", "idroid-dmg:Vol", "Vol", 0x1, "/Users/u/Vol.dmg", 1, 2, 1 << 20, 0) >= 0,
+        "a volume is attached");
+  check(trap::is_volume("/Volumes/Vol"), "the volume is in the mount table");
+  check(diskimage::detach("/Volumes/Vol", true) == 0, "the volume is ejected");
+  check(!trap::is_volume("/Volumes/Vol"), "the volume is out of the mount table");
+  check(!exists(volumes + "/Vol"), "the volume's files are gone");
+  check(count_prefixed(volumes, ".idroid-detach-") == 0, "no eject folder is left in /Volumes");
+  check(count_prefixed(top, ".detached") == 0, "nothing is left beside the root");
+
+  // What a guest powered off in the middle left: an eject's folder (after its rename, before
+  // its deletion ended), an attach's staging folder, and a volume still attached (its list).
+  make_tree(volumes + "/.idroid-detach-4242-0");
+  make_tree(volumes + "/.idroid-attach-4243");
+  make_tree(volumes + "/Old");
+  make_tree(volumes + "/Kept");
+  FILE* list = fopen((top + "/attached-volumes").c_str(), "w");
+  if (!list) fatal("attached-volumes: %s", strerror(errno));
+  fprintf(list, "%s/Volumes/Old\n", root.c_str());
+  fclose(list);
+  diskimage::boot();
+  check(!exists(volumes + "/.idroid-detach-4242-0"), "boot removes an eject that was cut short");
+  check(!exists(volumes + "/.idroid-attach-4243"), "boot removes an attach that was cut short");
+  check(!exists(volumes + "/Old"), "boot removes a volume left attached");
+  check(exists(volumes + "/Kept/readme"), "boot leaves other folders of /Volumes alone");
+
+  // An eject cut short with no volume ever listed (the first one): still removed.
+  make_tree(volumes + "/.idroid-detach-4244-3");
+  diskimage::boot();
+  check(!exists(volumes + "/.idroid-detach-4244-3"), "boot removes an eject cut short with no list");
+}
+
+int main() {
+  shm::init();
+  test_mount_source();
+
+  const char* dir = getenv("TMPDIR");
+  if (!dir || !*dir) dir = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
+  char top[512];
+  snprintf(top, sizeof top, "%s/diskimagetest-XXXXXX", dir);
+  if (!mkdtemp(top)) fatal("mkdtemp %s: %s", top, strerror(errno));
+  test_eject_and_boot(top);
+  std::string rm = std::string("rm -rf '") + top + "'";
+  if (system(rm.c_str()) != 0) {}
+
+  if (failures) {
+    fprintf(stderr, "%d failed\n", failures);
+    return 1;
+  }
+  printf("diskimagetest: all passed\n");
+  return 0;
+}
