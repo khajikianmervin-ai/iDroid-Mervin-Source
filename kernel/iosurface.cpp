@@ -598,8 +598,7 @@ bool layout_plane(Plane& pl, uint32_t pixel_format, uint32_t plane_index, uint64
   if (!pl.size) {
     const uint64_t extra_lead = lead - top_lead;
     if (extra_lead > UINT64_MAX - total_extent) return false;
-    if (lead > UINT64_MAX - vis_extent) return false;
-    pl.size = std::max(total_extent + extra_lead, lead + vis_extent);
+    pl.size = total_extent + extra_lead;
   } else {
     const uint64_t min_total_extent = total_rows ? (total_rows - 1) * stride + total_row_bytes : 0;
     if (pl.size < min_total_extent) return false;
@@ -972,6 +971,19 @@ void compress_normalize(Props& p) {
   }
 }
 
+// Whether two planes' full-stride backing ranges overlap.
+bool planes_overlap(const Props& p, const uint64_t (&backed_end)[4]) {
+  for (uint32_t i = 0; i < p.plane_count; ++i)
+    for (uint32_t j = i + 1; j < p.plane_count; ++j) {
+      const Plane& a = p.planes[i];
+      const Plane& b = p.planes[j];
+      if (backed_end[i] > a.base && backed_end[j] > b.base &&
+          a.base < backed_end[j] && b.base < backed_end[i])
+        return true;
+    }
+  return false;
+}
+
 // layout() with the strides and plane offsets it derives aligned to `row_align`.
 bool layout_at(Props& p, uint64_t row_align) {
   compress_normalize(p);
@@ -991,14 +1003,17 @@ bool layout_at(Props& p, uint64_t row_align) {
   if (p.plane_count) {
     p.offset = 0;  // top-level IOSurfaceOffset applies only to non-planar surfaces
     uint64_t next_at = 0, min_alloc = 0;
+    uint64_t backed_end[4]{};
     for (uint32_t i = 0; i < p.plane_count; ++i) {
       uint64_t plane_end, plane_backed;
       if (!layout_plane(p.planes[i], p.pixel_format, i, row_align, next_at, i == 0, plane_end, plane_backed))
         return false;
+      backed_end[i] = plane_backed;
       min_alloc = std::max(min_alloc, plane_end);
       next_at = std::max(next_at, plane_backed);
       backed = std::max(backed, plane_backed);
     }
+    if (planes_overlap(p, backed_end)) return false;
     if (!p.alloc_size) p.alloc_size = min_alloc;
     if (p.alloc_size < min_alloc) return false;
     if (!p.bytes_per_row) p.bytes_per_row = p.planes[0].bytes_per_row;
@@ -1029,17 +1044,6 @@ bool layout_at(Props& p, uint64_t row_align) {
   return true;
 }
 
-// Whether two of the planes laid out share bytes.
-bool planes_overlap(const Props& p) {
-  for (uint32_t i = 0; i < p.plane_count; ++i)
-    for (uint32_t j = i + 1; j < p.plane_count; ++j) {
-      const Plane& a = p.planes[i];
-      const Plane& b = p.planes[j];
-      if (a.size && b.size && a.base < b.base + b.size && b.base < a.base + a.size) return true;
-    }
-  return false;
-}
-
 }  // namespace
 
 // Fills in what the creator left out, the way IOSurface derives it. Where the GPU's host takes
@@ -1053,12 +1057,12 @@ bool layout(Props& p) {
   const uint64_t host = gpu::surface_row_alignment();
   if (host > kRowAlign) {
     Props wide = p;
-    if (layout_at(wide, host) && !planes_overlap(wide)) {
+    if (layout_at(wide, host)) {
       p = wide;
       return true;
     }
   }
-  if (layout_at(p, kRowAlign) && !planes_overlap(p)) return true;
+  if (layout_at(p, kRowAlign)) return true;
   // A video surface whose creator's plane geometry does not lay out: IOSurface's own two
   // planes for the format back it instead, and the reply tells the creator the layout it got.
   // The creator's size still has to hold them (layout_at checks it), so a short one is
@@ -1075,7 +1079,7 @@ bool layout(Props& p) {
   derived.bytes_per_element = 0;
   derived.offset = 0;
   for (Plane& pl : derived.planes) pl = {};
-  if (!layout_at(derived, kRowAlign) || planes_overlap(derived)) return false;
+  if (!layout_at(derived, kRowAlign)) return false;
   p = derived;
   return true;
 }

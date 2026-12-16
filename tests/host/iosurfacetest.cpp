@@ -667,10 +667,12 @@ int main() {
           "420f 1215x2633 ext_right=1 ext_bottom=1 derives 1216 bpr and 2634 rows");
   }
   {
-    // Left-padded plane with no bottom border: full-stride GPU write-back covers
-    // [offset, offset + vis_rows * stride) = [4, 132), so an automatically placed second
-    // plane must start clear of byte 132 (at 192 with 64B alignment) for both omitted and
-    // explicit plane 0 sizes.
+    // Left-padded plane with no bottom border: logical plane size stays 128 bytes, while
+    // full-stride GPU write-back covers [offset, offset + vis_rows * stride) = [4, 132).
+    // Automatically placed plane 1 must start clear of byte 132 (at 192), an explicit
+    // plane 1 at 128 must be refused, and an exact 128-byte caller alloc_size must work
+    // for both omitted and explicit plane sizes (while page-crossing write-back grows
+    // the backing allocation cleanly).
     iosurface::Props p{};
     p.width = 60;
     p.height = 2;
@@ -679,8 +681,8 @@ int main() {
     p.planes[0].ext_left = 4;
     p.planes[1] = {30, 1, 0, 64, 0, 2, 1, 1};
     check(iosurface::layout(p) && p.planes[0].base == 0 && p.planes[0].offset == 4 &&
-              p.planes[0].size == 132 && p.planes[1].base == 192 && p.planes[1].offset == 192,
-          "left-padded omitted-size plane keeps next auto plane clear of full-stride GPU writes");
+              p.planes[0].size == 128 && p.planes[1].base == 192 && p.planes[1].offset == 192,
+          "left-padded omitted-size plane keeps logical size 128 and next auto plane at 192");
 
     iosurface::Props q{};
     q.width = 60;
@@ -692,6 +694,55 @@ int main() {
     check(iosurface::layout(q) && q.planes[0].size == 128 && q.planes[0].offset == 4 &&
               q.planes[1].base == 192 && q.planes[1].offset == 192,
           "left-padded explicit-size plane keeps next auto plane clear of full-stride GPU writes");
+
+    iosurface::Props ov{};
+    ov.width = 60;
+    ov.height = 2;
+    ov.plane_count = 2;
+    ov.planes[0] = {60, 2, 4, 64, 128, 1, 1, 1};
+    ov.planes[0].ext_left = 4;
+    ov.planes[1] = {30, 1, 128, 64, 64, 2, 1, 1};
+    check(!iosurface::layout(ov),
+          "left-padded plane refuses explicit second plane inside full-stride write-back");
+
+    iosurface::Props ok_explicit = ov;
+    ok_explicit.planes[1].offset = 132;
+    check(iosurface::layout(ok_explicit) && ok_explicit.planes[0].size == 128 &&
+              ok_explicit.planes[1].base == 132 && ok_explicit.planes[1].offset == 132,
+          "left-padded plane accepts explicit second plane starting at offset + vis_extent");
+
+    iosurface::Props tight_omitted{};
+    tight_omitted.width = 60;
+    tight_omitted.height = 2;
+    tight_omitted.plane_count = 1;
+    tight_omitted.planes[0] = {60, 2, 0, 64, 0, 1, 1, 1};
+    tight_omitted.planes[0].ext_left = 4;
+    tight_omitted.alloc_size = 128;
+    check(iosurface::layout(tight_omitted) && tight_omitted.planes[0].size == 128 &&
+              tight_omitted.planes[0].offset == 4 && tight_omitted.alloc_size == vm::kPage,
+          "left-padded omitted plane size accepts exact 128-byte caller alloc_size");
+
+    iosurface::Props tight_explicit{};
+    tight_explicit.width = 60;
+    tight_explicit.height = 2;
+    tight_explicit.plane_count = 1;
+    tight_explicit.planes[0] = {60, 2, 0, 64, 128, 1, 1, 1};
+    tight_explicit.planes[0].ext_left = 4;
+    tight_explicit.alloc_size = 128;
+    check(iosurface::layout(tight_explicit) && tight_explicit.planes[0].size == 128 &&
+              tight_explicit.planes[0].offset == 4 && tight_explicit.alloc_size == vm::kPage,
+          "left-padded explicit plane size accepts exact 128-byte caller alloc_size");
+
+    iosurface::Props page_cross{};
+    page_cross.width = 60;
+    page_cross.height = vm::kPage / 64;
+    page_cross.plane_count = 1;
+    page_cross.planes[0] = {60, vm::kPage / 64, 0, 64, 0, 1, 1, 1};
+    page_cross.planes[0].ext_left = 4;
+    page_cross.alloc_size = vm::kPage;
+    check(iosurface::layout(page_cross) && page_cross.planes[0].size == vm::kPage &&
+              page_cross.planes[0].offset == 4 && page_cross.alloc_size == 2 * vm::kPage,
+          "left-padded page-aligned plane keeps logical size and grows backing for full-stride writes");
   }
   {
     // Omitted bytes_per_element and stride with no borders must keep accepting a tight
@@ -778,7 +829,7 @@ int main() {
     p.planes[0].ext_top = 4;
     check(iosurface::layout(p) && p.planes[0].bytes_per_row == 128 &&
               p.planes[0].base == 0 && p.planes[0].offset == 516 &&
-              p.planes[0].size == 36 * 128 + 4 && p.alloc_size == vm::round_up(36 * 128 + 4),
+              p.planes[0].size == 36 * 128 && p.alloc_size == vm::round_up(36 * 128),
           "256B -> 64B alignment fallback when explicit offset fits 64B top_lead only");
     gpu::g_rows = 64;
   }
