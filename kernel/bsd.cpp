@@ -9,6 +9,7 @@
 #include <signal.h>
 #include <string>
 #include <string_view>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/random.h>
@@ -425,7 +426,30 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   if (!strcmp(host_path, torch::kDevice))
     return host(torch::open_device(lflags & O_ACCMODE, (lflags & O_CLOEXEC) != 0,
                                    (lflags & O_NONBLOCK) != 0));
-  int fd = open(host_path, lflags, narrow ? (want | 0600) : want);
+  // Darwin sys/fcntl.h: O_SHLOCK and O_EXLOCK acquire a flock before
+  // truncating. A failed nonblocking open must leave existing data alone.
+  int lock = (dflags & 0x20) ? LOCK_EX : (dflags & 0x10) ? LOCK_SH : 0;
+  bool truncate_after_lock = lock && (lflags & O_TRUNC);
+  int fd = open(host_path, lock ? lflags & ~O_TRUNC : lflags, narrow ? (want | 0600) : want);
+  if (fd >= 0 && lock) {
+    int rc = flock(fd, lock | ((lflags & O_NONBLOCK) ? LOCK_NB : 0));
+    if (!rc && truncate_after_lock) {
+      // ftruncate needs a writable fd. For a read-only open keep the
+      // requested access mode and truncate the locked inode by descriptor.
+      if ((lflags & O_ACCMODE) == O_RDONLY) {
+        char proc[64];
+        snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+        rc = truncate(proc, 0);
+      } else {
+        rc = ftruncate(fd, 0);
+      }
+    }
+    if (rc) {
+      int error = errno;
+      close(fd);
+      return Sys::fail(d::err(error));
+    }
+  }
   if (fd >= 0 && download::writer(g_exe_path, host_path, lflags)) {
     if (int error = download::lock_writer(fd, host_path)) {
       close(fd);
