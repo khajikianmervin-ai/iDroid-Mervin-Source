@@ -185,13 +185,16 @@ final class UpdateCheck {
             newer = release(version, e == null ? "" : UpdateFeed.notes(e.html, chinese), tag, false, null);
         }
         if (beta) {
-            UpdateFeed feed = feed(c, prefs(c).getString(FEED_ETAG, null), current);  // again: a new build is a changed feed
-            UpdateFeed.Entry e = feed != null ? feed.of(BETA_TAG) : kept(c, BETA_TAG);
+            // The ETag is read from the file before the request, not from preferences after it:
+            // what the request asks about is the entry that file holds.
+            UpdateFeed.Entry before = kept(c, BETA_TAG);
+            UpdateFeed feed = feed(c, before == null ? null : etag(c), current);  // again: a new build is a changed feed
+            UpdateFeed.Entry e = feed != null ? feed.of(BETA_TAG) : before;
             if (feed == null && e == null) {  // said to be as read before, of which nothing was kept
                 feed = feed(c, null, current);
                 e = feed == null ? null : feed.of(BETA_TAG);
             }
-            if (feed != null && e != null) keep(c, BETA_TAG, e, prefs(c).getString(FEED_ETAG, null));
+            if (feed != null && e != null) keep(c, BETA_TAG, e, etag(c));
             Release build = e == null ? null : build(e, c, current, chinese);
             if (build != null && compareBuild(build.version, current) > 0
                     && (newer == null || compareBuild(build.version, newer.version) > 0)) newer = build;
@@ -267,6 +270,15 @@ final class UpdateCheck {
         // The ETag is kept with the entry it was read with, so a 304 names the same thing.
         prefs(c).edit().putString(FEED_ETAG, all.substring(0, etag)).apply();
         return new UpdateFeed.Entry(all.substring(title + 1, link), all.substring(etag + 1, title), all.substring(link + 1));
+    }
+
+    /** The ETag of the entry the file holds, before the request is made. */
+    private static String etag(Context c) throws IOException {
+        File f = new File(new File(Kernel.home(c), "update-feed"), BETA_TAG + ".txt");
+        if (!f.isFile()) return null;
+        String all = new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8);
+        int end = all.indexOf('\n');
+        return end < 0 ? null : all.substring(0, end);
     }
 
     private static void keep(Context c, String tag, UpdateFeed.Entry e, String etag) throws IOException {
