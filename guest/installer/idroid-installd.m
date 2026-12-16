@@ -1158,8 +1158,21 @@ static void pkgRestartSpringBoard(void) {
   pkgKillByExactPath(kTargets, 3);
 }
 
-static void pkgRestartUserspace(void) {
-  pkgRestartSpringBoard();
+// The Android app watches this marker and uses Kernel.restartPhone to stop every guest
+// process and launch a new ikernel/launchd boot. A SpringBoard kill is not a userspace reboot.
+static BOOL pkgRestartUserspace(void) {
+  const char* tmp = "/private/var/idroid/reboot-request.tmp";
+  const char* marker = "/private/var/idroid/reboot-request";
+  int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+  if (fd < 0) return NO;
+  const char request[] = "restart\n";
+  BOOL written = write(fd, request, sizeof(request) - 1) == sizeof(request) - 1;
+  if (close(fd) != 0) written = NO;
+  if (!written || rename(tmp, marker) != 0) {
+    unlink(tmp);
+    return NO;
+  }
+  return YES;
 }
 
 static void closePipePair(int p[2]) {
@@ -1384,8 +1397,8 @@ static void handlePkgClient(int cfd) {
     if (!argsOk) {
       pkgSendError(cfd, "idroid-pkgd: invalid reboot arguments\n");
     } else {
-      pkgRestartUserspace();
-      pkgSendExit(cfd, 0);
+      if (pkgRestartUserspace()) pkgSendExit(cfd, 0);
+      else pkgSendError(cfd, "idroid-pkgd: could not request guest reboot\n");
     }
     goto done;
   }
@@ -1404,9 +1417,12 @@ static void handlePkgClient(int cfd) {
     if (!allowReload) {
       pkgSendError(cfd, "idroid-pkgd: launchctl action not permitted\n");
     } else {
-      if (userspace) pkgRestartUserspace();
-      else pkgRestartSpringBoard();
-      pkgSendExit(cfd, 0);
+      if (userspace && !pkgRestartUserspace())
+        pkgSendError(cfd, "idroid-pkgd: could not request guest reboot\n");
+      else {
+        if (!userspace) pkgRestartSpringBoard();
+        pkgSendExit(cfd, 0);
+      }
     }
     goto done;
   }

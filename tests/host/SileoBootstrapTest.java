@@ -184,6 +184,20 @@ public final class SileoBootstrapTest {
                     SileoBootstrap.readAll(new File(jb, "Applications/Sileo.app/giveMeRoot")),
                     StandardCharsets.UTF_8)), "giveMeRoot staged");
 
+            // An IPA installed independently with Sileo's bundle ID remains owned by the
+            // IPA installer. Bootstrap repair must not rewrite any file in its container.
+            File unmanaged = new File(root,
+                    "private/var/containers/Bundle/Application/Unmanaged/Sileo.app");
+            check(unmanaged.mkdirs(), "create unmanaged Sileo container");
+            Files.write(new File(unmanaged, "Info.plist").toPath(),
+                    "org.coolstar.SileoStore".getBytes(StandardCharsets.UTF_8));
+            Files.write(new File(unmanaged, "giveMeRoot").toPath(),
+                    "ipa-owned-helper".getBytes(StandardCharsets.UTF_8));
+            SileoBootstrap.installOrRefresh(apk1, root, true, recorder);
+            check("ipa-owned-helper".equals(new String(
+                    SileoBootstrap.readAll(new File(unmanaged, "giveMeRoot")),
+                    StandardCharsets.UTF_8)), "unmanaged Sileo helper preserved on enabled boot");
+
             // 3. Upgrade preservation: remove Sileo.app, sileo.sources, and bundled-tool, update
             //    idroid-pkgclient and APK archive, and verify removed items stay removed while
             //    managed shims (sbreload/ldrestart/launchctl/reboot) update to v2.
@@ -194,6 +208,9 @@ public final class SileoBootstrapTest {
                     "pkgclient-v2".getBytes(StandardCharsets.UTF_8));
 
             SileoBootstrap.installOrRefresh(apk2, root, true, recorder);
+            check("ipa-owned-helper".equals(new String(
+                    SileoBootstrap.readAll(new File(unmanaged, "giveMeRoot")),
+                    StandardCharsets.UTF_8)), "unmanaged Sileo helper preserved on bootstrap refresh");
             check(!new File(jb, "Applications/Sileo.app").exists(),
                     "removed Sileo.app is not restored on upgrade");
             check(!new File(jb, "etc/apt/sources.list.d/sileo.sources").exists(),

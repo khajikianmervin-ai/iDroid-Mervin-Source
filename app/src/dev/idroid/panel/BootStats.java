@@ -53,6 +53,23 @@ final class BootStats {
                 || "--tweaks".equals(arg) ? 1 : 2;
     }
 
+    /** Keep developer arguments intact while excluding iPhone-only flags on other guests. */
+    static java.util.List<String> withoutPhonePackageFlags(java.util.List<String> args) {
+        java.util.List<String> result = new java.util.ArrayList<>();
+        for (int i = 0; i < args.size(); ) {
+            String option = args.get(i++);
+            if (!option.startsWith("-")) {
+                result.add(option);
+                result.addAll(args.subList(i, args.size()));
+                break;
+            }
+            if ("--sileo".equals(option) || "--tweaks".equals(option)) continue;
+            result.add(option);
+            if (optionWidth(option) == 2 && i < args.size()) result.add(args.get(i++));
+        }
+        return result;
+    }
+
     // ikernel takes option/value pairs up to the guest executable (kernel/main.cpp).
     // Skip flags that do not take a value.
     static boolean requestsGpu(java.util.List<String> command) {

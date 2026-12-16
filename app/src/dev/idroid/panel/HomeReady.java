@@ -15,6 +15,7 @@ import java.io.File;
  */
 final class HomeReady {
     private static final String NAME = "home-ready";
+    private static final String REBOOT_REQUEST = "reboot-request";
 
     private static File dir(Context c) {
         // Not /var/run: the boot makes that anew, and a watch on the one before sees nothing.
@@ -62,12 +63,15 @@ final class HomeReady {
             @Override
             public void onEvent(int event, String path) {
                 if (NAME.equals(path)) check();
+                else if (REBOOT_REQUEST.equals(path) && (event & FileObserver.MOVED_TO) != 0)
+                    checkRebootRequest();
                 else if (SafeModeNotice.NAME.equals(path)
                         && (event & (FileObserver.MOVED_TO | FileObserver.CLOSE_WRITE)) != 0)
                     SafeModeNotice.checkAndShow(activity);
             }
         };
         observer.startWatching();
+        checkRebootRequest();
         check();
     }
 
@@ -75,6 +79,20 @@ final class HomeReady {
         share.stop();
         if (observer != null) observer.stopWatching();
         observer = null;
+    }
+
+    private synchronized void checkRebootRequest() {
+        if (observer == null || activity == null || Device.current(activity) != Device.PHONE) return;
+        if (!new File(dir, REBOOT_REQUEST).delete()) return;
+        Context app = activity.getApplicationContext();
+        new Thread(() -> {
+            // Let pkgd return the command result to Sileo before ending its guest process.
+            android.os.SystemClock.sleep(250);
+            Kernel.restartPhone(app);
+            activity.runOnUiThread(() -> {
+                if (!activity.isFinishing() && !activity.isDestroyed()) activity.recreate();
+            });
+        }, "package guest reboot").start();
     }
 
     private synchronized void check() {

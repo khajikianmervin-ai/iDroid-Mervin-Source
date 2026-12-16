@@ -190,19 +190,6 @@ final class SileoBootstrap {
             if (jbSileo.isDirectory()) {
                 writeWrapper(new File(jbSileo, "giveMeRoot"), clientBytes, modes);
             }
-            File appsDir = new File(root, "private/var/containers/Bundle/Application");
-            File[] containers = appsDir.listFiles();
-            if (containers != null) {
-                for (File cDir : containers) {
-                    File sileoApp = new File(cDir, "Sileo.app");
-                    File plist = new File(sileoApp, "Info.plist");
-                    if (!plist.isFile()) continue;
-                    String plistText = new String(readAll(plist), StandardCharsets.ISO_8859_1);
-                    if (plistText.contains("org.coolstar.SileoStore")) {
-                        writeWrapper(new File(sileoApp, "giveMeRoot"), clientBytes, modes);
-                    }
-                }
-            }
         }
 
         if (new File(jb, "bin/sh").exists()) {
