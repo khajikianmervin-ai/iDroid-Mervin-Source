@@ -82,6 +82,17 @@ struct TaskRef {
   int16_t task;
 };
 
+constexpr size_t kKvLockStripes = 64;
+static_assert((kKvLockStripes & (kKvLockStripes - 1)) == 0);
+
+// Space stripe locks 64 bytes apart so no two lock words share a cache line, without raising
+// alignof(Table) past shm::alloc's 16-byte alignment. Never take a kv_locks stripe under g->lock.
+struct KvStripe {
+  shm::Lock lock;
+  uint8_t pad[64 - sizeof(shm::Lock)];
+};
+static_assert(sizeof(KvStripe) == 64);
+
 struct Table {
   shm::Lock lock;
   uint32_t next_id;
@@ -91,6 +102,7 @@ struct Table {
   bool task_ref_full_logged;
   uint32_t task_ref_count[ipc::kMaxTasks];
   TaskRef task_refs[kTaskRefCap];
+  KvStripe kv_locks[kKvLockStripes];
 };
 
 Table* g;
@@ -197,12 +209,17 @@ struct Local {
   uint64_t addr, len;
   int refs;
   int untracked_refs;
+  uint32_t busy;  // in-flight KV ops retaining this mapping across a concurrent detach
   bool in_ram;
   uint64_t ram_at;
+};
+struct OrphanMapping {
+  uint64_t addr, len;
 };
 struct LocalState {
   std::mutex lock;
   std::vector<Local> entries;
+  std::vector<OrphanMapping> fork_orphans;
 };
 LocalState g_initial_local;
 std::atomic<LocalState*> g_local_state{&g_initial_local};
@@ -219,8 +236,21 @@ struct LocalHold {
   LocalHold& operator=(const LocalHold&) = delete;
 };
 
-std::atomic<uint32_t>* word(const Local& l, uint64_t off) {
-  return reinterpret_cast<std::atomic<uint32_t>*>(l.addr + off);
+std::atomic<uint32_t>* word(uint64_t base, uint64_t off) {
+  return reinterpret_cast<std::atomic<uint32_t>*>(base + off);
+}
+
+std::atomic<uint32_t>* word(const Local& l, uint64_t off) { return word(l.addr, off); }
+
+void collect_fork_orphans_locked(LocalState& st) {
+  for (size_t i = st.entries.size(); i > 0; --i) {
+    Local& l = st.entries[i - 1];
+    l.busy = 0;
+    if (l.refs <= 0) {
+      st.fork_orphans.push_back({l.addr, l.len});
+      st.entries.erase(st.entries.begin() + static_cast<long>(i - 1));
+    }
+  }
 }
 
 LocalState* lock_local(bool bounded) {
@@ -287,6 +317,7 @@ bool isolate_local_mappings(bool bounded) {
     }
   }
   ls->entries.clear();
+  ls->fork_orphans.clear();
   if (remapped) memobj::bump_maps_gen();
   g_isolate_state.store(ok ? IsolateState::kOk : IsolateState::kFailed, std::memory_order_release);
   t_locked_local_state = nullptr;
@@ -531,8 +562,11 @@ bool write_all_fd(int fd, const uint8_t* data, size_t len) {
 }
 
 bool write_file_atomic(const char* dst, const uint8_t* data, size_t len) {
-  char tmp[path::kMax + 96];
-  snprintf(tmp, sizeof tmp, "%s.tmp.%d", dst, static_cast<int>(getpid()));
+  static std::atomic<uint64_t> tmp_seq{0};
+  char tmp[path::kMax + 128];
+  const int n = snprintf(tmp, sizeof tmp, "%s.tmp.%d.%llu", dst, static_cast<int>(getpid()),
+                         static_cast<unsigned long long>(tmp_seq.fetch_add(1, std::memory_order_relaxed)));
+  if (n < 0 || static_cast<size_t>(n) >= sizeof tmp) return false;
   int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
   if (fd < 0) return false;
   bool ok = write_all_fd(fd, data, len);
@@ -592,12 +626,12 @@ KvLoadStatus kv_load(uint32_t id, std::vector<KvEntry>& entries) {
 }
 
 bool kv_save(uint32_t id, const std::vector<KvEntry>& entries) {
-  mkdir(path::shm_dir(), 0777);
   char f[path::kMax + 64];
   kv_file_of(id, f, sizeof f);
   if (entries.empty()) {
     return unlink(f) == 0 || errno == ENOENT;
   }
+  mkdir(path::shm_dir(), 0777);
   size_t total = 0;
   for (const auto& e : entries) {
     if (e.key.size() > kMaxKvStoreBytes || e.val.size() > kMaxKvStoreBytes) return false;
@@ -647,7 +681,7 @@ bool local(uint32_t id, Local* out) {
   LocalHold hold;
   if (hold.st != g_local_state.load(std::memory_order_acquire)) return false;
   for (auto& l : hold.st->entries)
-    if (l.id == id) { *out = l; return true; }
+    if (l.id == id && l.refs > 0) { *out = l; return true; }
   return false;
 }
 
@@ -738,7 +772,7 @@ AttachResult attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, b
     return AttachResult::kFailed;
   }
   memobj::bump_maps_gen();
-  Local created{id, addr, len, 1, tracked ? 0 : 1, in_ram, ram_at};
+  Local created{id, addr, len, 1, tracked ? 0 : 1, 0, in_ram, ram_at};
   if (create) {
     uint64_t rid = 0x100001000ull + id;
     memcpy(reinterpret_cast<void*>(created.addr + kStRegistryId), &rid, 8);
@@ -758,16 +792,42 @@ bool detach(uint32_t id, uint64_t gen, bool* was_tracked = nullptr) {
   }
   auto& entries = hold.st->entries;
   for (size_t i = 0; i < entries.size(); ++i) {
-    if (entries[i].id != id) continue;
+    if (entries[i].id != id || entries[i].refs <= 0) continue;
     const bool untracked = entries[i].untracked_refs > 0;
     if (untracked) --entries[i].untracked_refs;
     if (was_tracked) *was_tracked = !untracked;
-    if (--entries[i].refs > 0) return true;
+    if (--entries[i].refs > 0 || entries[i].busy > 0) return true;
     vm::release(entries[i].addr, entries[i].len);
     entries.erase(entries.begin() + static_cast<long>(i));
     return true;
   }
   return false;
+}
+
+uint64_t pin_local(uint32_t id) {
+  LocalHold hold;
+  if (hold.st != g_local_state.load(std::memory_order_acquire)) return 0;
+  for (auto& l : hold.st->entries) {
+    if (l.id != id) continue;
+    ++l.busy;
+    return l.addr;
+  }
+  return 0;
+}
+
+void unpin_local(uint32_t id) {
+  LocalHold hold;
+  if (hold.st != g_local_state.load(std::memory_order_acquire)) return;
+  auto& entries = hold.st->entries;
+  for (size_t i = 0; i < entries.size(); ++i) {
+    if (entries[i].id != id) continue;
+    if (entries[i].busy > 0) --entries[i].busy;
+    if (entries[i].refs <= 0 && entries[i].busy == 0) {
+      vm::release(entries[i].addr, entries[i].len);
+      entries.erase(entries.begin() + static_cast<long>(i));
+    }
+    return;
+  }
 }
 
 struct DeadSurface {
@@ -1000,6 +1060,95 @@ void reply(const Props& p, uint32_t id, const Local& l, std::vector<uint8_t>& ou
   }
 }
 
+shm::Lock& kv_lock_for(uint32_t id) {
+  return g->kv_locks[id & (kKvLockStripes - 1)].lock;
+}
+
+// Fallback state-page mapping when a KV op runs on a globally live surface that this
+// process has not mapped locally (or detached just before SurfacePin took LocalState::lock).
+void* map_state_page(uint32_t id, bool in_ram, uint64_t ram_at) {
+  int fd = -1;
+  uint64_t off = 0;
+  if (in_ram) {
+    uint64_t ram_size = 0;
+    if (!gpu::surface_ram(&fd, &ram_size) || ram_at > ram_size || kStatePage > ram_size - ram_at) return nullptr;
+    off = ram_at;
+  } else {
+    char f[path::kMax + 64];
+    file_of(id, f, sizeof f);
+    fd = open(f, O_RDWR | O_CLOEXEC);
+    if (fd < 0) return nullptr;
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || st.st_size < static_cast<off_t>(kStatePage)) {
+      close(fd);
+      return nullptr;
+    }
+  }
+  void* p = mmap(nullptr, kStatePage, PROT_READ | PROT_WRITE, MAP_SHARED, fd, static_cast<off_t>(off));
+  if (!in_ram) close(fd);
+  return p == MAP_FAILED ? nullptr : p;
+}
+
+// Pins a live surface's global refcount and shared state page across KV file I/O so
+// drop_global cannot unlink ios-<id>-kv or recycle the slot, and a concurrent detach
+// cannot unmap the state page before attachment metadata is published. QuiesceGuard
+// stays active until drop_global finishes so an exiting sibling cannot park this thread
+// on unlock and leak s->refs. Never construct or destroy while holding a kv_locks stripe.
+struct SurfacePin {
+  shm::QuiesceGuard quiesce;
+  uint32_t id;
+  bool pinned;
+  bool local_pinned;
+  uint64_t state_addr;
+  void* temp_state;
+
+  explicit SurfacePin(uint32_t id_)
+      : id(id_), pinned(false), local_pinned(false), state_addr(0), temp_state(nullptr) {
+    bool in_ram = false;
+    uint64_t ram_at = 0;
+    {
+      shm::Hold h(g->lock);
+      Surface* s = find(id);
+      if (s) {
+        s->refs++;
+        pinned = true;
+        in_ram = s->in_ram;
+        ram_at = s->ram_at;
+      }
+    }
+    if (!pinned) return;
+    state_addr = pin_local(id);
+    if (state_addr) {
+      local_pinned = true;
+    } else {
+      temp_state = map_state_page(id, in_ram, ram_at);
+      state_addr = reinterpret_cast<uint64_t>(temp_state);
+    }
+  }
+
+  ~SurfacePin() {
+    if (local_pinned) unpin_local(id);
+    else if (temp_state) munmap(temp_state, kStatePage);
+    if (pinned) drop_global(id);
+  }
+
+  // Callers check state_addr != 0 before updating or reading attachment metadata.
+  uint32_t bump_attach_state(uint32_t size) const {
+    uint32_t cur = word(state_addr, kStAttachSeed)->load();
+    uint32_t seed = (cur | 1u) + 2u;
+    word(state_addr, kStAttachSize)->store(size);
+    word(state_addr, kStAttachSeed)->store(seed);
+    return seed;
+  }
+
+  uint32_t read_attach_seed() const {
+    uint32_t s = word(state_addr, kStAttachSeed)->load();
+    return s ? s : 3;
+  }
+
+  SurfacePin(const SurfacePin&) = delete;
+  SurfacePin& operator=(const SurfacePin&) = delete;
+};
 int32_t lookup(uint32_t id, std::vector<uint8_t>& out) {
   const uint64_t gen = g_image_gen.load(std::memory_order_acquire);
   if (g_tearing_down.load(std::memory_order_acquire)) return kIOReturnNoMemory;
@@ -1105,15 +1254,19 @@ void compress_normalize(Props& p) {
   }
 }
 
+// The video formats IOSurface lays out itself as two planes: luma, then chroma.
+bool biplanar_format(uint32_t format) {
+  return format == 0x34323076 || format == 0x34323066 ||  // 420v 420f
+         format == 0x78343230 || format == 0x78663230;    // x420 xf20
+}
+
 // layout() with the strides and plane offsets it derives aligned to `row_align`.
 bool layout_at(Props& p, uint64_t row_align) {
   compress_normalize(p);
   if (!p.pixel_format && !p.bytes_per_element && !p.plane_count && !p.alloc_size) p.pixel_format = 0x42475241;  // BGRA
   if (!p.element_width) p.element_width = 1;
   if (!p.element_height) p.element_height = 1;
-  bool biplanar = p.pixel_format == 0x34323076 || p.pixel_format == 0x34323066 ||  // 420v 420f
-                  p.pixel_format == 0x78343230 || p.pixel_format == 0x78663230;    // x420 xf20
-  if (biplanar && !p.plane_count) {
+  if (biplanar_format(p.pixel_format) && !p.plane_count) {
     bool ten = (p.pixel_format >> 24) == 'x';
     p.plane_count = 2;
     p.planes[0] = {p.width, p.height, 0, 0, 0, static_cast<uint16_t>(ten ? 2 : 1), 1, 1};
@@ -1198,6 +1351,7 @@ bool planes_overlap(const Props& p) {
 // at an offset it gave) is laid out at 64 bytes, as it was without a host: the GPU then works on a
 // copy of the surface, and no surface that a 64-byte layout takes is refused.
 bool layout(Props& p) {
+  const Props asked = p;
   const uint64_t host = gpu::surface_row_alignment();
   if (host > kRowAlign) {
     Props wide = p;
@@ -1206,7 +1360,21 @@ bool layout(Props& p) {
       return true;
     }
   }
-  return layout_at(p, kRowAlign) && !planes_overlap(p);
+  if (layout_at(p, kRowAlign) && !planes_overlap(p)) return true;
+  // A video surface whose creator's plane geometry does not lay out: IOSurface's own two
+  // planes for the format back it instead, and the reply tells the creator the layout it got.
+  // The creator's size still has to hold them (layout_at checks it), so a short one is
+  // refused as before.
+  if (!biplanar_format(asked.pixel_format) || !asked.plane_count) return false;
+  Props derived = asked;
+  derived.plane_count = 0;
+  derived.bytes_per_row = 0;
+  derived.bytes_per_element = 0;
+  derived.offset = 0;
+  for (Plane& pl : derived.planes) pl = {};
+  if (!layout_at(derived, kRowAlign) || planes_overlap(derived)) return false;
+  p = derived;
+  return true;
 }
 
 void set_before_attach_hook(BeforeAttachHook hook) {
@@ -1382,6 +1550,10 @@ void before_fork() {
     st->lock.lock();
     if (g_local_state.load(std::memory_order_acquire) == st) {
       t_locked_local_state = st;
+      size_t orphans = 0;
+      for (const auto& l : st->entries)
+        if (l.refs <= 0) ++orphans;
+      if (orphans > 0) st->fork_orphans.reserve(st->fork_orphans.size() + orphans);
       return;
     }
     st->lock.unlock();
@@ -1397,16 +1569,19 @@ void after_fork(bool child) {
     // so a forked child cannot read or corrupt surface RAM later reused by another process.
     // Terminate immediately if any remap fails, since the parent may already have freed and
     // reused that range before this child runs.
-    for (const auto& l : st->entries) {
-      if (!l.in_ram) continue;
-      if (remap_to_scratch(l.addr, l.len)) {
-        remapped = true;
-      } else {
-        const int err = errno;
-        logf("ikernel: IOSurface %u: failed to isolate inherited surface mapping in forked child: %s",
-             l.id, strerror(err));
-        _exit(134);
+    for (auto& l : st->entries) {
+      if (l.in_ram) {
+        if (remap_to_scratch(l.addr, l.len)) {
+          remapped = true;
+        } else {
+          const int err = errno;
+          logf("ikernel: IOSurface %u: failed to isolate inherited surface mapping in forked child: %s",
+               l.id, strerror(err));
+          _exit(134);
+        }
       }
+      l.busy = 0;
+      if (l.refs <= 0) st->fork_orphans.push_back({l.addr, l.len});
     }
     st->entries.clear();
     g_image_gen.fetch_add(1, std::memory_order_acq_rel);
@@ -1442,10 +1617,13 @@ void reset() {
 
 void reset_after_fork() {
   // Runs in a forked child after after_fork(true) isolated inherited mappings and
-  // ipc::become_task() switched to the child's task.
+  // ipc::become_task() switched to the child's task. Never call vm::release() here:
+  // inherited VM/memobj locks are not reset until trap::reset_sync_after_fork(), and
+  // spawn/exec paths drop inherited orphans in reset().
   LocalState* st = g_local_state.load(std::memory_order_acquire);
   new (&st->lock) std::mutex();
   t_locked_local_state = nullptr;
+  collect_fork_orphans_locked(*st);
   st->entries.clear();
   g_fails_logged = 0;
   g_fallbacks_logged = 0;
@@ -1454,6 +1632,15 @@ void reset_after_fork() {
   g_isolate_state.store(IsolateState::kPending, std::memory_order_release);
   g_tearing_down.store(false, std::memory_order_release);
   g_gpu_disconnected.store(true, std::memory_order_release);
+}
+
+void finish_fork_cleanup() {
+  std::vector<OrphanMapping> orphans;
+  {
+    LocalHold hold;
+    orphans.swap(hold.st->fork_orphans);
+  }
+  for (const auto& o : orphans) vm::release(o.addr, o.len);
 }
 
 // A surface that could not be made: a picture that stays blank (a wallpaper, a widget, a
@@ -1643,12 +1830,12 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
                                updates)) {
         return kIOReturnBadArgument;
       }
-      Local l;
-      const bool have_local = local(id, &l);
       uint32_t seed = 3;
       {
-        shm::Hold h(g->lock);
-        if (!find(id)) return kIOReturnNotFound;
+        SurfacePin pin(id);
+        if (!pin.pinned) return kIOReturnNotFound;
+        if (!pin.state_addr) return kIOReturnNoMemory;
+        shm::Hold kh(kv_lock_for(id));
         std::vector<KvEntry> entries;
         if (kv_load(id, entries) == KvLoadStatus::kError) return kIOReturnNoMemory;
         for (auto& u : updates) {
@@ -1661,12 +1848,7 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
         std::vector<uint8_t> dict_blob;
         oss_build_dict(entries, dict_blob);
         if (!kv_save(id, entries)) return kIOReturnNoMemory;
-        if (have_local) {
-          uint32_t cur = word(l, kStAttachSeed)->load();
-          seed = (cur | 1u) + 2u;
-          word(l, kStAttachSize)->store(static_cast<uint32_t>(dict_blob.size()));
-          word(l, kStAttachSeed)->store(seed);
-        }
+        seed = pin.bump_attach_state(static_cast<uint32_t>(dict_blob.size()));
       }
       struct_out.resize(4);
       memcpy(struct_out.data(), &seed, 4);
@@ -1679,25 +1861,22 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       size_t max_k = struct_in.size() - 12;
       size_t klen = strnlen(reinterpret_cast<const char*>(struct_in.data() + 12), max_k);
       std::string key(reinterpret_cast<const char*>(struct_in.data() + 12), klen);
-      Local l;
-      const bool have_local = local(id, &l);
       uint32_t seed = 3;
-      std::vector<uint8_t> payload;
+      std::vector<KvEntry> entries;
       {
-        shm::Hold h(g->lock);
-        if (!find(id)) return kIOReturnNotFound;
-        if (have_local) {
-          uint32_t s = word(l, kStAttachSeed)->load();
-          if (s) seed = s;
-        }
-        std::vector<KvEntry> entries;
+        SurfacePin pin(id);
+        if (!pin.pinned) return kIOReturnNotFound;
+        if (!pin.state_addr) return kIOReturnNoMemory;
+        shm::Hold kh(kv_lock_for(id));
+        seed = pin.read_attach_seed();
         if (kv_load(id, entries) == KvLoadStatus::kError) return kIOReturnNoMemory;
-        if (key.empty()) {
-          oss_build_dict(entries, payload);
-        } else {
-          for (auto& e : entries) {
-            if (e.key == key) { payload = std::move(e.val); break; }
-          }
+      }
+      std::vector<uint8_t> payload;
+      if (key.empty()) {
+        oss_build_dict(entries, payload);
+      } else {
+        for (auto& e : entries) {
+          if (e.key == key) { payload = std::move(e.val); break; }
         }
       }
       if (payload.empty()) {
@@ -1717,30 +1896,27 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       size_t max_k = struct_in.size() - 12;
       size_t klen = strnlen(reinterpret_cast<const char*>(struct_in.data() + 12), max_k);
       std::string key(reinterpret_cast<const char*>(struct_in.data() + 12), klen);
-      Local l;
-      const bool have_local = local(id, &l);
       uint32_t seed = 3;
       {
-        shm::Hold h(g->lock);
-        if (!find(id)) return kIOReturnNotFound;
+        SurfacePin pin(id);
+        if (!pin.pinned) return kIOReturnNotFound;
+        if (!pin.state_addr) return kIOReturnNoMemory;
+        shm::Hold kh(kv_lock_for(id));
         std::vector<KvEntry> entries;
-        if (kv_load(id, entries) == KvLoadStatus::kError) return kIOReturnNoMemory;
-        if (key.empty()) {
-          entries.clear();
-        } else {
+        if (!key.empty()) {
+          if (kv_load(id, entries) == KvLoadStatus::kError) return kIOReturnNoMemory;
           entries.erase(std::remove_if(entries.begin(), entries.end(),
                                        [&](const KvEntry& e) { return e.key == key; }),
                         entries.end());
         }
-        std::vector<uint8_t> dict_blob;
-        oss_build_dict(entries, dict_blob);
-        if (!kv_save(id, entries)) return kIOReturnNoMemory;
-        if (have_local) {
-          uint32_t cur = word(l, kStAttachSeed)->load();
-          seed = (cur | 1u) + 2u;
-          word(l, kStAttachSize)->store(entries.empty() ? 0u : static_cast<uint32_t>(dict_blob.size()));
-          word(l, kStAttachSeed)->store(seed);
+        uint32_t dict_size = 0;
+        if (!entries.empty()) {
+          std::vector<uint8_t> dict_blob;
+          oss_build_dict(entries, dict_blob);
+          dict_size = static_cast<uint32_t>(dict_blob.size());
         }
+        if (!kv_save(id, entries)) return kIOReturnNoMemory;
+        seed = pin.bump_attach_state(dict_size);
       }
       struct_out.resize(4);
       memcpy(struct_out.data(), &seed, 4);

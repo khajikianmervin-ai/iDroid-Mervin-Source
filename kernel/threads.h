@@ -18,13 +18,15 @@ struct GuestRegs {
 // Values from bsdthread_register.
 struct Registration {
   uint64_t thread_start, wqthread, pthread_size;
+  uint64_t dispatchqueue_offset;
   uint32_t tsd_offset;
   uint32_t mach_thread_self_offset;  // the kernel stores the thread port in this TSD slot
 };
 extern Registration g_reg;
 
 // Publishes a guest thread's port before returning, or returns a host pthread error.
-int spawn(const GuestRegs& r, uint32_t thread_port);
+// `suspended`: the thread waits for thread_resume before it runs guest code (PTHREAD_START_SUSPENDED).
+int spawn(const GuestRegs& r, uint32_t thread_port, bool suspended = false);
 
 trap::Sys bsdthread_create(trap::Ctx& c, const uint64_t* a);
 trap::Sys bsdthread_terminate(trap::Ctx& c, const uint64_t* a);

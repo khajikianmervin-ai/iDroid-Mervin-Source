@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Exercise install-ipa.sh up to its first adb command, without a device."""
+"""Exercise install-ipa.sh without a device."""
 
 import os
 from pathlib import Path
 import plistlib
 import struct
 import subprocess
+import tarfile
 import tempfile
 import unittest
 import zipfile
@@ -30,6 +31,68 @@ def fat(*slices):
         table += struct.pack(">5I", cpu, 0, offset, len(data), 0)
         offset += len(data)
     return table + b"".join(data for _, data in slices)
+
+
+def unsigned_executable():
+    # LC_SEGMENT_64 records and section_64 as in signtest.cpp's make_macho.
+    segment = "<II16sQQQQIIII"
+    text = struct.pack(segment, 0x19, 152, b"__TEXT", 0, 0x8000, 0, 0x8000, 5, 5, 1, 0)
+    section = struct.pack("<16s16sQQI28x", b"__text", b"__TEXT", 0x4000, 0x4000, 0x4000)
+    link = struct.pack(segment, 0x19, 72, b"__LINKEDIT", 0x8000, 0x4000, 0x8000, 0x100, 1, 1, 0, 0)
+    commands = text + section + link
+    header = struct.pack("<8I", 0xFEEDFACF, ARM64, 0, 2, 2, len(commands), 0, 0)
+    return (header + commands).ljust(0x8100, b"\0")
+
+
+class AppGroup(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        adb = self.root / "adb"
+        adb.write_text("""#!/bin/sh
+case "$4" in
+  "su -c true") exit 1 ;;
+  "run-as dev.idroid.panel true") exit 0 ;;
+  *) cat > "$OUTPUT" ;;
+esac
+""")
+        adb.chmod(0o755)
+        self.ipa = self.root / "Demo.ipa"
+        self.output = self.root / "input.tar"
+
+    def install(self, group, extension="dev.demo.widget"):
+        with zipfile.ZipFile(self.ipa, "w") as archive:
+            for path, identifier in [("", "dev.demo"), ("PlugIns/Widget.appex/", extension)]:
+                bundle = "Payload/Demo.app/" + path
+                info = dict(CFBundleIdentifier=identifier, CFBundleExecutable="Demo")
+                archive.writestr(bundle + "Info.plist", plistlib.dumps(info))
+                archive.writestr(bundle + "Demo", unsigned_executable())
+        env = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"],
+                   ANDROID_SERIAL="test", OUTPUT=str(self.output))
+        return subprocess.run(["bash", INSTALL, "--app-group", group, self.ipa],
+                              env=env, capture_output=True, text=True)
+
+    def test_shared_group(self):
+        result = self.install("group.dev.demo")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with tarfile.open(self.output) as payload:
+            for path, identifier in [("", "dev.demo"), ("PlugIns/Widget.appex/", "dev.demo.widget")]:
+                data = payload.extractfile("Payload/Demo.app/" + path + "Demo").read()
+                xml = data[data.index(b"<?xml"):data.index(b"</plist>") + len(b"</plist>")]
+                entitlements = plistlib.loads(xml)
+                self.assertEqual(entitlements["com.apple.security.application-groups"], ["group.dev.demo"])
+                self.assertEqual(entitlements["keychain-access-groups"], ["IDROIDAPPS." + identifier])
+
+    def test_reject_unrelated_group(self):
+        result = self.install("group.other")
+        self.assertIn("expected group.dev.demo", result.stderr)
+        self.assertFalse(self.output.exists())
+
+    def test_reject_unrelated_extension(self):
+        result = self.install("group.dev.demo", "dev.demo2.widget")
+        self.assertIn("unrelated extension", result.stderr)
+        self.assertFalse(self.output.exists())
 
 
 class Preflight(unittest.TestCase):

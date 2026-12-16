@@ -2,6 +2,8 @@
 
 // Host test of the frame hint's timing, thread selection and fallback on service refusal.
 //   scripts/test-host.sh
+#include <pthread.h>
+
 #include <cstdarg>
 #include <cstdio>
 #include <string>
@@ -28,6 +30,7 @@ struct Fake {
   int32_t self = 0;
   int64_t now = 0;
   int cap = 0;                                        // 0: no advertised limit
+  int64_t rate = 16666666;                            // the preferred update rate (-1: no HAL)
   size_t refuse_above = static_cast<size_t>(-1);      // sessions over more threads are refused
   int creates = 0, sets = 0, closes = 0, scans = 0;
   std::vector<int64_t> targets, reports;
@@ -78,6 +81,7 @@ int seam_notify_workload_increase(void*, bool cpu, bool gpu, const char* name) {
   g->workload_increases.push_back({cpu, gpu, name ? name : ""});
   return 0;
 }
+int64_t seam_preferred_rate(void*) { return g->rate; }
 
 void seam_say(const char* fmt, ...) {
   char line[512];
@@ -101,6 +105,7 @@ FrameHint::Seams test_seams() {
   seams.set_threads = seam_set_threads;
   seams.max_threads = seam_max_threads;
   seams.notify_workload_increase = seam_notify_workload_increase;
+  seams.preferred_rate = seam_preferred_rate;
   return seams;
 }
 
@@ -225,6 +230,47 @@ void test_all_refused_is_not_retried() {
   check(logged("was refused") == 1, "still one refusal line");
 }
 
+// A Galaxy S21 Ultra's service: no HAL, every session refused.
+void test_no_hal_is_not_retried() {
+  Fake fake;
+  g = &fake;
+  fake.rate = -1;
+  fake.refuse_above = 0;
+  for (int32_t tid = 101; tid <= 140; ++tid) fake.threads.push_back(tid);
+  FrameHint hint(seam_say, test_seams(), &fake);
+  second(hint);
+  check(fake.asked == std::vector<size_t>({32, 16, 8, 4, 2, 1}), "without a HAL, down to one thread once");
+  check(logged("has no hint sessions") == 1 && logged("was refused") == 0, "one line naming the HAL");
+  fake.threads.push_back(141);
+  for (int i = 0; i < 10; ++i) second(hint);
+  check(fake.creates == 6 && fake.scans == 1 && fake.reports.empty(),
+        "and nothing more: no scan, no session, no report, even when the threads change");
+}
+
+// A negative rate alone does not stop a service that takes the session.
+void test_no_rate_but_session_taken() {
+  Fake fake;
+  g = &fake;
+  fake.rate = -1;
+  fake.refuse_above = 5;
+  for (int32_t tid = 101; tid <= 110; ++tid) fake.threads.push_back(tid);
+  auto seams = test_seams();
+  seams.max_threads = nullptr;
+  FrameHint hint(seam_say, seams, &fake);
+  second(hint);
+  check(fake.asked == std::vector<size_t>({10, 5}) && fake.reports.size() == 1,
+        "a negative rate still halves a refusal, and the smaller session is used");
+  check(logged("has no hint sessions") == 0, "with no line naming the HAL");
+  Fake taken;
+  g = &taken;
+  taken.rate = -1;
+  for (int32_t tid = 101; tid <= 103; ++tid) taken.threads.push_back(tid);
+  FrameHint other(seam_say, test_seams(), &taken);
+  second(other);
+  check(taken.creates == 1 && taken.reports.size() == 1 && logged("has no hint sessions") == 0,
+        "a session taken despite a negative rate is used as usual");
+}
+
 void test_growth_after_a_session() {
   Fake fake;
   g = &fake;
@@ -337,20 +383,76 @@ void test_workload_increase_on_idle_resume() {
         "without API 36 workload increase, idle resume still keeps boosted duration fallback");
 }
 
+// Exercise the real /proc name reader. An ordinary host thread precedes the
+// decoder helper in the list, but only one slot is left after the reporting thread.
+void test_decoder_name() {
+  Fake fake;
+  g = &fake;
+  const auto decoder = static_cast<int32_t>(syscall(SYS_gettid));
+  fake.self = 10000001;
+  fake.threads = {fake.self, 10000002, decoder};
+  fake.refuse_above = 2;
+  auto seams = test_seams();
+  seams.thread_kind = nullptr;
+  FrameHint hint(seam_say, seams, &fake);
+  char saved[16] = {};
+  pthread_getname_np(pthread_self(), saved, sizeof saved);
+  pthread_setname_np(pthread_self(), "rvg-helper");
+  second(hint);
+  pthread_setname_np(pthread_self(), saved);
+  check(fake.made.size() == 2 && fake.made.back() == std::vector<int32_t>({fake.self, decoder}),
+        "a command buffer decoder helper precedes ordinary host threads");
+}
+
+void test_timeout_samples() {
+  Fake fake;
+  g = &fake;
+  fake.threads = {101, 102};
+  fake.now = 5000000000;
+  FrameHint hint(seam_say, test_seams(), &fake);
+  hint.report(5000000, 8000000);
+  fake.now += 50000000;
+  hint.report(50000000, 8000000, false);
+  check(fake.reports == std::vector<int64_t>({5000000, 50000000}),
+        "a timed-out present still reports its elapsed time to the hint service");
+  fake.now += 950000000;
+  hint.report(6000000, 8000000);
+  check(logged("2 frames in") == 1 && logged("longest 6.0") == 1 && logged("longest 50.0") == 0,
+        "only confirmed draws enter swap-to-picture median and longest times");
+  check(logged("1 presents timed out") == 1,
+        "timed-out presents are counted separately");
+
+  Fake only_timeouts;
+  g = &only_timeouts;
+  only_timeouts.threads = {101};
+  only_timeouts.now = 1000000000;
+  FrameHint timeout_hint(seam_say, test_seams(), &only_timeouts);
+  timeout_hint.report(50000000, 8000000, false);
+  only_timeouts.now += 1000000000;
+  timeout_hint.report(50000000, 8000000, false);
+  check(only_timeouts.reports.size() == 2 && logged("0 frames drawn") == 1 &&
+            logged("2 presents timed out") == 1,
+        "a second of only timeouts logs them without a swap-to-picture sample");
+}
+
 }  // namespace
 
 int main() {
   test_frame_policy();
+  test_timeout_samples();
   test_thread_cap();
   test_cap_after_refusal();
   test_refused_then_smaller();
   test_no_retry_while_threads_stand();
   test_all_refused_is_not_retried();
+  test_no_hal_is_not_retried();
+  test_no_rate_but_session_taken();
   test_growth_after_a_session();
   test_recreate_without_set_threads();
   test_frame_threads_prioritized();
   test_workload_increase_on_idle_resume();
   test_vgpu_threads_above_host_and_workers();
+  test_decoder_name();
   if (failures) {
     fprintf(stderr, "%d failed\n", failures);
     return 1;

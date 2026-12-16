@@ -279,6 +279,42 @@ void test_placement_scan() {
         "a tid that left and came back is placed again");
 }
 
+// A startup scan can run before the service thread has its name, so the scan skips it. Its own
+// placement after the rename must still happen inside the scan's 500 ms wait and be recorded so
+// the next full scan does not place it again.
+void test_service_thread_placement_after_rename() {
+  Fake fake;
+  g = &fake;
+  fake.policies = sm8735();
+  fake.allowed = {0, 1, 2, 3, 4, 5, 6, 7};
+  fake.threads = {{100, "gpu-host"}, {101, "gpu-host"}};
+  GpuPerf perf(seam_say, test_seams());
+  perf.init();
+  fake.now = std::chrono::steady_clock::time_point(std::chrono::seconds(100));
+  perf.apply_placement();
+  check(fake.scans == 1 && fake.nices.empty(),
+        "a scan before the service thread is named skips it");
+  fake.threads[1].comm = "gpu-service";
+  check(perf.place_thread(101, "gpu-service"),
+        "the service thread places itself directly after the rename");
+  check(fake.scans == 1, "without waiting for another full scan");
+  check(fake.nices == std::vector<std::pair<int32_t, int>>({{101, -8}}),
+        "with the render priority");
+  check(fake.pins.size() == 1 && fake.pins[0].first == 101 &&
+            joined(fake.pins[0].second) == "0,1,2,3,4,5",
+        "and the performance CPUs");
+  check(perf.place_thread(101, "gpu-service") && fake.nices.size() == 1 &&
+            fake.pins.size() == 1,
+        "placing the recorded service thread again is a no-op");
+  fake.now += std::chrono::milliseconds(499);
+  perf.apply_placement();
+  check(fake.scans == 1, "the full scan remains throttled");
+  fake.now += std::chrono::milliseconds(1);
+  perf.apply_placement();
+  check(fake.scans == 2 && fake.nices.size() == 1,
+        "a later full scan reuses the recorded service-thread placement");
+}
+
 void test_refusal_log() {
   Fake fake;
   g = &fake;
@@ -411,16 +447,44 @@ void test_frame_thread_names() {
   check(GpuPerf::is_frame_thread("gpu-service") && GpuPerf::is_frame_thread("display-link"),
         "the host's service thread and the display relay's");
   for (const char* comm : {"rvg-control", "rvg-refresh", "rvg-ring0-0", "rvg-surfaces-0",
-                           "rvg-lane-0", "rvg-queue-0", "rvg-lane", "rvg-queue\n"}) {
+                           "rvg-lane-0", "rvg-queue-0", "rvg-lane", "rvg-queue\n",
+                           "rvg-helper", "rvg-helper\n"}) {
     check(FrameHint::classify_comm(comm) == FrameHint::ThreadKind::kVgpu, comm);
     check(GpuPerf::is_frame_thread(comm), comm);
   }
-  for (const char* comm : {"rvg-compile-0", "rvg-views-age", "rvg-shape-age", "rvg-queuer"}) {
+  for (const char* comm : {"rvg-compile-0", "rvg-views-age", "rvg-shape-age", "rvg-queuer", "rvg-helpers"}) {
     check(FrameHint::classify_comm(comm) == FrameHint::ThreadKind::kLibrary, comm);
     check(!GpuPerf::is_frame_thread(comm), comm);
   }
   check(GpuPerf::is_frame_thread("gpu-client-0"), "guest requests are placed");
   check(!GpuPerf::is_frame_thread("gpu-host") && !GpuPerf::is_frame_thread(""), "and nothing else");
+}
+
+// The policies of an Exynos 2400 (s5e9945): 4x A520 at 1.959 GHz, 3x A720 at 2.592, 2x A720 at
+// 2.900 and one Cortex-X4 at 3.207, each cluster a policy of its own. The 2400e has the same four
+// clusters with its prime core capped at 3.110 GHz.
+std::vector<GpuPolicy> exynos2400() {
+  return {{1959000, {0, 1, 2, 3}}, {2592000, {4, 5, 6}}, {2900000, {7, 8}}, {3207000, {9}}};
+}
+
+std::vector<GpuPolicy> exynos2400e() {
+  return {{1959000, {0, 1, 2, 3}}, {2592000, {4, 5, 6}}, {2900000, {7, 8}}, {3110000, {9}}};
+}
+
+void test_exynos2400_plan() {
+  Fake fake;
+  g = &fake;
+  fake.allowed = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+  fake.policies = exynos2400();
+  GpuPlan plan = gpu_plan(fake.policies, fake.allowed);
+  check(plan.has_p_cores && plan.max_khz == 3207000,
+        "Exynos 2400's four clusters are a heterogeneous CPU with a 3.207 GHz prime");
+  check(joined(plan.cpus) == "4,5,6,7,8,9", "Exynos 2400 P set is the six CPUs above 1.959 GHz");
+  fake.policies = exynos2400e();
+  plan = gpu_plan(fake.policies, fake.allowed);
+  check(plan.has_p_cores && plan.max_khz == 3110000,
+        "Exynos 2400e's four clusters are a heterogeneous CPU with a 3.110 GHz prime");
+  check(joined(plan.cpus) == "4,5,6,7,8,9", "Exynos 2400e P set is the same six CPUs");
 }
 
 }  // namespace
@@ -434,11 +498,13 @@ int main() {
   test_log_once();
   test_boost_tid();
   test_placement_scan();
+  test_service_thread_placement_after_rename();
   test_refusal_log();
   test_refusal_budgets();
   test_scan_without_init();
   test_no_plan_no_scan();
   test_frame_thread_names();
+  test_exynos2400_plan();
   printf("%s: %d failure(s)\n", failures ? "FAIL" : "ok", failures);
   return failures != 0;
 }

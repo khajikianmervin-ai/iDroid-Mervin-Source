@@ -125,6 +125,7 @@ enum : uint32_t {
 uint32_t port_allocate(uint32_t right);  // MACH_PORT_RIGHT_RECEIVE 1, PORT_SET 3, DEAD_NAME 4
 uint32_t port_construct(uint64_t options_ptr, uint64_t context);
 int port_destruct(uint32_t name, int32_t srdelta, uint64_t guard);
+int port_destroy(int task, uint32_t name, int32_t expected_pid = -1);
 int port_deallocate(uint32_t name);
 int port_mod_refs(uint32_t name, uint32_t right, int32_t delta);
 int port_get_refs(int task, uint32_t name, uint32_t right, uint32_t* refs);

@@ -18,7 +18,8 @@ emulation:
   prepares the dyld shared cache, builds the IOKit registry from the device tree, and
   initializes the Data volume.
 - **Hardware rendering:** Metal runs on Android Vulkan through `reims-vgpu` + `metal2vulkan`
-  (`gpu/`), falling back to CPU rendering when unavailable.
+  (`gpu/`). A device without it is not supported: CPU rendering is something the user has
+  to choose ([gpu/README.md](gpu/README.md)).
 
 ## Non-negotiable rules
 

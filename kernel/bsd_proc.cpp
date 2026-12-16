@@ -4,6 +4,7 @@
 // make about themselves.
 #include <dirent.h>
 #include <netinet/in.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -92,6 +93,20 @@ bool can_inspect(int32_t target, int32_t caller) {
   if (identity::ios()) return false;
   proc::Cred tc{};
   return proc::cred_of_pid(target, &tc) && tc.euid == proc::cred().euid;
+}
+
+// XNU's cansignal(): init may not be signalled even by root; root may signal anything
+// else; a non-root sender's real or effective UID must match the target's real or saved
+// UID. (SIGCONT's same-session exception does not apply to proc_terminate.)
+bool can_signal(int32_t target, int32_t caller) {
+  if (target == caller) return true;
+  if (target == 1) return false;
+  const proc::Cred cc = proc::cred();
+  if (cc.euid == 0) return true;
+  proc::Cred tc{};
+  return proc::cred_of_pid(target, &tc) &&
+         (cc.ruid == tc.ruid || cc.ruid == tc.svuid ||
+          cc.euid == tc.ruid || cc.euid == tc.svuid);
 }
 
 void fill_vinfo_stat(uint8_t* dst, const struct stat& st) {
@@ -193,7 +208,7 @@ Sys proc_info(Ctx&, const uint64_t* a) {
   const int32_t caller = proc::self_pid();
   int self = caller;
   int32_t target_ppid = 0;
-  char target_path[512] = {};
+  char target_path[path::kMax] = {};
   if (call == 2) {
     // Any process in the table: answers are about it (`self` below means the target).
     int32_t t = pid ? pid : self;
@@ -586,6 +601,19 @@ Sys proc_info(Ctx&, const uint64_t* a) {
       if (fit > total) fit = total;
       if (fit && !idroid::trap::copy_out(buf, entries, fit)) return Sys::fail(d::EFAULT_);
       return Sys::ok(fit);
+    }
+    case 7: {  // PROC_INFO_CALL_TERMINATE: libproc's proc_terminate
+      // XNU chooses SIGKILL for a tracked, clean process and SIGTERM otherwise, sends the
+      // signal, and returns it as proc_info's result. iDroid does not track memorystatus
+      // dirty state, so take the clean-process path launchd expects for the prelogin jobs.
+      if (pid <= 0) return Sys::fail(d::EINVAL_);
+      if (pid == caller) return Sys::fail(d::EPERM_);
+      // XNU finds the process before checking whether the caller may signal it.
+      if (proc::host_pid_of(pid) <= 0) return Sys::fail(d::ESRCH_);
+      if (!can_signal(pid, caller)) return Sys::fail(d::EPERM_);
+      int error = proc::terminate_process(pid);
+      if (error) return Sys::fail(error);
+      return Sys::ok(SIGKILL);
     }
     case 5:   // SETCONTROL
     case 8:   // DIRTYCONTROL

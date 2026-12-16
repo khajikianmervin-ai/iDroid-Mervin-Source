@@ -4,6 +4,8 @@ package dev.idroid.panel;
 import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.util.List;
+import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -27,6 +29,18 @@ final class FirmwareRange {
         if (size <= 0 || maxBytes <= 0)
             throw new IllegalArgumentException("invalid firmware tail: size=" + size + " max=" + maxBytes);
         return Math.max(0L, size - maxBytes);
+    }
+
+    // getHeaderField returns only the last value. Ambiguous ranges, like missing ones,
+    // neither validate a 206 nor prove on a 416 that the archive changed.
+    static String singleContentRange(Map<String, List<String>> headers) {
+        String value = null;
+        for (Map.Entry<String, List<String>> field : headers.entrySet()) {
+            if (!"Content-Range".equalsIgnoreCase(field.getKey())) continue;
+            if (value != null || field.getValue().size() != 1) return null;
+            value = field.getValue().get(0);
+        }
+        return value;
     }
 
     // A different archive is a permanent error. A missing or misplaced range can be retried.

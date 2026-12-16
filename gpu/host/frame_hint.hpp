@@ -12,8 +12,10 @@
 // stages add up to more than a refresh, the next frame starts a refresh late.
 //
 // So this process keeps one hint session of its threads, the way a game's renderer does, and
-// reports for each present the window drew how long the frame took from the compositor's swap
-// (ikernel's SwapEnd) to the window's picture of it. The target is three quarters of the
+// reports each present to it: for a frame the window drew, how long it took from the compositor's
+// swap (ikernel's SwapEnd) to the window's picture of it; for a present whose wait timed out, the
+// elapsed time until that timeout, which still tells ADPF that the frame stalled. Only confirmed
+// draws enter the logged swap-to-picture times. The target is three quarters of the
 // refresh period. After an idle gap the first report requests extra headroom (and notifies API
 // 36+ PowerHAL of both CPU and GPU workload increases via APerformanceHint_notifyWorkloadIncrease),
 // while the log keeps the measured time. A Pixel 11 Pro (PowerVR CXTP-48-1536) dragging its Home Screen
@@ -28,8 +30,9 @@
 // on a OnePlus CPH2651) but accept the advertised count (5). After a refusal, try that count if
 // smaller, then halve down to one. Prefer the thread reporting the frame, then the window and
 // core translation/display threads (`reims-vgpu.wind`, `m2v-submit`, `m2v-complete`,
-// `gpu-service`, `display-link`), then frame-critical vGPU control/queue/lane/surface threads
-// (`rvg-control`, `rvg-refresh`, `rvg-ring0-*`, `rvg-queue-*`, `rvg-lane-*`, `rvg-surfaces-*`),
+// `gpu-service`, `display-link`), then frame-critical vGPU control/queue/lane/helper/surface
+// threads (`rvg-control`, `rvg-refresh`, `rvg-ring0-*`, `rvg-queue-*`, `rvg-lane-*`,
+// `rvg-helper`, `rvg-surfaces-*`),
 // then the host's own threads, then the library's background workers (its shader compile pool and
 // age timers): under a cap of five neither early-TID vGPU threads nor workers displace core frame
 // threads.
@@ -42,6 +45,13 @@
 // Guest processes come and go with their threads. Scan at most once every two seconds and
 // retry only when the full set changes, including after a refusal. API 34 can update a live
 // session with setThreads. API 33 needs a new session.
+//
+// Some phones' power HALs have no hint sessions at all. Their service reports a preferred
+// update rate of -1 and refuses every session from every process, the foreground app's
+// included (a Galaxy S21 Ultra, SM-G998B, Android 15: `dumpsys performance_hint` shows
+// `HAL Support: false`; **measured** 2026-12-14). When a session is refused and that rate is
+// negative, log the reason once and stop. The check runs only after even a single thread is
+// refused. Do not scan threads again or ask for another session.
 #pragma once
 #include <dirent.h>
 #include <dlfcn.h>
@@ -68,6 +78,7 @@ class FrameHint {
   using SetThreads = int (*)(void* session, const pid_t* tids, size_t size);
   using MaxThreads = int (*)(void* manager);
   using NotifyWorkloadIncrease = int (*)(void* session, bool cpu, bool gpu, const char* debug_name);
+  using PreferredRate = int64_t (*)(void* manager);
 
  public:
   // What a thread is, for the fallback ranking: the window that draws the frame, a core
@@ -87,7 +98,8 @@ class FrameHint {
       return ThreadKind::kFrame;
     if (strncmp(comm, "rvg-control", 11) == 0 || strncmp(comm, "rvg-refresh", 11) == 0 ||
         strncmp(comm, "rvg-ring0-", 10) == 0 || matches_worker("rvg-queue", 9) ||
-        matches_worker("rvg-lane", 8) || strncmp(comm, "rvg-surfaces-", 13) == 0)
+        matches_worker("rvg-lane", 8) || matches_worker("rvg-helper", 10) ||
+        strncmp(comm, "rvg-surfaces-", 13) == 0)
       return ThreadKind::kVgpu;
     if (strncmp(comm, "reims-vgpu", 10) == 0 || strncmp(comm, "rvg-", 4) == 0)
       return ThreadKind::kLibrary;
@@ -108,6 +120,7 @@ class FrameHint {
     SetThreads set_threads = nullptr;
     MaxThreads max_threads = nullptr;
     NotifyWorkloadIncrease notify_workload_increase = nullptr;
+    PreferredRate preferred_rate = nullptr;  // negative where the power HAL has no sessions
   };
 
   // `say` writes a line of the host's log.
@@ -120,13 +133,14 @@ class FrameHint {
     loaded_ = true;
   }
 
-  // A frame the window drew, `actual_ns` after the compositor's swap, against a refresh of
-  // `period_ns`. Nothing for a time of none, or a frame that took a second or more (a guest
-  // that stood still, not a frame).
-  void report(int64_t actual_ns, int64_t period_ns) {
+  // A present against a refresh of `period_ns`: `actual_ns` after the compositor's swap for a
+  // frame the window drew (`drawn`), or the elapsed time until the present wait timed out. Both
+  // durations reach the hint service; only confirmed draws are logged as swap-to-picture times.
+  // Nothing for a time of none, or one a second or more (a guest that stood still, not a frame).
+  void report(int64_t actual_ns, int64_t period_ns, bool drawn = true) {
     if (actual_ns <= 0 || period_ns <= 0 || actual_ns >= kSecondNs) return;
     std::lock_guard<std::mutex> hold(lock_);
-    if (!load()) return;
+    if (unsupported_ || !load()) return;
     const int64_t now = seams_.now();
     if (threads_at_ < 0 || now - threads_at_ >= kThreadRefreshNs) update_threads(now);
     if (!session_) return;
@@ -141,7 +155,7 @@ class FrameHint {
     }
     last_report_at_ = now;
     seams_.report(session_, reported_ns);
-    note(now, actual_ns);
+    note(now, actual_ns, drawn);
   }
 
  private:
@@ -202,6 +216,8 @@ class FrameHint {
     seams_.report = reinterpret_cast<ReportActual>(dlsym(lib, "APerformanceHint_reportActualWorkDuration"));
     seams_.close = reinterpret_cast<CloseSession>(dlsym(lib, "APerformanceHint_closeSession"));
     seams_.set_threads = reinterpret_cast<SetThreads>(dlsym(lib, "APerformanceHint_setThreads"));
+    seams_.preferred_rate =
+        reinterpret_cast<PreferredRate>(dlsym(lib, "APerformanceHint_getPreferredUpdateRateNanos"));
     // Introduced in API 36.
     seams_.max_threads =
         reinterpret_cast<MaxThreads>(dlsym(lib, "APerformanceHint_getMaxGraphicsPipelineThreadsCount"));
@@ -323,7 +339,21 @@ class FrameHint {
       }
     }
     if (!session_) tids_.clear();
+    if (!session_ && hal_unsupported()) return;
     refused(first);
+  }
+
+  // Whether the refusal is the service's for every session (its HAL has none): then say so
+  // once, and the frame hint is over for this process.
+  bool hal_unsupported() {
+    if (!seams_.preferred_rate || !manager_) return false;
+    const int64_t rate = seams_.preferred_rate(manager_);
+    if (rate >= 0) return false;
+    unsupported_ = true;
+    tids_.clear();
+    say_("the frame hint: the power HAL has no hint sessions (preferred rate %lld); none is asked for again",
+         static_cast<long long>(rate));
+    return true;
   }
 
   // The log's one line for a refused session, for as long as none is taken.
@@ -333,18 +363,32 @@ class FrameHint {
     say_("the frame hint: the session of %zu threads was refused", asked);
   }
 
-  // Once a second while frames are reported: how many, their median and longest time, and
-  // the target.
-  void note(int64_t now, int64_t actual_ns) {
-    if (times_.size() < kTimes) times_.push_back(actual_ns);
+  // Once a second while presents are reported: the confirmed draws' median and longest time from
+  // swap to picture, the target, and how many presents timed out without a draw.
+  void note(int64_t now, int64_t actual_ns, bool drawn) {
+    if (drawn) {
+      if (times_.size() < kTimes) times_.push_back(actual_ns);
+    } else {
+      ++timed_out_;
+    }
     if (!since_) since_ = now;
     if (now - since_ < kSecondNs) return;
-    std::sort(times_.begin(), times_.end());
-    say_("the frame hint: %zu frames in %.2f s took %.1f ms from swap to picture at the median (longest %.1f) "
-         "against %.2f ms; %zu threads",
-         times_.size(), (now - since_) / 1e9, times_[times_.size() / 2] / 1e6, times_.back() / 1e6,
-         target_ns_ / 1e6, tids_.size());
+    const double seconds = (now - since_) / 1e9;
+    if (!times_.empty()) {
+      std::sort(times_.begin(), times_.end());
+      say_("the frame hint: %zu frames in %.2f s took %.1f ms from swap to picture at the median (longest %.1f) "
+           "against %.2f ms; %zu threads",
+           times_.size(), seconds, times_[times_.size() / 2] / 1e6, times_.back() / 1e6,
+           target_ns_ / 1e6, tids_.size());
+    } else {
+      say_("the frame hint: 0 frames drawn in %.2f s against %.2f ms; %zu threads", seconds,
+           target_ns_ / 1e6, tids_.size());
+    }
+    if (timed_out_)
+      say_("the frame hint: %zu presents timed out waiting for the window's draw in %.2f s",
+           timed_out_, seconds);
     times_.clear();
+    timed_out_ = 0;
     since_ = now;
   }
 
@@ -352,6 +396,7 @@ class FrameHint {
   std::mutex lock_;  // all below
   Seams seams_;
   bool loaded_ = false, refused_ = false;
+  bool unsupported_ = false;  // the power HAL has no hint sessions: nothing more is tried
   void* manager_ = nullptr;
   void* session_ = nullptr;
   std::vector<int32_t> tids_;  // the session's, sorted
@@ -361,4 +406,5 @@ class FrameHint {
   int64_t target_ns_ = 0;
   int64_t since_ = 0;
   std::vector<int64_t> times_;
+  size_t timed_out_ = 0;
 };

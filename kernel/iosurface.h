@@ -48,11 +48,13 @@ void set_bulk_attachments(uint8_t* at, const uint8_t* from, uint64_t have, uint6
 void init();
 // Forgets this process's mappings and drains its tracked task refs (exec: the address space is gone).
 void reset();
-// Keep local mapping state stable across the host fork.
+// Keep this process's local mapping state stable across the host fork.
 void before_fork();
 void after_fork(bool child);
 // In a fork's child: reset child-local state after after_fork(true) isolated inherited mappings.
 void reset_after_fork();
+// Releases orphaned mappings captured across fork once VM and memobj locks are reset.
+void finish_fork_cleanup();
 // On execve: mark teardown and isolate this image's in-RAM mappings before exec_image() resets refs.
 void prepare_exec();
 // Marks this process as exiting and detaches in-RAM local mappings before task teardown.

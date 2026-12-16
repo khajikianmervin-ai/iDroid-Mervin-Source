@@ -262,21 +262,29 @@ class GpuPerf {
       if (boost_tid(t.tid, -8, true, &refused)) {
         boosted_[t.tid] = t.comm;
       } else if (refused.refused) {
-        // Once or twice only: a refusal is what a restricted process does every time, and the
-        // scan that would repeat it runs every 500 ms. The two calls count their refusals apart,
-        // so a thread whose render priority its process's ceiling refuses does not spend the
-        // lines the affinity's refusal needs.
-        int& seen = refused.affinity ? affinity_refusals_ : nice_refusals_;
-        if (seen < 3) {
-          ++seen;
-          say_("the CPU placement: %s for %s (%d) on tid %d was refused; the next scan tries it again",
-               refused.affinity ? "the affinity" : "the render priority", t.comm.c_str(),
-               refused.error, static_cast<int>(t.tid));
-        }
+        note_refusal(t.tid, t.comm, refused);
       }
     }
     for (auto it = boosted_.begin(); it != boosted_.end();)
       if (live.count(it->first)) ++it; else it = boosted_.erase(it);
+  }
+
+  // Places one named frame thread now and records it as apply_placement() does, independent of
+  // the full scan's 500 ms wait. gpu-service calls this once it has its name: a startup scan
+  // that raced with that rename may have skipped it and spent the scan window, and a later
+  // QueueCreate would otherwise be the next chance to place it.
+  bool place_thread(int32_t tid, const std::string& comm) {
+    std::lock_guard<std::mutex> hold(lock_);
+    plan_locked();
+    auto it = boosted_.find(tid);
+    if (it != boosted_.end() && it->second == comm) return true;
+    Refusal refused;
+    if (boost_tid(tid, -8, true, &refused)) {
+      boosted_[tid] = comm;
+      return true;
+    }
+    if (refused.refused) note_refusal(tid, comm, refused);
+    return false;
   }
 
   // Whether `comm` is a thread whose work is a frame's: listed by name, because Linux truncates a
@@ -290,6 +298,18 @@ class GpuPerf {
   const GpuPlan& plan() const { return plan_; }
 
  private:
+  // One refusal line under lock, at most three for each of the two calls. They count their
+  // refusals apart, so a thread whose render priority its process's ceiling refuses does not spend
+  // the lines the affinity's refusal needs.
+  void note_refusal(int32_t tid, const std::string& comm, const Refusal& refused) {
+    int& seen = refused.affinity ? affinity_refusals_ : nice_refusals_;
+    if (seen >= 3) return;
+    ++seen;
+    say_("the CPU placement: %s for %s (%d) on tid %d was refused; the next scan tries it again",
+         refused.affinity ? "the affinity" : "the render priority", comm.c_str(), refused.error,
+         static_cast<int>(tid));
+  }
+
   // The plan, once, and its one line of log: init and the first scan both come through here, so
   // a host that never calls init still says which case it is in.
   void plan_locked() {
