@@ -229,12 +229,13 @@ type cameraPatchParams struct {
 var activeCameraPatchParams cameraPatchParams
 
 // cameraPatchSignature is the inventory's part of the cache-patch version stamp; empty where
-// there are no such lenses (an unprepared root, or one before its camera inventory exists).
+// there is no inventory. Presence alone changes the selection (the 720p menu fix), so a
+// wide-only inventory stamps too.
 func cameraPatchSignature(p cameraPatchParams) string {
-	if !p.ultra && !p.tele {
+	if !p.present {
 		return ""
 	}
-	s := ""
+	s := "|camera"
 	if p.ultra {
 		s += fmt.Sprintf("|u%g", p.ultraDisplay)
 	}
@@ -243,6 +244,10 @@ func cameraPatchSignature(p cameraPatchParams) string {
 	}
 	return s
 }
+
+// activeCacheUUID is the cache selectCodePatches last identified ("" where unknown): the
+// camera patch state is valid for that cache alone.
+var activeCacheUUID string
 
 // readCameraPatchParams reads the display zoom factors CameraLink put in the inventory
 // (DisplayZoom: the ultra wide's ratio and the telephoto's shown step relative to the wide
@@ -314,22 +319,25 @@ var cameraWritten = map[uint64][]uint32{}
 
 const cameraPatchStateFile = "idroid-camera-patches.json"
 
-func readCameraPatchState(dir string) map[uint64]cameraPatchState {
+func readCameraPatchState(dir string) (string, map[uint64]cameraPatchState) {
 	state := map[uint64]cameraPatchState{}
 	data, err := os.ReadFile(filepath.Join(dir, cameraPatchStateFile))
 	if err != nil {
-		return state
+		return "", state
 	}
-	var raw map[string]cameraPatchState
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return state
+	var envelope struct {
+		UUID    string                      `json:"uuid"`
+		Patches map[string]cameraPatchState `json:"patches"`
 	}
-	for k, v := range raw {
+	if err := json.Unmarshal(data, &envelope); err != nil {
+		return "", state
+	}
+	for k, v := range envelope.Patches {
 		if addr, err := strconv.ParseUint(k, 16, 64); err == nil {
 			state[addr] = v
 		}
 	}
-	return state
+	return envelope.UUID, state
 }
 
 func writeCameraPatchState(dir string, state map[uint64]cameraPatchState) error {
@@ -344,7 +352,7 @@ func writeCameraPatchState(dir string, state map[uint64]cameraPatchState) error 
 	for addr, st := range state {
 		raw[fmt.Sprintf("%x", addr)] = st
 	}
-	data, err := json.Marshal(raw)
+	data, err := json.Marshal(map[string]any{"uuid": activeCacheUUID, "patches": raw})
 	if err != nil {
 		return err
 	}
@@ -922,6 +930,7 @@ var restoreForGPUByCache = map[string]bool{
 // selectCodePatches chooses the patches for the cache in dir, for the calls that follow.
 func selectCodePatches(dir string) {
 	activeCameraPatchParams = cameraPatchParamsForCacheDir(dir)
+	activeCacheUUID = ""
 	activePatches = nil // those for the iPhone's cache alone only once it is known to be that
 	for _, p := range codePatches {
 		if !p.phone {
@@ -941,6 +950,7 @@ func selectCodePatches(dir string) {
 		return
 	}
 	id := fmt.Sprintf("%x", uuid)
+	activeCacheUUID = id
 	if id == phoneCacheUUID {
 		activePatches = codePatches
 	} else if id == padCacheUUID {
@@ -1318,6 +1328,7 @@ func discardCacheFile(name string) bool {
 // use for (the symbols, the atlas).
 func prepareCache(dir string, o Options, progress func(done, total int)) error {
 	selectCodePatches(dir)
+	state := cameraPatchTransitions(dir)
 	all, err := filepath.Glob(filepath.Join(dir, "dyld_shared_cache_arm64e*"))
 	if err != nil {
 		return err
@@ -1364,6 +1375,9 @@ func prepareCache(dir string, o Options, progress func(done, total int)) error {
 	wg.Wait()
 	if failure != nil {
 		return failure
+	}
+	if err := recordCameraPatchState(dir, state); err != nil {
+		return err
 	}
 	return saveRestoreFiles(dir)
 }
@@ -1445,7 +1459,12 @@ func mapFile(path string, fn func(b []byte) error) error {
 // patches and queues restores for overrides the inventory dropped, returning the state
 // recordCameraPatchState folds the run into.
 func cameraPatchTransitions(dir string) map[uint64]cameraPatchState {
-	state := readCameraPatchState(dir)
+	uuid, state := readCameraPatchState(dir)
+	if uuid != activeCacheUUID {
+		// Another firmware's state in this directory: neither a base nor something to
+		// restore, or unrelated instructions would be overwritten.
+		state = map[uint64]cameraPatchState{}
+	}
 	cameraWritten = map[uint64][]uint32{}
 	covered := map[uint64]bool{}
 	for i := range activePatches {
@@ -1459,7 +1478,8 @@ func cameraPatchTransitions(dir string) map[uint64]cameraPatchState {
 	}
 	for addr, st := range state {
 		if !covered[addr] && len(st.Orig) > 0 {
-			activePatches = append(activePatches, codePatch{addr: addr, words: st.Orig, previous: st.Curr, camera: true, unpatch: true})
+			// Restore only from the exact generated form (expect), never over other content.
+			activePatches = append(activePatches, codePatch{addr: addr, expect: st.Curr, words: st.Orig, previous: st.Curr, camera: true, unpatch: true})
 		}
 	}
 	return state

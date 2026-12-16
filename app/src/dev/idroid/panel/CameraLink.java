@@ -617,7 +617,41 @@ final class CameraLink implements Closeable {
             }
         }
         ranked.sort((a, b) -> Double.compare(zooms.get(b), zooms.get(a)));
+        // A physical-only id may be readable yet impossible to open directly (accessible
+        // only through its logical parent). Advertise and open only what a direct open
+        // actually works for, so the inventory and the stream are always the same lens.
+        java.util.Set<String> enumerated = new java.util.HashSet<>(java.util.Arrays.asList(manager.getCameraIdList()));
+        ranked.removeIf(id -> {
+            if (enumerated.contains(id)) return false;
+            boolean usable = probeOpenable(manager, id);
+            if (!usable) Log.i("iDroidCamera", "telephoto candidate " + id + " cannot be opened directly; left out");
+            return !usable;
+        });
         return ranked;
+    }
+
+    /** Whether Camera2 lets this app open the camera directly, probed by a brief open/close. */
+    private static boolean probeOpenable(CameraManager manager, String id) {
+        final java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
+        final java.util.concurrent.atomic.AtomicBoolean opened = new java.util.concurrent.atomic.AtomicBoolean(false);
+        HandlerThread thread = new HandlerThread("iDroidCameraProbe");
+        thread.start();
+        try {
+            manager.openCamera(id, new CameraDevice.StateCallback() {
+                @Override public void onOpened(CameraDevice device) {
+                    opened.set(true);
+                    device.close();
+                    done.countDown();
+                }
+                @Override public void onDisconnected(CameraDevice device) { device.close(); done.countDown(); }
+                @Override public void onError(CameraDevice device, int error) { device.close(); done.countDown(); }
+            }, new Handler(thread.getLooper()));
+            return done.await(2, java.util.concurrent.TimeUnit.SECONDS) && opened.get();
+        } catch (CameraAccessException | SecurityException | IllegalArgumentException | InterruptedException e) {
+            return false;
+        } finally {
+            thread.quitSafely();
+        }
     }
 
     private static String telephotoPhysicalId(CameraManager manager) throws CameraAccessException {

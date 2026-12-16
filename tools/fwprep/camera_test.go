@@ -280,3 +280,36 @@ func TestCameraPadProfile(t *testing.T) {
 		}
 	}
 }
+
+// Video formats follow the continuous stream's size: a legacy inventory (still size only)
+// is capped at 1080p, and only a 4K continuous stream advertises UHD30.
+func TestCameraVideoFormatsFromContinuousSize(t *testing.T) {
+	device := map[string]any{"uniqueName": "Back Camera", "MultiStream": map[string]any{
+		"AVCaptureSessionPresets": map[string]any{"Common": map[string]any{}, "Photo": map[string]any{}, "High": map[string]any{}}}}
+	formatsFor := func(lens cameraLens) map[string]any {
+		b, err := plist.Marshal(map[string]any{"AVCaptureDevices": []any{device}}, plist.BinaryFormat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := configureCameraProfile(b, map[string]cameraLens{"Back Camera": lens})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got struct{ AVCaptureDevices []map[string]any }
+		if _, err := plist.Unmarshal(out, &got); err != nil {
+			t.Fatal(err)
+		}
+		return got.AVCaptureDevices[0]["MultiStream"].(map[string]any)["AVCaptureDeviceFormats"].(map[string]any)
+	}
+	legacy := formatsFor(cameraLens{Width: 4096, Height: 3072})
+	if _, ok := legacy["UHD30"]; ok {
+		t.Error("a legacy 12 MP inventory advertises UHD30")
+	}
+	if _, ok := legacy["1080p30"]; !ok {
+		t.Error("the legacy inventory lost 1080p30")
+	}
+	uhd := formatsFor(cameraLens{Width: 4096, Height: 3072, VideoWidth: 3840, VideoHeight: 2160})
+	if _, ok := uhd["UHD30"]; !ok {
+		t.Error("a 4K continuous stream does not advertise UHD30")
+	}
+}
