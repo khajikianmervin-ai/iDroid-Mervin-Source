@@ -154,6 +154,10 @@ struct Shared {
   std::atomic<uint32_t> event_seq{0};
   bool enabled = false;
   bool has_report = false;
+  // The guest's own Wi-Fi switch (SIOCSA80211 POWER): iOS's radio state is the guest's
+  // to set, and Android's report only says whether en0 can associate.
+  bool power_set = false;
+  bool power_on = false;
   Report report{};
   uint32_t effective_ipv4_addr = 0;
   uint32_t effective_ipv4_mask = 0;
@@ -164,6 +168,13 @@ struct Shared {
 };
 
 Shared* g_shared = nullptr;
+
+// What the guest sees as the radio's power: its own switch once it set one, else Android's.
+Report visible_locked() {
+  Report r = g_shared->report;
+  if (g_shared->power_set) r.powered = g_shared->power_on ? 1 : 0;
+  return r;
+}
 
 // Per-process PF_SYSTEM SYSPROTO_EVENT sockets.
 struct KevSocket {
@@ -666,9 +677,14 @@ Sys handle_set_a80211(const A80211Req& req) {
       }
       return Sys::ok();
     }
-    case 19:  // POWER
-      // Android owns the radio. Only report() can observe a power change.
-      // Echoing the request as POWER_CHANGED makes wifid reassert power in a loop.
+    case 19:  // POWER: the guest's switch, kept across Android's reports
+      // Android owns the radio, and echoing this request as POWER_CHANGED makes
+      // wifid reassert power in a loop; only report() sends that event.
+      if (g_shared) {
+        shm::Hold hold(g_shared->lock);
+        g_shared->power_set = true;
+        g_shared->power_on = req.req_val != 0;
+      }
       return Sys::ok();
     case 20: {  // ASSOCIATE: report current host state
       Report r{};
@@ -738,7 +754,7 @@ void report(const Report& r) {
   {
     shm::Hold hold(g_shared->lock);
     first = !g_shared->has_report;
-    Report prev = g_shared->report;
+    Report prev = visible_locked();
     uint32_t prev_eff_addr = g_shared->effective_ipv4_addr;
     uint32_t prev_eff_mask = g_shared->effective_ipv4_mask;
     g_shared->report = r;
@@ -748,23 +764,24 @@ void report(const Report& r) {
     g_shared->generation.fetch_add(1, std::memory_order_release);
 
     if (!first) {
+      const Report shown = visible_locked();
       bool prev_assoc = prev.powered && prev.associated;
-      bool now_assoc = r.powered && r.associated;
-      if (prev.powered != r.powered) {
+      bool now_assoc = shown.powered && shown.associated;
+      if (prev.powered != shown.powered) {
         push_80211_event_locked(kEvtPowerChanged);
         notify_events = true;
       }
       bool link_changed = (prev_assoc != now_assoc) ||
-                          (prev.ssid_len != r.ssid_len) ||
-                          (memcmp(prev.ssid, r.ssid, std::min<uint32_t>(r.ssid_len, 32)) != 0) ||
-                          (memcmp(prev.bssid, r.bssid, 6) != 0) ||
-                          (prev.security != r.security);
+                          (prev.ssid_len != shown.ssid_len) ||
+                          (memcmp(prev.ssid, shown.ssid, std::min<uint32_t>(shown.ssid_len, 32)) != 0) ||
+                          (memcmp(prev.bssid, shown.bssid, 6) != 0) ||
+                          (prev.security != shown.security);
       if (link_changed) {
         LinkChangedData lc{};
         lc.down = now_assoc ? 0 : 1;
-        lc.rssi = std::clamp(r.rssi, -100, -20);
+        lc.rssi = std::clamp(shown.rssi, -100, -20);
         lc.noise = static_cast<uint16_t>(static_cast<int16_t>(-95));
-        lc.snr = static_cast<uint16_t>(std::max(0, lc.rssi + 95));
+        lc.snr = static_cast<uint16_t>(std::max(0, shown.rssi + 95));
         push_80211_event_locked(kEvtSsidChanged);
         push_80211_event_locked(kEvtBssidChanged);
         if (now_assoc) push_assoc_done_locked(1);
@@ -800,7 +817,7 @@ void current(Report* out) {
   if (g_shared) {
     shm::Hold hold(g_shared->lock);
     if (g_shared->has_report) {
-      *out = g_shared->report;
+      *out = visible_locked();
       return;
     }
   }
