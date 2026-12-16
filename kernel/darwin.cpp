@@ -148,10 +148,10 @@ int set_guest_mode(const char* host_path, int fd, uint32_t mode, bool follow) {
 constexpr const char* kOwnerAttr = "user.idroid.owner";
 constexpr const char* kFlagsAttr = "user.idroid.flags";
 
-// Files on the immutable System volume or /dev never carry user.idroid.* xattrs and are
-// always owned by root (0:0) with host permissions and flags == 0. Skipping xattr queries
-// on them avoids three getxattr syscalls per stat/getattrlist during LaunchServices and
-// dyld scans.
+// Files on the immutable System volume or /dev default to root:wheel and normally carry no
+// user.idroid.* xattrs. Set-ID firmware files are the exception: extraction records their
+// APFS owner/group so exec does not collapse a nonzero setgid group to wheel. Skipping the
+// owner query for ordinary immutable paths avoids xattr syscalls during scans.
 bool is_immutable_system_path(const char* host_path) {
   if (!host_path) return false;
   if (strncmp(host_path, "/dev/", 5) == 0 || strcmp(host_path, "/dev") == 0) return true;
@@ -335,7 +335,17 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
   }
   if (!need_owner && !need_mode) return;
   if (host_path && is_immutable_system_path(host_path)) {
-    if (need_owner) st.st_uid = st.st_gid = 0;
+    if (need_owner) {
+      st.st_uid = st.st_gid = 0;
+      if (st.st_mode & (S_ISUID | S_ISGID)) {
+        uint32_t own[2];
+        ssize_t on = getxattr(host_path, kOwnerAttr, own, sizeof own);
+        if (on == sizeof own) {
+          st.st_uid = own[0];
+          st.st_gid = own[1];
+        }
+      }
+    }
     return;
   }
   if (need_owner) {

@@ -1348,7 +1348,7 @@ func imageAddresses(main string, names []string) ([]uint64, error) {
 	return at, err
 }
 
-const macCachePatchVersion = "mac-3\n" // mac-1: libmalloc fallback; mac-2: .resolve/33, umask perms, 8-bit FB, LaunchAgents prune; mac-3: HW cursor (CAUseSWCursor=false)
+const macCachePatchVersion = "mac-4\n" // mac-1: libmalloc fallback; mac-2: .resolve/33, umask perms, 8-bit FB, LaunchAgents prune; mac-3: HW cursor (CAUseSWCursor=false); mac-4: admin group darwin
 
 func refreshMacCachePatches(root string) error {
 	if !isMac(root) {

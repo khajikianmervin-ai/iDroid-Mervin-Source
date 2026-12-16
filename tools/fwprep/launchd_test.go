@@ -920,6 +920,21 @@ func TestPrepareMacOSDataUmaskAndLaunchAgents(t *testing.T) {
 		}
 	}
 
+	adminRaw, err := os.ReadFile(filepath.Join(root, macAdminGroupRel))
+	if err != nil {
+		t.Fatalf("read admin group: %v", err)
+	}
+	var adminGroup map[string]any
+	if _, err := plist.Unmarshal(adminRaw, &adminGroup); err != nil {
+		t.Fatalf("unmarshal admin group: %v", err)
+	}
+	if members := macPlistStrings(adminGroup["users"]); !reflect.DeepEqual(members, []string{"darwin"}) {
+		t.Fatalf("admin users = %#v, want [darwin]", members)
+	}
+	if guids := macPlistStrings(adminGroup["groupmembers"]); !reflect.DeepEqual(guids, []string{"DAC00501-0000-4000-8000-000000000501"}) {
+		t.Fatalf("admin groupmembers = %#v, want darwin GUID", guids)
+	}
+
 	// Verify 8-bit framebuffer prefs.
 	rawWS, err := os.ReadFile(filepath.Join(root, "Library/Preferences/com.apple.windowserver.plist"))
 	if err != nil {

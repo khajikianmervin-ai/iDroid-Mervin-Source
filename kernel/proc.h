@@ -158,6 +158,7 @@ uint64_t start_abstime_of(int32_t pid);
 // This process's credentials (XNU keeps them per process, across fork and exec).
 struct Cred {
   uint32_t ruid, euid, svuid, rgid, egid, svgid;
+  bool sugid = false;  // issetugid(): a set-ID exec or inherited tainted process
 };
 // The calling thread's: the process's, unless the thread has assumed another identity
 // (settid, pthread_setugid_np), which then is what it acts as.

@@ -31,6 +31,7 @@
 #include <string_view>
 
 #include "commpage.h"
+#include "cred.h"
 #include "darwin.h"
 #include "ipc.h"
 #include "kevent.h"
@@ -436,6 +437,30 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
     logf("ikernel: cannot load %s: errno %d", resolved, e);
     on_exit(127 << 8);
     _exit(127);
+  }
+  {
+    char host_path[path::kMax], canonical_path[path::kMax];
+    if (path::resolve(resolved, true, host_path, canonical_path) == 0) {
+      struct stat st;
+      if (stat(host_path, &st) == 0) {
+        idroid::darwin::apply_guest_mode(st, host_path, -1, true, true, true);
+        const uint32_t mode = static_cast<uint32_t>(st.st_mode);
+        Cred& cr = self().cred;
+        cred::Ids uid{cr.ruid, cr.euid, cr.svuid};
+        cred::Ids gid{cr.rgid, cr.egid, cr.svgid};
+        const bool setuid_exec = (mode & S_ISUID) != 0;
+        const bool setgid_exec = (mode & S_ISGID) != 0;
+        cred::exec_setid(uid, st.st_uid, setuid_exec);
+        cred::exec_setid(gid, st.st_gid, setgid_exec);
+        cr.ruid = uid.real;
+        cr.euid = uid.eff;
+        cr.svuid = uid.saved;
+        cr.rgid = gid.real;
+        cr.egid = gid.eff;
+        cr.svgid = gid.saved;
+        cr.sugid = cr.sugid || setuid_exec || setgid_exec;
+      }
+    }
   }
   // The Sandbox policy puts a program into a sandbox as it is entered when its signature
   // names a profile, or when it is an app (those run in containers; see may_fork). "temporary-sandbox"
@@ -1333,6 +1358,7 @@ int assume_identity(uint32_t uid, uint32_t gid) {
   }
   if (assumed()) return d::EPERM_;
   t_cred = {uid, uid, uid, gid, gid, gid};
+  t_cred.sugid = self().cred.sugid;
   t_assumed_by = self().pid;
   return 0;
 }
