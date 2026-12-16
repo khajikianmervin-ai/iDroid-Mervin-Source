@@ -667,6 +667,7 @@ final class CameraLink implements Closeable {
             java.util.List<String> verified = new java.util.ArrayList<>();
             probePermissionDenied = false;
             for (String id : ranked) {
+                if (teleRejected.contains(id)) continue;
                 if (enumerated.contains(id)) {
                     verified.add(id);
                     continue;
@@ -674,6 +675,12 @@ final class CameraLink implements Closeable {
                 Boolean usable = probeOpenable(manager, id);
                 if (usable == Boolean.FALSE) {
                     teleRejected.add(id);
+                    if (teleVerifiedSaved != null)
+                        teleVerifiedSaved = new java.util.ArrayList<>(teleVerifiedSaved);
+                    if (teleAdvertised != null)
+                        teleAdvertised = new java.util.ArrayList<>(teleAdvertised);
+                    if (teleVerifiedSaved != null) teleVerifiedSaved.remove(id);
+                    if (teleAdvertised != null) teleAdvertised.remove(id);
                     Log.i("iDroidCamera", "telephoto candidate " + id + " cannot be opened directly; left out");
                     continue;
                 }
@@ -704,7 +711,6 @@ final class CameraLink implements Closeable {
         final java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
         final java.util.concurrent.atomic.AtomicBoolean opened = new java.util.concurrent.atomic.AtomicBoolean(false);
         final CameraDevice[] openedDevice = new CameraDevice[1];
-        final int[] errorCode = {-1};
         try {
             manager.openCamera(id, new CameraDevice.StateCallback() {
                 @Override public void onOpened(CameraDevice device) {
@@ -716,19 +722,21 @@ final class CameraLink implements Closeable {
                 @Override public void onDisconnected(CameraDevice device) { device.close(); done.countDown(); }
                 @Override public void onError(CameraDevice device, int error) {
                     openedDevice[0] = device;
-                    errorCode[0] = error;
                     device.close();
                     done.countDown();
                 }
             }, probeHandler());
             if (!done.await(2, java.util.concurrent.TimeUnit.SECONDS)) return null;
             if (opened.get()) return true;
-            // In use elsewhere is a temporary condition, not proof the id cannot open.
-            return errorCode[0] == CameraDevice.StateCallback.ERROR_CAMERA_IN_USE ? null : false;
+            // Any Camera2 error is temporary (in use, disabled, a service restart):
+            // none of them proves the id cannot open, so none is a rejection.
+            return null;
+        } catch (IllegalArgumentException e) {
+            return false; // the platform itself refuses a direct open: definitive
         } catch (SecurityException e) {
             probePermissionDenied = true;
             return null; // no camera permission yet: not a refusal
-        } catch (CameraAccessException | IllegalArgumentException e) {
+        } catch (CameraAccessException e) {
             return null; // busy or otherwise undecided: try again at the next discovery
         } catch (InterruptedException e) {
             return null;
