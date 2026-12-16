@@ -15,6 +15,7 @@ import (
 
 type cameraLens struct {
 	Width, Height                       int
+	VideoWidth, VideoHeight             int // the continuous stream's size, where the inventory says it
 	PixelSize, FocalLength, LensFNumber *float64
 	HasAutoFocus                        *bool
 }
@@ -108,6 +109,12 @@ func cameraCmd(args []string) error {
 	if err != nil {
 		return err
 	}
+	// Telephoto synthesis and the D27 sensor configuration are the phone profile's alone:
+	// an iPad root has only its J310 files and cannot serve them.
+	phoneProfile := path == filepath.Join(root, cameraProfile)
+	if !phoneProfile {
+		delete(lenses, telephotoCamera)
+	}
 	profile, err := configureCameraProfile(source, lenses)
 	if err != nil {
 		return err
@@ -137,9 +144,11 @@ func cameraCmd(args []string) error {
 			return err
 		}
 	}
-	if _, ok := lenses[telephotoCamera]; ok {
-		if err := prepareTelephotoSensor(root); err != nil {
-			return err
+	if phoneProfile {
+		if _, ok := lenses[telephotoCamera]; ok {
+			if err := prepareTelephotoSensor(root); err != nil {
+				return err
+			}
 		}
 	}
 	if err = defaultCameraEncoding(root); err != nil {
@@ -249,19 +258,26 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens) ([]byte
 		newFormat := func(width, height int) map[string]any {
 			return map[string]any{"Width": width, "Height": height, "CaptureStreamFormat": format, "MaxFrameRateOverride": 30}
 		}
+		// Video formats come from the continuous (repeating preview) stream's dimensions,
+		// not the still burst's: advertising UHD from a 12 MP still size would record
+		// upscaled preview frames. Older inventories name only one size: both are that.
+		vw, vh := lens.VideoWidth, lens.VideoHeight
+		if vw == 0 || vh == 0 {
+			vw, vh = lens.Width, lens.Height
+		}
 		// Keep the firmware's standard format names so CameraUI lists the video
 		// resolutions: 720p30, 1080p30 and UHD30 where the lens has the pixels.
 		formats := map[string]any{"Common": map[string]any{}, "12MP": newFormat(lens.Width, lens.Height)}
 		highestVideo := "12MP"
-		if lens.Width >= 1280 && lens.Height >= 720 {
+		if vw >= 1280 && vh >= 720 {
 			highestVideo = "720p30"
 			formats["720p30"] = newFormat(1280, 720)
 		}
-		if lens.Width >= 1920 && lens.Height >= 1080 {
+		if vw >= 1920 && vh >= 1080 {
 			highestVideo = "1080p30"
 			formats["1080p30"] = newFormat(1920, 1080)
 		}
-		if lens.Width >= 3840 && lens.Height >= 2160 {
+		if vw >= 3840 && vh >= 2160 {
 			highestVideo = "UHD30"
 			formats["UHD30"] = newFormat(3840, 2160)
 		}

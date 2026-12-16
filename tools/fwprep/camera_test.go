@@ -246,7 +246,9 @@ func TestCameraPadProfile(t *testing.T) {
 	if err := os.WriteFile(module, []byte("provider"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(caps, []byte(`{"Back Camera":{"width":4096,"height":3072},"Front Camera":{"width":3840,"height":2160}}`), 0644); err != nil {
+	// A telephoto-equipped host must not break the iPad path: no D27 sensor files
+	// exist here, and no telephoto device belongs in the J310 profile.
+	if err := os.WriteFile(caps, []byte(`{"Back Camera":{"width":4096,"height":3072},"Front Camera":{"width":3840,"height":2160},"Back Telephoto Camera":{"width":4096,"height":3072,"DisplayZoom":3.2}}`), 0644); err != nil {
 		t.Fatal(err)
 	}
 	for boot := 0; boot < 2; boot++ {

@@ -7,7 +7,9 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"fmt"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -946,7 +948,7 @@ func TestCameraInventoryLayouts(t *testing.T) {
 			phoneHeader(t, dir)
 			writeInventory(t, filepath.Join(base, "camera-capabilities.json"))
 			selectCodePatches(dir)
-			want := cameraPatchParams{ultra: true, ultraDisplay: 0.6, tele: true, teleDisplay: 3.2}
+			want := cameraPatchParams{present: true, ultra: true, ultraDisplay: 0.6, tele: true, teleDisplay: 3.2}
 			if activeCameraPatchParams != want {
 				t.Fatalf("params = %+v, want %+v", activeCameraPatchParams, want)
 			}
@@ -1016,4 +1018,99 @@ func TestCameraInventoryLayouts(t *testing.T) {
 			t.Error("CameraUI patches applied without an inventory")
 		}
 	})
+}
+
+// A changed inventory re-patches an already patched cache, and removing it restores the
+// firmware's own words: the generated forms are transitions, not one-way patches.
+func TestCameraPatchTransitions(t *testing.T) {
+	oldPatches, oldParams, oldOverride := activePatches, activeCameraPatchParams, cameraInventoryOverride
+	defer func() {
+		activePatches, activeCameraPatchParams, cameraInventoryOverride = oldPatches, oldParams, oldOverride
+	}()
+
+	addrs := []uint64{0x1BF2AA4DC, 0x1BF1E27F8, 0x1BF3D1DB0, 0x1BF3D1DA0, 0x1BF20D6CC, 0x1BF3CF3D4, 0x1BF326BC8}
+	b := make([]byte, 0x1000+len(addrs)*0x100)
+	copy(b, "dyld_v1  arm64e")
+	id, err := hex.DecodeString(phoneCacheUUID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copy(b[0x58:], id)
+	le.PutUint32(b[0x10:], 0x100)
+	le.PutUint32(b[0x14:], uint32(len(addrs)))
+	offsets := map[uint64]uint64{}
+	for i, a := range addrs {
+		foff := uint64(0x1000 + i*0x100)
+		offsets[a] = foff
+		e := b[0x100+i*32:]
+		le.PutUint64(e, a)
+		le.PutUint64(e[8:], 0x40)
+		le.PutUint64(e[16:], foff)
+		for j := 0; j < 16; j++ {
+			le.PutUint32(b[foff+uint64(j)*4:], 0xD503201F) // the "firmware's" filler words
+		}
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "dyld_shared_cache_arm64e"), b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	inventory := filepath.Join(dir, "camera-capabilities.json")
+	apply := func(zoom float64) {
+		t.Helper()
+		data := fmt.Sprintf(`{"Back Ultra Wide Camera":{"DisplayZoom":0.6},"Back Telephoto Camera":{"DisplayZoom":%g}}`, zoom)
+		if err := os.WriteFile(inventory, []byte(data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		selectCodePatches(dir)
+		state := cameraPatchTransitions(dir)
+		for i := range activePatches {
+			p := &activePatches[i]
+			if !p.camera || len(p.previous) > 0 {
+				continue
+			}
+			// The fake cache's bytes stand in for the firmware's on the first pass.
+			off := offsets[p.addr]
+			sum := sha256.Sum256(b[off : off+uint64(len(p.words))*4])
+			p.sum = hex.EncodeToString(sum[:])
+		}
+		if _, err := applyCodePatches(b); err != nil {
+			t.Fatalf("zoom %g: %v", zoom, err)
+		}
+		if err := recordCameraPatchState(dir, state); err != nil {
+			t.Fatal(err)
+		}
+	}
+	teleStub := func() float64 {
+		bits := uint64(le.Uint32(b[offsets[0x1BF2AA4DC]+28:]))<<32 | uint64(le.Uint32(b[offsets[0x1BF2AA4DC]+24:]))
+		return math.Float64frombits(bits)
+	}
+	apply(3.2)
+	if got := teleStub(); got != 3.2 {
+		t.Fatalf("first patch: telephoto stub = %g, want 3.2", got)
+	}
+	apply(2.5) // a changed factor must not be rejected as "not the code it was made for"
+	if got := teleStub(); got != 2.5 {
+		t.Fatalf("second patch: telephoto stub = %g, want 2.5", got)
+	}
+
+	// The inventory goes away: every override returns to the firmware's own words.
+	if err := os.Remove(inventory); err != nil {
+		t.Fatal(err)
+	}
+	selectCodePatches(dir)
+	state := cameraPatchTransitions(dir)
+	if _, err := applyCodePatches(b); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	if err := recordCameraPatchState(dir, state); err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range addrs {
+		if got := le.Uint32(b[offsets[a]:]); got != 0xD503201F {
+			t.Errorf("%#x: %#08x left behind, want the original NOP", a, got)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, cameraPatchStateFile)); !os.IsNotExist(err) {
+		t.Error("the camera patch state file was not removed with the overrides")
+	}
 }
