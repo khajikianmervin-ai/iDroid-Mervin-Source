@@ -79,6 +79,7 @@ int registered_get(int, int, uint32_t*) { return 4; }
 int registered_set(int, int, uint32_t) { return 0; }
 int port_deallocate(uint32_t) { return 0; }
 int port_get_refs(int, uint32_t, uint32_t, uint32_t*) { return 4; }
+int port_peek(int, uint32_t, uint32_t, uint32_t, uint32_t, PortPeekReply&) { return 4; }
 int port_get_context(uint32_t, uint64_t*) { return 4; }
 int port_set_context(uint32_t, uint64_t) { return 0; }
 mig::Kobj kobject_of(uint32_t, uint64_t*) { return mig::Kobj::kNone; }
