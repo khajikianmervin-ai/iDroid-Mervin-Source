@@ -121,6 +121,10 @@ func TestDecmpfsTypes(t *testing.T) {
 		{"zlib fork", decmpfsAttr(4, len(content), nil), zlibFork(chunks(zlibBytes, 0xff)), content},
 		{"LZVN fork", decmpfsAttr(8, len(content), nil), tableFork(chunks(lzvn, 0x06)), content},
 		{"LZFSE fork", decmpfsAttr(12, len(content), nil), tableFork(chunks(lzfse.EncodeBuffer, 0x06)), content},
+		// No encoder for these here: their stored forms.
+		{"uncompressed fork", decmpfsAttr(10, len(content), nil), tableFork(chunks(func(b []byte) []byte { return b }, 0x06)), content},
+		{"LZBITMAP inline stored", decmpfsAttr(13, len(small), append([]byte{0xff}, small...)), nil, small},
+		{"LZBITMAP fork stored", decmpfsAttr(14, len(content), nil), tableFork(chunks(func(b []byte) []byte { return b }, 0xff)), content},
 	}
 	for _, c := range cases {
 		var out bytes.Buffer
@@ -138,6 +142,67 @@ func TestDecmpfsTypes(t *testing.T) {
 	binary.LittleEndian.PutUint32(bad[4:], 1<<30)
 	if err := decmpfsWrite(&bytes.Buffer{}, decmpfsAttr(8, len(content), nil), bytes.NewReader(bad), int64(len(bad))); err == nil {
 		t.Error("a bad resource table decoded")
+	}
+}
+
+// The space check counts what extraction writes: a folder hard link's folder once more for
+// each link (it is copied), a file hard link's file once.
+func TestHFSNeedCountsLinks(t *testing.T) {
+	data := func(size int64) []byte {
+		b := make([]byte, 80)
+		binary.BigEndian.PutUint64(b, uint64(size))
+		return b
+	}
+	big := &hfsEntry{id: 20, parent: 10, name: "big", data: data(1 << 20), rsrc: make([]byte, 80)}
+	inode := &hfsEntry{id: 30, parent: 3, name: "iNode7", data: data(8192), rsrc: make([]byte, 80)}
+	u := &hfsUnpack{
+		children: map[uint32][]*hfsEntry{
+			hfsRootID: {
+				{id: 11, parent: hfsRootID, name: "link1", kind: "fdrpMACS", special: 5},
+				{id: 12, parent: hfsRootID, name: "link2", kind: "fdrpMACS", special: 5},
+				{id: 13, parent: hfsRootID, name: "h1", kind: "hlnkhfs+", special: 7},
+				{id: 14, parent: hfsRootID, name: "h2", kind: "hlnkhfs+", special: 7},
+			},
+			10: {big},
+		},
+		dirs:   map[uint32]*hfsEntry{5: {id: 10, folder: true, name: "dir_5"}},
+		inodes: map[uint32]*hfsEntry{7: inode},
+	}
+	want := int64(4*4096 + 2*(4096+1<<20) + 8192)
+	if got := u.need(nil); got != want {
+		t.Errorf("need %d, want %d", got, want)
+	}
+}
+
+// A sparse bundle's band that is there but cannot be read is an error, not zeros.
+func TestSparseBundleUnreadableBand(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads anything")
+	}
+	dir := t.TempDir()
+	os.MkdirAll(filepath.Join(dir, "bands"), 0o755)
+	os.WriteFile(filepath.Join(dir, "Info.plist"), []byte(`<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>diskimage-bundle-type</key><string>com.apple.diskimage.sparsebundle</string>
+<key>band-size</key><integer>4096</integer>
+<key>size</key><integer>16384</integer>
+</dict></plist>`), 0o644)
+	os.WriteFile(filepath.Join(dir, "bands", "0"), bytes.Repeat([]byte{1}, 4096), 0o644)
+	os.WriteFile(filepath.Join(dir, "bands", "1"), bytes.Repeat([]byte{2}, 4096), 0o000)
+	b, err := openSparseBundle(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	p := make([]byte, 4096)
+	if _, err := b.ReadAt(p, 0); err != nil || p[0] != 1 {
+		t.Fatalf("band 0: %v %d", err, p[0])
+	}
+	if _, err := b.ReadAt(p, 2*4096); err != nil || p[0] != 0 {
+		t.Fatalf("missing band 2: %v %d", err, p[0])
+	}
+	if _, err := b.ReadAt(p, 4096); err == nil {
+		t.Fatal("unreadable band 1 read")
 	}
 }
 

@@ -611,21 +611,47 @@ func (u *hfsUnpack) size(e *hfsEntry) int64 {
 }
 
 // need is about what the volume's files take on the host: their contents, rounded up to
-// 4 KiB blocks, and a block for each folder and link (hard links' files counted once).
-func (u *hfsUnpack) need() int64 {
+// 4 KiB blocks, and a block for each folder and link, walked as extract walks them (hard links'
+// files counted once, each folder hard link's folder again, as it is copied there).
+func (u *hfsUnpack) need(skip map[string]bool) int64 {
 	var total int64
-	for _, list := range u.children {
-		for _, e := range list {
+	counted := map[uint32]bool{}
+	onPath := map[uint32]bool{}
+	file := func(e *hfsEntry) {
+		total += (u.size(e) + 4095) &^ 4095
+		if !u.compressed(e) {
+			rs, _, _ := hfsForkData(e.rsrc)
+			total += rs
+		}
+	}
+	var walk func(id uint32)
+	walk = func(id uint32) {
+		onPath[id] = true
+		defer delete(onPath, id)
+		for _, e := range u.children[id] {
+			if id == hfsRootID && (skip[e.name] || strings.HasPrefix(e.name, "\x00")) {
+				continue
+			}
 			total += 4096
-			if !e.folder && e.kind != "hlnkhfs+" && e.kind != "slnkrhap" && e.kind != "fdrpMACS" {
-				total += (u.size(e) + 4095) &^ 4095
-				if !u.compressed(e) {
-					rs, _, _ := hfsForkData(e.rsrc)
-					total += rs
+			switch {
+			case e.folder:
+				walk(e.id)
+			case e.kind == "slnkrhap":
+			case e.kind == "hlnkhfs+":
+				if in := u.inodes[e.special]; in != nil && !counted[e.special] {
+					counted[e.special] = true
+					file(in)
 				}
+			case e.kind == "fdrpMACS":
+				if target := u.dirs[e.special]; target != nil && !onPath[target.id] {
+					walk(target.id)
+				}
+			default:
+				file(e)
 			}
 		}
 	}
+	walk(hfsRootID)
 	return total
 }
 
@@ -718,12 +744,12 @@ func (v *hfsVolume) extract(dest string) error {
 			}
 		}
 	}
-	if err := checkSpace(dest, u.need()); err != nil {
-		return err
-	}
 	skip := map[string]bool{
 		".journal": true, ".journal_info_block": true, ".fseventsd": true, ".Trashes": true,
 		".HFS+ Private Directory Data\r": true, ".Spotlight-V100": true,
+	}
+	if err := checkSpace(dest, u.need(skip)); err != nil {
+		return err
 	}
 	old := syscall.Umask(0o022)
 	defer syscall.Umask(old)

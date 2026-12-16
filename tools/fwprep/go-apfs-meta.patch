@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Local follow-up to github.com/blacktop/go-apfs v1.0.34 (Apache-2.0), for disk images (hfs.go):
 # expose the volume name, modification times and extended attributes, and accept the resource
-# tables of compressed files that afsctool and older macOS write (chunks past 64 KiB + 1, slack
-# at the end of the fork).
+# tables of compressed files that afsctool and older macOS write (LZVN chunks past 64 KiB + 1,
+# up to twice that, and slack at the end of the fork), with the reader test updated to match.
 
 --- a/reader.go
 +++ b/reader.go
@@ -117,3 +117,27 @@
  			return nil, fmt.Errorf("invalid resource offsets")
  		}
  		chunks[i] = resourceChunk{int64(start), end - start}
+--- a/reader_test.go
++++ b/reader_test.go
+@@ -600,10 +600,20 @@
+ 			t.Fatalf("offset %d: error = %v, want %q", tc.offset, err, tc.want)
+ 		}
+ 	}
+-	oversized := testFork(make([]byte, readerChunkSize+2), []byte{6, 'B'})
++	// LZVN may take a little more than the chunk it encodes (afsctool writes such chunks);
++	// twice the chunk size is the limit.
++	if err := open(testFork(make([]byte, readerChunkSize+2), []byte{6, 'B'})); err != nil {
++		t.Fatalf("slightly oversized chunk: %v", err)
++	}
++	oversized := testFork(make([]byte, 2*readerChunkSize+1), []byte{6, 'B'})
+ 	if err := open(oversized); !errContains(err, "invalid resource offsets") {
+ 		t.Fatalf("oversized chunk: error = %v, want an offsets error", err)
+ 	}
++	// Slack after the last chunk is allowed.
++	slack := append(bytes.Clone(fork), 0, 0, 0, 0)
++	if err := open(slack); err != nil {
++		t.Fatalf("trailing slack: %v", err)
++	}
+ 	if err := open(fork[:8]); !errors.Is(err, io.EOF) {
+ 		t.Fatalf("truncated table: error = %v, want io.EOF", err)
+ 	}

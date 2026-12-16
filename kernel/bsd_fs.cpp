@@ -83,14 +83,12 @@ const Mount kMacMounts[] = {
 };
 
 // Volumes attached at run time (disk images, kernel/diskimage.cpp): shared by every
-// process, after the fixed ones in the mount table. Their strings are in the shared arena,
-// so a Mount pointing at them is good in any process.
+// process, after the fixed ones in the mount table.
 constexpr int kMaxVolumes = 8;
 struct Volume {
   bool used;
-  char on[256], from[64], type[16];
-  char host[1024];   // where its files are
-  char image[1024];  // the image's guest path
+  char on[256], from[128], name[256];  // mount point, f_mntfromname, the volume's own name
+  char image[1024];                    // the image's guest path
   uint32_t flags;
   int32_t fsid;
   uint64_t image_dev, image_ino;  // the image file it came from
@@ -99,37 +97,51 @@ struct Volume {
 struct Volumes {
   shm::Lock lock;
   std::atomic<uint32_t> gen;  // changes with every attach and detach
-  int count;
+  std::atomic<int> count;
   Volume v[kMaxVolumes];
 };
 Volumes* g_volumes = nullptr;
 
+// A thread's copy of the attached volumes, taken under the lock when the generation changes:
+// the Mounts active_mounts hands out point into it, so a detach and another attach in that
+// slot meanwhile change nothing a caller is reading.
+struct VolumeCopy {
+  char on[sizeof Volume::on], from[sizeof Volume::from], name[sizeof Volume::name];
+  uint64_t size, free;
+};
 constexpr int kMaxMounts = 8 + kMaxVolumes;
 thread_local Mount t_mounts[kMaxMounts];
-thread_local int t_nmounts = -1;
+thread_local VolumeCopy t_volumes[kMaxVolumes];
+thread_local int t_nmounts = -1, t_nvolumes = 0;
 thread_local uint32_t t_mounts_gen;
 thread_local bool t_mounts_ssv;
-// The attached volumes' host paths, for on_attached_volume (by generation, as t_mounts).
-thread_local char t_volume_hosts[kMaxVolumes][sizeof Volume::host];
-thread_local int t_nvolume_hosts = 0;
-thread_local uint32_t t_volume_hosts_gen = 0;
 
 const Mount* active_mounts(int* count) {
   const Mount* fixed = d::g_macos_ssv ? kMacMounts : kMounts;
   int nfixed = d::g_macos_ssv ? static_cast<int>(sizeof kMacMounts / sizeof kMacMounts[0])
                               : static_cast<int>(sizeof kMounts / sizeof kMounts[0]);
   if (!g_volumes || g_volumes->gen.load(std::memory_order_acquire) == 0) {
+    t_nvolumes = 0;
     *count = nfixed;
     return fixed;
   }
   uint32_t gen = g_volumes->gen.load(std::memory_order_acquire);
   if (t_nmounts < 0 || t_mounts_gen != gen || t_mounts_ssv != d::g_macos_ssv) {
-    int n = 0;
+    int n = 0, nv = 0;
     for (; n < nfixed; ++n) t_mounts[n] = fixed[n];
     shm::Hold h(g_volumes->lock);
-    for (const Volume& v : g_volumes->v)
-      if (v.used && n < kMaxMounts) t_mounts[n++] = {v.on, v.type, v.from, v.flags, v.fsid};
+    for (const Volume& v : g_volumes->v) {
+      if (!v.used || n >= kMaxMounts || nv >= kMaxVolumes) continue;
+      VolumeCopy& c = t_volumes[nv++];
+      memcpy(c.on, v.on, sizeof c.on);
+      memcpy(c.from, v.from, sizeof c.from);
+      memcpy(c.name, v.name, sizeof c.name);
+      c.size = v.size;
+      c.free = v.free;
+      t_mounts[n++] = {c.on, "apfs", c.from, v.flags, v.fsid};
+    }
     t_nmounts = n;
+    t_nvolumes = nv;
     t_mounts_gen = g_volumes->gen.load(std::memory_order_acquire);
     t_mounts_ssv = d::g_macos_ssv;
   }
@@ -137,20 +149,13 @@ const Mount* active_mounts(int* count) {
   return t_mounts;
 }
 
-// Whether m is one of the attached volumes (a mount point under /Volumes).
-bool attached_volume(const Mount& m) { return strncmp(m.on, "/Volumes/", 9) == 0; }
-
-// An attached volume's size and free space (bytes), as its image gives them.
-bool attached_space(const Mount& m, uint64_t* size, uint64_t* free) {
-  if (!g_volumes || !attached_volume(m)) return false;
-  shm::Hold h(g_volumes->lock);
-  for (const Volume& v : g_volumes->v) {
-    if (!v.used || strcmp(v.on, m.on) != 0 || !v.size) continue;
-    *size = v.size;
-    *free = v.free;
-    return true;
-  }
-  return false;
+// The attached volume mounted at m (this thread's copy), or null for a fixed mount.
+const VolumeCopy* attached_volume(const Mount& m) {
+  int n = 0;
+  active_mounts(&n);
+  for (int i = 0; i < t_nvolumes; ++i)
+    if (strcmp(t_volumes[i].on, m.on) == 0) return &t_volumes[i];
+  return nullptr;
 }
 
 const Mount& mount_of(const char* guest) {
@@ -177,10 +182,10 @@ void fill_statfs(const Mount& m, const char* host_path, uint8_t* out) {
   int32_t iosize = 1 << 20;
   uint64_t blocks = hs.f_blocks * hs.f_bsize / bsize, bfree = hs.f_bfree * hs.f_bsize / bsize,
            bavail = hs.f_bavail * hs.f_bsize / bsize, files = hs.f_files, ffree = hs.f_ffree;
-  if (uint64_t size, free; attached_space(m, &size, &free)) {
+  if (const VolumeCopy* v = attached_volume(m); v && v->size) {
     // A disk image's volume: the image's size and free space, as a mounted one reports.
-    blocks = size / bsize;
-    bfree = bavail = free / bsize;
+    blocks = v->size / bsize;
+    bfree = bavail = v->free / bsize;
   }
   memcpy(out + 0, &bsize, 4);
   memcpy(out + 4, &iosize, 4);
@@ -576,7 +581,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
     struct statfs hs{};
     statfs(host_path, &hs);
     uint64_t total = hs.f_blocks * hs.f_bsize, freeb = hs.f_bfree * hs.f_bsize, avail = hs.f_bavail * hs.f_bsize;
-    if (uint64_t size, free; attached_space(mnt, &size, &free)) total = size, freeb = avail = free;
+    if (const VolumeCopy* v = attached_volume(mnt); v && v->size) total = v->size, freeb = avail = v->free;
     // Not in the order of their bits: SPACEUSED follows SPACEAVAIL, the three of the top
     // come before FSTYPENAME, and OWNER before FSSUBTYPE (tests/abi/volattr.c finds XNU's
     // order from pairs of them).
@@ -596,7 +601,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
         case 0x1000: o.ref(mnt.on, static_cast<uint32_t>(strlen(mnt.on) + 1)); break;
         case 0x2000: {
           const char* vn = (d::g_macos_ssv && mnt.fsid == 0x1000001) ? "Macintosh HD" : "Data";
-          if (attached_volume(mnt)) vn = mnt.on + 9;  // an image's volume: its own name
+          if (const VolumeCopy* v = attached_volume(mnt)) vn = v->name;  // an image's volume: its own name
           o.ref(vn, static_cast<uint32_t>(strlen(vn) + 1));
           break;
         }
@@ -895,9 +900,9 @@ void init_ino_cache() {
   d::g_on_attached_volume = on_attached_volume;
 }
 
-int add_volume(const char* on, const char* host, const char* from, const char* type, uint32_t flags,
-               const char* image, uint64_t image_dev, uint64_t image_ino, uint64_t size, uint64_t free) {
-  if (!g_volumes || strlen(on) >= sizeof Volume::on || strlen(host) >= sizeof Volume::host) return -1;
+int add_volume(const char* on, const char* from, const char* name, uint32_t flags, const char* image,
+               uint64_t image_dev, uint64_t image_ino, uint64_t size, uint64_t free) {
+  if (!g_volumes || strlen(on) >= sizeof Volume::on || strlen(from) >= sizeof Volume::from) return -1;
   int32_t fsid = -1;
   {
     shm::Hold h(g_volumes->lock);
@@ -907,8 +912,7 @@ int add_volume(const char* on, const char* host, const char* from, const char* t
       v = {};
       snprintf(v.on, sizeof v.on, "%s", on);
       snprintf(v.from, sizeof v.from, "%s", from);
-      snprintf(v.type, sizeof v.type, "%s", type);
-      snprintf(v.host, sizeof v.host, "%s", host);
+      snprintf(v.name, sizeof v.name, "%s", name);
       snprintf(v.image, sizeof v.image, "%s", image);
       v.size = size;
       v.free = free;
@@ -918,7 +922,7 @@ int add_volume(const char* on, const char* host, const char* from, const char* t
       v.image_dev = image_dev;
       v.image_ino = image_ino;
       v.used = true;
-      ++g_volumes->count;
+      g_volumes->count.fetch_add(1, std::memory_order_acq_rel);
       fsid = v.fsid;
       break;
     }
@@ -933,7 +937,7 @@ bool remove_volume(const char* on) {
   for (Volume& v : g_volumes->v) {
     if (!v.used || strcmp(v.on, on) != 0) continue;
     v.used = false;
-    --g_volumes->count;
+    g_volumes->count.fetch_sub(1, std::memory_order_acq_rel);
     g_volumes->gen.fetch_add(1, std::memory_order_acq_rel);
     return true;
   }
@@ -974,22 +978,20 @@ int list_volumes(AttachedVolume* out, int cap) {
   return n;
 }
 
-bool volumes_attached() { return g_volumes && g_volumes->count > 0; }
+bool volumes_attached() { return g_volumes && g_volumes->count.load(std::memory_order_acquire) > 0; }
 
 bool on_attached_volume(const char* host_path) {
   if (!host_path || !volumes_attached()) return false;
-  uint32_t gen = g_volumes->gen.load(std::memory_order_acquire);
-  if (t_volume_hosts_gen != gen) {
-    int n = 0;
-    shm::Hold h(g_volumes->lock);
-    for (const Volume& v : g_volumes->v)
-      if (v.used && n < kMaxVolumes) snprintf(t_volume_hosts[n++], sizeof Volume::host, "%s", v.host);
-    t_nvolume_hosts = n;
-    t_volume_hosts_gen = g_volumes->gen.load(std::memory_order_acquire);
-  }
-  for (int i = 0; i < t_nvolume_hosts; ++i) {
-    size_t n = strlen(t_volume_hosts[i]);
-    if (n && strncmp(host_path, t_volume_hosts[i], n) == 0 && (host_path[n] == 0 || host_path[n] == '/')) return true;
+  // The volumes' files are under the guest's root, at their mount points.
+  size_t rl = path::root_len();
+  while (rl > 1 && path::root()[rl - 1] == '/') --rl;
+  if (strncmp(host_path, path::root(), rl) != 0 || host_path[rl] != '/') return false;
+  const char* guest = host_path + rl;
+  int n = 0;
+  active_mounts(&n);
+  for (int i = 0; i < t_nvolumes; ++i) {
+    size_t len = strlen(t_volumes[i].on);
+    if (strncmp(guest, t_volumes[i].on, len) == 0 && (guest[len] == 0 || guest[len] == '/')) return true;
   }
   return false;
 }

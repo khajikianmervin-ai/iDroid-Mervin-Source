@@ -395,7 +395,7 @@ func (e *extractor) mkdir(r volumeReader, id uint64, path string, empty bool) er
 	if err != nil {
 		return err
 	}
-	mode := unixMode(f.Mode) | 0o700
+	mode := e.modeOf(f.Mode) | 0o700
 	err = os.Mkdir(path, mode)
 	if err != nil && !os.IsExist(err) {
 		return err
@@ -458,7 +458,7 @@ func (e *extractor) file(r volumeReader, buf []byte, id uint64, path string) err
 	if err != nil {
 		return err
 	}
-	mode := unixMode(f.Mode) | 0o600
+	mode := e.modeOf(f.Mode) | 0o600
 	out, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
 	existing := os.IsExist(err)
 	if existing {
@@ -550,6 +550,17 @@ func (e *extractor) finish() error {
 		}
 	}
 	return nil
+}
+
+// modeOf is the mode an entry is unpacked with: the firmware's keeps its set-ID bits (ikernel
+// applies XNU's set-ID exec rules to them); a disk image's (meta) does not, its volume being
+// mounted nosuid.
+func (e *extractor) modeOf(m fs.FileMode) fs.FileMode {
+	mode := unixMode(m)
+	if e.meta {
+		mode &^= fs.ModeSetuid | fs.ModeSetgid
+	}
+	return mode
 }
 
 // unixMode keeps the guest's permission and special bits. The host does not execute these

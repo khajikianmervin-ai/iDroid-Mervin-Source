@@ -277,7 +277,9 @@ int main(int argc, char** argv) {
   shm::init();
   trap::init_status_lock();  // serialize file status flag updates across guest processes
   trap::init_ino_cache();  // before the first fork: shared fsgetpath/openbyid inode cache
-  diskimage::boot();       // the disk images' volumes an earlier boot left: gone
+  // The disk images' volumes an earlier boot left: gone. Only by the macOS system's own boot
+  // (not a --scratch run or a single program beside a running guest, whose volumes they are).
+  if (identity::mac() && !scratch && !strcmp(program, "/sbin/launchd")) diskimage::boot();
   iokit::init_panel_power();
   battery::init();  // before the first fork: every guest process reads the same report
   sensors::init();  // the same for location fixes

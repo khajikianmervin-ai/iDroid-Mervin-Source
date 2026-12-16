@@ -164,17 +164,22 @@ int unpack(const char* image, const char* dest, std::string* name, uint64_t* siz
     int st;
     if (waitpid(pid, &st, 0) == pid) status = st;
   }
-  size_t cap = out.rfind("capacity ");
-  if (cap != std::string::npos && (cap == 0 || out[cap - 1] == '\n')) {
+  // Its records, a line each: "capacity TOTAL FREE", "volume NAME" (the rest of the line).
+  bool named = false;
+  for (size_t pos = 0; pos < out.size();) {
+    size_t nl = out.find('\n', pos);
+    std::string line = out.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+    pos = nl == std::string::npos ? out.size() : nl + 1;
     unsigned long long s = 0, f = 0;
-    if (sscanf(out.c_str() + cap, "capacity %llu %llu", &s, &f) == 2) *size = s, *free = f;
+    if (line.compare(0, 9, "capacity ") == 0 && sscanf(line.c_str() + 9, "%llu %llu", &s, &f) == 2) {
+      *size = s;
+      *free = f;
+    } else if (line.compare(0, 7, "volume ") == 0 && line.size() > 7) {
+      *name = line.substr(7);
+      named = true;
+    }
   }
-  size_t v = out.rfind("volume ");
-  if (v != std::string::npos && (v == 0 || out[v - 1] == '\n')) {
-    size_t e = out.find('\n', v);
-    *name = out.substr(v + 7, e == std::string::npos ? std::string::npos : e - v - 7);
-    if (!name->empty() && status <= 0) return 0;
-  }
+  if (named && status <= 0) return 0;  // -1: ended, collected by the reaper
   // The message: its last line ("error ..." from main.go).
   while (!out.empty() && out.back() == '\n') out.pop_back();
   size_t nl = out.rfind('\n');
@@ -229,17 +234,17 @@ int disk_number(const char* on) {
 bool in_use(const char* host) {
   size_t n = strlen(host);
   auto under = [&](const char* p) { return strncmp(p, host, n) == 0 && (p[n] == '/' || p[n] == 0); };
-  DIR* proc = opendir("/proc");
-  if (!proc) return false;
-  bool busy = false;
+  // The guest's processes only (proc::host_pids): the whole of /proc is slow to look at as
+  // the app's user, and no other process has the volume's files.
+  static int32_t pids[proc::kMaxProcs];
+  int count = proc::host_pids(pids, proc::kMaxProcs);
   pid_t self = getpid();
-  while (dirent* e = readdir(proc)) {
-    if (busy) break;
-    char* end;
-    long pid = strtol(e->d_name, &end, 10);
-    if (*end || pid <= 0 || pid == self) continue;
+  for (int i = 0; i < count; ++i) {
+    long pid = pids[i];
+    if (pid <= 0 || pid == self) continue;
     char dir[64];
     snprintf(dir, sizeof dir, "/proc/%ld/fd", pid);
+    bool busy = false;
     if (DIR* fds = opendir(dir)) {
       while (dirent* f = readdir(fds)) {
         if (f->d_name[0] == '.') continue;
@@ -256,24 +261,26 @@ bool in_use(const char* host) {
       }
       closedir(fds);
     }
-    if (busy) break;
+    if (busy) return true;
     snprintf(dir, sizeof dir, "/proc/%ld/maps", pid);
     if (FILE* maps = fopen(dir, "re")) {
       char line[path::kMax + 128];
-      while (fgets(line, sizeof line, maps)) {
+      while (!busy && fgets(line, sizeof line, maps)) {
         char* slash = strchr(line, '/');
         if (!slash) continue;
         slash[strcspn(slash, "\n")] = 0;
-        if (under(slash)) {
-          busy = true;
-          break;
-        }
+        busy = under(slash);
       }
       fclose(maps);
     }
+    if (busy) return true;
   }
-  closedir(proc);
-  return busy;
+  return false;
+}
+
+// Whether a guest path is a mount point this attaches at: /Volumes/NAME, one level below.
+bool volumes_child(const char* guest) {
+  return strncmp(guest, "/Volumes/", 9) == 0 && guest[9] && guest[9] != '.' && !strchr(guest + 9, '/');
 }
 
 }  // namespace
@@ -337,6 +344,8 @@ int attach(const char* image, const char* mount_point, bool browse, char* on, si
     }
     char canonical[path::kMax];
     if (path::resolve(target_guest, false, target_host, canonical) != 0) continue;
+    // Only in /Volumes: what is mounted elsewhere would be left behind by a reboot's cleanup.
+    if (!volumes_child(canonical)) break;
     if (trap::is_volume(canonical)) continue;
     rmdir(target_host);  // an empty folder: a mount point's
     if (rename(staging, target_host) == 0) {
@@ -346,7 +355,8 @@ int attach(const char* image, const char* mount_point, bool browse, char* on, si
   }
   if (!placed) {
     remove_tree(staging);
-    snprintf(error, error_cap, "%s: mount point not available", mount_point ? mount_point : name.c_str());
+    snprintf(error, error_cap, "%s: mount point not available (disk images attach in /Volumes)",
+             mount_point ? mount_point : name.c_str());
     return d::EBUSY_;
   }
   // f_mntfromname: no spaces in it (with one, Finder lists no volume), %-escaped as a URL.
@@ -363,7 +373,7 @@ int attach(const char* image, const char* mount_point, bool browse, char* on, si
   // Typed apfs, as every other volume here, whatever the image's file system: with "hfs",
   // LaunchServices refuses its apps ("executable is missing", lsregister -10813: Finder shows
   // them crossed out), and Finder takes no volume whose getattrlist says HFS+.
-  if (trap::add_volume(target_guest, target_host, from.c_str(), "apfs", kVolumeFlags | (browse ? 0 : kDontBrowse),
+  if (trap::add_volume(target_guest, from.c_str(), name.c_str(), kVolumeFlags | (browse ? 0 : kDontBrowse),
                        img_guest, st.st_dev, st.st_ino, size, free) < 0) {
     remove_tree(target_host);
     snprintf(error, error_cap, "too many disk images attached");
@@ -450,8 +460,7 @@ std::string info(bool plist) {
 }
 
 bool exec_hook(char* exe, char*** argvp) {
-  std::string_view p(exe);
-  if (exe[0] != '/' || !ends_with(p, "/hdiutil")) return false;
+  if (!d::g_macos_ssv || strcmp(exe, "/usr/bin/hdiutil") != 0) return false;
   char** argv = *argvp;
   if (!argv[0] || !argv[1]) return false;
   std::string verb = argv[1];
@@ -558,12 +567,20 @@ bool exec_hook(char* exe, char*** argvp) {
 }
 
 void opening(const char* host_path, int linux_flags) {
-  if ((linux_flags & O_ACCMODE) != O_RDONLY || !ends_with(g_exe_path, "/DiskImageMounter")) return;
+  if (!d::g_macos_ssv || (linux_flags & O_ACCMODE) != O_RDONLY ||
+      !ends_with(g_exe_path, "/CoreServices/DiskImageMounter.app/Contents/MacOS/DiskImageMounter"))
+    return;
+  // A sparse bundle is a folder: its open, or that of a file in it, is the bundle's.
+  char bundle[path::kMax];
+  if (const char* b = strstr(host_path, ".sparsebundle"); b && (b[13] == 0 || b[13] == '/')) {
+    snprintf(bundle, sizeof bundle, "%.*s", static_cast<int>(b + 13 - host_path), host_path);
+    host_path = bundle;
+  }
   if (!image_name(host_path)) return;
   size_t rl = path::root_len();
   if (strncmp(host_path, path::root(), rl) != 0 || host_path[rl] != '/') return;
   struct stat st;
-  if (stat(host_path, &st) != 0 || !S_ISREG(st.st_mode)) return;
+  if (stat(host_path, &st) != 0 || !(S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))) return;
   const char* guest = host_path + rl;
   char on[path::kMax], msg[1024];
   if (attach(guest, nullptr, true, on, sizeof on, msg, sizeof msg)) return;  // its own alert says
@@ -577,27 +594,27 @@ void opening(const char* host_path, int linux_flags) {
 }
 
 bool root_exec(const char* exe, char* const* argv) {
-  if (strcmp(exe, "/usr/bin/notifyutil") != 0 || !argv[0] || !argv[1] || !argv[2] || argv[3]) return false;
+  if (!d::g_macos_ssv || strcmp(exe, "/usr/bin/notifyutil") != 0 || !argv[0] || !argv[1] || !argv[2] || argv[3]) return false;
   return strcmp(argv[1], "-p") == 0 && (strcmp(argv[2], "com.apple.system.kernel.mount") == 0 ||
                                         strcmp(argv[2], "com.apple.system.kernel.unmount") == 0);
 }
 
 void boot() {
+  size_t rl = path::root_len();
   char lf[path::kMax];
   list_file(lf, sizeof lf);
-  FILE* f = fopen(lf, "re");
-  if (!f) return;
-  size_t rl = path::root_len();
-  char line[path::kMax];
-  while (fgets(line, sizeof line, f)) {
-    line[strcspn(line, "\n")] = 0;
-    // Only what is in the guest's /Volumes.
-    if (strncmp(line, path::root(), rl) == 0 && strncmp(line + rl, "/Volumes/", 9) == 0 && !strstr(line, "/../"))
-      remove_tree(line);
+  if (FILE* f = fopen(lf, "re")) {
+    char line[path::kMax];
+    while (fgets(line, sizeof line, f)) {
+      line[strcspn(line, "\n")] = 0;
+      // Only what is in the guest's /Volumes.
+      if (strncmp(line, path::root(), rl) == 0 && volumes_child(line + rl) && !strstr(line, "/../"))
+        remove_tree(line);
+    }
+    fclose(f);
+    unlink(lf);
   }
-  fclose(f);
-  unlink(lf);
-  // An attach that a reboot cut short.
+  // An attach that a reboot cut short, the first one included (no list yet).
   char volumes[path::kMax];
   if (path::resolve("/Volumes", true, volumes) == 0) {
     if (DIR* dir = opendir(volumes)) {

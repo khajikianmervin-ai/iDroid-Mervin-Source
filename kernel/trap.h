@@ -95,11 +95,11 @@ bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap);
 
 // The volumes attached at run time (disk images: kernel/diskimage.cpp), kept in the mount
 // table (bsd_fs.cpp) with the fixed ones; the table is in shm (init_ino_cache makes it).
-// add_volume gives the new volume's fsid, or -1 when the table is full. Guest paths, but
-// `host`: where the volume's files are. image: the image's path. size and free: the volume's
-// (statfs), in bytes.
-int add_volume(const char* on, const char* host, const char* from, const char* type, uint32_t flags,
-               const char* image, uint64_t image_dev, uint64_t image_ino, uint64_t size, uint64_t free);
+// add_volume gives the new volume's fsid, or -1 when the table is full. Guest paths. from:
+// f_mntfromname; name: the volume's (getattrlist ATTR_VOL_NAME); image: the image's path;
+// size and free: the volume's (statfs), in bytes.
+int add_volume(const char* on, const char* from, const char* name, uint32_t flags, const char* image,
+               uint64_t image_dev, uint64_t image_ino, uint64_t size, uint64_t free);
 // The attached volumes (hdiutil info): at most cap of them, and how many.
 struct AttachedVolume {
   char on[256], image[1024];

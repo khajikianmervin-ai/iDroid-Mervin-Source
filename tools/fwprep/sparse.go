@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -78,18 +79,34 @@ func (b *sparseBundle) Close() {
 	}
 }
 
-func (b *sparseBundle) band(i int64) *os.File {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+// sparseOpenBands is how many band files a bundle keeps open at once.
+const sparseOpenBands = 64
+
+// band is band i's file, or nil when the bundle has no such band (it reads as zeros). An
+// error other than the file's absence is the read's error: zeros would be wrong data. The
+// caller holds b.mu while it uses the file (another band's open may close it).
+func (b *sparseBundle) band(i int64) (*os.File, error) {
 	if f, ok := b.open[i]; ok {
-		return f
+		return f, nil
 	}
 	f, err := os.Open(filepath.Join(b.dir, "bands", strconv.FormatInt(i, 16)))
 	if err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			return nil, err
+		}
 		f = nil
 	}
+	if len(b.open) >= sparseOpenBands {
+		for k, old := range b.open { // the workers read near each other: any one will do
+			if old != nil {
+				old.Close()
+			}
+			delete(b.open, k)
+			break
+		}
+	}
 	b.open[i] = f
-	return f
+	return f, nil
 }
 
 func (b *sparseBundle) ReadAt(p []byte, off int64) (int, error) {
@@ -103,12 +120,17 @@ func (b *sparseBundle) ReadAt(p []byte, off int64) (int, error) {
 		k := int(min(int64(len(p)-n), b.bandSize-in, b.size-pos))
 		chunk := p[n : n+k]
 		got := 0
-		if f := b.band(i); f != nil {
-			m, err := f.ReadAt(chunk, in)
-			if err != nil && err != io.EOF {
-				return n, err
+		b.mu.Lock()
+		f, err := b.band(i)
+		if err == nil && f != nil {
+			got, err = f.ReadAt(chunk, in)
+			if err == io.EOF {
+				err = nil
 			}
-			got = m
+		}
+		b.mu.Unlock()
+		if err != nil {
+			return n, err
 		}
 		clear(chunk[got:])
 		n += k
