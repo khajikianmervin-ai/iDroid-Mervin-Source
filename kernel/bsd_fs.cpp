@@ -33,6 +33,7 @@
 #include "path.h"
 #include "trap.h"
 #include "proc.h"
+#include "qos_policy.h"
 #include "sem.h"
 #include "shm.h"
 #include "threads.h"
@@ -1708,13 +1709,53 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (a[0] && a[1] >= 5) memcpy(gp<char>(a[0]), "root", 5);
       *out = Sys::ok();
       return true;
-    case B_getpriority: *out = Sys::ok(0); return true;
-    case B_setpriority:
-      // (PRIO_DARWIN_THREAD, 0, PRIO_DARWIN_BG or 0): the calling thread's background state,
-      // as the host's niceness (threads.h). Anything else is accepted and does nothing.
-      if (a[0] == 3 && a[1] == 0) threads::qos_nice_background(a[2] & 0x1000);
+    case B_getpriority: {
+      const int which = static_cast<int>(a[0]);
+      const int32_t who = static_cast<int32_t>(a[1]);
+      if (which == qos_policy::kPrioDarwinThread) {
+        if (who != 0) { *out = Sys::fail(d::EINVAL_); return true; }
+        *out = Sys::ok(threads::qos_nice_is_background() ? 1u : 0u);
+        return true;
+      }
+      if (which == qos_policy::kPrioDarwinProcess) {
+        int r = proc::bg_clamp_of(who);
+        *out = r < 0 ? Sys::fail(d::ESRCH_) : Sys::ok(static_cast<uint64_t>(r));
+        return true;
+      }
+      if (which == qos_policy::kPrioDarwinRole) {
+        int r = proc::darwin_role_of(who);
+        *out = r < 0 ? Sys::fail(d::ESRCH_) : Sys::ok(static_cast<uint64_t>(r));
+        return true;
+      }
+      *out = Sys::ok(0);
+      return true;
+    }
+    case B_setpriority: {
+      const int which = static_cast<int>(a[0]);
+      const int32_t who = static_cast<int32_t>(a[1]);
+      const int32_t prio = static_cast<int32_t>(a[2]);
+      if (which == qos_policy::kPrioDarwinThread) {
+        if (who != 0 || !qos_policy::valid_darwin_bg_prio(prio)) {
+          *out = Sys::fail(d::EINVAL_);
+          return true;
+        }
+        threads::qos_nice_background(prio == qos_policy::kPrioDarwinBg);
+      } else if (which == qos_policy::kPrioDarwinProcess) {
+        if (!qos_policy::valid_darwin_bg_prio(prio)) {
+          *out = Sys::fail(d::EINVAL_);
+          return true;
+        }
+        int err = proc::set_bg_clamp(who, prio == qos_policy::kPrioDarwinBg);
+        if (err) { *out = Sys::fail(err); return true; }
+        if (who == 0 || who == proc::self_pid()) threads::qos_nice_refresh_process();
+      } else if (which == qos_policy::kPrioDarwinRole) {
+        int err = proc::set_darwin_role(who, prio);
+        if (err) { *out = Sys::fail(err); return true; }
+        if (who == 0 || who == proc::self_pid()) threads::qos_nice_refresh_process();
+      }
       *out = Sys::ok();
       return true;
+    }
     case B_mount: case B_unmount: case B_fmount: case B_funmount:
       if (n == B_mount || n == B_unmount)
         ILOG(kMissing, "%s %s: pretended", bsd_name(n), n == B_mount ? gstr(a[1]) : gstr(a[0]));

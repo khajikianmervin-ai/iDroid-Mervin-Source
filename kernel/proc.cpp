@@ -38,6 +38,7 @@
 #include "loader.h"
 #include "log.h"
 #include "path.h"
+#include "qos_policy.h"
 #include "shm.h"
 #include "signals.h"
 #include "threads.h"
@@ -122,6 +123,8 @@ struct Proc {
   int32_t asid;                   // audit session id (default 100000, inherited)
   bool task_gone;                 // its task (port space) has been destroyed
   bool sandboxed;                 // a sandbox profile was applied to it (inherited); see set_sandboxed
+  std::atomic<uint8_t> bg_clamp;     // 4-bit source mask (qos_policy::kBg*); nonzero clamps to BG/E-cores
+  std::atomic<uint8_t> darwin_role;  // PRIO_DARWIN_ROLE_* (0 = DEFAULT)
   uint32_t child_exited;          // nonzero when a child exited (for lock-free SIGCHLD autoreap)
   char container[512];            // sandbox data container path, if containerized
   char pending_container[512];    // issued to this pid, not inherited on fork or spawn
@@ -352,6 +355,8 @@ void init_first(int32_t pid) {
   p.coalition_id[0] = 1;
   p.coalition_id[1] = 2;
   p.start_abstime = commpage::absolute_time();
+  p.bg_clamp.store(0, std::memory_order_relaxed);
+  p.darwin_role.store(0, std::memory_order_relaxed);
   g_self = 0;
 }
 
@@ -494,6 +499,7 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   th->suspend_count = 0;
   th->stopped = 0;
   guest_signals_on_exec(th);
+  threads::qos_nice_on_exec(th->thread_port);
 
   uint64_t lo, hi;
   uint64_t sp = loader::build_stack(exe, resolved, argc, argv, envp, &lo, &hi, th->thread_port);
@@ -882,6 +888,8 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   bool have_persona = false;
   uint64_t spawn_coal[2] = {};
   bool spawn_sandbox = false;
+  bool have_apptype = false;
+  int32_t spawn_apptype = 0;
   char spawn_container[512] = {};
   if (a[2]) {
     const uint64_t* desc = reinterpret_cast<const uint64_t*>(a[2]);
@@ -941,11 +949,16 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
            persona[2], persona[3]);
     }
     if (attr) {
-      // Darwin _posix_spawnattr: psa_flags (+0), psa_sigdefault (+4), psa_sigmask (+8), psa_pgroup (+12).
+      // Darwin _posix_spawnattr: psa_flags (+0), psa_sigdefault (+4), psa_sigmask (+8),
+      // psa_pgroup (+12), psa_binprefs[4] (+16), psa_pcontrol (+32), psa_apptype (+36).
       memcpy(&flags, reinterpret_cast<void*>(attr), 2);
       memcpy(&sigdefault, reinterpret_cast<uint8_t*>(attr) + 4, 4);
       memcpy(&sigmask, reinterpret_cast<uint8_t*>(attr) + 8, 4);
       memcpy(&spawn_pgroup, reinterpret_cast<uint8_t*>(attr) + 12, 4);
+      if (desc[0] >= 40 && vm::range_in_guest(attr, 40)) {
+        memcpy(&spawn_apptype, reinterpret_cast<uint8_t*>(attr) + 36, 4);
+        have_apptype = true;
+      }
     }
   }
   bool setexec = flags & 0x40;
@@ -1027,6 +1040,13 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       adopt_persona(self(), persona);
     }
     if (spawn_sandbox) self().sandboxed = true;
+    // Reset role and process-wide BG mask on SETEXEC, then apply the new image's apptype bit.
+    self().darwin_role.store(0, std::memory_order_release);
+    const uint8_t new_bg =
+        (have_apptype && qos_policy::decode_spawn_apptype_bg(spawn_apptype))
+            ? qos_policy::kBgProcess
+            : 0;
+    self().bg_clamp.store(new_bg, std::memory_order_release);
     if (spawn_container[0]) {
       shm::Hold h(g->lock);
       snprintf(self().container, sizeof self().container, "%s", spawn_container);
@@ -1058,6 +1078,12 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     const char* cur_cwd = path::cwd();
     snprintf(p.cwd, sizeof p.cwd, "%s", (cur_cwd && cur_cwd[0]) ? cur_cwd : "/");
     p.sandboxed = self().sandboxed || spawn_sandbox;
+    p.bg_clamp.store(
+        have_apptype && qos_policy::decode_spawn_apptype_bg(spawn_apptype)
+            ? qos_policy::kBgProcess
+            : 0,
+        std::memory_order_relaxed);
+    p.darwin_role.store(0, std::memory_order_relaxed);
     if (spawn_container[0]) snprintf(p.container, sizeof p.container, "%s", spawn_container);
     else memcpy(p.container, self().container, sizeof p.container);
     if (have_persona) adopt_persona(p, persona);
@@ -1269,6 +1295,8 @@ trap::Sys fork() {
     const char* cur_cwd = path::cwd();
     snprintf(p.cwd, sizeof p.cwd, "%s", (cur_cwd && cur_cwd[0]) ? cur_cwd : "/");
     p.sandboxed = self().sandboxed;
+    p.bg_clamp.store(self().bg_clamp.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    p.darwin_role.store(self().darwin_role.load(std::memory_order_relaxed), std::memory_order_relaxed);
     memcpy(p.container, self().container, sizeof p.container);
     p.task = slot;
     snprintf(p.path, sizeof p.path, "%s", self().path);
@@ -1313,6 +1341,7 @@ trap::Sys fork() {
     th->thread_port = ipc::kobject_port(mig::Kobj::kThread, 0);
     th->reply_port = 0;
     guest_signals_on_fork(th);
+    threads::qos_nice_register_port(th->thread_port);
   }
   trap::necp_reset(trap::NecpReset::Fork);
   return trap::Sys::ok(static_cast<uint64_t>(pid), 1);
@@ -2085,6 +2114,84 @@ int task_suspend_resume(int task, bool suspend) {
   }
   trap::Sys r = suspend_resume(pid, suspend);
   return r.err ? 4 : 0;
+}
+
+namespace {
+void update_bg_bit(std::atomic<uint8_t>& mask, uint8_t bit, bool on) {
+  if (on)
+    mask.fetch_or(bit, std::memory_order_release);
+  else
+    mask.fetch_and(static_cast<uint8_t>(~bit), std::memory_order_release);
+}
+}  // namespace
+
+bool bg_clamp_self() { return g && self().bg_clamp.load(std::memory_order_relaxed) != 0; }
+
+int bg_clamp_of(int32_t pid) {
+  if (!g) return 0;
+  if (pid == 0)
+    return (self().bg_clamp.load(std::memory_order_acquire) & qos_policy::kBgProcess) ? 1 : 0;
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  if (!p || p->exited) return -1;
+  return (p->bg_clamp.load(std::memory_order_acquire) & qos_policy::kBgProcess) ? 1 : 0;
+}
+
+int set_bg_clamp(int32_t pid, bool on) {
+  if (!g) return 0;
+  if (pid == 0) {
+    update_bg_bit(self().bg_clamp, qos_policy::kBgProcess, on);
+    return 0;
+  }
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  if (!p || p->exited) return d::ESRCH_;
+  update_bg_bit(p->bg_clamp, qos_policy::kBgProcess, on);
+  return 0;
+}
+
+int darwin_role_of(int32_t pid) {
+  if (!g) return 0;
+  if (pid == 0) return static_cast<int>(self().darwin_role.load(std::memory_order_acquire));
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  if (!p || p->exited) return -1;
+  return static_cast<int>(p->darwin_role.load(std::memory_order_acquire));
+}
+
+int set_darwin_role(int32_t pid, int32_t role) {
+  if (!qos_policy::valid_darwin_role(role)) return d::EINVAL_;
+  if (!g) return 0;
+  const uint8_t r = static_cast<uint8_t>(role);
+  const bool bg = qos_policy::decode_darwin_role_bg(role);
+  if (pid == 0) {
+    self().darwin_role.store(r, std::memory_order_release);
+    update_bg_bit(self().bg_clamp, qos_policy::kBgRole, bg);
+    return 0;
+  }
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  if (!p || p->exited) return d::ESRCH_;
+  p->darwin_role.store(r, std::memory_order_release);
+  update_bg_bit(p->bg_clamp, qos_policy::kBgRole, bg);
+  return 0;
+}
+
+// Weak-referenced by kernel/mig.cpp so host tests that link mig.o without proc.o still link.
+bool mig_set_bg_clamp_task(int task, uint8_t source_bit, bool on) {
+  if (!g || task < 0) return false;
+  if (task == self().task) {
+    update_bg_bit(self().bg_clamp, source_bit, on);
+    return true;
+  }
+  shm::Hold h(g->lock);
+  for (auto& p : g->procs) {
+    if (p.used && !p.exited && p.task == task) {
+      update_bg_bit(p.bg_clamp, source_bit, on);
+      break;
+    }
+  }
+  return false;
 }
 
 }  // namespace idroid::proc

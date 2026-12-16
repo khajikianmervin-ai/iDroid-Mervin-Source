@@ -129,7 +129,10 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
         cur = ipc::kobject_port(mig::Kobj::kThread, 0);
         th->thread_port_key = ipc::kobject_key(cur, mig::Kobj::kThread);
       }
-      if (th->thread_port != cur) __atomic_store_n(&th->thread_port, cur, __ATOMIC_RELEASE);
+      if (th->thread_port != cur) {
+        __atomic_store_n(&th->thread_port, cur, __ATOMIC_RELEASE);
+        threads::qos_nice_register_port(cur);
+      }
       return cur;
     }
     case M_mach_reply_port: return ipc::port_allocate(1);

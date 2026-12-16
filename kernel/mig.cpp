@@ -23,6 +23,7 @@
 #include "threads.h"
 #include "ipc.h"
 #include "proc.h"
+#include "qos_policy.h"
 #include "memobj.h"
 #include "iokit.h"
 #include "isa_compat.h"
@@ -31,6 +32,19 @@
 #include "gen/mig_names.inc"
 
 namespace idroid { extern char g_exe_path[1024]; }
+
+// Weak links to threads/proc policy hooks so host tests linking mig.o standalone (such as
+// tests/host/threadinfotest.cpp) do not fail with undefined references.
+namespace idroid::threads {
+void mig_thread_policy_set(uint32_t thread_port, uint32_t flavor, const uint32_t* info,
+                           uint32_t count) __attribute__((weak));
+bool mig_thread_policy_get(uint32_t thread_port, uint32_t flavor, uint32_t* info,
+                           uint32_t* is_default) __attribute__((weak));
+void mig_qos_nice_refresh() __attribute__((weak));
+}  // namespace idroid::threads
+namespace idroid::proc {
+bool mig_set_bg_clamp_task(int task, uint8_t source_bit, bool on) __attribute__((weak));
+}  // namespace idroid::proc
 
 namespace idroid::mig {
 namespace {
@@ -1486,12 +1500,16 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       return 0;
     }
     case gen::MIG_thread_policy_get: {
-      // (flavor, count, get_default) -> policy_info[count], get_default. Policies set
-      // are not kept (thread_policy_set is a hint here), so every thread is a timeshare
-      // thread with nothing set. get_default comes back true where XNU sets it: for a
-      // policy the thread does not have (CoreAudio reads "this is a real-time thread"
-      // from THREAD_EXTENDED_POLICY coming back as a default).
-      uint32_t flavor = arg<uint32_t>(rq, 0), want = arg<uint32_t>(rq, 4), get_default = arg<uint32_t>(rq, 8);
+      // (flavor, count, get_default) -> policy_info[count], get_default. Ordinary threads
+      // are timeshare (is_default=0) with default time-constraint (is_default=1); threads
+      // configured via THREAD_TIME_CONSTRAINT_POLICY report is_default=0 and their stored
+      // parameters (and THREAD_EXTENDED_POLICY reports timeshare=0, is_default=1).
+      if (rq.data_size < 12) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      uint32_t flavor = arg<uint32_t>(rq, 0), want = arg<uint32_t>(rq, 4), req_default = arg<uint32_t>(rq, 8);
+      uint32_t get_default = req_default;
       uint32_t info[5] = {};
       uint32_t cnt;
       switch (flavor) {
@@ -1509,8 +1527,11 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
         default: cnt = 0; break;
       }
       if (!cnt || (want < cnt && flavor != 1)) {
-        n = r.simple(4 /*KERN_INVALID_ARGUMENT*/);
+        n = r.simple(KERN_INVALID_ARGUMENT);
         return 0;
+      }
+      if (!req_default && kind == Kobj::kThread && threads::mig_thread_policy_get) {
+        threads::mig_thread_policy_get(rq.remote, flavor, info, &get_default);
       }
       if (want < cnt) cnt = want;
       uint32_t reply[7] = {cnt};
@@ -1519,14 +1540,56 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       n = r.simple(KERN_SUCCESS, reply, 4 * (cnt + 2));
       return 0;
     }
+    case gen::MIG_thread_policy_set: {
+      // (flavor, policy_infoCnt, policy_info[...])
+      if (kind == Kobj::kThread && rq.data_size >= 8 && threads::mig_thread_policy_set) {
+        uint32_t flavor = arg<uint32_t>(rq, 0);
+        uint32_t cnt = arg<uint32_t>(rq, 4);
+        uint32_t avail = (rq.data_size - 8) / 4;
+        if (cnt > avail) cnt = avail;
+        if (cnt > 16) cnt = 16;
+        uint32_t info[16] = {};
+        if (cnt) memcpy(info, rq.data + 8, cnt * 4);
+        threads::mig_thread_policy_set(rq.remote, flavor, info, cnt);
+      }
+      n = r.simple(KERN_SUCCESS);
+      return 0;
+    }
+    case gen::MIG_task_policy_set: {
+      // (flavor, policy_infoCnt, policy_info[...]): honor TASK_SUPPRESSION_POLICY (3)
+      // and TASK_BASE_QOS_POLICY (8) for the target task's bg_clamp.
+      if (kind == Kobj::kTask && rq.data_size >= 8 && proc::mig_set_bg_clamp_task) {
+        int target_task = resolve_task();
+        uint32_t flavor = arg<uint32_t>(rq, 0);
+        uint32_t cnt = arg<uint32_t>(rq, 4);
+        uint32_t avail = (rq.data_size - 8) / 4;
+        if (cnt > avail) cnt = avail;
+        if (target_task >= 0) {
+          if (flavor == 3 /*TASK_SUPPRESSION_POLICY*/ && cnt >= 1) {
+            uint32_t words[16] = {};
+            uint32_t nwords = cnt > 16 ? 16 : cnt;
+            memcpy(words, rq.data + 8, nwords * 4);
+            bool bg = qos_policy::decode_task_suppression_bg(words, nwords);
+            bool is_self = proc::mig_set_bg_clamp_task(target_task, qos_policy::kBgSuppression, bg);
+            if (is_self && threads::mig_qos_nice_refresh) threads::mig_qos_nice_refresh();
+          } else if (flavor == 8 /*TASK_BASE_QOS_POLICY*/ && cnt >= 2) {
+            bool bg = false;
+            if (qos_policy::decode_task_base_qos_bg(arg<uint32_t>(rq, 8), arg<uint32_t>(rq, 12), &bg)) {
+              bool is_self = proc::mig_set_bg_clamp_task(target_task, qos_policy::kBgBaseQos, bg);
+              if (is_self && threads::mig_qos_nice_refresh) threads::mig_qos_nice_refresh();
+            }
+          }
+        }
+      }
+      n = r.simple(KERN_SUCCESS);
+      return 0;
+    }
     default:
       break;
   }
   // Routines that only need success: set-calls and policy hints.
   switch (rq.id) {
     case gen::MIG_mach_port_assert_attributes:  // launchd checks its service ports' attributes
-    case gen::MIG_task_policy_set:
-    case gen::MIG_thread_policy_set:
     case gen::MIG_thread_set_policy:
     case gen::MIG_thread_policy:
     case gen::MIG_thread_wire:

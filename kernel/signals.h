@@ -86,6 +86,7 @@ bool thread_registered(const ThreadHost* th);
 void thread_retire();
 void threads_retired_reset();  // in a forked child
 ThreadHost* current_thread();  // valid inside the signal handler
+extern "C" ThreadHost* idroid_thread_host_for_enter();  // safe on host pthread stacks via TLS
 
 // kill -PWR PID from outside: every thread of the process logs where its guest code is
 // (the program counter and the frames' return addresses; in a system call, the call's).

@@ -2407,16 +2407,46 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_workq_open: return Sys::ok();
     case B_workq_kernreturn: return threads::workq_kernreturn(c, a);
     case B_bsdthread_ctl: {
-      // (cmd, arg1, arg2, arg3): handle BSDTHREAD_CTL_QOS_MAX_PARALLELISM (0x800) so
-      // pthread_qos_max_parallelism / pthread_time_constraint_max_parallelism and
-      // os_workgroup_max_parallel_threads receive non-zero core counts matching XNU.
-      if (a[0] == 0x800 /*BSDTHREAD_CTL_QOS_MAX_PARALLELISM*/) {
-        if (a[3] != 0) return Sys::fail(d::EINVAL_);
-        int n = cpu_topo::qos_max_parallelism(cpu_topo::info(), a[1], a[2]);
-        if (n == -2) return Sys::fail(d::ENOTSUP_);
-        return n < 0 ? Sys::fail(d::EINVAL_) : Sys::ok(static_cast<uint64_t>(n));
+      // (cmd, arg1, arg2, arg3): Darwin bsd/pthread/bsdthread_private.h commands.
+      switch (a[0]) {
+        case 0x010: {  // BSDTHREAD_CTL_SET_QOS(kport, tsd_priority_addr, 0)
+          if (a[2] && vm::range_in_guest(a[2], 4)) {
+            uint32_t pp = 0;
+            memcpy(&pp, gp<void>(a[2]), 4);
+            threads::bsdthread_ctl_set_qos(static_cast<uint32_t>(a[1]), pp);
+          }
+          return Sys::ok();
+        }
+        case 0x020:  // BSDTHREAD_CTL_GET_QOS(kport, 0, 0)
+          return Sys::ok(threads::bsdthread_ctl_get_qos(static_cast<uint32_t>(a[1])));
+        case 0x040:  // BSDTHREAD_CTL_QOS_OVERRIDE_START(kport, priority, resource)
+          threads::bsdthread_ctl_qos_override_start(static_cast<uint32_t>(a[1]), a[2]);
+          return Sys::ok();
+        case 0x080:  // BSDTHREAD_CTL_QOS_OVERRIDE_END(kport, resource, 0)
+          threads::bsdthread_ctl_qos_override_end(static_cast<uint32_t>(a[1]));
+          return Sys::ok();
+        case 0x100:  // BSDTHREAD_CTL_SET_SELF(priority, voucher, flags)
+          threads::bsdthread_ctl_set_self(a[1], a[3]);
+          return Sys::ok();
+        case 0x200:  // BSDTHREAD_CTL_QOS_OVERRIDE_RESET(0, 0, 0)
+          threads::bsdthread_ctl_qos_override_reset();
+          return Sys::ok();
+        case 0x400:  // BSDTHREAD_CTL_QOS_OVERRIDE_DISPATCH(kport, priority, resource)
+        case 0x401:  // BSDTHREAD_CTL_QOS_DISPATCH_ASYNCHRONOUS_OVERRIDE_ADD(kport, priority, resource)
+          threads::bsdthread_ctl_qos_override_dispatch(static_cast<uint32_t>(a[1]), a[2]);
+          return Sys::ok();
+        case 0x402:  // BSDTHREAD_CTL_QOS_DISPATCH_ASYNCHRONOUS_OVERRIDE_RESET(allow_reset_all, resource, 0)
+          threads::bsdthread_ctl_qos_override_dispatch_reset();
+          return Sys::ok();
+        case 0x800: {  // BSDTHREAD_CTL_QOS_MAX_PARALLELISM
+          if (a[3] != 0) return Sys::fail(d::EINVAL_);
+          int n = cpu_topo::qos_max_parallelism(cpu_topo::info(), a[1], a[2]);
+          if (n == -2) return Sys::fail(d::ENOTSUP_);
+          return n < 0 ? Sys::fail(d::EINVAL_) : Sys::ok(static_cast<uint64_t>(n));
+        }
+        default:
+          return Sys::ok();
       }
-      return Sys::ok();
     }
     case B___semwait_signal: case B___semwait_signal_nocancel: {
       // (cond_sem, mutex_sem, timeout, relative, tv_sec, tv_nsec): nanosleep and the
