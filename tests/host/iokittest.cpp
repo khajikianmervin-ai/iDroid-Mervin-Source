@@ -73,6 +73,8 @@ Transfers& transfers() {
   static Transfers t{};
   return t;
 }
+int32_t self_pid() { return 0; }
+bool image_of(int32_t, char*, size_t, ExecImage*) { return false; }
 }  // namespace proc
 
 namespace commpage {

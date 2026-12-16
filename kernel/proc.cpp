@@ -38,6 +38,7 @@
 #include "loader.h"
 #include "log.h"
 #include "path.h"
+#include "fairplay.h"
 #include "shm.h"
 #include "signals.h"
 #include "threads.h"
@@ -407,6 +408,24 @@ void record_exec_image(const char* gpath, char* canonical_out, size_t canonical_
   if (canonical_out && canonical_cap) snprintf(canonical_out, canonical_cap, "%s", stored);
 }
 
+static bool trace_boot_proc(const char* path) {
+  if (!path || !*path) return false;
+  const char* s = strrchr(path, '/');
+  const char* b = s ? s + 1 : path;
+  static const char* const kNames[] = {
+      "SpringBoard", "backboardd", "runningboardd", "securityd",
+      "keybagd", "lsd", "containermanagerd", "trustd",
+      "iconservicesagent", "idroid-installd", "chronod", "mobileactivationd",
+      "fairplayd.H2", "sapd-ios", "fairplayd.A2", "adid", "akd", "appleaccountd",
+      "amsaccountsd", "amsengagementd", "appstored", "itunesstored",
+      "devicecheckd", "apsd", "cloudd", "AppStore", "Weather", "WeatherWidget"
+  };
+  for (const char* n : kNames) {
+    if (strcmp(b, n) == 0) return true;
+  }
+  return false;
+}
+
 void exec_image(const char* path_in, const char* const* argv_in, const char* const* envp_in) {
   // Copy everything that may live in the old image first.
   char path_buf[path::kMax];
@@ -415,9 +434,34 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   while (argv_in && argv_in[argc]) ++argc;
   while (envp_in && envp_in[nenv]) ++nenv;
   char** argv = static_cast<char**>(calloc(argc + 1, sizeof(char*)));
-  char** envp = static_cast<char**>(calloc(nenv + 1, sizeof(char*)));
+  std::string inject_libs;
+  const bool do_inject = fairplay::find_dyld_inject(path_buf, &inject_libs);
+  if (do_inject) {
+    const char* b = strrchr(path_buf, '/');
+    logf("ikernel: dyld-inject pid=%d (%s) -> %s", self().pid, b ? b + 1 : path_buf, inject_libs.c_str());
+  }
+  const bool has_store_inj = do_inject && inject_libs.find("libhakios-store.dylib") != std::string::npos;
+  char** envp = static_cast<char**>(calloc(nenv + (do_inject ? 2 : 1) + (has_store_inj ? 3 : 0), sizeof(char*)));
   for (int i = 0; i < argc; ++i) argv[i] = strdup(argv_in[i]);
-  for (int i = 0; i < nenv; ++i) envp[i] = strdup(envp_in[i]);
+  bool merged_inject = false;
+  for (int i = 0; i < nenv; ++i) {
+    if (do_inject && strncmp(envp_in[i], "DYLD_INSERT_LIBRARIES=", 22) == 0) {
+      std::string combined = std::string("DYLD_INSERT_LIBRARIES=") + inject_libs + ":" + (envp_in[i] + 22);
+      envp[i] = strdup(combined.c_str());
+      merged_inject = true;
+    } else {
+      envp[i] = strdup(envp_in[i]);
+    }
+  }
+  if (do_inject && !merged_inject) {
+    std::string entry = std::string("DYLD_INSERT_LIBRARIES=") + inject_libs;
+    envp[nenv++] = strdup(entry.c_str());
+  }
+  if (has_store_inj) {
+    envp[nenv++] = strdup("HAKIOS_GRANT_ACCOUNT_ACCESS=1");
+    envp[nenv++] = strdup("HAKIOS_BYPASS_ACCOUNT_FILTER=1");
+    envp[nenv++] = strdup("HAKIOS_FEED_LOCAL_ACCOUNT=1");
+  }
 
   ipc::set_reclaim_buffer(0, 0);
   char resolved[path::kMax];
@@ -430,6 +474,11 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
     log_program(base ? base + 1 : resolved);
   }
 
+  if (trace_boot_proc(path_buf)) {
+    const char* b = strrchr(path_buf, '/');
+    if (!b || strcmp(b + 1, "xpcproxy") != 0)
+      logf("ikernel: start pid %d %s", self().pid, b ? b + 1 : path_buf);
+  }
   ILOG(kLoad, "exec %s: fd0 %s", resolved, fcntl(0, F_GETFD) >= 0 ? "open" : "closed");
   bsd_aio::reset();
   iosurface::reset();
@@ -537,8 +586,9 @@ void on_exit(int status) {
   int none = 0;
   if (!g_ending.compare_exchange_strong(none, gettid(), std::memory_order_acq_rel)) stay_if_ending();
   if (g) {
-    if (self().pid == 1 || log_on(Log::kLoad))
-      logf("ikernel: pid %d (%s) exits, status %#x", self().pid, self().path, status);
+    const char* exit_base = strrchr(self().path, '/');
+    if (self().pid == 1 || log_on(Log::kLoad) || trace_boot_proc(self().path))
+      logf("ikernel: pid %d (%s) exits, status %#x", self().pid, exit_base ? exit_base + 1 : self().path, status);
     {
       shm::Hold h(g->lock);
       self().status = status;
