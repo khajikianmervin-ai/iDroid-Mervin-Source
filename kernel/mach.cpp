@@ -112,11 +112,12 @@ uint64_t mach_msg2(Ctx& c, const uint64_t* a) {
 }
 
 // For a port trap served only in the caller's own space: 0 when `task` stands for it, else
-// KERN_INVALID_TASK (a dead or stale task port) or KERN_INVALID_ARGUMENT (another task's,
+// what XNU answers for a task argument that is none (ipc::task_target_error:
+// MACH_SEND_INVALID_DEST or KERN_INVALID_TASK) or KERN_INVALID_ARGUMENT (another task's,
 // whose names would mean other ports here).
 uint64_t own_space_only(uint64_t task) {
   int t = ipc::task_target(static_cast<uint32_t>(task));
-  if (t < 0) return 16;  // KERN_INVALID_TASK
+  if (t < 0) return static_cast<uint64_t>(ipc::task_target_error(t));
   return t == ipc::current_task() ? 0 : 4;
 }
 

@@ -120,6 +120,7 @@ struct Port {
   NotifyRef ns_notify;
   uint64_t context;
   int32_t hook_task;          // task whose kevent watches this port (-1: none)
+  uint32_t hook_name;         // the name it watches it by there (its knote's ident)
   uint64_t hook_cookie;
   bool hook_posted;           // it is in that task's ring, not yet taken out by the watcher
   uint64_t deadline;
@@ -521,6 +522,23 @@ void post_hook(Port& p, uint32_t id) {
   wake_watch(t);
 }
 
+// The receive right of port `id` arrives in task t as `name`. A kevent of t's that watches
+// the port by that name hears of the messages that came while the right was away. One that
+// watched it by another name is stale (the right left with no send right to keep its name,
+// and came back under a new one): its knote's ident names another port or none, and the hook
+// goes, so that knote is not woken for this port. XNU ends such a knote when the right
+// leaves (knote_vanish: EV_VANISHED, or EV_EOF|EV_ONESHOT); here it stays, silent. Not
+// emulated: libdispatch crashes on an EV_VANISHED it did not ask for by deleting the knote
+// ("Unexpected EV_VANISHED"), and a knote that is silent costs nothing.
+void hook_on_arrival(Port& p, uint32_t id, int t, uint32_t name) {
+  if (p.hook_task != t) return;
+  if (p.hook_name != name) {
+    p.hook_task = -1;
+    return;
+  }
+  if (p.head) post_hook(p, id);
+}
+
 // Threads blocked receiving on port `id` look again (its hook is not told).
 void wake_receivers(uint32_t id, bool all = true) {
   Port& p = g->ports[id];
@@ -867,6 +885,7 @@ void kill_port(uint32_t id, bool wake_self) {
       m->body_len = 0;
       m->body = nullptr;
       enqueue(n.port, m);
+      wake_receivers(id);  // a receiver blocked on it here finds the right gone
       return;
     }
   }
@@ -971,8 +990,7 @@ uint32_t insert_in(int t, uint32_t id, uint8_t right) {
   else if (right == R_RECEIVE) {
     e->recv = true;
     p.recv_task = t;
-    // Messages that came while the right was away were not told to this task's hook.
-    if (p.hook_task == t && p.head) post_hook(p, id);
+    hook_on_arrival(p, id, t, n);
     if (p.kind == Kind::kTimer && t == g_task) {
       if (g_ntimers < kTimerList) g_timers[g_ntimers++] = id;
       else g_timers_all = true;
@@ -1020,9 +1038,10 @@ bool copyin_in(int t, uint32_t name, uint32_t disposition, uint32_t* id_out, uin
       ILOG(kLoad, "ipc: receive right of port %u leaves task %d (name %#x)", id, p.recv_task, name);
       // Set membership belongs to the space the right leaves (XNU's ipc_port_clear_receiver
       // takes the port out of its sets): no set there may take the port's messages any more.
-      // A thread there blocked on the port wakes to find it is no longer its receiver. The
-      // receive hook stays: the watcher passes it over while the port's receiver is another
-      // task's (watch_main), and the knote behind it works again if the right comes back.
+      // A thread there blocked on the port wakes to find it is no longer its receiver
+      // (MACH_RCV_PORT_CHANGED). The receive hook stays: the watcher passes it over while the
+      // port's receiver is another task's (watch_main), and the knote behind it works again
+      // if the right comes back under the knote's name (hook_on_arrival).
       leave_sets(id);
       p.recv_task = -1;
       wake_receivers(id);
@@ -1418,6 +1437,10 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
     deadline.tv_nsec += (timeout_ms % 1000) * 1000000;
     if (deadline.tv_nsec >= 1000000000) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000; }
   }
+  // The port (or set) this receiver went to sleep on, once it has: when the name no longer
+  // holds its receive right (moved away, destroyed, or the name freed and taken by another
+  // port meanwhile) the receive ends with MACH_RCV_PORT_CHANGED, as XNU's does.
+  uint32_t slept_on = 0, slept_gen = 0;
   while (true) {
     uint32_t seq = 0;
     Port* waitp_ptr = nullptr;
@@ -1425,6 +1448,14 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
     CopyoutMeta meta{};
     {
       IpcHold h;
+      if (slept_on) {
+        const Entry* se = entry(name);
+        const Port& sp = g->ports[slept_on];
+        if (!se || se->port != slept_on || !(se->recv || se->pset) || !sp.used || sp.gen != slept_gen) {
+          if (out_more) *out_more = false;
+          return MACH_RCV_PORT_CHANGED;
+        }
+      }
       bool bad;
       uint32_t id = ready_port(name, &bad);
       if (bad) {
@@ -1491,6 +1522,8 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
         if (!waitp.alive && !e->pset) return MACH_RCV_PORT_DIED;
         if (timeout_ms == 0) return MACH_RCV_TIMED_OUT;
         waitp_ptr = &waitp;
+        slept_on = e->port;
+        slept_gen = waitp.gen;
         seq = waitp.seq.load(std::memory_order_relaxed);
         waitp.waiters.fetch_add(1, std::memory_order_relaxed);
       }
@@ -2393,22 +2426,20 @@ bool task_matches(int t, int32_t expected_pid) {
 }
 
 // The task whose space a call that names `task` (a name in this task's space) acts on, under
-// the IPC lock: another task's through its task port; this task's for its own task port and
-// for any other right this space holds. -1, KERN_INVALID_TASK: a name this space does not hold
-// (a released task port: the call would otherwise land on a same-numbered name here), a dead
-// name, or a task port whose task has ended (its port died) or whose slot another task has
-// taken since (another port). The caller acts on the space in the same hold, so it is the one
-// whose port was named.
+// the IPC lock (task_target in ipc.h): another task's through its task port, this task's
+// through its own; kTaskNoDest for a name with no send right (MACH_PORT_NULL, one this space
+// does not hold, a dead name: a released or ended task's port must not land on a
+// same-numbered name here), kTaskNotTask for a send right that is no live task control port.
+// The caller acts on the space in the same hold, so it is the one whose port was named.
 int target_task_locked(uint32_t task) {
   Entry* e = entry(task);
-  if (!e) return -1;
-  if (e->dead_urefs || e->port == kDead) return -1;
+  if (!e || e->dead_urefs || e->port == kDead || !e->send_urefs || !port_alive(e->port, e->port_gen))
+    return kTaskNoDest;
   const Port& p = g->ports[e->port];
-  if (p.kind != Kind::kKobj || p.kobj != mig::Kobj::kTask) return g_task;
+  if (p.kind != Kind::kKobj || p.kobj != mig::Kobj::kTask) return kTaskNotTask;
   const uint64_t slot = p.kobj_data;
-  if (!port_alive(e->port, e->port_gen) || slot >= static_cast<uint64_t>(kMaxTasks) ||
-      !g->tasks[slot].used || g->tasks[slot].task_port != e->port)
-    return -1;
+  if (slot >= static_cast<uint64_t>(kMaxTasks) || !g->tasks[slot].used || g->tasks[slot].task_port != e->port)
+    return kTaskNotTask;
   return static_cast<int>(slot);
 }
 }  // namespace
@@ -2427,26 +2458,52 @@ uint32_t port_allocate(uint32_t right) {
 int port_allocate_task(uint32_t task, uint32_t right, uint32_t* name) {
   IpcHold h;
   int t = target_task_locked(task);
-  if (t < 0) return 16;  // KERN_INVALID_TASK
+  if (t < 0) return task_target_error(t);
   *name = port_allocate_locked(t, right);
   return *name ? 0 : 4;  // KERN_INVALID_ARGUMENT
 }
 
-// The task is checked against the pid captured with its task port (mig::Request::kobj_pid)
-// in the same hold as the right is taken, as port_destroy does: a slot reused since names
-// another task, and nothing is taken from it.
+namespace {
+// What XNU's ipc_right_copyin answers before it takes `disposition` from `name` in task t's
+// space for mach_port_extract_right, under the IPC lock; 0: copyin_in may take it. Stricter
+// than a message's copyin, which lets this task make and copy send rights to the kernel
+// objects it is served by: what the space does not hold is not extracted from it (another
+// task's thread or task port with MAKE_SEND).
+int extract_check(int t, uint32_t name, uint32_t disposition) {
+  if (disposition < 16 || disposition > 21) return 18;  // KERN_INVALID_VALUE
+  if (!name || name == kDead) return 17;                // KERN_INVALID_RIGHT
+  const Entry* e = entry_in(t, name);
+  if (!e) return 15;  // KERN_INVALID_NAME
+  // A dead name gives MACH_PORT_DEAD to the send dispositions (the moves take a reference).
+  if (e->dead_urefs) return disposition == 17 || disposition == 18 || disposition == 19 ? 0 : 17;
+  switch (disposition) {
+    case 16: case 20: case 21: return e->recv ? 0 : 17;  // MOVE_RECEIVE, MAKE_SEND(_ONCE)
+    case 17: case 19: return e->send_urefs ? 0 : 17;     // MOVE_SEND, COPY_SEND
+    default: return e->sonce ? 0 : 17;                    // MOVE_SEND_ONCE
+  }
+}
+}  // namespace
+
+// Another task's is checked against the pid captured with its task port
+// (mig::Request::kobj_pid) in the same hold as the right is taken, as port_destroy does: a
+// slot reused since names another task, and nothing is taken from it.
 int port_extract_right(int task, int32_t expected_pid, uint32_t name, uint32_t disposition,
                        uint32_t* out_name, uint32_t* out_disposition) {
   IpcHold h;
+  if (task == g_task) {
+    if (int kr = extract_check(g_task, name, disposition)) return kr;
+    *out_name = name;  // the reply takes it, as a message's descriptor would
+    *out_disposition = disposition;
+    return 0;
+  }
   if (!task_matches(task, expected_pid)) return 16;  // KERN_INVALID_TASK
-  if (disposition < 16 || disposition > 21) return 4;  // KERN_INVALID_ARGUMENT
-  if (!name || !entry_in(task, name)) return 15;      // KERN_INVALID_NAME
+  if (int kr = extract_check(task, name, disposition)) return kr;
   uint32_t id = 0;
   uint8_t right = R_NONE;
   if (!copyin_in(task, name, disposition, &id, &right)) return 17;  // KERN_INVALID_RIGHT
   if (id == kDead) {
     *out_name = kDead;
-    *out_disposition = 17;
+    *out_disposition = disposition == 18 ? 18 : 17;
     return 0;
   }
   *out_name = insert_in(g_task, id, right);
@@ -2533,7 +2590,7 @@ int port_deallocate_task(uint32_t task, uint32_t name) {
   if (task == kTaskName) return port_deallocate(name);
   IpcHold h;
   int t = target_task_locked(task);
-  if (t < 0) return 16;  // KERN_INVALID_TASK
+  if (t < 0) return task_target_error(t);
   if (!name || name == kDead) return 0;
   return port_deallocate_in(t, name);
 }
@@ -2691,7 +2748,7 @@ int port_mod_refs_task(uint32_t task, uint32_t name, uint32_t right, int32_t del
   if (task == kTaskName) return port_mod_refs(name, right, delta);
   IpcHold h;
   int t = target_task_locked(task);
-  if (t < 0) return 16;  // KERN_INVALID_TASK
+  if (t < 0) return task_target_error(t);
   if (right > 4) return 18;  // KERN_INVALID_VALUE
   if (!name || name == kDead) return (right == 0 || right == 2) ? 0 : 15;
   return port_mod_refs_in(t, name, right, delta);
@@ -2701,6 +2758,7 @@ namespace {
 // mach_port_insert_right in this task's own space, under the IPC lock: a right made from the
 // name's own receive or send right (name == poly).
 int port_insert_right_self(uint32_t name, uint32_t poly, uint32_t disposition) {
+  if (disposition < 16 || disposition > 21) return 17;  // KERN_INVALID_RIGHT, as XNU answers
   Entry* e = entry(name);
   if (!e) return 15;
   if (disposition == 20 || disposition == 19 || disposition == 17) {
@@ -2727,35 +2785,45 @@ int port_insert_right_self(uint32_t name, uint32_t poly, uint32_t disposition) {
 }
 
 // mach_port_insert_right into task t's space, another task's, under the IPC lock: the right
-// is taken from `poly` in this space as a message would take it (copyin with `disposition`)
-// and comes out at `name` there, as XNU copies it in from the caller and out to the target.
-// The name is either free there, or already names that port's send/receive entry (another
-// send right adds a reference); nothing is taken from this space when it cannot go in.
+// is taken from `poly` in this space (copyin with `disposition`, checked as XNU's
+// ipc_object_copyin checks it) and comes out at `name` there, as XNU copies it in from the
+// caller and out to the target (ipc_object_copyout_name). The name is either free there, or
+// already names that port's send/receive entry (another send right adds a reference, pegged at
+// MACH_PORT_UREFS_MAX as XNU pegs it). Once taken, a right that cannot go in is destroyed, as
+// XNU destroys it: KERN_RIGHT_EXISTS when the port has another name there, KERN_NAME_EXISTS
+// when the name is another's, KERN_NO_SPACE past the table. A name this table cannot hold at
+// all (not of the form index << 8 | 3, or a fixed one) is refused before anything is taken.
+// An mk_timer's receive right goes into the other task's space but not into its process's
+// timer list (g_timers is that process's): it is listed there when that task arms it.
 int port_insert_right_into(int t, uint32_t name, uint32_t poly, uint32_t disposition) {
-  if (disposition < 16 || disposition > 21) return 18;  // KERN_INVALID_VALUE
-  if (!name || name == kDead || (name & 0xFF) != 3 || index_of(name) >= kMaxNames) return 18;
+  if (!name || name == kDead) return 18;                // KERN_INVALID_VALUE
+  if (disposition < 16 || disposition > 21) return 17;  // KERN_INVALID_RIGHT, as XNU answers
+  if ((name & 0xFF) != 3 || (index_of(name) < 0x10 && !entry_in(t, name))) return 18;
   Entry* pe = entry(poly);
   if (!pe) return 15;  // KERN_INVALID_NAME
   const uint32_t id = pe->port;
   const uint32_t gen = pe->port_gen;
   if (pe->pset) return 17;  // KERN_INVALID_RIGHT
   if (pe->dead_urefs || !port_alive(id, gen)) return 20;  // KERN_INVALID_CAPABILITY
-  const uint8_t want = result_type(disposition);
+  if (int kr = extract_check(g_task, poly, disposition)) return kr;
+  uint32_t cid = 0;
+  uint8_t right = R_NONE;
+  if (!copyin(poly, disposition, &cid, &right) || cid != id) return 17;  // KERN_INVALID_RIGHT
+  auto refuse = [&](int kr) {
+    release_right(id, right);
+    return kr;
+  };
+  if (index_of(name) >= kMaxNames) return refuse(3);  // KERN_NO_SPACE
   const uint32_t idx = index_of(name);
   Entry* te = entry_in(t, name);
   const uint32_t ridx = rev(t)[id];
   const bool has_name = ridx && names(t)[ridx].used && names(t)[ridx].port == id &&
                         names(t)[ridx].port_gen == gen;
-  if (te) {
-    if (want == R_SEND_ONCE || ridx != idx || !has_name) return 13;  // KERN_NAME_EXISTS
-    if (want == R_RECEIVE && te->recv) return 14;                      // KERN_RIGHT_EXISTS
-  } else {
-    if (idx < 0x10) return 18;  // a fixed name: not one a right is given
-    if (want != R_SEND_ONCE && has_name) return 14;  // KERN_RIGHT_EXISTS: it has a name there
+  if (right != R_SEND_ONCE && has_name) {
+    if (ridx != idx) return refuse(21);  // KERN_RIGHT_EXISTS: it has another name there
+  } else if (te) {
+    return refuse(13);  // KERN_NAME_EXISTS
   }
-  uint32_t cid = 0;
-  uint8_t right = R_NONE;
-  if (!copyin(poly, disposition, &cid, &right) || cid != id) return 17;  // KERN_INVALID_RIGHT
   if (!te) {
     alloc_name_in(t, name);
     te = entry_in(t, name);
@@ -2764,13 +2832,14 @@ int port_insert_right_into(int t, uint32_t name, uint32_t poly, uint32_t disposi
     if (right != R_SEND_ONCE) set_rev(t, id, idx);
   }
   if (right == R_SEND) {
-    te->send_urefs++;
+    if (te->send_urefs >= 0xffff) drop_send(id);  // pegged: the right goes, the count stays
+    else te->send_urefs++;
   } else if (right == R_SEND_ONCE) {
     te->sonce = 1;
   } else {
     te->recv = true;
     g->ports[id].recv_task = t;
-    if (g->ports[id].hook_task == t && g->ports[id].head) post_hook(g->ports[id], id);
+    hook_on_arrival(g->ports[id], id, t, name);
     ILOG(kLoad, "ipc: receive right of port %u inserted in task %d (pid %d) as %#x", id, t,
          g->tasks[t].pid, name);
   }
@@ -2787,7 +2856,7 @@ int port_insert_right_task(uint32_t task, uint32_t name, uint32_t poly, uint32_t
   if (task == kTaskName) return port_insert_right(name, poly, disposition);
   IpcHold h;
   int t = target_task_locked(task);
-  if (t < 0) return 16;  // KERN_INVALID_TASK
+  if (t < 0) return task_target_error(t);
   if (t == g_task) return port_insert_right_self(name, poly, disposition);
   return port_insert_right_into(t, name, poly, disposition);
 }
@@ -2874,7 +2943,7 @@ int port_type_task(uint32_t task, uint32_t name, uint32_t* type) {
   if (task == kTaskName) return port_type(name, type);
   IpcHold h;
   int t = target_task_locked(task);
-  if (t < 0) return 16;  // KERN_INVALID_TASK
+  if (t < 0) return task_target_error(t);
   if (!name) return 15;
   if (name == kDead) {
     *type = TYPE_DEAD_NAME;
@@ -2980,7 +3049,7 @@ int port_request_notification_task(uint32_t task, uint32_t name, int32_t msgid, 
   IpcHold h;
   *previous = 0;
   int t = target_task_locked(task);
-  if (t < 0) return 16;  // KERN_INVALID_TASK
+  if (t < 0) return task_target_error(t);
   return port_request_notification_in(t, name, msgid, sync, notify_name, disposition, previous);
 }
 
@@ -3233,6 +3302,7 @@ void set_ready_hook(uint32_t name, ReadyHook hook, uint64_t cookie) {
     g_hook.store(hook, std::memory_order_release);
     Port& p = g->ports[e->port];
     p.hook_task = g_task;
+    p.hook_name = name;
     p.hook_cookie = cookie;
     p.hook_posted = false;
     ready = p.head != nullptr;
@@ -3274,6 +3344,14 @@ int mk_timer_arm(uint32_t name, uint64_t deadline) {
     IpcHold h;
     Entry* e = entry(name);
     if (!e || g->ports[e->port].kind != Kind::kTimer) return 4;
+    // A timer whose receive right another task put into this one's space (mach_port_insert_right)
+    // is not in this process's list yet.
+    bool listed = g_timers_all;
+    for (uint32_t k = 0; k < g_ntimers && !listed; ++k) listed = g_timers[k] == e->port;
+    if (!listed) {
+      if (g_ntimers < kTimerList) g_timers[g_ntimers++] = e->port;
+      else g_timers_all = true;
+    }
     g->ports[e->port].deadline = deadline;
     g->ports[e->port].armed = true;
     const uint64_t now_abs = commpage::absolute_time();

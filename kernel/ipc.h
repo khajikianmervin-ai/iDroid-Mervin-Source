@@ -109,6 +109,7 @@ enum : uint32_t {
   MACH_RCV_TIMED_OUT = 0x10004003,
   MACH_RCV_TOO_LARGE = 0x10004004,
   MACH_RCV_INTERRUPTED = 0x10004005,
+  MACH_RCV_PORT_CHANGED = 0x10004006,
   MACH_RCV_PORT_DIED = 0x10004009,
 };
 
@@ -126,21 +127,33 @@ uint32_t port_allocate(uint32_t right);  // MACH_PORT_RIGHT_RECEIVE 1, PORT_SET 
 // mach_port_allocate in the space `task` (a name in this task's space) stands for: another
 // task's through its task port, else this task's. A kern_return_t; *name is in that space.
 int port_allocate_task(uint32_t task, uint32_t right, uint32_t* name);
-// mach_port_extract_right on another task's port: the right leaves task's space as a message
-// would take it (copyin with `disposition`) and arrives in this one as *out_name, to be handed
-// on with *out_disposition (MOVE_RECEIVE, MOVE_SEND or MOVE_SEND_ONCE). KERN_INVALID_TASK
-// unless the task is still the one with expected_pid (mig::Request::kobj_pid).
+// mach_port_extract_right: the checks XNU's ipc_right_copyin makes first, then, for another
+// task's port, the right leaves task's space as a message would take it (copyin with
+// `disposition`) and arrives in this one as *out_name, to be handed on with *out_disposition
+// (MOVE_RECEIVE, MOVE_SEND or MOVE_SEND_ONCE). For this task's own port only the checks: the
+// name and disposition come back as they were, for the reply to carry. KERN_INVALID_VALUE: no
+// right's disposition; KERN_INVALID_NAME: a name the space does not hold; KERN_INVALID_RIGHT:
+// MACH_PORT_NULL or MACH_PORT_DEAD, or a right the name does not hold (a dead name gives
+// MACH_PORT_DEAD to COPY_SEND, MOVE_SEND and MOVE_SEND_ONCE only). KERN_INVALID_TASK unless
+// another task is still the one with expected_pid (mig::Request::kobj_pid).
 int port_extract_right(int task, int32_t expected_pid, uint32_t name, uint32_t disposition,
                        uint32_t* out_name, uint32_t* out_disposition);
 // The task whose space a task-taking call naming `task` (a name in this task's space) acts
-// on: another task's through its live task port; this task's for its own task port and for
-// other rights it holds. -1 (KERN_INVALID_TASK): a name it does not hold (MACH_PORT_NULL, a
-// released task port), a dead name, or a task port whose task ended or whose slot another
-// task has taken since.
+// on: another task's through its live task port, this task's through its own. Otherwise a
+// negative value, whose kern_return_t task_target_error gives, as XNU answers:
+//   kTaskNoDest (MACH_SEND_INVALID_DEST): no send right by that name (MACH_PORT_NULL, a name
+//     it does not hold, a dead name, a receive right or port set alone): the trap fails, and
+//     so does the MIG message libsyscall falls back to;
+//   kTaskNotTask (KERN_INVALID_TASK): a send right to a kernel object that is no task control
+//     port (a task name port, a thread's), or a task port whose slot another task has taken
+//     since. Also a send right to an ordinary port, where XNU's trap falls back to MIG and
+//     sends that port the request (a Mac kills the process for it): nothing here serves it.
+inline constexpr int kTaskNoDest = -1, kTaskNotTask = -2;
+inline int task_target_error(int t) { return t == kTaskNoDest ? static_cast<int>(MACH_SEND_INVALID_DEST) : 16; }
 int task_target(uint32_t task);
-// The *_task forms act in that space (KERN_INVALID_TASK for -1), resolved under the same lock
-// hold as the operation: `name` is a name there, rights passed in (poly, notify) come from
-// this space and rights handed back (previous) arrive in it.
+// The *_task forms act in that space (task_target_error for a negative one), resolved under
+// the same lock hold as the operation: `name` is a name there, rights passed in (poly,
+// notify) come from this space and rights handed back (previous) arrive in it.
 int port_deallocate_task(uint32_t task, uint32_t name);
 int port_mod_refs_task(uint32_t task, uint32_t name, uint32_t right, int32_t delta);
 int port_insert_right_task(uint32_t task, uint32_t name, uint32_t poly, uint32_t disposition);

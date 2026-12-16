@@ -307,7 +307,8 @@ static bool send_right(uint32_t port, uint32_t right, uint8_t disposition) {
 // A child process (task `child`, sharing the IPC tables) blocks receiving on a port of its
 // own with no timeout; this process, as the broker, extracts that port's receive right. The
 // child's receiver must wake, without another message, and find the name no longer its
-// receive right. Run before any helper thread starts, so the fork copies none mid-lock.
+// receive right: MACH_RCV_PORT_CHANGED, as XNU's receiver gets. Run before any helper thread
+// starts, so the fork copies none mid-lock.
 static void blocked_receiver_wakes() {
   const int me = ipc::current_task();
   const int32_t cpid = 612;
@@ -346,8 +347,8 @@ static void blocked_receiver_wakes() {
   uint64_t r = 0;
   struct pollfd pf = {done[0], POLLIN, 0};
   bool woke = poll(&pf, 1, 2000) == 1 && read(done[0], &r, sizeof r) == sizeof r;
-  check(woke && r == ipc::MACH_RCV_INVALID_NAME,
-        "xwake: the child's blocked receiver returns MACH_RCV_INVALID_NAME without a message");
+  check(woke && r == ipc::MACH_RCV_PORT_CHANGED,
+        "xwake: the child's blocked receiver returns MACH_RCV_PORT_CHANGED without a message");
   if (!woke) {
     send_empty(out, 0x7474);  // unblock it, to reap it
     poll(&pf, 1, 2000);
@@ -1393,13 +1394,15 @@ int main() {
 
     // The child ends and another task takes its slot: the old task port acts on neither.
     ipc::task_destroy(child, cpid);
-    check(ipc::port_allocate_task(tp, 1, &n) == 16, "xtask: the ended child's task port is KERN_INVALID_TASK");
+    check(ipc::port_allocate_task(tp, 1, &n) == ipc::MACH_SEND_INVALID_DEST,
+          "xtask: the ended child's task port (a dead name) is MACH_SEND_INVALID_DEST");
     const int32_t npid = 502;
     int next = ipc::task_create_for_spawn(npid, me);
     check(next == child, "xtask: a new task reuses the slot");
     uint32_t next_inuse = 0;
     check(ipc::port_space_basic_info(next, tsz, next_inuse), "xtask: new task's space baseline");
-    check(ipc::port_allocate_task(tp, 1, &n) == 16 && ipc::port_space_basic_info(next, tsz, inuse) &&
+    check(ipc::port_allocate_task(tp, 1, &n) == ipc::MACH_SEND_INVALID_DEST &&
+              ipc::port_space_basic_info(next, tsz, inuse) &&
               inuse == next_inuse,
           "xtask: the old task port allocates nothing in the slot's new task");
     uint32_t ntp = ipc::task_port_name(next, npid), nr = 0;
@@ -1447,6 +1450,79 @@ int main() {
     ipc::port_destroy(ipc::current_task(), carrier);
   }
 
+  // A receive right that leaves with no send right to keep its name comes back under another:
+  // the hook of the knote that watched the old name goes, and is not woken for the port.
+  {
+    static std::atomic<uint64_t> seen{0};
+    ipc::set_ready_batch_hook([](const uint64_t* cookies, int count) {
+      for (int i = 0; i < count; ++i)
+        if (cookies[i] == 0xc0c0ULL) seen.store(cookies[i], std::memory_order_release);
+    });
+    uint32_t q = ipc::port_allocate(1), carrier = ipc::port_allocate(1), type = 0;
+    ipc::set_ready_hook(q, [](uint64_t) {}, 0xc0c0ULL);
+    check(send_right(carrier, q, 16 /*MOVE_RECEIVE*/) && ipc::port_type(q, &type) == 15,
+          "hook rename: the receive right leaves, and its name with it");
+    uint8_t rcv[128] = {};
+    uint32_t osz = 0, back = 0;
+    check(ipc::receive_into(carrier, 2, reinterpret_cast<uint64_t>(rcv), sizeof rcv, &osz) == 0 &&
+              (memcpy(&back, rcv + 28, 4), back != 0 && back != q) && ipc::port_type(back, &type) == 0 &&
+              type == ipc::TYPE_RECEIVE,
+          "hook rename: it comes back under another name");
+    seen.store(0, std::memory_order_release);
+    check(send_empty(back, 0x7575), "hook rename: a message to it");
+    usleep(100000);
+    check(seen.load(std::memory_order_acquire) == 0, "hook rename: the old name's hook is not woken");
+    check(ipc::receive_into(back, 2, reinterpret_cast<uint64_t>(rcv), sizeof rcv, &osz) == 0,
+          "hook rename: the message is received by the new name");
+    ipc::port_destroy(ipc::current_task(), back);
+    ipc::port_destroy(ipc::current_task(), carrier);
+  }
+
+  // A receiver blocked on a receive right or a port set of this task that is destroyed under
+  // it gets MACH_RCV_PORT_CHANGED, as XNU's does.
+  {
+    struct Blocked {
+      uint32_t name;
+      std::atomic<uint64_t> r{~0ull};
+    };
+    auto block = [](void* arg) -> void* {
+      Blocked& b = *static_cast<Blocked*>(arg);
+      uint8_t rcv[128] = {};
+      trap::Ctx ctx{};
+      ipc::MsgArgs a{};
+      a.options = 2;  // MACH_RCV_MSG, no timeout
+      a.buf = reinterpret_cast<uint64_t>(rcv);
+      a.rcv_size = sizeof rcv;
+      a.rcv_name = b.name;
+      b.r.store(ipc::mach_msg(ctx, a), std::memory_order_release);
+      return nullptr;
+    };
+    auto wait_result = [](Blocked& b) {
+      for (int i = 0; i < 400 && b.r.load(std::memory_order_acquire) == ~0ull; ++i) usleep(5000);
+      return b.r.load(std::memory_order_acquire);
+    };
+    const int me = ipc::current_task();
+    Blocked b1;
+    b1.name = ipc::port_allocate(1);
+    check(ipc::port_insert_right(b1.name, b1.name, 20 /*MAKE_SEND*/) == 0, "rcv changed: a port with a send right");
+    pthread_t t1;
+    pthread_create(&t1, nullptr, block, &b1);
+    for (int i = 0; i < 400 && ipc::port_receive_waiters(me, b1.name) <= 0; ++i) usleep(5000);
+    check(ipc::port_mod_refs(b1.name, 1 /*RECEIVE*/, -1) == 0 && wait_result(b1) == ipc::MACH_RCV_PORT_CHANGED,
+          "rcv changed: destroying the receive right under a blocked receiver");
+    pthread_join(t1, nullptr);
+    ipc::port_deallocate(b1.name);
+
+    Blocked b2;
+    b2.name = ipc::port_allocate(3);
+    pthread_t t2;
+    pthread_create(&t2, nullptr, block, &b2);
+    usleep(50000);
+    check(ipc::port_mod_refs(b2.name, 3 /*PORT_SET*/, -1) == 0 && wait_result(b2) == ipc::MACH_RCV_PORT_CHANGED,
+          "rcv changed: destroying a port set under a blocked receiver");
+    pthread_join(t2, nullptr);
+  }
+
   // A broker (a fresh task, so that its names and its child's both start at index 0x10) works
   // on names in its child's space: the name-taking calls act there and never on the broker's
   // own port of the same number. Then a receive right extracted from the child leaves the
@@ -1454,6 +1530,7 @@ int main() {
   {
     const int me = ipc::current_task();
     const int32_t bpid = 601, cpid = 602;
+    constexpr int kNoDest = static_cast<int>(ipc::MACH_SEND_INVALID_DEST);
     uint32_t refs = 0, type = 0, out = 0, disp = 0;
     int broker = ipc::task_create_for_spawn(bpid, me);
     int child = ipc::task_create_for_spawn(cpid, me);
@@ -1502,7 +1579,7 @@ int main() {
               ipc::port_get_refs(child, at, 0, &refs) == 0 && refs == 2,
           "xname: another send right to the same port adds a reference there");
     check(ipc::port_insert_right_task(tp, at, own2, 20) == 13 &&
-              ipc::port_insert_right_task(tp, 0x6003, own1, 20) == 14 &&
+              ipc::port_insert_right_task(tp, 0x6003, own1, 20) == 21 &&
               ipc::port_insert_right_task(tp, 0x6003, 0x7703, 20) == 15,
           "xname: insert_right errors (name taken, right has a name, no such poly)");
     uint32_t prev = 0;
@@ -1538,26 +1615,107 @@ int main() {
     check(ipc::receive_into(out, 2, reinterpret_cast<uint64_t>(rcv), sizeof rcv, &osz) == 0,
           "xset: the broker receives it");
 
-    // The child ends: its old task port is KERN_INVALID_TASK, and nothing of the broker's goes.
+    // A right the broker holds that is no task control port is no task (XNU: KERN_INVALID_TASK
+    // for a send right, MACH_SEND_INVALID_DEST for none): the call acts nowhere, and never on
+    // the broker's own port of the same name.
+    uint32_t tn = ipc::task_name_port_name(child, cpid), n2 = 0;
+    check(tn && ipc::port_mod_refs_task(tn, own1, 1 /*RECEIVE*/, -1) == 16 &&
+              ipc::port_allocate_task(tn, 1, &n2) == 16 && ipc::port_type_task(tn, own1, &type) == 16 &&
+              ipc::port_deallocate_task(tn, own2) == 16 && ipc::port_insert_right_task(tn, 0x6003, own1, 20) == 16 &&
+              ipc::port_get_refs(broker, own1, 1, &refs) == 0 && refs == 1 &&
+              ipc::port_get_refs(broker, own2, 0, &refs) == 0 && refs == 1,
+          "xtaskarg: the child's task name port is KERN_INVALID_TASK, the broker's ports stay");
+    check(ipc::port_mod_refs_task(own2, own1, 1, -1) == 16 && ipc::port_get_refs(broker, own1, 1, &refs) == 0 &&
+              refs == 1,
+          "xtaskarg: an ordinary port's send right is KERN_INVALID_TASK");
+    uint32_t ronly = ipc::port_allocate(1), bset = ipc::port_allocate(3);
+    check(ipc::port_type_task(ronly, own1, &type) == kNoDest && ipc::port_type_task(bset, own1, &type) == kNoDest &&
+              ipc::port_type_task(0x7f7f03, own1, &type) == kNoDest,
+          "xtaskarg: a receive right, a port set, or a name not held is MACH_SEND_INVALID_DEST");
+    ipc::port_destroy(broker, ronly);
+    ipc::port_destroy(broker, bset);
+
+    // mach_port_extract_right's checks (XNU's ipc_right_copyin).
+    uint32_t cr = 0, cd = 0;
+    check(ipc::port_allocate_task(tp, 1, &cr) == 0 && ipc::port_allocate_task(tp, 4, &cd) == 0 &&
+              ipc::port_mod_refs_task(tp, cd, 4 /*DEAD_NAME*/, 2) == 0,
+          "xextract: a receive right and a dead name (three references) in the child");
+    check(ipc::port_extract_right(child, cpid, cr, 5, &out, &disp) == 18 &&
+              ipc::port_extract_right(child, cpid, 0, 5, &out, &disp) == 18,
+          "xextract: no right's disposition is KERN_INVALID_VALUE");
+    check(ipc::port_extract_right(child, cpid, 0, 19, &out, &disp) == 17 &&
+              ipc::port_extract_right(child, cpid, 0xFFFFFFFFu, 19, &out, &disp) == 17,
+          "xextract: MACH_PORT_NULL and MACH_PORT_DEAD are KERN_INVALID_RIGHT");
+    check(ipc::port_extract_right(child, cpid, cd, 20, &out, &disp) == 17 &&
+              ipc::port_extract_right(child, cpid, cd, 16, &out, &disp) == 17 &&
+              ipc::port_extract_right(child, cpid, cd, 21, &out, &disp) == 17 &&
+              ipc::port_get_refs(child, cd, 4, &refs) == 0 && refs == 3,
+          "xextract: MAKE_SEND, MOVE_RECEIVE and MAKE_SEND_ONCE of a dead name are KERN_INVALID_RIGHT");
+    bool dead_ok = ipc::port_extract_right(child, cpid, cd, 19, &out, &disp) == 0 && out == 0xFFFFFFFFu &&
+                   disp == 17 && ipc::port_get_refs(child, cd, 4, &refs) == 0 && refs == 3;
+    dead_ok = dead_ok && ipc::port_extract_right(child, cpid, cd, 17, &out, &disp) == 0 && out == 0xFFFFFFFFu &&
+              disp == 17 && ipc::port_get_refs(child, cd, 4, &refs) == 0 && refs == 2;
+    dead_ok = dead_ok && ipc::port_extract_right(child, cpid, cd, 18, &out, &disp) == 0 && out == 0xFFFFFFFFu &&
+              disp == 18 && ipc::port_get_refs(child, cd, 4, &refs) == 0 && refs == 1;
+    check(dead_ok, "xextract: COPY_SEND, MOVE_SEND and MOVE_SEND_ONCE of a dead name give MACH_PORT_DEAD (a move takes a reference)");
+    check(ipc::port_extract_right(child, cpid, cr, 17, &out, &disp) == 17 &&
+              ipc::port_extract_right(child, cpid, cr, 18, &out, &disp) == 17 &&
+              ipc::port_get_refs(child, cr, 1, &refs) == 0 && refs == 1,
+          "xextract: MOVE_SEND and MOVE_SEND_ONCE of a receive right alone are KERN_INVALID_RIGHT");
+    check(ipc::port_extract_right(child, cpid, ipc::kTaskName, 20, &out, &disp) == 17 &&
+              ipc::port_extract_right(child, cpid, ipc::kTaskName, 21, &out, &disp) == 17,
+          "xextract: MAKE_SEND and MAKE_SEND_ONCE of the child's own task port are KERN_INVALID_RIGHT");
+    check(ipc::port_extract_right(child, cpid, ipc::kTaskName, 19, &out, &disp) == 0 && disp == 17 && out == tp &&
+              ipc::port_deallocate(out) == 0,
+          "xextract: COPY_SEND of it brings a send right to the child's task port");
+
+    // insert_right: no right's disposition is KERN_INVALID_RIGHT; a right that cannot go in
+    // is destroyed, as XNU destroys it; send references peg at MACH_PORT_UREFS_MAX.
+    check(ipc::port_insert_right_task(tp, 0x6103, own1, 5) == 17 &&
+              ipc::port_insert_right_task(tp, 0, own1, 20) == 18,
+          "xinsert: a bad disposition is KERN_INVALID_RIGHT, MACH_PORT_NULL KERN_INVALID_VALUE");
+    uint32_t mv = ipc::port_allocate(1);
+    check(ipc::port_insert_right_task(tp, cr, mv, 16 /*MOVE_RECEIVE*/) == 13 && ipc::port_type(mv, &type) == 15,
+          "xinsert: a receive right refused for a name taken there (KERN_NAME_EXISTS) is destroyed");
+    uint32_t sr0 = 0, sr1 = 0;
+    check(ipc::port_insert_right_task(tp, 0x7003, own1, 19 /*COPY_SEND*/) == 0 &&
+              ipc::port_get_refs(broker, own1, 0, &sr0) == 0 &&
+              ipc::port_insert_right_task(tp, 0x7103, own1, 17 /*MOVE_SEND*/) == 21 &&
+              ipc::port_get_refs(broker, own1, 0, &sr1) == 0 && sr1 == sr0 - 1 &&
+              ipc::port_get_refs(child, 0x7103, 0, &refs) == 15,
+          "xinsert: a send right refused where the port has another name (KERN_RIGHT_EXISTS) is destroyed");
+    check(ipc::port_mod_refs_task(tp, 0x7003, 0 /*SEND*/, 0xfffe - 1) == 0 &&
+              ipc::port_insert_right_task(tp, 0x7003, own1, 19) == 0 &&
+              ipc::port_insert_right_task(tp, 0x7003, own1, 19) == 0 &&
+              ipc::port_get_refs(child, 0x7003, 0, &refs) == 0 && refs == 0xffff,
+          "xinsert: send references peg at MACH_PORT_UREFS_MAX");
+    ipc::port_mod_refs_task(tp, 0x7003, 0, -0xffff);
+    ipc::port_destroy(child, cr, cpid);
+
+    // The child ends: its old task port is a dead name, MACH_SEND_INVALID_DEST as a task (XNU's
+    // trap fails, and so does the MIG message libsyscall falls back to), and nothing of the
+    // broker's goes.
     ipc::task_destroy(child, cpid);
-    check(ipc::port_deallocate_task(tp, own2) == 16 && ipc::port_mod_refs_task(tp, own1, 1, -1) == 16 &&
-              ipc::port_insert_right_task(tp, at, own1, 20) == 16 && ipc::port_type_task(tp, own1, &type) == 16 &&
+    check(ipc::port_deallocate_task(tp, own2) == kNoDest && ipc::port_mod_refs_task(tp, own1, 1, -1) == kNoDest &&
+              ipc::port_insert_right_task(tp, at, own1, 20) == kNoDest &&
+              ipc::port_type_task(tp, own1, &type) == kNoDest &&
               ipc::port_get_refs(broker, own1, 1, &refs) == 0 && refs == 1 &&
               ipc::port_get_refs(broker, own2, 1, &refs) == 0 && refs == 1,
-          "xname: the ended child's task port is KERN_INVALID_TASK");
+          "xname: the ended child's task port is MACH_SEND_INVALID_DEST");
     // Its dead name released too: the task name is gone from the broker's space, and a
     // cleanup on it still must not land on the broker's port of that number.
     check(ipc::port_get_refs(broker, tp, 4, &refs) == 0 && refs > 0 &&
               ipc::port_mod_refs(tp, 4 /*DEAD_NAME*/, -static_cast<int32_t>(refs)) == 0 &&
               ipc::port_get_refs(broker, tp, 4, &refs) == 15,
           "xname: the broker releases the ended child's task name");
-    check(ipc::port_mod_refs_task(tp, own1, 1 /*RECEIVE*/, -1) == 16 && ipc::port_deallocate_task(tp, own2) == 16 &&
+    check(ipc::port_mod_refs_task(tp, own1, 1 /*RECEIVE*/, -1) == kNoDest &&
+              ipc::port_deallocate_task(tp, own2) == kNoDest &&
               ipc::port_get_refs(broker, own1, 1, &refs) == 0 && refs == 1 &&
               ipc::port_get_refs(broker, own2, 0, &refs) == 0 && refs == 1,
-          "xname: a released task name is KERN_INVALID_TASK, the broker's ports stay");
-    check(ipc::port_mod_refs_task(0, own1, 1, -1) == 16 && ipc::port_get_refs(broker, own1, 1, &refs) == 0 &&
+          "xname: a released task name is MACH_SEND_INVALID_DEST, the broker's ports stay");
+    check(ipc::port_mod_refs_task(0, own1, 1, -1) == kNoDest && ipc::port_get_refs(broker, own1, 1, &refs) == 0 &&
               refs == 1,
-          "xname: MACH_PORT_NULL as the task is KERN_INVALID_TASK");
+          "xname: MACH_PORT_NULL as the task is MACH_SEND_INVALID_DEST");
     ipc::become_task(me);
     ipc::task_destroy(broker, bpid);
   }

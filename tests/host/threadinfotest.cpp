@@ -106,6 +106,11 @@ int port_extract_right(int task, int32_t expected_pid, uint32_t name, uint32_t d
   extract_name = name;
   extract_disp = disposition;
   if (extract_rc) return extract_rc;
+  if (task == 0) {  // current_task(): checked only, the reply takes the right as it stands
+    *out_name = name;
+    *out_disposition = disposition;
+    return 0;
+  }
   *out_name = 0x7703;
   *out_disposition = 16;  // MOVE_RECEIVE
   return 0;
@@ -550,8 +555,16 @@ int main() {
     ipc::extract_rc = 0;
 
     check(call_extract(mig::Kobj::kTask, 0 /* current_task() */, 4242, 0x1503, 20, &x) && x.complex &&
-              x.name == 0x1503 && x.disp == 20 && ipc::extract_calls == 2,
-          "mach_port_extract_right on this task's port hands the right back by its own name");
+              x.name == 0x1503 && x.disp == 20 && ipc::extract_calls == 3 && ipc::extract_task == 0,
+          "mach_port_extract_right on this task's port is checked, then hands the right back by its own name");
+    ipc::extract_rc = 18;  // KERN_INVALID_VALUE: no right's disposition
+    check(call_extract(mig::Kobj::kTask, 0, 4242, 0x1503, 5, &x) && !x.complex && x.ret == 18 &&
+              ipc::extract_calls == 4,
+          "mach_port_extract_right on this task's port propagates the check's error");
+    ipc::extract_rc = 0;
+    check(call_extract(mig::Kobj::kThread, 0, 4242, 0x1503, 20, &x) && !x.complex && x.ret == 16 &&
+              ipc::extract_calls == 4,
+          "mach_port_extract_right on a thread port is KERN_INVALID_TASK");
   }
 
   // 5. Error paths: short buffers, unknown flavor, invalid kobject, unknown port, short request.
