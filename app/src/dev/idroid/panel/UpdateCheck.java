@@ -180,7 +180,7 @@ final class UpdateCheck {
             if (e == null) {  // a new release: what the feed says of it is read once
                 UpdateFeed feed = feed(c, null, current);
                 e = feed == null ? null : feed.of(tag);
-                if (e != null) keep(c, tag, e, lastEtag);
+                if (e != null) keep(c, tag, e, feedEtag);
             }
             newer = release(version, e == null ? "" : UpdateFeed.notes(e.html, chinese), tag, false, null);
         }
@@ -194,7 +194,7 @@ final class UpdateCheck {
                 feed = feed(c, null, current);
                 e = feed == null ? null : feed.of(BETA_TAG);
             }
-            if (feed != null && e != null) keep(c, BETA_TAG, e, lastEtag);
+            if (feed != null && e != null) keep(c, BETA_TAG, e, feedEtag);
             Release build = e == null ? null : build(e, c, current, chinese);
             if (build != null && compareBuild(build.version, current) > 0
                     && (newer == null || compareBuild(build.version, newer.version) > 0)) newer = build;
@@ -253,16 +253,16 @@ final class UpdateCheck {
                 throw new IOException("the feed is not read", e);
             }
             // Only once the feed is read: the ETag then names the entry that is kept of it.
-            lastEtag = h.getHeaderField("ETag");
-            prefs(c).edit().putString(FEED_ETAG, lastEtag).apply();
+            feedEtag = h.getHeaderField("ETag");
+            prefs(c).edit().putString(FEED_ETAG, feedEtag).apply();
             return feed;
         } finally {
             h.disconnect();
         }
     }
 
-    /** The ETag the last successful response gave, to be kept with the entry that was read of it. */
-    private static String lastEtag;
+    /** The ETag the response of the feed just read gave, local to that call. */
+    private static String feedEtag;
 
     /** What the feed said of the release of a tag, as it was read (keep); null where nothing was. */
     private static UpdateFeed.Entry kept(Context c, String tag) throws IOException {
