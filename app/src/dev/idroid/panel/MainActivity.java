@@ -463,6 +463,19 @@ public final class MainActivity extends Activity {
     }
 
     static final String NAV_BAR = "navigation-bar";
+    static final String STATUS_ROOM = "status-bar-room";
+
+    /**
+     * Whether the picture leaves a strip at the top to Android (a phone's setting, off by default).
+     * With the picture to the very edge, Android's status bar swipe and its top-edge touch zone can
+     * take a swipe or a tap meant for iOS's top edge (Control Center, Notification Center, the
+     * buttons at the top of the wallpaper editor). The strip is the status bar's height, 28 dp
+     * at most, plus 4: a touch on the picture's own edge is iOS's, one in the strip Android's.
+     */
+    private boolean leavesRoomAtTop() {
+        return Build.VERSION.SDK_INT >= 30 && Device.current(this) == Device.PHONE
+                && getSharedPreferences("panel", MODE_PRIVATE).getBoolean(STATUS_ROOM, false);
+    }
 
     /**
      * Whether Android's navigation bar stays shown (a phone's setting, off by default): with
@@ -483,7 +496,14 @@ public final class MainActivity extends Activity {
         root.setOnApplyWindowInsetsListener((v, insets) -> {
             android.graphics.Insets nav = keepsNavigationBar()
                     ? insets.getInsets(WindowInsets.Type.navigationBars()) : android.graphics.Insets.NONE;
-            v.setPadding(nav.left, 0, nav.right, nav.bottom);
+            int top = 0;
+            if (leavesRoomAtTop()) {
+                float density = getResources().getDisplayMetrics().density;
+                top = Math.min(insets.getInsetsIgnoringVisibility(WindowInsets.Type.statusBars()).top,
+                        Math.round(28 * density));
+                if (top > 0) top += Math.round(4 * density);
+            }
+            v.setPadding(nav.left, top, nav.right, nav.bottom);
             return insets;
         });
         return root;
@@ -540,14 +560,17 @@ public final class MainActivity extends Activity {
         int hide = hiddenBars();
         c.hide(hide);
         if (hide != WindowInsets.Type.systemBars()) c.show(WindowInsets.Type.navigationBars());
-        if (hide != shownBarsApplied) {  // the setting changed: the panel's padding follows it
+        boolean room = leavesRoomAtTop();
+        if (hide != shownBarsApplied || room != topRoomApplied) {  // a setting changed: the padding follows
             shownBarsApplied = hide;
+            topRoomApplied = room;
             View decor = getWindow().peekDecorView();
             if (decor != null) decor.requestApplyInsets();
         }
     }
 
     private int shownBarsApplied;
+    private boolean topRoomApplied;
 
     @SuppressWarnings("deprecation")
     private void applyImmersiveLegacy() {
