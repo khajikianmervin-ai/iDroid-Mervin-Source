@@ -178,9 +178,9 @@ final class UpdateCheck {
         if (compare(version, current) > 0) {
             UpdateFeed.Entry e = kept(c, tag);
             if (e == null) {  // a new release: what the feed says of it is read once
-                UpdateFeed feed = feed(c, null, current);
-                e = feed == null ? null : feed.of(tag);
-                if (e != null) keep(c, tag, e, feedEtag);
+                FeedAnswer answer = feed(c, null, current);
+                e = answer == null ? null : answer.feed.of(tag);
+                if (e != null) keep(c, tag, e, answer.etag);
             }
             newer = release(version, e == null ? "" : UpdateFeed.notes(e.html, chinese), tag, false, null);
         }
@@ -188,13 +188,13 @@ final class UpdateCheck {
             // The ETag is read from the file before the request, not from preferences after it:
             // what the request asks about is the entry that file holds.
             UpdateFeed.Entry before = kept(c, BETA_TAG);
-            UpdateFeed feed = feed(c, before == null ? null : etag(c), current);  // again: a new build is a changed feed
-            UpdateFeed.Entry e = feed != null ? feed.of(BETA_TAG) : before;
-            if (feed == null && e == null) {  // said to be as read before, of which nothing was kept
-                feed = feed(c, null, current);
-                e = feed == null ? null : feed.of(BETA_TAG);
+            FeedAnswer answer = feed(c, before == null ? null : etag(c), current);  // again: a new build is a changed feed
+            UpdateFeed.Entry e = answer != null ? answer.feed.of(BETA_TAG) : before;
+            if (answer == null && e == null) {  // said to be as read before, of which nothing was kept
+                answer = feed(c, null, current);
+                e = answer == null ? null : answer.feed.of(BETA_TAG);
             }
-            if (feed != null && e != null) keep(c, BETA_TAG, e, feedEtag);
+            if (answer != null && e != null) keep(c, BETA_TAG, e, answer.etag);
             Release build = e == null ? null : build(e, c, current, chinese);
             if (build != null && compareBuild(build.version, current) > 0
                     && (newer == null || compareBuild(build.version, newer.version) > 0)) newer = build;
@@ -237,7 +237,19 @@ final class UpdateCheck {
     }
 
     /** The releases' feed; null where it is the one read before (304, by the ETag kept of it). */
-    private static UpdateFeed feed(Context c, String etag, String current) throws IOException {
+    /** The feed, and the ETag its response gave, to be kept with the entry that was read of it. */
+    private static final class FeedAnswer {
+        final UpdateFeed feed;
+        final String etag;
+
+        FeedAnswer(UpdateFeed feed, String etag) {
+            this.feed = feed;
+            this.etag = etag;
+        }
+    }
+
+    /** The releases' feed; null where it is the one read before (304, by the ETag kept of it). */
+    private static FeedAnswer feed(Context c, String etag, String current) throws IOException {
         HttpURLConnection h = open(UpdateSite.feed(), current);
         if (etag != null) h.setRequestProperty("If-None-Match", etag);
         try {
@@ -253,16 +265,13 @@ final class UpdateCheck {
                 throw new IOException("the feed is not read", e);
             }
             // Only once the feed is read: the ETag then names the entry that is kept of it.
-            feedEtag = h.getHeaderField("ETag");
-            prefs(c).edit().putString(FEED_ETAG, feedEtag).apply();
-            return feed;
+            String answer = h.getHeaderField("ETag");
+            prefs(c).edit().putString(FEED_ETAG, answer).apply();
+            return new FeedAnswer(feed, answer);
         } finally {
             h.disconnect();
         }
     }
-
-    /** The ETag the response of the feed just read gave, local to that call. */
-    private static String feedEtag;
 
     /** What the feed said of the release of a tag, as it was read (keep); null where nothing was. */
     private static UpdateFeed.Entry kept(Context c, String tag) throws IOException {
