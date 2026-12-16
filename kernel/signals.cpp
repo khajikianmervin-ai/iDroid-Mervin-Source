@@ -31,11 +31,13 @@
 #include "avc.h"
 #include "commpage.h"
 #include "darwin.h"
+#include "ipc.h"
 #include "isa_compat.h"
 #include "kevent.h"
 #include "loader.h"
 #include "log.h"
 #include "memobj.h"
+#include "mig.h"
 #include "proc.h"
 #include "trap.h"
 #include "vm.h"
@@ -532,6 +534,20 @@ inline void call_leave(ThreadHost* th, ucontext_t* uc) {
 
 void stop_if_suspended(ThreadHost* th, ucontext_t* uc) {
   if (load(&th->suspend_count) > 0) park(th, uc);
+}
+
+void copy_live_thread_ports(std::vector<uint32_t>& ports) {
+  // A thread may leave g_live during enumeration, but cannot recycle its stack here.
+  RetiredHold hold;
+  for (const auto& slot : g_live) {
+    ThreadHost* th = slot.load(std::memory_order_acquire);
+    if (!th) continue;
+    uint64_t key = __atomic_load_n(&th->thread_port_key, __ATOMIC_ACQUIRE);
+    uint32_t port = ipc::kobject_copyout_send(key, mig::Kobj::kThread);
+    if (!port) continue;
+    __atomic_store_n(&th->thread_port, port, __ATOMIC_RELEASE);
+    ports.push_back(port);
+  }
 }
 
 int thread_suspend_port(uint32_t port) {
@@ -1812,7 +1828,6 @@ void guest_signals_on_exec(ThreadHost* th) {
     th->altstack_sp = 0;
     th->altstack_size = 0;
     th->altstack_flags = kDarwinSsDisable;
-    th->thread_port_key = 0;
   }
 }
 

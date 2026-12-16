@@ -93,7 +93,7 @@ void port_gone(uint32_t) {}
 namespace mig {
 bool parse(Request&) { return false; }
 uint64_t serve(trap::Ctx&, Kobj, const Request&, uint8_t*, uint32_t, uint32_t* out_size,
-               uint64_t* reply_notifier) {
+               uint64_t* reply_notifier, std::vector<uint32_t>&) {
   *out_size = 0;
   *reply_notifier = 0;
   return 0;

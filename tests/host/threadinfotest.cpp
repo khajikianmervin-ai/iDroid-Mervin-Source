@@ -87,6 +87,9 @@ static uint32_t owned_thread;
 uint64_t kobject_key(uint32_t name, mig::Kobj kind) {
   return name && name == owned_thread && kind == mig::Kobj::kThread ? 1 : 0;
 }
+uint32_t kobject_copyout_send(uint64_t key, mig::Kobj kind) {
+  return key == 1 && kind == mig::Kobj::kThread ? owned_thread : 0;
+}
 void processor_set_counts(uint32_t& tasks, uint32_t& threads) { tasks = 1; threads = 1; }
 bool port_space_basic_info(int, uint32_t& table_size, uint32_t& inuse) { table_size = 0; inuse = 0; return false; }
 void set_reclaim_buffer(uint64_t, uint64_t) {}
@@ -215,7 +218,8 @@ static bool call_thread_info(uint32_t port, mig::Kobj kind, int32_t flavor, uint
   uint8_t reply[1024] = {};
   uint32_t rsize = 0;
   uint64_t notifier = 0;
-  mig::serve(ctx, kind, rq, reply, sizeof reply, &rsize, &notifier);
+  std::vector<uint32_t> reply_send_refs;
+  mig::serve(ctx, kind, rq, reply, sizeof reply, &rsize, &notifier, reply_send_refs);
   if (rsize < 36) return false;
   memcpy(&out->id, reply + 20, 4);
   memcpy(&out->ret, reply + 32, 4);
@@ -468,7 +472,8 @@ int main() {
       uint8_t reply[512] = {};
       uint32_t rsize = 0;
       uint64_t notifier = 0;
-      mig::serve(ctx, mig::Kobj::kTask, rq, reply, sizeof reply, &rsize, &notifier);
+      std::vector<uint32_t> reply_send_refs;
+      mig::serve(ctx, mig::Kobj::kTask, rq, reply, sizeof reply, &rsize, &notifier, reply_send_refs);
       memcpy(ret_out, reply + 32, 4);
       if (*ret_out == 0) {
         memcpy(cnt_out, reply + 36, 4);
@@ -531,7 +536,8 @@ int main() {
         uint8_t reply[128] = {};
         uint32_t rsize = 0;
         uint64_t notifier = 0;
-        mig::serve(ctx, mig::Kobj::kTask, rq, reply, sizeof reply, &rsize, &notifier);
+        std::vector<uint32_t> reply_send_refs;
+        mig::serve(ctx, mig::Kobj::kTask, rq, reply, sizeof reply, &rsize, &notifier, reply_send_refs);
         memcpy(ret_out, reply + 32, 4);
         if (*ret_out == 0 && outsize_out) memcpy(outsize_out, reply + 36, 8);
         return true;

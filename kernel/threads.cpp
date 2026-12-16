@@ -93,8 +93,8 @@ void* host_thread_main(void* arg) {
   delete static_cast<Start*>(arg);
   ThreadHost* th = thread_prepare();
   guest_signals_set_mask(th, s.sigmask);
-  th->thread_port_key = s.port_key;
   __atomic_store_n(&th->thread_port, s.port, __ATOMIC_RELEASE);
+  __atomic_store_n(&th->thread_port_key, s.port_key, __ATOMIC_RELEASE);
   ILOG(kTrap, "  thread port %#x is host tid %d", s.port, th->host_tid);
   // A thread made by a background worker has its niceness: a plain thread starts at the
   // process's own (a worker's is set as it takes its work).
@@ -322,7 +322,7 @@ void sync_worker_port(ThreadHost* th, Worker* w) {
   if (!w->port_key || cur_key != w->port_key) {
     cur = ipc::kobject_copyout_send(w->port_key, mig::Kobj::kThread);
     if (!cur) {
-      if (cur_key && cur_key == th->thread_port_key) {
+      if (cur_key && cur_key == __atomic_load_n(&th->thread_port_key, __ATOMIC_ACQUIRE)) {
         cur = th->thread_port;
         w->port_key = cur_key;
       } else {
@@ -330,8 +330,8 @@ void sync_worker_port(ThreadHost* th, Worker* w) {
         w->port_key = ipc::kobject_key(cur, mig::Kobj::kThread);
       }
     }
-    th->thread_port_key = w->port_key;
     __atomic_store_n(&th->thread_port, cur, __ATOMIC_RELEASE);
+    __atomic_store_n(&th->thread_port_key, w->port_key, __ATOMIC_RELEASE);
   }
   if (old_port != cur) {
     if (w->serving_wl && w->serving_wl != ~0ull)

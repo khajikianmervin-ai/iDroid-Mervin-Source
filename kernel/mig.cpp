@@ -632,7 +632,7 @@ bool parse(Request& rq) {
 Kobj kobject(uint32_t name) { return ipc::kobject_of(name); }
 
 uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_t cap,
-               uint32_t* out_size, uint64_t* reply_notifier) {
+               uint32_t* out_size, uint64_t* reply_notifier, std::vector<uint32_t>& reply_send_refs) {
   Reply r(rq, out, cap);
   uint32_t& n = *out_size;
   auto resolve_task = [&]() -> int {
@@ -782,6 +782,21 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       ILOG(kLoad, "task_set_special_port task %llu which %d name %#x", (unsigned long long)rq.kobj_data,
            arg<int32_t>(rq, 0), name);
       n = r.simple(ipc::special_port_set(static_cast<int>(rq.kobj_data), arg<int32_t>(rq, 0), name));
+      return 0;
+    }
+    case gen::MIG_task_threads_from_user: {
+      if (kind != Kobj::kTask) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      // Live thread contexts reside in the host process that runs the target task.
+      if (resolve_task() != ipc::current_task()) {
+        n = r.simple(KERN_NOT_SUPPORTED);
+        return 0;
+      }
+      copy_live_thread_ports(reply_send_refs);
+      uint32_t count = static_cast<uint32_t>(reply_send_refs.size());
+      n = r.ool_ports(reply_send_refs.data(), count, MACH_MSG_TYPE_COPY_SEND, &count, sizeof count);
       return 0;
     }
     case gen::MIG_task_info_from_user: {

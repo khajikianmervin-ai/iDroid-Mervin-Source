@@ -1,0 +1,7 @@
+create peer: 0
+enumerate self: kr=0 multiple=1
+distinct thread names: self=1 peer=1
+send rights: acquired=1 released=1 restored=1
+deallocate array: kr=0
+join peer: err=0
+end: reached

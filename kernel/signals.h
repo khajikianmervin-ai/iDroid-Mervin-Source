@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <pthread.h>
 #include <ucontext.h>
+#include <vector>
 
 namespace idroid {
 
@@ -99,6 +100,8 @@ inline constexpr int kDumpSignal = 30;  // SIGPWR, which no guest signal maps to
 inline constexpr int kSuspendSignal = 63;  // a real-time signal no guest signal maps to
 int thread_suspend_port(uint32_t port);
 int thread_resume_port(uint32_t port);
+// Copies out one send right for each live guest thread in this process.
+void copy_live_thread_ports(std::vector<uint32_t>& ports);
 // ARM_THREAD_STATE64 (flavor 6, 68 words) or ARM_THREAD_STATE (1, unified: 70 words) into
 // `out` (room for `*count` words); `*count` becomes the words written.
 int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_t* count);

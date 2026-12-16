@@ -458,6 +458,7 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
     ipc::port_deallocate(th->thread_port);
   }
   th->thread_port = ipc::kobject_port(mig::Kobj::kThread, 0);
+  __atomic_store_n(&th->thread_port_key, ipc::kobject_key(th->thread_port, mig::Kobj::kThread), __ATOMIC_RELEASE);
   th->reply_port = 0;
   // An execve's call does not return to the old image: the thread is in no call.
   th->in_call = nullptr;
@@ -1283,6 +1284,7 @@ trap::Sys fork() {
     th->thread_port = ipc::kobject_port(mig::Kobj::kThread, 0);
     th->reply_port = 0;
     guest_signals_on_fork(th);
+    __atomic_store_n(&th->thread_port_key, ipc::kobject_key(th->thread_port, mig::Kobj::kThread), __ATOMIC_RELEASE);
   }
   trap::necp_reset(trap::NecpReset::Fork);
   return trap::Sys::ok(static_cast<uint64_t>(pid), 1);

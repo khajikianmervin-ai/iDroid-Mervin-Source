@@ -2887,15 +2887,17 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
       uint8_t reply[4096 + 512];  // an io_connect_method reply carries up to 4096 bytes inband
       uint32_t rsize = 0;
       uint64_t reply_notifier = 0;
-      mig::serve(c, kind, rq, reply, sizeof reply, &rsize, &reply_notifier);
+      std::vector<uint32_t> reply_send_refs;
+      mig::serve(c, kind, rq, reply, sizeof reply, &rsize, &reply_notifier, reply_send_refs);
       ILOG(kTrap, "  kobject %d id %u -> reply %u", static_cast<int>(kind), a.id, rsize);
       uint32_t local_disp = (a.bits >> 8) & 0x1F;
-      if ((a.local && rsize) || reply_notifier) {
-        uint64_t r = kernel_send(rsize ? a.local : 0, local_disp, reply, rsize, reply_notifier);
-        if (r && a.local && rsize) {
-          logf("ikernel: MIG %u reply to %#x failed: %#llx", a.id, a.local, (unsigned long long)r);
-          return 0x10000009;  // MACH_SEND_INVALID_REPLY
-        }
+      uint64_t r = 0;
+      if ((a.local && rsize) || reply_notifier)
+        r = kernel_send(rsize ? a.local : 0, local_disp, reply, rsize, reply_notifier);
+      for (uint32_t ref : reply_send_refs) port_deallocate(ref);
+      if (r && a.local && rsize) {
+        logf("ikernel: MIG %u reply to %#x failed: %#llx", a.id, a.local, (unsigned long long)r);
+        return 0x10000009;  // MACH_SEND_INVALID_REPLY
       }
     }
   }
