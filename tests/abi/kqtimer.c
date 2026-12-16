@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include <errno.h>
 #include <sys/event.h>
 
 #include "abi.h"
@@ -22,6 +23,15 @@ int main(void) {
   check("zero delay", 0, 0, EV_ONESHOT);
   check("past absolute date", NOTE_ABSOLUTE | NOTE_SECONDS, 1, 0);
   check("interval", 0, 10, 0);
+  int q = kqueue();
+  struct kevent change, event = {0};
+  EV_SET(&change, 2, EVFILT_TIMER, EV_ADD | EV_RECEIPT, 0, 60000, NULL);
+  int n = kevent(q, &change, 1, &event, 1, NULL);
+  REC("receipt", "events %d flags %x data %ld", n, event.flags, (long)event.data);
+  EV_SET(&change, 3, EVFILT_TIMER, EV_ADD, NOTE_SECONDS | NOTE_USECONDS, 1, NULL);
+  n = kevent(q, &change, 1, NULL, 0, NULL);
+  REC("no event buffer", "return %d errno %d", n, n < 0 ? errno : 0);
+  close(q);
   ABI_END();
   return 0;
 }

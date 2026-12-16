@@ -865,6 +865,7 @@ void timer_set(Knote& k) {
     k.interval = (k.kev.flags & EV_ONESHOT) ? 0 : ticks;
   }
   k.fired = 0;
+  k.active = false;  // Discard an uncollected expiry of the previous timer.
   if (k.deadline) {
     const uint64_t now_abs = commpage::absolute_time();
     const uint64_t now_mono = mono_now_ns();
@@ -2091,6 +2092,7 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
   }
   int kq;
   int out = 0;
+  int change_error = 0;
   bool closed = false;
   bool is_workq = false;
   bool done_now = false;
@@ -2116,6 +2118,12 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
         store(a[3] + static_cast<uint64_t>(out) * stride(which), which, e);
         ++out;
       } else if (err) {
+        // Without room for EV_ERROR, a failed registration (including a
+        // reserved dup destination) must not look like a successful add.
+        if (!is_workq && nevents == 0) {
+          change_error = err;
+          break;
+        }
         ILOG(kMissing, "kevent change ident %llu filter %d: errno %d", (unsigned long long)ch.ident, ch.filter, err);
       }
     }
@@ -2127,6 +2135,7 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
     }
   }
   if (done_now) {
+    if (change_error) return trap::Sys::fail(change_error);
     if (closed && !out) return trap::Sys::fail(d::EBADF_);
     return trap::Sys::ok(static_cast<uint64_t>(out));
   }
