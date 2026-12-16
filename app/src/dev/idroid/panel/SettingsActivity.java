@@ -412,6 +412,21 @@ public final class SettingsActivity extends Activity {
                     getString(R.string.phone_pixel_perfect_detail),
                     prefs.getBoolean(PhoneDisplay.PIXEL_PERFECT, false),
                     (button, checked) -> prefs.edit().putBoolean(PhoneDisplay.PIXEL_PERFECT, checked).apply());
+            android.content.SharedPreferences islandPrefs = getSharedPreferences("panel", MODE_PRIVATE);
+            String cutoutLabel = getString(R.string.settings_island);
+            String[] cutouts = {getString(R.string.settings_island_off), getString(R.string.settings_island_island),
+                    getString(R.string.settings_island_notch)};
+            String[] cutoutStyles = {"off", "island", "notch"};
+            int cutoutNow = PanelView.cutoutStyle(islandPrefs);
+            LinearLayout cutoutGroup = group(null);
+            row(cutoutGroup, cutoutLabel, cutouts[cutoutNow], v -> {
+                ui.choose(cutoutLabel, cutouts, cutoutNow, which -> {
+                    if (which == cutoutNow) return;
+                    islandPrefs.edit().putString(PanelView.NOTCH_STYLE, cutoutStyles[which]).apply();
+                    render();
+                });
+            });
+            ui.footer(cutoutGroup, getString(R.string.settings_island_note));
         }
         g = group(getString(R.string.panel_brightness));
         android.widget.SeekBar brightness = new android.widget.SeekBar(this);
