@@ -266,7 +266,6 @@ final class UpdateCheck {
             }
             // Only once the feed is read: the ETag then names the entry that is kept of it.
             String answer = h.getHeaderField("ETag");
-            prefs(c).edit().putString(FEED_ETAG, answer).apply();
             return new FeedAnswer(feed, answer);
         } finally {
             h.disconnect();
@@ -281,7 +280,6 @@ final class UpdateCheck {
         int etag = all.indexOf('\n'), title = all.indexOf('\n', etag + 1), link = all.indexOf('\n', title + 1);
         if (etag < 0 || title < 0 || link < 0) return null;
         // The ETag is kept with the entry it was read with, so a 304 names the same thing.
-        prefs(c).edit().putString(FEED_ETAG, all.substring(0, etag)).apply();
         return new UpdateFeed.Entry(all.substring(title + 1, link), all.substring(etag + 1, title), all.substring(link + 1));
     }
 
@@ -297,9 +295,13 @@ final class UpdateCheck {
     private static void keep(Context c, String tag, UpdateFeed.Entry e, String etag) throws IOException {
         File dir = new File(Kernel.home(c), "update-feed");
         Files.createDirectories(dir.toPath());
-        Files.write(new File(dir, tag.replace('/', '_') + ".txt").toPath(),
-                (etag + "\n" + e.title + "\n" + e.link + "\n" + e.html).getBytes(StandardCharsets.UTF_8));
-        prefs(c).edit().putString(FEED_ETAG, etag).apply();
+        File f = new File(dir, tag.replace('/', '_') + ".txt"), next = new File(f.getPath() + ".new");
+        // Written whole or not at all: a reader never sees a half-written entry and its ETag.
+        Files.write(next.toPath(), (etag + "\n" + e.title + "\n" + e.link + "\n" + e.html).getBytes(StandardCharsets.UTF_8));
+        if (!next.renameTo(f)) {
+            next.delete();
+            throw new IOException("cannot rename " + next);
+        }
     }
 
     /** What the address has, as text (redirects followed). */
