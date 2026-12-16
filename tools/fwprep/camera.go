@@ -283,6 +283,12 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens) ([]byte
 			highestVideo = "UHD30"
 			formats["UHD30"] = newFormat(3840, 2160)
 		}
+		if highestVideo == "12MP" {
+			// The continuous stream is below 720p: video presets take its own
+			// dimensions, never the still burst's full resolution.
+			highestVideo = "Video"
+			formats["Video"] = newFormat(vw, vh)
+		}
 		videoPresetFormat := func(p string) string {
 			for _, name := range []string{"UHD30", "1080p30", "720p30"} {
 				if _, ok := formats[name]; !ok {

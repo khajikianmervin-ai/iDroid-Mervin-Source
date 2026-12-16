@@ -315,4 +315,13 @@ func TestCameraVideoFormatsFromContinuousSize(t *testing.T) {
 	if _, ok := uhd["UHD30"]; !ok {
 		t.Error("a 4K continuous stream does not advertise UHD30")
 	}
+	small := formatsFor(cameraLens{Width: 4096, Height: 3072, VideoWidth: 640, VideoHeight: 480})
+	if _, ok := small["720p30"]; ok {
+		t.Error("a 640x480 continuous stream advertises 720p30")
+	}
+	if v, ok := small["Video"]; !ok {
+		t.Error("a small continuous stream has no video format of its own")
+	} else if dims := v.(map[string]any); fmt.Sprint(dims["Width"]) != "640" || fmt.Sprint(dims["Height"]) != "480" {
+		t.Errorf("the small stream's format is %vx%v, want 640x480", dims["Width"], dims["Height"])
+	}
 }
