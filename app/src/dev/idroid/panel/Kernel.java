@@ -482,6 +482,17 @@ final class Kernel {
         boot(c);
     }
 
+    /** Accept a delayed package reboot only while its original guest boot still owns it. */
+    static synchronized boolean restartPhoneIfCurrent(Context c, int expectedGeneration) {
+        synchronized (bootLock) {
+            if (generation != expectedGeneration || Device.current(c) != Device.PHONE
+                    || !hasFirmware(c)) return false;
+            ++generation;  // claim the request before an end watcher can advance this boot
+        }
+        restartPhone(c);
+        return true;
+    }
+
     /** Recheck the confirmed boot under the switch lock. The Home signal can beat its observer. */
     static synchronized boolean restartWaitingPhone(Context c, BootStats expected) {
         if (expected == null || expected != stats || process == null || process != expected.child

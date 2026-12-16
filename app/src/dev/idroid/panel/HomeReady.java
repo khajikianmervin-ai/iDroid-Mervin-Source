@@ -90,8 +90,7 @@ final class HomeReady {
         new Thread(() -> {
             // Let pkgd return the command result to Sileo before ending its guest process.
             android.os.SystemClock.sleep(250);
-            if (Kernel.generation() != boot) return;
-            Kernel.restartPhone(app);
+            if (!Kernel.restartPhoneIfCurrent(app, boot)) return;
             activity.runOnUiThread(() -> {
                 if (!activity.isFinishing() && !activity.isDestroyed()) activity.recreate();
             });
