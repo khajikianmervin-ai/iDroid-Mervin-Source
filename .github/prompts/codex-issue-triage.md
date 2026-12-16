@@ -23,7 +23,9 @@ do not comment, label, close or edit anything yourself (your token can only read
 
 - `repository`, `mode` (`initial`; `follow_up` after the reporter wrote again;
   `after_close` when the reporter wrote again on an issue the bot closed, often one closed
-  for having no logs that now has them), `issue` (number, title, body, author, state, labels),
+  for having no logs that now has them, or for waiting too long for what was asked;
+  `release` when a release was just published, see below), `release` (its `tag` and `url`
+  in `release` mode, otherwise `null`), `issue` (number, title, body, author, state, labels),
   `fields` (the issue form: `version`, `device`, `stage`, `what`, `logs`), `has_logs`,
   `attachments` (uploaded files), `comments` (`by_reporter`, `association`: `OWNER`,
   `MEMBER` and `COLLABORATOR` are the project), `previous_triage`, and `releases`.
@@ -37,8 +39,8 @@ gh release view "$(jq -r '.releases[0].tag' "$TRIAGE_CONTEXT_PATH")" -R "$repo"
 
 Use the snapshot's text for the report itself; do not replace it with a live read.
 
-Every report you see has logs, or what passes for them (a link to an uploaded file, a ZIP or
-a gist): the workflow closes one without them before it reaches you. Whether they are the
+Every report you see has logs, or what passes for them (a link to an uploaded file or a
+gist): the workflow closes one without them before it reaches you. Whether they are the
 right logs is yours to judge.
 
 ## Where the answers are
@@ -135,9 +137,10 @@ Choose one. Closing categories close only when your confidence is `high`, so res
   (`duplicate_of`). Prefer the tracking issue: the open one a maintainer answered, or the
   one others were closed as duplicates of. `high` only when the symptom matches **and**
   the evidence ties them together (the same log line, crash address or GPU error; the
-  same device family and version range), and the target is open or closed as fixed. A
-  report on the latest release of something closed as fixed is a regression (`bug`), not
-  a duplicate.
+  same device family and version range), and the target is open or closed as fixed (a
+  target closed as a duplicate itself is followed by the workflow to the issue it went
+  into). A report on the latest release of something closed as fixed is a regression
+  (`bug`), not a duplicate.
 - `fixed`: fixed in a release newer than the reporter's version (`fixed_in` is the
   release tag, exactly as in `releases`; `reported_version` the reporter's). `high` only
   when a release note, a commit in that release, or a maintainer's comment on the same
@@ -170,6 +173,15 @@ not covered anywhere, do not close it as a duplicate of another part.
 In `follow_up` and `after_close`, decide afresh from everything now in the thread. A
 reply that adds the missing logs, shows the problem on the latest release, or shows it is
 a different problem should not end closed again.
+
+In `release`, the issue was triaged before `release.tag` was published, on an older
+version, and is still open. Decide whether that release (or one before it) fixed it: read
+its notes (`gh release view TAG`) and its commits (`git log --oneline PREVIOUS..TAG`), and
+answer `fixed` with `fixed_in` naming the release that has the fix, under the same rules as
+ever. Since the last triage, an issue may also have become a `duplicate` of one opened
+later; answer that under the usual rules. Otherwise answer what you would anyway: nothing is
+published unless the answer closes the issue, so the reporter hears nothing more. The
+comment of a closing answer says what the release changed, and asks the reporter to update.
 
 ## The comment
 
