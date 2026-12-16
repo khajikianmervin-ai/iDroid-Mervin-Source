@@ -1036,6 +1036,25 @@ void load() {
           v.s[0] = static_cast<char>(identity::display_scale());
     }
   }
+  // The Dynamic Island is in the firmware for every iPhone; two properties of
+  // IODeviceTree:/product decide it, through MobileGestalt: artwork-device-subtype (the
+  // screen's artwork, ArtworkTraits' ArtworkDeviceSubType: 2556 for an iPhone 14 Pro's) and
+  // island-notch-location (DeviceSupportsDynamicIsland: any 32-bit value but 0).
+  if (identity::island()) {
+    for (auto& n : g_nodes) {
+      if (n.name != "product") continue;
+      for (auto& [key, v] : n.props.dict) {
+        if (key != "artwork-device-subtype" || v.t != Value::kData || v.s.size() != 4) continue;
+        const uint32_t subtype = identity::get().panel_height;
+        v.s.assign(reinterpret_cast<const char*>(&subtype), sizeof subtype);
+        Value there;
+        there.t = Value::kData;
+        there.s.assign("\1\0\0\0", 4);
+        n.props.dict.push_back({"island-notch-location", there});
+        break;
+      }
+    }
+  }
   sync_display_timing();
   configure_platform();
   size_disk();

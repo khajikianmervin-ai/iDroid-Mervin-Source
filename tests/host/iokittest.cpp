@@ -57,13 +57,15 @@ int map_anon(uint64_t* addr, uint64_t size, uint64_t, uint32_t, int) {
 int deallocate(uint64_t, uint64_t) { return 0; }
 }  // namespace vm
 
-static bool g_test_mac = false;
+static bool g_test_mac = false, g_test_island = false;
 
 namespace identity {
 unsigned display_scale() { return 2; }
+bool island() { return g_test_island; }
 bool mac() { return g_test_mac; }
 const Identity& get() {
   static Identity i;
+  if (g_test_island) i.panel_height = 2556;
   return i;
 }
 }  // namespace identity
@@ -585,6 +587,17 @@ int main() {
       })},
       {"children", Val::arrOf({})},
   });
+  Val product = Val::dictOf({
+      {"name", Val("product")},
+      {"class", Val("IOService")},
+      {"chain", Val::arrOf({Val("IOService"), Val("IORegistryEntry"), Val("OSObject")})},
+      {"id", Val(10)},
+      {"planes", Val(2)},
+      {"props", Val::dictOf({
+          {"artwork-device-subtype", Val::data(std::string("\xe4\x09\0\0", 4))},
+      })},
+      {"children", Val::arrOf({})},
+  });
   Val dtRoot = Val::dictOf({
       {"name", Val("device-tree")},
       {"class", Val("IOService")},
@@ -594,7 +607,7 @@ int main() {
       {"props", Val::dictOf({
           {"name", Val::data(std::string("device-tree\0", 12))},
       })},
-      {"children", Val::arrOf({})},
+      {"children", Val::arrOf({product})},
   });
   Val rootVal = Val::dictOf({
       {"name", Val("Root")},
@@ -633,6 +646,29 @@ int main() {
     }
     int status = 0;
     expect(excluded ? "camera excluded" : "camera accelerated",
+           child > 0 && waitpid(child, &status, 0) == child && status == 0, 1);
+  }
+
+  // The Dynamic Island's display gives /product an iPhone 14 Pro's artwork and the island;
+  // any other leaves the firmware's own, 2532 here and no island.
+  for (bool island : {false, true}) {
+    pid_t child = fork();
+    if (child == 0) {
+      g_test_island = island;
+      std::string subtype, notch, value;
+      putCStr(subtype, "artwork-device-subtype");
+      put32(subtype, 4);
+      putCStr(notch, "island-notch-location");
+      put32(notch, 4);
+      uint64_t node = 0;
+      while (node < 64 && ask(2812, node, subtype, &value) != 0) ++node;
+      bool ok = node < 64 && value.size() >= 8 && u32At(value, 4) == (island ? 2556 : 2532);
+      const int32_t has = ask(2812, node, notch, &value);
+      ok = ok && (island ? has == 0 && value.size() >= 8 && u32At(value, 4) != 0 : has != 0);
+      _exit(ok ? 0 : 1);
+    }
+    int status = 0;
+    expect(island ? "product with the island" : "product without the island",
            child > 0 && waitpid(child, &status, 0) == child && status == 0, 1);
   }
 

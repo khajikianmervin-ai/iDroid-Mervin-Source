@@ -41,6 +41,36 @@ public final class PhoneDisplayTest {
             stock.effective(java.util.Arrays.asList("--phone-display", "123x456@2"));
             throw new AssertionError();
         } catch (IllegalArgumentException expected) { }
+        // The Dynamic Island's display: an iPhone 14 Pro's, one ikernel knows by its spec.
+        PhoneDisplay island = stock.withIsland();
+        if (!island.island || island.standard() || !island.spec().equals("1179x2556@3"))
+            throw new AssertionError("island " + island.spec());
+        PhoneDisplay byHand = stock.effective(java.util.Arrays.asList("--phone-display", "1179x2556@3"));
+        if (byHand == null || !byHand.island) throw new AssertionError("island named in ikernel.args");
+        if (island.effective(java.util.Collections.emptyList()) != island) throw new AssertionError("island effective");
+        // A display ikernel.args names wins: its --phone-display, or its --panel alone.
+        if (island.effective(java.util.Arrays.asList("--panel", "1170x2532@460")) != null)
+            throw new AssertionError("island under an explicit panel");
+        PhoneDisplay named = island.effective(java.util.Arrays.asList("--phone-display", "780x1688@2"));
+        if (named == null || named.island || !named.mode().equals("780x1688")) throw new AssertionError("island under --phone-display");
+        // One of this tall screen's own sizes, which the stock shape does not have.
+        PhoneDisplay tallScreen = new PhoneDisplay(390, 3, false, 1080, 2400);
+        named = tallScreen.withIsland().effective(java.util.Arrays.asList("--phone-display", tallScreen.spec()));
+        if (tallScreen.standard() || named == null || named.island || !named.spec().equals(tallScreen.spec()))
+            throw new AssertionError("island under a tall --phone-display");
+        // SpringBoard's fill (GuestFiles.island) goes by the display that boots, not by the switch.
+        checkFill(stock, false);
+        checkFill(stock, true, "--phone-display", "1179x2556@3");
+        checkFill(stock, false, "--phone-display", "780x1688@2");
+        checkFill(tallScreen, false);
+        checkFill(tallScreen, true, "--phone-display", "1179x2556@3");
+        checkFill(island, true);
+        checkFill(island, true, "--log", "trap");
+        checkFill(island, false, "--phone-display", "1170x2532@3");
+        checkFill(island, false, "--panel", "1170x2532@460");
+        checkFill(island, true, "--phone-display", "780x1688@2", "--phone-display", "1179x2556@3");
+        checkFill(island, false, "--phone-display", "1179x2556@3", "--phone-display", "780x1688@2");
+        checkFill(tallScreen.withIsland(), false, "--phone-display", tallScreen.spec());
         for (int w : PhoneDisplay.WIDTHS) {
             for (int side : new int[]{2600, 2670, 2800, 2801}) {
                 PhoneDisplay other = new PhoneDisplay(w, 3, false, 1200, side);
@@ -71,6 +101,13 @@ public final class PhoneDisplayTest {
             for (PhoneDisplay p : new PhoneDisplay[]{fast, full})
                 System.out.println(p.mode() + "@" + p.scale);
         }
+    }
+
+    private static void checkFill(PhoneDisplay chosen, boolean fill, String... args) {
+        PhoneDisplay boots = chosen.effective(java.util.Arrays.asList(args));
+        if (PhoneDisplay.island(boots) != fill
+                || fill && !boots.spec().equals("1179x2556@3"))
+            throw new AssertionError("fill of " + chosen.spec() + " with " + java.util.Arrays.toString(args));
     }
 
     private static void checkNativeRim() {

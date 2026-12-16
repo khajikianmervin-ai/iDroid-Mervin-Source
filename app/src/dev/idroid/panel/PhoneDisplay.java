@@ -5,10 +5,13 @@ package dev.idroid.panel;
 final class PhoneDisplay {
     static final String PREFS = "phone-display", WIDTH = "points", SCALE = "scale";
     static final String PIXEL_PERFECT = "pixel-perfect";
+    /** Settings' Dynamic Island: an iPhone 14 Pro's display, and fwprep island. */
+    static final String ISLAND = "island";
     static final int AUTO = -1;
     static final int[] WIDTHS = {320, 346, 390, 406, 460, 520};
     private final int shortSide, longSide;
     final int points, quality, scale, width, height;
+    final boolean island;
 
     PhoneDisplay(int requested, int quality) {
         this(requested, quality, false);
@@ -33,7 +36,27 @@ final class PhoneDisplay {
         float ratio = shortSide > 0 ? (float) longSide / shortSide : 0;
         if (ratio < 844f / 390 || ratio > 21f / 9) ratio = 844f / 390;
         height = 2 * Math.round(points * ratio / 2) * scale;
+        island = false;
     }
+
+    private PhoneDisplay(PhoneDisplay chosen) {
+        shortSide = chosen.shortSide;
+        longSide = chosen.longSide;
+        points = 393;
+        quality = scale = 3;
+        width = 1179;
+        height = 2556;
+        island = true;
+    }
+
+    /**
+     * The Dynamic Island's display on this screen: an iPhone 14 Pro's, 393 x 852 points at 3x,
+     * whatever the interface size chosen. ikernel turns the island on with it (kernel/iokit.cpp).
+     */
+    PhoneDisplay withIsland() { return new PhoneDisplay(this); }
+
+    /** Whether a boot with this display (effective's: null for the standard one or a --panel) has the island. */
+    static boolean island(PhoneDisplay effective) { return effective != null && effective.island; }
 
     String spec() { return mode() + "@" + scale; }
 
@@ -44,11 +67,13 @@ final class PhoneDisplay {
         return y;
     }
 
+    /** The display ikernel.args leaves in force: one it names wins over any choice, the island's too. */
     PhoneDisplay effective(java.util.List<String> args) {
         int i = args.lastIndexOf("--phone-display");
         if (i < 0 && args.contains("--panel")) return null;
         if (i < 0) return standard() ? null : this;
         if (i + 1 < args.size()) {
+            if (withIsland().spec().equals(args.get(i + 1))) return withIsland();
             for (int w : WIDTHS) for (int s = 2; s <= 3; s++) {
                 PhoneDisplay candidate = new PhoneDisplay(w, s);
                 if (candidate.spec().equals(args.get(i + 1))) return candidate;

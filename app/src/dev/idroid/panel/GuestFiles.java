@@ -22,14 +22,16 @@ import java.util.zip.ZipFile;
  * the root at every boot, so that they are always of the package's build: the speaker's
  * driver (guest/audio, scripts/build-audio.sh), which scripts/install-audio.sh puts there
  * from a computer, the installer and DNS daemons, and the optional camera provider.
- * The app also installs the managed preference for an 8-bit framebuffer.
+ * The app also installs the managed preference for an 8-bit framebuffer, and on the phone
+ * Settings' Dynamic Island (fwprep island).
  */
 final class GuestFiles {
     private static final String TAG = "iDroid";
 
     private GuestFiles() { }
 
-    static void install(Context c, File root, boolean enableCamera) {
+    /** island: the phone boots the Dynamic Island's display (PhoneDisplay.island). */
+    static void install(Context c, File root, boolean enableCamera, boolean island) {
         Device device = Device.current(c);
         if (device == Device.MAC) {
             copyCached(c, "assets/audio-mac/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
@@ -54,6 +56,31 @@ final class GuestFiles {
         timeZone(root, device);
         registry(c, root);
         if (enableCamera) camera(c, root);
+        if (device == Device.PHONE) island(c, root, island);
+    }
+
+    /**
+     * The Dynamic Island's fill: `fwprep island` sets SpringBoard's default for it
+     * (tools/fwprep/island.go), or puts back what it changed. The island itself comes with the
+     * display Kernel boots, so that decides here too, and not Settings' switch: ikernel.args can
+     * name another display than the switch's. Nothing runs for a root it never changed.
+     */
+    private static void island(Context c, File root, boolean on) {
+        if (!on && !new File(root, "private/var/idroid/island.json").exists()) return;
+        File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
+        if (!fwprep.exists()) return;
+        try {
+            Process p = new ProcessBuilder(fwprep.getPath(), "island", "-root", root.getPath(), "-on", on ? "yes" : "no")
+                    .redirectErrorStream(true)
+                    .redirectOutput(new File(root.getParentFile(), "fwprep-island.log"))
+                    .start();
+            if (!p.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)) p.destroy();
+            else if (p.exitValue() != 0) Log.w(TAG, "fwprep island failed (files/fwprep-island.log)");
+        } catch (IOException e) {
+            Log.w(TAG, "cannot set the Dynamic Island", e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     private static void camera(Context c, File root) {
