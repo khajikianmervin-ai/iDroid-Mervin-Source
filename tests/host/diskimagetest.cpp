@@ -10,12 +10,19 @@
 // - an eject leaves the mount table, moves the files and takes its volume out of the list of
 //   attached volumes under the list's lock, before deleting them: an attach that reuses the
 //   mount point meanwhile stays listed and is never moved away;
-// - a list that cannot be written is left whole.
+// - a list that cannot be written is left whole, and a boot removes a listed folder only when
+//   it still carries the attachment's token: never a folder made at that place since;
+// - an eject checks whether the volume is busy once it holds the list's lock: a file opened
+//   while it waited keeps the volume attached;
+// - an attach that fails leaves the empty mount point it was given as it was (a fake fwprep
+//   unpacks the image).
 //   scripts/test-host.sh
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -28,9 +35,11 @@
 #include <ctime>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "../../kernel/diskimage.h"
 #include "../../kernel/path.h"
+#include "../../kernel/proc.h"
 #include "../../kernel/shm.h"
 #include "../../kernel/trap.h"
 
@@ -153,6 +162,17 @@ static bool exists(const std::string& p) {
   return lstat(p.c_str(), &st) == 0;
 }
 
+// The attachment token attach gives a volume's folder (diskimage.cpp: kMarkAttr).
+static void mark(const std::string& dir, const char* token) {
+  if (setxattr(dir.c_str(), "user.idroid.volume", token, strlen(token), 0) != 0)
+    fatal("setxattr %s: %s", dir.c_str(), strerror(errno));
+}
+
+static ino_t inode(const std::string& p) {
+  struct stat st;
+  return lstat(p.c_str(), &st) == 0 ? st.st_ino : 0;
+}
+
 // The names in dir that start with prefix.
 static int count_prefixed(const std::string& dir, const char* prefix) {
   int n = 0;
@@ -203,7 +223,7 @@ static void test_reuse_during_eject(const std::string& top) {
     }
     if (trap::add_volume("/Volumes/Big", "idroid-dmg:Big", "Big", 0x1, "/Users/u/Big.dmg", 1, 3, 1 << 20, 0) < 0)
       fatal("add_volume Big");
-    write_list(top, vol + "\n");
+    write_list(top, "tbig " + vol + "\n");
 
     std::atomic<int> detached{-1};
     std::atomic<bool> ended{false};
@@ -222,7 +242,7 @@ static void test_reuse_during_eject(const std::string& top) {
       int fd = hold_list_lock(top);
       mkdir(vol.c_str(), 0755);
       int lf = open(list.c_str(), O_WRONLY | O_APPEND);
-      std::string line = vol + "\n";
+      std::string line = "tnew " + vol + "\n";
       if (lf < 0 || write(lf, line.data(), line.size()) < 0) fatal("append to the list");
       close(lf);
       close(fd);
@@ -234,7 +254,7 @@ static void test_reuse_during_eject(const std::string& top) {
       printf("the eject was too quick to see (%d files): again with more\n", files);
       continue;
     }
-    check(read_file(list).find(vol + "\n") != std::string::npos,
+    check(read_file(list).find("tnew " + vol + "\n") != std::string::npos,
           "an attach at the mount point during an eject's deletion stays listed");
     check(exists(vol), "the replacement's folder is kept");
     check(count_prefixed(volumes, ".idroid-detach-") == 0, "the eject's folder is gone");
@@ -252,7 +272,7 @@ static void test_eject_waits_for_lock(const std::string& top) {
   mkdir(vol.c_str(), 0755);  // an empty volume: an attach could rmdir it
   if (trap::add_volume("/Volumes/Empty", "idroid-dmg:Empty", "Empty", 0x1, "/Users/u/Empty.dmg", 1, 4, 1 << 20, 0) < 0)
     fatal("add_volume Empty");
-  write_list(top, vol + "\n");
+  write_list(top, "tempty " + vol + "\n");
   int fd = hold_list_lock(top);
   std::atomic<int> detached{-1};
   std::thread eject([&] { detached = diskimage::detach("/Volumes/Empty", true); });
@@ -272,7 +292,7 @@ static void test_list_write_fails(const std::string& top) {
   make_tree(vol);
   if (trap::add_volume("/Volumes/Vol2", "idroid-dmg:Vol2", "Vol2", 0x1, "/Users/u/Vol2.dmg", 1, 5, 1 << 20, 0) < 0)
     fatal("add_volume Vol2");
-  std::string before = other + "\n" + vol + "\n";
+  std::string before = "t3 " + other + "\nt4 " + vol + "\n";
   write_list(top, before);
   // The new list's place taken by a folder: it cannot be written.
   std::string blocker = top + "/attached-volumes.new";
@@ -282,6 +302,104 @@ static void test_list_write_fails(const std::string& top) {
   check(read_file(top + "/attached-volumes") == before, "the list that could not be written is whole");
   unlink((blocker + "/x").c_str());
   rmdir(blocker.c_str());
+  // The record left names the place: a folder of the user's made there since is not removed.
+  mkdir(vol.c_str(), 0755);
+  put_file(vol + "/mine", 10);
+  diskimage::boot();
+  check(exists(vol + "/mine"), "boot keeps a folder made where an eject's record was left");
+  unlink((vol + "/mine").c_str());
+  rmdir(vol.c_str());
+}
+
+// A file opened from another process while a non-forced eject waits for the list's lock keeps
+// the volume attached: the busy check is made under the lock. The eject runs in a child (in_use
+// looks at the guest's other processes); this process, in the process table, opens the file.
+static void test_busy_after_lock(const std::string& top) {
+  std::string volumes = top + "/root/Volumes", vol = volumes + "/Busy";
+  make_tree(vol);
+  if (trap::add_volume("/Volumes/Busy", "idroid-dmg:Busy", "Busy", 0x1, "/Users/u/Busy.dmg", 1, 6, 1 << 20, 0) < 0)
+    fatal("add_volume Busy");
+  int lock = hold_list_lock(top);
+  pid_t child = fork();
+  if (child == 0) {
+    close(lock);  // the parent's hold, not this process's: flock is per open file
+    int e = diskimage::detach("/Volumes/Busy", false);
+    _exit(e == 16 ? 0 : 1);  // EBUSY
+  }
+  usleep(300 * 1000);  // the eject waits for the lock
+  int open_file = open((vol + "/readme").c_str(), O_RDONLY);
+  close(lock);
+  int status = 0;
+  waitpid(child, &status, 0);
+  check(WIFEXITED(status) && WEXITSTATUS(status) == 0, "an eject refuses a volume made busy while it waited");
+  check(trap::is_volume("/Volumes/Busy") && exists(vol + "/readme"), "the busy volume stays attached");
+  close(open_file);
+  check(diskimage::detach("/Volumes/Busy", false) == 0 && !exists(vol), "once closed, it ejects");
+}
+
+// fwprep's stand-in: unpacks a volume named Fake of one file, as `fwprep dmg IMAGE DEST`.
+static std::string fake_fwprep(const std::string& top) {
+  const char* sh = access("/system/bin/sh", X_OK) == 0 ? "/system/bin/sh" : "/bin/sh";
+  const char* mk = access("/system/bin/mkdir", X_OK) == 0 ? "/system/bin/mkdir" : "/bin/mkdir";
+  std::string p = top + "/fwprep";
+  FILE* f = fopen(p.c_str(), "w");
+  if (!f) fatal("%s: %s", p.c_str(), strerror(errno));
+  fprintf(f, "#!%s\n%s -p \"$3/App.app\" || exit 1\necho data > \"$3/App.app/file\"\n"
+             "echo 'capacity 1048576 0'\necho 'volume Fake'\n", sh, mk);
+  fclose(f);
+  chmod(p.c_str(), 0755);
+  return p;
+}
+
+// An attach given an empty mount point that fails (the list cannot be written, the mount table
+// is full) leaves that folder as it was; one that succeeds takes its place, marked and listed.
+static void test_attach_mount_point(const std::string& top) {
+  std::string root = top + "/root", volumes = root + "/Volumes", mp = volumes + "/MP";
+  static std::string fwprep;
+  fwprep = fake_fwprep(top);
+  diskimage::g_fwprep = fwprep.c_str();
+  mkdir((root + "/Users").c_str(), 0755);
+  mkdir((root + "/Users/u").c_str(), 0755);
+  put_file(root + "/Users/u/Fake.dmg", 4096);
+  mkdir(mp.c_str(), 0700);
+  ino_t was = inode(mp);
+  char on[1024], msg[1024];
+
+  // The list cannot be written.
+  std::string blocker = top + "/attached-volumes.new";
+  mkdir(blocker.c_str(), 0755);
+  put_file(blocker + "/x", 1);
+  int e = diskimage::attach("/Users/u/Fake.dmg", "/Volumes/MP", true, on, sizeof on, msg, sizeof msg);
+  check(e != 0 && !trap::is_volume("/Volumes/MP"), "an attach whose volume cannot be listed fails");
+  check(inode(mp) == was && !exists(mp + "/App.app"), "the empty mount point it was given is as it was");
+  check(count_prefixed(volumes, ".idroid-attach-") == 0, "and its unpacked volume is gone");
+  unlink((blocker + "/x").c_str());
+  rmdir(blocker.c_str());
+
+  // The mount table is full.
+  std::vector<std::string> fillers;
+  for (int i = 0; i < 64; ++i) {
+    std::string on_i = "/Volumes/Filler" + std::to_string(i);
+    if (trap::add_volume(on_i.c_str(), "idroid-dmg:F", "F", 0x1, "/Users/u/F.dmg", 9, 100 + i, 1 << 20, 0) < 0) break;
+    fillers.push_back(on_i);
+  }
+  e = diskimage::attach("/Users/u/Fake.dmg", "/Volumes/MP", true, on, sizeof on, msg, sizeof msg);
+  check(e != 0 && !trap::is_volume("/Volumes/MP"), "an attach with the mount table full fails");
+  check(inode(mp) == was && !exists(mp + "/App.app"), "the empty mount point is put back as it was");
+  check(read_file(top + "/attached-volumes").find(mp) == std::string::npos, "and it is not listed");
+  for (const std::string& f : fillers) trap::remove_volume(f.c_str());
+
+  // It succeeds: the volume in the mount point's place, marked with the token it is listed with.
+  e = diskimage::attach("/Users/u/Fake.dmg", "/Volumes/MP", true, on, sizeof on, msg, sizeof msg);
+  check(e == 0 && strcmp(on, "/Volumes/MP") == 0 && trap::is_volume("/Volumes/MP"), "an attach at an empty mount point");
+  check(exists(mp + "/App.app/file") && count_prefixed(volumes, ".idroid-attach-") == 0, "the volume is in its place");
+  char token[64] = "";
+  ssize_t n = getxattr(mp.c_str(), "user.idroid.volume", token, sizeof token - 1);
+  if (n > 0) token[n] = 0;
+  check(n == 32 && read_file(top + "/attached-volumes").find(std::string(token) + " " + mp + "\n") != std::string::npos,
+        "it is marked and listed with the same token");
+  check(diskimage::detach("/Volumes/MP", true) == 0 && !exists(mp), "and ejects");
+  diskimage::g_fwprep = nullptr;
 }
 
 static void test_eject_and_boot(const std::string& top) {
@@ -307,12 +425,19 @@ static void test_eject_and_boot(const std::string& top) {
   make_tree(volumes + "/.idroid-detach-4242-0");
   make_tree(volumes + "/.idroid-attach-4243");
   make_tree(volumes + "/Old");
+  mark(volumes + "/Old", "t0ld");
   make_tree(volumes + "/Kept");
+  make_tree(volumes + "/Remade");  // listed, but a folder made there since: no token
+  make_tree(volumes + "/Other");   // listed with another token
+  mark(volumes + "/Other", "t0ther");
   FILE* list = fopen((top + "/attached-volumes").c_str(), "w");
   if (!list) fatal("attached-volumes: %s", strerror(errno));
-  fprintf(list, "%s/Volumes/Old\n", root.c_str());
+  fprintf(list, "t0ld %s/Volumes/Old\nt1 %s/Volumes/Remade\nt2 %s/Volumes/Other\n", root.c_str(), root.c_str(),
+          root.c_str());
   fclose(list);
   diskimage::boot();
+  check(exists(volumes + "/Remade/readme"), "boot leaves a listed place's folder without the token");
+  check(exists(volumes + "/Other/readme"), "boot leaves a listed place's folder with another token");
   check(!exists(volumes + "/.idroid-detach-4242-0"), "boot removes an eject that was cut short");
   check(!exists(volumes + "/.idroid-attach-4243"), "boot removes an attach that was cut short");
   check(!exists(volumes + "/Old"), "boot removes a volume left attached");
@@ -326,6 +451,7 @@ static void test_eject_and_boot(const std::string& top) {
 
 int main() {
   shm::init();
+  proc::init_first(getpid());  // the guest's process table: in_use looks at it
   test_mount_source();
 
   const char* dir = getenv("TMPDIR");
@@ -337,6 +463,8 @@ int main() {
   test_reuse_during_eject(top);
   test_eject_waits_for_lock(top);
   test_list_write_fails(top);
+  test_busy_after_lock(top);
+  test_attach_mount_point(top);
   std::string rm = std::string("rm -rf '") + top + "'";
   if (system(rm.c_str()) != 0) {}
 

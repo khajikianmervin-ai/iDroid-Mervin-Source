@@ -94,6 +94,9 @@ inline void mount_source(const char* name, char* out, size_t cap) {
 // These are called from traps, which run on the signal stack: their buffers stay in their own
 // frames (diskimage.cpp defines them noinline), not in their callers'.
 
+// The fwprep to read images with, instead of the one beside ikernel: for tests (null).
+extern const char* g_fwprep;
+
 // Attaches the image at guest path `image`. `mount_point`: where (a guest path), or null for
 // /Volumes/NAME. 0 and the mount point in `on` (an image attached already gives its
 // volume's), or a Darwin errno and a message in `error`.

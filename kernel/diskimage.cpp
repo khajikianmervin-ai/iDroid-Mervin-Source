@@ -9,8 +9,11 @@
 #include <signal.h>
 #include <spawn.h>
 #include <sys/file.h>
+#include <sys/random.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -47,6 +50,20 @@ constexpr int kMaxListed = 16;  // hdiutil info's and detach's look at the volum
 constexpr char kAttachPrefix[] = ".idroid-attach-";
 constexpr char kDetachPrefix[] = ".idroid-detach-";
 
+// An attached volume's folder carries its attachment's token (random, hex) in this xattr, and
+// the list of attached volumes has it beside the folder's path: a boot removes a listed folder
+// only when it still carries that token, never another folder made at that place since (a
+// record an eject could not take out of the list). user.idroid.*: no guest lists it.
+constexpr char kMarkAttr[] = "user.idroid.volume";
+constexpr size_t kTokenBytes = 16;
+
+bool make_token(char* out, size_t cap) {
+  unsigned char raw[kTokenBytes];
+  if (cap < 2 * kTokenBytes + 1 || getrandom(raw, sizeof raw, 0) != static_cast<ssize_t>(sizeof raw)) return false;
+  for (size_t i = 0; i < kTokenBytes; ++i) snprintf(out + 2 * i, 3, "%02x", raw[i]);
+  return true;
+}
+
 // The list of attached volumes' host paths, one a line, for the next boot to remove
 // (attached-volumes beside the root), and suffix's files beside it. On the heap: this runs on
 // the signal stack.
@@ -72,10 +89,10 @@ void unlock_list(int fd) {
   if (fd >= 0) close(fd);
 }
 
-// Adds `host` to the list (its lock held), or with remove takes it out: true when done. The
-// list is replaced whole (a new one renamed over it), so it is never seen half written, and
-// on a failure the one before stays.
-bool update_list(int lock, const char* host, bool remove) {
+// Adds `host` with its attachment's token to the list (its lock held), or with remove takes
+// it out: true when done. A line is "TOKEN PATH". The list is replaced whole (a new one
+// renamed over it), so it is never seen half written, and on a failure the one before stays.
+bool update_list(int lock, const char* token, const char* host, bool remove) {
   if (lock < 0) return false;
   std::string lf = list_path(""), tmp = list_path(".new"), all, out;
   int fd = open(lf.c_str(), O_RDONLY | O_CLOEXEC);
@@ -101,10 +118,11 @@ bool update_list(int lock, const char* host, bool remove) {
     size_t nl = all.find('\n', pos);
     if (nl == std::string::npos) nl = all.size();
     std::string_view line(all.data() + pos, nl - pos);
-    if (!line.empty() && line != host) out.append(line).push_back('\n');
+    size_t sp = line.find(' ');
+    if (sp != std::string_view::npos && line.substr(sp + 1) != host) out.append(line).push_back('\n');
     pos = nl + 1;
   }
-  if (!remove) out.append(host).push_back('\n');
+  if (!remove) out.append(token).append(" ").append(host).push_back('\n');
   fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
   if (fd < 0) return false;
   size_t done = 0;
@@ -131,9 +149,40 @@ int remove_one(const char* p, const struct stat*, int type, struct FTW*) {
 
 void remove_tree(const char* host) { nftw(host, remove_one, 32, FTW_DEPTH | FTW_PHYS); }
 
+// renameat2's: to must not be there, or from and to trade places.
+constexpr unsigned kNoReplace = 1, kExchange = 2;
+
+bool move(const char* from, const char* to, unsigned how) {
+  if (syscall(SYS_renameat2, AT_FDCWD, from, AT_FDCWD, to, how) == 0) return true;
+  // A file system without renameat2: what is not there yet can still be moved in.
+  struct stat st;
+  if (how == kNoReplace && (errno == ENOSYS || errno == EINVAL) && lstat(to, &st) != 0 && errno == ENOENT)
+    return rename(from, to) == 0;
+  return false;
+}
+
+// What is at a volume's place: 0 nothing, 1 an empty folder (a mount point made for it), -1
+// anything else (not to be taken).
+int place_kind(const char* host) {
+  struct stat st;
+  if (lstat(host, &st) != 0) return errno == ENOENT ? 0 : -1;
+  if (!S_ISDIR(st.st_mode)) return -1;
+  DIR* dir = opendir(host);
+  if (!dir) return -1;
+  int kind = 1;
+  while (dirent* e = readdir(dir))
+    if (strcmp(e->d_name, ".") != 0 && strcmp(e->d_name, "..") != 0) kind = -1;
+  closedir(dir);
+  return kind;
+}
+
 // fwprep beside ikernel: the app's libfwprep.so (its native libraries are ikernel's
 // directory), or a host build's fwprep.
 bool fwprep_path(char* out, size_t cap) {
+  if (g_fwprep) {
+    snprintf(out, cap, "%s", g_fwprep);
+    return access(out, X_OK) == 0;
+  }
   char exe[path::kMax];
   ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
   if (n <= 0) return false;
@@ -347,6 +396,8 @@ bool volumes_child(const char* guest) {
 
 }  // namespace
 
+const char* g_fwprep = nullptr;
+
 [[gnu::noinline]] int attach(const char* image, const char* mount_point, bool browse, char* on, size_t on_cap, char* error,
            size_t error_cap) {
   char img_host[path::kMax], img_guest[path::kMax];
@@ -399,13 +450,26 @@ bool volumes_child(const char* guest) {
   }
   for (char& c : name)
     if (c == '/') c = ':';
+  // The volume's folder marked as this attachment's (kMarkAttr), for a boot to know it.
+  char token[2 * kTokenBytes + 1];
+  if (!make_token(token, sizeof token) || lsetxattr(staging, kMarkAttr, token, strlen(token), 0) != 0) {
+    remove_tree(staging);
+    snprintf(error, error_cap, "the volume cannot be marked for its removal at the next boot");
+    return d::EIO_;
+  }
 
   // Where: the mount point asked for (made, or an empty folder), or /Volumes/NAME, NAME 1, ...
-  // Listed before it is there (a boot removes it if this is cut short), all under the list's
-  // lock until the mount table has it (lock_list).
-  char target_guest[path::kMax], target_host[path::kMax];
-  bool placed = false, unrecorded = false;
+  // All under the list's lock until the mount table has it (lock_list), listed before it is
+  // there (a boot removes it if this is cut short). An empty folder there trades places with
+  // the volume's (renameat2), not removed first: a failure puts it back as it was.
   int list = lock_list();
+  if (list < 0) {
+    remove_tree(staging);
+    snprintf(error, error_cap, "the list of attached volumes cannot be locked");
+    return d::EIO_;
+  }
+  char target_guest[path::kMax], target_host[path::kMax];
+  bool placed = false, unrecorded = false, exchanged = false;
   for (int i = 0; i < 100 && !placed && !unrecorded; ++i) {
     if (mount_point) {
       if (i) break;
@@ -420,19 +484,19 @@ bool volumes_child(const char* guest) {
     // Only in /Volumes: what is mounted elsewhere would be left behind by a reboot's cleanup.
     if (!volumes_child(canonical)) break;
     if (trap::is_volume(canonical)) continue;
-    rmdir(target_host);  // an empty folder: a mount point's
-    struct stat there;
-    if (lstat(target_host, &there) == 0) continue;  // something else (an eject still leaving)
+    int kind = place_kind(target_host);
+    if (kind < 0) continue;  // something else is there (an eject still leaving, a folder)
     // Not attached unless a boot would remove it.
-    if (!update_list(list, target_host, false)) {
+    if (!update_list(list, token, target_host, false)) {
       unrecorded = true;
       break;
     }
-    if (rename(staging, target_host) == 0) {
+    if (move(staging, target_host, kind == 1 ? kExchange : kNoReplace)) {
       snprintf(target_guest, sizeof target_guest, "%s", canonical);
+      exchanged = kind == 1;
       placed = true;
     } else {
-      update_list(list, target_host, true);
+      update_list(list, nullptr, target_host, true);
     }
   }
   if (!placed) {
@@ -455,20 +519,23 @@ bool volumes_child(const char* guest) {
   // them crossed out), and Finder takes no volume whose getattrlist says HFS+.
   if (trap::add_volume(target_guest, from.c_str(), name.c_str(), kVolumeFlags | (browse ? 0 : kDontBrowse),
                        img_guest, st.st_dev, st.st_ino, size, free) < 0) {
-    // Out of the mount point under the lock, as an eject: then deleted.
-    if (rename(target_host, staging) == 0) {
-      update_list(list, target_host, true);
+    // Back as it was, under the lock: the mount point's empty folder (traded back) or none,
+    // the volume's folder at staging. Then deleted.
+    if (exchanged ? move(staging, target_host, kExchange) : move(target_host, staging, kNoReplace)) {
+      update_list(list, nullptr, target_host, true);
       unlock_list(list);
       remove_tree(staging);
     } else {
       remove_tree(target_host);
-      update_list(list, target_host, true);
+      update_list(list, nullptr, target_host, true);
       unlock_list(list);
     }
     snprintf(error, error_cap, "%s", strlen(target_guest) >= kMountPointMax ? "the volume's name is too long"
                                                                              : "too many disk images attached");
     return d::EBUSY_;
   }
+  // The empty folder the mount point was, now at staging: replaced by the volume's.
+  if (exchanged) rmdir(staging);
   unlock_list(list);
   logf("ikernel: disk image %s attached at %s", img_guest, target_guest);
   snprintf(on, on_cap, "%s", target_guest);
@@ -477,18 +544,25 @@ bool volumes_child(const char* guest) {
 
 [[gnu::noinline]] int detach(const char* on, bool force) {
   char host[path::kMax];
-  if (path::resolve(on, false, host) != 0 || !trap::is_volume(on)) return d::EINVAL_;
+  if (path::resolve(on, false, host) != 0) return d::EINVAL_;
+  // All under the list's lock (lock_list): what is mounted at `on`, whether it is busy, its
+  // leaving the mount table and its mount point, and the list changed to match. No attach
+  // takes the mount point in the middle, and nothing opened while this waited for the lock
+  // is missed. Then its files are deleted. Into a hidden folder of /Volumes beside it (the
+  // guest's root: a system's deletion takes it too), which the next boot removes if this is
+  // cut short (the guest powered off).
+  int list = lock_list();
+  if (list < 0) return d::EIO_;
+  if (!trap::is_volume(on)) {
+    unlock_list(list);
+    return d::EINVAL_;
+  }
   // Busy, as a mounted volume is: its files would go from under the programs using them.
   if (!force && in_use(host)) {
+    unlock_list(list);
     logf("ikernel: disk image volume %s busy: not detached", on);
     return d::EBUSY_;
   }
-  // Out of the mount table and of its mount point, with the list changed to match, under the
-  // list's lock (lock_list): no attach takes the mount point in the middle. Then its files are
-  // deleted. Into a hidden folder of /Volumes beside it (the guest's root: a system's deletion
-  // takes it too), which the next boot removes if this is cut short (the guest powered off).
-  int list = lock_list();
-  if (list < 0) return d::EIO_;
   if (!trap::remove_volume(on)) {
     unlock_list(list);
     return d::EINVAL_;
@@ -500,14 +574,15 @@ bool volumes_child(const char* guest) {
     snprintf(slash + 1, sizeof gone - static_cast<size_t>(slash + 1 - gone), "%s%d-%u", kDetachPrefix,
              static_cast<int>(getpid()), detaches.fetch_add(1, std::memory_order_relaxed));
   }
-  // A record left (the list could not be written) only names a folder for a boot to remove.
+  // A record left (the list could not be written) is harmless: a boot removes only a folder
+  // that still carries the record's token (kMarkAttr), and this one is gone.
   if (strcmp(gone, host) != 0 && rename(host, gone) == 0) {
-    update_list(list, host, true);
+    update_list(list, nullptr, host, true);
     unlock_list(list);
     remove_tree(gone);
   } else {
     remove_tree(host);  // in place: no attach takes the mount point until it is gone
-    update_list(list, host, true);
+    update_list(list, nullptr, host, true);
     unlock_list(list);
   }
   logf("ikernel: disk image volume %s detached", on);
@@ -714,13 +789,26 @@ void boot() {
   std::string lf = list_path("");
   unlink(list_path(".new").c_str());  // a list change cut short: the list before it stands
   if (FILE* f = fopen(lf.c_str(), "re")) {
-    char line[path::kMax];
-    while (fgets(line, sizeof line, f)) {
+    char* line = nullptr;
+    size_t cap = 0;
+    while (getline(&line, &cap, f) > 0) {
       line[strcspn(line, "\n")] = 0;
-      // Only what is in the guest's /Volumes.
-      if (strncmp(line, path::root(), rl) == 0 && volumes_child(line + rl) && !strstr(line, "/../"))
-        remove_tree(line);
+      // "TOKEN PATH": only what is in the guest's /Volumes, and only the folder that still
+      // carries the token (kMarkAttr), not one made at that place since.
+      char* sp = strchr(line, ' ');
+      if (!sp) continue;
+      *sp = 0;
+      const char* token = line;
+      const char* p = sp + 1;
+      if (strncmp(p, path::root(), rl) != 0 || !volumes_child(p + rl) || strstr(p, "/../")) continue;
+      char mark[2 * kTokenBytes + 1];
+      ssize_t n = lgetxattr(p, kMarkAttr, mark, sizeof mark - 1);
+      if (n > 0 && static_cast<size_t>(n) == strlen(token) && memcmp(mark, token, static_cast<size_t>(n)) == 0)
+        remove_tree(p);
+      else if (n >= 0 || errno != ENOENT)
+        logf("ikernel: %s: not the disk image volume attached there: left", p);
     }
+    free(line);
     fclose(f);
     unlink(lf.c_str());
   }
