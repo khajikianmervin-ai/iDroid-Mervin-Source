@@ -2409,21 +2409,17 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_bsdthread_ctl: {
       // (cmd, arg1, arg2, arg3): Darwin bsd/pthread/bsdthread_private.h commands.
       switch (a[0]) {
-        case 0x010: {  // BSDTHREAD_CTL_SET_QOS(kport, tsd_priority_addr, 0)
-          if (a[2] && vm::range_in_guest(a[2], 4)) {
-            uint32_t pp = 0;
-            memcpy(&pp, gp<void>(a[2]), 4);
-            threads::bsdthread_ctl_set_qos(static_cast<uint32_t>(a[1]), pp);
-          }
-          return Sys::ok();
-        }
+        case 0x010:  // BSDTHREAD_CTL_SET_QOS (retired in XNU)
+        case 0x401:  // BSDTHREAD_CTL_QOS_DISPATCH_ASYNCHRONOUS_OVERRIDE_ADD (retired in XNU)
+        case 0x402:  // BSDTHREAD_CTL_QOS_DISPATCH_ASYNCHRONOUS_OVERRIDE_RESET (retired in XNU)
+          return Sys::fail(d::ENOTSUP_);
         case 0x020:  // BSDTHREAD_CTL_GET_QOS(kport, 0, 0)
           return Sys::ok(threads::bsdthread_ctl_get_qos(static_cast<uint32_t>(a[1])));
         case 0x040:  // BSDTHREAD_CTL_QOS_OVERRIDE_START(kport, priority, resource)
-          threads::bsdthread_ctl_qos_override_start(static_cast<uint32_t>(a[1]), a[2]);
+          threads::bsdthread_ctl_qos_override_start(static_cast<uint32_t>(a[1]), a[2], a[3]);
           return Sys::ok();
         case 0x080:  // BSDTHREAD_CTL_QOS_OVERRIDE_END(kport, resource, 0)
-          threads::bsdthread_ctl_qos_override_end(static_cast<uint32_t>(a[1]));
+          threads::bsdthread_ctl_qos_override_end(static_cast<uint32_t>(a[1]), a[2]);
           return Sys::ok();
         case 0x100:  // BSDTHREAD_CTL_SET_SELF(priority, voucher, flags)
           threads::bsdthread_ctl_set_self(a[1], a[3]);
@@ -2432,11 +2428,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           threads::bsdthread_ctl_qos_override_reset();
           return Sys::ok();
         case 0x400:  // BSDTHREAD_CTL_QOS_OVERRIDE_DISPATCH(kport, priority, resource)
-        case 0x401:  // BSDTHREAD_CTL_QOS_DISPATCH_ASYNCHRONOUS_OVERRIDE_ADD(kport, priority, resource)
           threads::bsdthread_ctl_qos_override_dispatch(static_cast<uint32_t>(a[1]), a[2]);
-          return Sys::ok();
-        case 0x402:  // BSDTHREAD_CTL_QOS_DISPATCH_ASYNCHRONOUS_OVERRIDE_RESET(allow_reset_all, resource, 0)
-          threads::bsdthread_ctl_qos_override_dispatch_reset();
           return Sys::ok();
         case 0x800: {  // BSDTHREAD_CTL_QOS_MAX_PARALLELISM
           if (a[3] != 0) return Sys::fail(d::EINVAL_);

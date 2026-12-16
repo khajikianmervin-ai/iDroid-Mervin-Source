@@ -123,7 +123,7 @@ struct Proc {
   int32_t asid;                   // audit session id (default 100000, inherited)
   bool task_gone;                 // its task (port space) has been destroyed
   bool sandboxed;                 // a sandbox profile was applied to it (inherited); see set_sandboxed
-  std::atomic<uint8_t> bg_clamp;     // 4-bit source mask (qos_policy::kBg*); nonzero clamps to BG/E-cores
+  std::atomic<uint8_t> bg_clamp;     // 6-bit source mask (qos_policy::kBg*); nonzero clamps to BG/E-cores
   std::atomic<uint8_t> darwin_role;  // PRIO_DARWIN_ROLE_* (0 = DEFAULT)
   uint32_t child_exited;          // nonzero when a child exited (for lock-free SIGCHLD autoreap)
   char container[512];            // sandbox data container path, if containerized
@@ -1041,12 +1041,15 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     }
     if (spawn_sandbox) self().sandboxed = true;
     // Reset role and process-wide BG mask on SETEXEC, then apply the new image's apptype bit.
-    self().darwin_role.store(0, std::memory_order_release);
-    const uint8_t new_bg =
-        (have_apptype && qos_policy::decode_spawn_apptype_bg(spawn_apptype))
-            ? qos_policy::kBgProcess
-            : 0;
-    self().bg_clamp.store(new_bg, std::memory_order_release);
+    {
+      shm::Hold h(g->lock);
+      self().darwin_role.store(0, std::memory_order_release);
+      const uint8_t new_bg =
+          (have_apptype && qos_policy::decode_spawn_apptype_bg(spawn_apptype))
+              ? qos_policy::kBgSpawn
+              : 0;
+      self().bg_clamp.store(new_bg, std::memory_order_release);
+    }
     if (spawn_container[0]) {
       shm::Hold h(g->lock);
       snprintf(self().container, sizeof self().container, "%s", spawn_container);
@@ -1080,7 +1083,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     p.sandboxed = self().sandboxed || spawn_sandbox;
     p.bg_clamp.store(
         have_apptype && qos_policy::decode_spawn_apptype_bg(spawn_apptype)
-            ? qos_policy::kBgProcess
+            ? qos_policy::kBgSpawn
             : 0,
         std::memory_order_relaxed);
     p.darwin_role.store(0, std::memory_order_relaxed);
@@ -2130,23 +2133,23 @@ bool bg_clamp_self() { return g && self().bg_clamp.load(std::memory_order_relaxe
 int bg_clamp_of(int32_t pid) {
   if (!g) return 0;
   if (pid == 0)
-    return (self().bg_clamp.load(std::memory_order_acquire) & qos_policy::kBgProcess) ? 1 : 0;
+    return (self().bg_clamp.load(std::memory_order_acquire) & qos_policy::kBgProcessAny) ? 1 : 0;
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
   if (!p || p->exited) return -1;
-  return (p->bg_clamp.load(std::memory_order_acquire) & qos_policy::kBgProcess) ? 1 : 0;
+  return (p->bg_clamp.load(std::memory_order_acquire) & qos_policy::kBgProcessAny) ? 1 : 0;
 }
 
 int set_bg_clamp(int32_t pid, bool on) {
   if (!g) return 0;
-  if (pid == 0) {
-    update_bg_bit(self().bg_clamp, qos_policy::kBgProcess, on);
+  if (pid == 0 || pid == self().pid) {
+    update_bg_bit(self().bg_clamp, qos_policy::kBgProcessSelf, on);
     return 0;
   }
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
   if (!p || p->exited) return d::ESRCH_;
-  update_bg_bit(p->bg_clamp, qos_policy::kBgProcess, on);
+  update_bg_bit(p->bg_clamp, qos_policy::kBgProcessExt, on);
   return 0;
 }
 
@@ -2164,13 +2167,8 @@ int set_darwin_role(int32_t pid, int32_t role) {
   if (!g) return 0;
   const uint8_t r = static_cast<uint8_t>(role);
   const bool bg = qos_policy::decode_darwin_role_bg(role);
-  if (pid == 0) {
-    self().darwin_role.store(r, std::memory_order_release);
-    update_bg_bit(self().bg_clamp, qos_policy::kBgRole, bg);
-    return 0;
-  }
   shm::Hold h(g->lock);
-  Proc* p = by_pid(pid);
+  Proc* p = (pid == 0) ? &self() : by_pid(pid);
   if (!p || p->exited) return d::ESRCH_;
   p->darwin_role.store(r, std::memory_order_release);
   update_bg_bit(p->bg_clamp, qos_policy::kBgRole, bg);

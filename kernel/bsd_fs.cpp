@@ -1741,8 +1741,17 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         }
         threads::qos_nice_background(prio == qos_policy::kPrioDarwinBg);
       } else if (which == qos_policy::kPrioDarwinProcess) {
-        if (!qos_policy::valid_darwin_bg_prio(prio)) {
+        if (!qos_policy::valid_darwin_process_prio(prio)) {
           *out = Sys::fail(d::EINVAL_);
+          return true;
+        }
+        if (prio == qos_policy::kPrioDarwinNonUi) {
+          // XNU accepts PRIO_DARWIN_NONUI as a compatibility no-op after resolving the PID.
+          if (who != 0 && proc::bg_clamp_of(who) < 0) {
+            *out = Sys::fail(d::ESRCH_);
+            return true;
+          }
+          *out = Sys::ok();
           return true;
         }
         int err = proc::set_bg_clamp(who, prio == qos_policy::kPrioDarwinBg);

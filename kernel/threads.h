@@ -59,14 +59,12 @@ void qos_nice_on_exec(uint32_t thread_port);
 void qos_nice_register_port(uint32_t thread_port);
 
 // Darwin bsdthread_ctl QoS and override handlers (kernel/bsd.cpp).
-void bsdthread_ctl_set_qos(uint32_t kport, uint32_t pthread_priority);
 uint32_t bsdthread_ctl_get_qos(uint32_t kport);
-void bsdthread_ctl_qos_override_start(uint32_t kport, uint64_t pthread_priority);
-void bsdthread_ctl_qos_override_end(uint32_t kport);
+void bsdthread_ctl_qos_override_start(uint32_t kport, uint64_t pthread_priority, uint64_t resource);
+void bsdthread_ctl_qos_override_end(uint32_t kport, uint64_t resource);
 void bsdthread_ctl_set_self(uint64_t pthread_priority, uint64_t flags);
 void bsdthread_ctl_qos_override_reset();
 void bsdthread_ctl_qos_override_dispatch(uint32_t kport, uint64_t pthread_priority);
-void bsdthread_ctl_qos_override_dispatch_reset();
 
 // The workqueue kqueue has deliverable events: make sure a worker will collect them.
 void kevent_request(bool manager);

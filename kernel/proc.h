@@ -218,11 +218,11 @@ trap::Sys suspend_resume(int32_t pid, bool suspend);
 // task_suspend/task_resume on a task port (MIG), by task index.
 int task_suspend_resume(int task, bool suspend);
 
-// Process-wide Darwin background clamp (4-bit source mask: PRIO_DARWIN_PROCESS /
-// DAEMON_BACKGROUND, PRIO_DARWIN_ROLE, TASK_SUPPRESSION_POLICY, TASK_BASE_QOS_POLICY).
+// Process-wide Darwin background clamp (6-bit source mask: DAEMON_BACKGROUND,
+// PRIO_DARWIN_PROCESS self/ext, PRIO_DARWIN_ROLE, TASK_SUPPRESSION_POLICY, TASK_BASE_QOS_POLICY).
 bool bg_clamp_self();
 int bg_clamp_of(int32_t pid);                    // 0 or 1 (PRIO_DARWIN_PROCESS), or -1 if ESRCH
-int set_bg_clamp(int32_t pid, bool on);          // updates kBgProcess; 0 or Darwin errno
+int set_bg_clamp(int32_t pid, bool on);          // updates kBgProcessSelf/Ext; 0 or Darwin errno
 int darwin_role_of(int32_t pid);                 // PRIO_DARWIN_ROLE_*, or -1 if ESRCH
 int set_darwin_role(int32_t pid, int32_t role);  // updates darwin_role + kBgRole; 0 or Darwin errno
 
