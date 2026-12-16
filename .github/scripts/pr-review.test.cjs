@@ -507,6 +507,17 @@ test('rejects code reviewed after a skipped approach', () => {
     assert.throws(() => validateResult(JSON.stringify(value)), /rejected or skipped stage/);
 });
 
+test('publishes a request for a screenshot that cites no evidence of its own', async t => {
+    const h = harness(t);
+    await h.prepare();
+    const value = result('pass', 'needs_evidence');
+    value.approach.evidence = [];
+    value.questions = ['Please add a screenshot of the new Settings row on a device.'];
+    await h.publish(value);
+    assert.equal(h.state.outputs.published, 'true');
+    assert.equal(h.state.outputs.verdict, 'needs_evidence');
+});
+
 for (const [requirement, approach, severity, key] of [
     ['pass', 'pass', 'Minor', 'pass'],
     ['pass', 'pass', 'Major', 'needs_changes'],

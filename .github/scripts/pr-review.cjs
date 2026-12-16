@@ -290,7 +290,7 @@ function validateAssessment(value, label, allowSkipped) {
         if (value.evidence.length || value.suggestions.length) {
             throw new Error(`${label}: a skipped stage cannot contain evidence or suggestions`);
         }
-    } else if (value.status !== 'needs_clarification' && value.evidence.length === 0) {
+    } else if (['pass', 'needs_changes'].includes(value.status) && value.evidence.length === 0) {
         throw new Error(`${label}: a decision requires evidence`);
     }
     if (value.status === 'needs_changes' && value.suggestions.length === 0) {
