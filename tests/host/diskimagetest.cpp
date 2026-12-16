@@ -7,8 +7,10 @@
 // - an eject moves the volume's files into a hidden folder of /Volumes before deleting them,
 //   and a boot removes such a folder that an eject cut short (the guest powered off during
 //   the deletion), as it does an attach's staging folder and the volumes still attached;
-// - an eject takes its volume out of the list of attached volumes when it moves the files,
-//   not after deleting them: an attach that reuses the mount point meanwhile stays listed.
+// - an eject leaves the mount table, moves the files and takes its volume out of the list of
+//   attached volumes under the list's lock, before deleting them: an attach that reuses the
+//   mount point meanwhile stays listed and is never moved away;
+// - a list that cannot be written is left whole.
 //   scripts/test-host.sh
 #include <dirent.h>
 #include <fcntl.h>
@@ -22,6 +24,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <atomic>
+#include <ctime>
 #include <string>
 #include <thread>
 
@@ -170,6 +174,20 @@ static std::string read_file(const std::string& p) {
   return all;
 }
 
+// The lock attaches and ejects hold (diskimage.cpp: lock_list), as another process holds it.
+static int hold_list_lock(const std::string& top) {
+  int fd = open((top + "/attached-volumes.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+  if (fd < 0 || flock(fd, LOCK_EX) != 0) fatal("attached-volumes.lock: %s", strerror(errno));
+  return fd;
+}
+
+static void write_list(const std::string& top, const std::string& content) {
+  FILE* l = fopen((top + "/attached-volumes").c_str(), "w");
+  if (!l) fatal("attached-volumes: %s", strerror(errno));
+  fputs(content.c_str(), l);
+  fclose(l);
+}
+
 // While an eject deletes a large volume, another attach takes its mount point and lists it
 // (as attach does: under the list's lock). The eject must not take that record out.
 static void test_reuse_during_eject(const std::string& top) {
@@ -185,30 +203,33 @@ static void test_reuse_during_eject(const std::string& top) {
     }
     if (trap::add_volume("/Volumes/Big", "idroid-dmg:Big", "Big", 0x1, "/Users/u/Big.dmg", 1, 3, 1 << 20, 0) < 0)
       fatal("add_volume Big");
-    FILE* l = fopen(list.c_str(), "w");
-    if (!l) fatal("%s: %s", list.c_str(), strerror(errno));
-    fprintf(l, "%s\n", vol.c_str());
-    fclose(l);
+    write_list(top, vol + "\n");
 
-    int detached = -1;
-    std::thread eject([&] { detached = diskimage::detach("/Volumes/Big", true); });
-    // The mount point free while the eject's folder is still being deleted: the window.
+    std::atomic<int> detached{-1};
+    std::atomic<bool> ended{false};
+    std::thread eject([&] {
+      detached = diskimage::detach("/Volumes/Big", true);
+      ended = true;
+    });
+    // The mount point free while the eject's folder is still being deleted: the window. Not
+    // waited for past the eject's end, or a bound (a broken eject that never moves it).
     bool in_window = false;
-    while (!(in_window = !exists(vol) && count_prefixed(volumes, ".idroid-detach-") > 0)) {
-      if (!exists(vol) && count_prefixed(volumes, ".idroid-detach-") == 0) break;  // missed it
+    for (time_t deadline = time(nullptr) + 30; !ended && time(nullptr) < deadline;) {
+      if ((in_window = !exists(vol) && count_prefixed(volumes, ".idroid-detach-") > 0)) break;
     }
     if (in_window) {
       // The replacement attach: its folder at the mount point, listed under the lock.
-      int fd = open(list.c_str(), O_RDWR | O_CREAT, 0600);
-      flock(fd, LOCK_EX);
+      int fd = hold_list_lock(top);
       mkdir(vol.c_str(), 0755);
+      int lf = open(list.c_str(), O_WRONLY | O_APPEND);
       std::string line = vol + "\n";
-      lseek(fd, 0, SEEK_END);
-      if (write(fd, line.data(), line.size()) < 0) {}
+      if (lf < 0 || write(lf, line.data(), line.size()) < 0) fatal("append to the list");
+      close(lf);
       close(fd);
     }
     eject.join();
     check(detached == 0, "the large volume is ejected");
+    if (detached != 0) return;
     if (!in_window) {
       printf("the eject was too quick to see (%d files): again with more\n", files);
       continue;
@@ -221,6 +242,46 @@ static void test_reuse_during_eject(const std::string& top) {
     return;
   }
   check(false, "an eject's deletion was seen in progress");
+}
+
+// An eject leaves the mount table only once it holds the list's lock: while an attach holds it
+// (here, about to take an empty mount point), the volume is still there, so the attach sees it
+// attached and goes elsewhere, and the eject never moves the attach's volume away.
+static void test_eject_waits_for_lock(const std::string& top) {
+  std::string volumes = top + "/root/Volumes", vol = volumes + "/Empty";
+  mkdir(vol.c_str(), 0755);  // an empty volume: an attach could rmdir it
+  if (trap::add_volume("/Volumes/Empty", "idroid-dmg:Empty", "Empty", 0x1, "/Users/u/Empty.dmg", 1, 4, 1 << 20, 0) < 0)
+    fatal("add_volume Empty");
+  write_list(top, vol + "\n");
+  int fd = hold_list_lock(top);
+  std::atomic<int> detached{-1};
+  std::thread eject([&] { detached = diskimage::detach("/Volumes/Empty", true); });
+  usleep(300 * 1000);
+  check(trap::is_volume("/Volumes/Empty") && exists(vol) && detached == -1,
+        "an eject waits for the list's lock before it leaves the mount table");
+  close(fd);
+  eject.join();
+  check(detached == 0 && !trap::is_volume("/Volumes/Empty") && !exists(vol), "then it ejects");
+  check(read_file(top + "/attached-volumes").empty(), "and its record is gone");
+}
+
+// A list that cannot be written is left as it was (never half written), and an eject still
+// ejects: the record left only names a folder for the next boot to remove.
+static void test_list_write_fails(const std::string& top) {
+  std::string volumes = top + "/root/Volumes", vol = volumes + "/Vol2", other = volumes + "/Other";
+  make_tree(vol);
+  if (trap::add_volume("/Volumes/Vol2", "idroid-dmg:Vol2", "Vol2", 0x1, "/Users/u/Vol2.dmg", 1, 5, 1 << 20, 0) < 0)
+    fatal("add_volume Vol2");
+  std::string before = other + "\n" + vol + "\n";
+  write_list(top, before);
+  // The new list's place taken by a folder: it cannot be written.
+  std::string blocker = top + "/attached-volumes.new";
+  mkdir(blocker.c_str(), 0755);
+  put_file(blocker + "/x", 1);
+  check(diskimage::detach("/Volumes/Vol2", true) == 0 && !exists(vol), "an eject with an unwritable list ejects");
+  check(read_file(top + "/attached-volumes") == before, "the list that could not be written is whole");
+  unlink((blocker + "/x").c_str());
+  rmdir(blocker.c_str());
 }
 
 static void test_eject_and_boot(const std::string& top) {
@@ -274,6 +335,8 @@ int main() {
   if (!mkdtemp(top)) fatal("mkdtemp %s: %s", top, strerror(errno));
   test_eject_and_boot(top);
   test_reuse_during_eject(top);
+  test_eject_waits_for_lock(top);
+  test_list_write_fails(top);
   std::string rm = std::string("rm -rf '") + top + "'";
   if (system(rm.c_str()) != 0) {}
 

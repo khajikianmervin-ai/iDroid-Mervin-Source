@@ -47,18 +47,24 @@ constexpr int kMaxListed = 16;  // hdiutil info's and detach's look at the volum
 constexpr char kAttachPrefix[] = ".idroid-attach-";
 constexpr char kDetachPrefix[] = ".idroid-detach-";
 
-void list_file(char* out, size_t cap) { snprintf(out, cap, "%s/../attached-volumes", path::root()); }
+// The list of attached volumes' host paths, one a line, for the next boot to remove
+// (attached-volumes beside the root), and suffix's files beside it. On the heap: this runs on
+// the signal stack.
+std::string list_path(const char* suffix) { return std::string(path::root()) + "/../attached-volumes" + suffix; }
 
-// The list of attached volumes' host paths, one a line, for the next boot to remove. Held
-// (flock: every process's attaches and ejects) while a volume's folder comes to or leaves its
-// mount point and the list is changed to match, so that an eject never takes out the record
-// of a volume attached at the same place meanwhile. -1: there is no list to keep.
-// On the heap: this runs on the signal stack.
+// The list's lock (flock of attached-volumes.lock: every process's attaches and ejects), held
+// while a volume enters or leaves the mount table and its folder comes to or leaves its mount
+// point, and the list is changed to match: an eject never takes out the record of, or moves
+// away, a volume attached at the same place meanwhile. -1: it cannot be had.
 int lock_list() {
-  std::string lf(path::kMax, '\0');
-  list_file(lf.data(), lf.size());
-  int fd = open(lf.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-  if (fd >= 0) flock(fd, LOCK_EX);
+  int fd = open(list_path(".lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+  if (fd < 0) return -1;
+  int r;
+  while ((r = flock(fd, LOCK_EX)) != 0 && errno == EINTR) {}
+  if (r != 0) {
+    close(fd);
+    return -1;
+  }
   return fd;
 }
 
@@ -66,12 +72,30 @@ void unlock_list(int fd) {
   if (fd >= 0) close(fd);
 }
 
-// Adds `host` to the list held, or with remove takes it out.
-void update_list(int fd, const char* host, bool remove) {
-  if (fd < 0) return;
-  std::string all, out, buf(4096, '\0');
-  for (ssize_t n; (n = pread(fd, buf.data(), buf.size(), static_cast<off_t>(all.size()))) > 0;)
-    all.append(buf.data(), static_cast<size_t>(n));
+// Adds `host` to the list (its lock held), or with remove takes it out: true when done. The
+// list is replaced whole (a new one renamed over it), so it is never seen half written, and
+// on a failure the one before stays.
+bool update_list(int lock, const char* host, bool remove) {
+  if (lock < 0) return false;
+  std::string lf = list_path(""), tmp = list_path(".new"), all, out;
+  int fd = open(lf.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd >= 0) {
+    std::string buf(4096, '\0');
+    for (;;) {
+      ssize_t n = read(fd, buf.data(), buf.size());
+      if (n > 0) {
+        all.append(buf.data(), static_cast<size_t>(n));
+      } else if (n == 0) {
+        break;
+      } else if (errno != EINTR) {
+        close(fd);
+        return false;
+      }
+    }
+    close(fd);
+  } else if (errno != ENOENT) {
+    return false;
+  }
   size_t pos = 0;
   while (pos < all.size()) {
     size_t nl = all.find('\n', pos);
@@ -81,7 +105,22 @@ void update_list(int fd, const char* host, bool remove) {
     pos = nl + 1;
   }
   if (!remove) out.append(host).push_back('\n');
-  if (ftruncate(fd, 0) == 0 && pwrite(fd, out.data(), out.size(), 0) < 0) {}
+  fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+  if (fd < 0) return false;
+  size_t done = 0;
+  while (done < out.size()) {
+    ssize_t n = write(fd, out.data() + done, out.size() - done);
+    if (n > 0) done += static_cast<size_t>(n);
+    else if (n < 0 && errno == EINTR) continue;
+    else break;
+  }
+  bool ok = done == out.size() && fsync(fd) == 0;
+  if (close(fd) != 0) ok = false;
+  if (!ok || rename(tmp.c_str(), lf.c_str()) != 0) {
+    unlink(tmp.c_str());
+    return false;
+  }
+  return true;
 }
 
 int remove_one(const char* p, const struct stat*, int type, struct FTW*) {
@@ -365,9 +404,9 @@ bool volumes_child(const char* guest) {
   // Listed before it is there (a boot removes it if this is cut short), all under the list's
   // lock until the mount table has it (lock_list).
   char target_guest[path::kMax], target_host[path::kMax];
-  bool placed = false;
+  bool placed = false, unrecorded = false;
   int list = lock_list();
-  for (int i = 0; i < 100 && !placed; ++i) {
+  for (int i = 0; i < 100 && !placed && !unrecorded; ++i) {
     if (mount_point) {
       if (i) break;
       snprintf(target_guest, sizeof target_guest, "%s", mount_point);
@@ -384,7 +423,11 @@ bool volumes_child(const char* guest) {
     rmdir(target_host);  // an empty folder: a mount point's
     struct stat there;
     if (lstat(target_host, &there) == 0) continue;  // something else (an eject still leaving)
-    update_list(list, target_host, false);
+    // Not attached unless a boot would remove it.
+    if (!update_list(list, target_host, false)) {
+      unrecorded = true;
+      break;
+    }
     if (rename(staging, target_host) == 0) {
       snprintf(target_guest, sizeof target_guest, "%s", canonical);
       placed = true;
@@ -395,6 +438,10 @@ bool volumes_child(const char* guest) {
   if (!placed) {
     unlock_list(list);
     remove_tree(staging);
+    if (unrecorded) {
+      snprintf(error, error_cap, "the volume cannot be listed for its removal at the next boot");
+      return d::EIO_;
+    }
     snprintf(error, error_cap, "%s: mount point not available (disk images attach in /Volumes)",
              mount_point ? mount_point : name.c_str());
     return d::EBUSY_;
@@ -436,10 +483,16 @@ bool volumes_child(const char* guest) {
     logf("ikernel: disk image volume %s busy: not detached", on);
     return d::EBUSY_;
   }
-  if (!trap::remove_volume(on)) return d::EINVAL_;
-  // Out of its mount point at once, then its files. Into a hidden folder of /Volumes beside it
-  // (the guest's root: a system's deletion takes it too), which the next boot removes if this
-  // is cut short (the guest powered off meanwhile).
+  // Out of the mount table and of its mount point, with the list changed to match, under the
+  // list's lock (lock_list): no attach takes the mount point in the middle. Then its files are
+  // deleted. Into a hidden folder of /Volumes beside it (the guest's root: a system's deletion
+  // takes it too), which the next boot removes if this is cut short (the guest powered off).
+  int list = lock_list();
+  if (list < 0) return d::EIO_;
+  if (!trap::remove_volume(on)) {
+    unlock_list(list);
+    return d::EINVAL_;
+  }
   static std::atomic<unsigned> detaches;
   char gone[path::kMax];
   snprintf(gone, sizeof gone, "%s", host);
@@ -447,9 +500,7 @@ bool volumes_child(const char* guest) {
     snprintf(slash + 1, sizeof gone - static_cast<size_t>(slash + 1 - gone), "%s%d-%u", kDetachPrefix,
              static_cast<int>(getpid()), detaches.fetch_add(1, std::memory_order_relaxed));
   }
-  // The move and the list's record go together under the list's lock: an attach that takes
-  // the mount point once it is free lists it again after this has taken it out.
-  int list = lock_list();
+  // A record left (the list could not be written) only names a folder for a boot to remove.
   if (strcmp(gone, host) != 0 && rename(host, gone) == 0) {
     update_list(list, host, true);
     unlock_list(list);
@@ -660,9 +711,9 @@ std::string info(bool plist) {
 
 void boot() {
   size_t rl = path::root_len();
-  char lf[path::kMax];
-  list_file(lf, sizeof lf);
-  if (FILE* f = fopen(lf, "re")) {
+  std::string lf = list_path("");
+  unlink(list_path(".new").c_str());  // a list change cut short: the list before it stands
+  if (FILE* f = fopen(lf.c_str(), "re")) {
     char line[path::kMax];
     while (fgets(line, sizeof line, f)) {
       line[strcspn(line, "\n")] = 0;
@@ -671,7 +722,7 @@ void boot() {
         remove_tree(line);
     }
     fclose(f);
-    unlink(lf);
+    unlink(lf.c_str());
   }
   // An attach (the first one included: no list yet) or an eject that a reboot cut short.
   char volumes[path::kMax];
