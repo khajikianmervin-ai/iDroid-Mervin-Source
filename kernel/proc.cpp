@@ -1183,8 +1183,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   }
   bool setexec = flags & 0x40;
   const bool want_setpgroup = (flags & 0x02) && !(flags & 0x400);
+  if (want_setpgroup && spawn_pgroup < 0) return trap::Sys::fail(d::EINVAL_);
+  if (setexec && !trap::begin_open_exec()) return trap::Sys::fail(d::EBUSY_);
   if (want_setpgroup) {
-    if (spawn_pgroup < 0) return trap::Sys::fail(d::EINVAL_);
     if (setexec) {
       // XNU ends the process when SETEXEC cannot set the group (tests/abi/spawn_group.c).
       // Check before changing credentials, ports or files, and never enter the new image.
@@ -1209,7 +1210,6 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       if (!found) return trap::Sys::fail(d::EPERM_);
     }
   }
-  if (setexec && !trap::begin_open_exec()) return trap::Sys::fail(d::EBUSY_);
   char** argv = copy_strings(a[3]);
   // A relative spawn with a CHDIR/FCHDIR file action resolves in the child's new cwd at
   // exec_image, so keep the caller path here instead of using the parent cwd's resolution.

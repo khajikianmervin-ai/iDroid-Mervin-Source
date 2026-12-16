@@ -6,7 +6,10 @@
 #include <linux/futex.h>
 #include <linux/magic.h>
 #include <netinet/in.h>
+#include <sched.h>
 #include <signal.h>
+#include <sys/prctl.h>
+#include <sys/wait.h>
 #include <string>
 #include <string_view>
 #include <sys/file.h>
@@ -307,9 +310,7 @@ Sys open_microphone(int dflags, bool demand) {
   return host(fd);
 }
 
-// An open waiting in flock must not expose a descriptor which a concurrent
-// close or dup2 could redirect before truncation. Reserve the original fd:
-// closing a temporary duplicate would release this process's record locks.
+// Guard private reply sockets across guest fork, close, dup and exec.
 Lock g_open_lock;
 std::vector<int> g_pending_opens;
 bool g_execing;
@@ -330,17 +331,6 @@ struct LockedOpen {
   }
 };
 
-// On Linux even closing a failed open releases all POSIX record locks
-// owned by this process on that inode. Keep a failed description until a
-// guest close on the same inode, reusing it on repeated lock attempts.
-struct DeferredOpen {
-  int fd, flags;
-  dev_t dev;
-  ino_t ino;
-  bool matches(const struct stat& st) const { return dev == st.st_dev && ino == st.st_ino; }
-};
-std::vector<DeferredOpen> g_deferred_opens;
-
 template<class F>
 int change_fd(int fd, F change) {
   Hold hold(g_open_lock);
@@ -350,64 +340,123 @@ int change_fd(int fd, F change) {
       return -1;
     }
   }
-  if (g_deferred_opens.empty()) return change();
-  for (const auto& item : g_deferred_opens) {
-    if (fd == item.fd) { errno = EBADF; return -1; }
-  }
-  struct stat st;
-  bool known = !fstat(fd, &st);
-  int result = change();
-  if (known && result >= 0) {
-    std::erase_if(g_deferred_opens, [&](const DeferredOpen& item) {
-      if (!item.matches(st)) return false;
-      close(item.fd);
-      return true;
-    });
-  }
-  return result;
+  return change();
 }
 
-int pending_open(const char* name, int flags, mode_t mode) {
-  Hold hold(g_open_lock);
-  if (!g_deferred_opens.empty() && !(flags & O_EXCL)) {
-    struct stat st;
-    if (!lstat(name, &st)) {
-      for (auto it = g_deferred_opens.begin(); it != g_deferred_opens.end(); ++it) {
-        if (!it->matches(st) || it->flags != flags) continue;
-        int mode_needed = (flags & O_ACCMODE) == O_RDWR ? R_OK | W_OK :
-                          (flags & O_ACCMODE) == O_WRONLY ? W_OK : R_OK;
-        if (access(name, mode_needed)) return -1;
-        int fd = it->fd;
-        g_deferred_opens.erase(it);
-        g_pending_opens.push_back(fd);
-        return fd;
-      }
+// Linux drops *all* of a process's POSIX locks on an inode when it closes
+// even a failed tentative open. Do the open and flock in a separate file
+// table and transfer only a successful description, like a Mach fileport.
+// No SIGCHLD: only the opening thread waits for this non-guest helper.
+struct OpenRequest {
+  const char* path;
+  int flags, op, sender;
+  mode_t mode;
+  pid_t parent;
+};
+
+int acquire_open(void* arg) {
+  const auto& r = *static_cast<OpenRequest*>(arg);
+  if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != r.parent) return EIO;
+  // Do not retain a lock that the caller is about to release by close,
+  // or either endpoint of an unrelated pipe. Avoid malloc after clone.
+  int dir = open("/proc/self/fd", O_DIRECTORY | O_RDONLY);
+  if (dir < 0) return errno;
+  alignas(dirent) char entries[4096];
+  for (;;) {
+    long len = syscall(SYS_getdents64, dir, entries, sizeof entries);
+    if (len < 0) return errno;
+    if (!len) break;
+    for (long pos = 0; pos < len;) {
+      auto* e = reinterpret_cast<dirent*>(entries + pos);
+      pos += e->d_reclen;
+      if (e->d_name[0] == '.') continue;
+      int fd = atoi(e->d_name);
+      if (fd != dir && fd != r.sender) close(fd);
     }
   }
-  // Even if the path has changed to a FIFO, never rendezvous under the
-  // table lock. Restore blocking mode before taking the advisory lock.
-  int fd = open(name, (flags & ~O_TRUNC) | O_NONBLOCK, mode);
-  if (fd >= 0) g_pending_opens.push_back(fd);
-  return fd;
+  close(dir);
+  int fd = open(r.path, r.flags & ~O_TRUNC, r.mode);
+  if (fd < 0 || flock(fd, r.op | ((r.flags & O_NONBLOCK) ? LOCK_NB : 0))) return errno;
+  if (r.flags & O_TRUNC) {
+    struct stat st;
+    if (fstat(fd, &st)) return errno;
+    if (S_ISREG(st.st_mode)) {
+      if ((r.flags & O_ACCMODE) == O_RDONLY) {
+        // The isolated open gets slot zero. Preserve read-only access.
+        if (truncate("/proc/self/fd/0", 0)) return errno;
+      } else if (ftruncate(fd, 0)) return errno;
+    }
+  }
+  char byte = 0;
+  iovec iov{&byte, 1};
+  alignas(cmsghdr) char control[CMSG_SPACE(sizeof fd)]{};
+  msghdr msg{};
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+  msg.msg_control = control;
+  msg.msg_controllen = sizeof control;
+  auto* c = CMSG_FIRSTHDR(&msg);
+  c->cmsg_level = SOL_SOCKET;
+  c->cmsg_type = SCM_RIGHTS;
+  c->cmsg_len = CMSG_LEN(sizeof fd);
+  memcpy(CMSG_DATA(c), &fd, sizeof fd);
+  return sendmsg(r.sender, &msg, MSG_NOSIGNAL) == 1 ? 0 : errno;
 }
 
-int finish_open(int fd, int flags, int error) {
-  Hold hold(g_open_lock);
-  std::erase(g_pending_opens, fd);
-  if (!error) return fd;
-  struct flock64 probe{};
-  probe.l_type = F_WRLCK;
-  probe.l_whence = SEEK_SET;
-  struct stat st;
-  if (!fstat(fd, &st) && S_ISREG(st.st_mode) &&
-      !fcntl(fd, F_OFD_GETLK, &probe) && probe.l_type != F_UNLCK && probe.l_pid == getpid()) {
-    flock(fd, LOCK_UN);
-    g_deferred_opens.push_back({fd, flags, st.st_dev, st.st_ino});
-  } else {
-    close(fd);
+int locked_open(const char* name, int flags, mode_t mode, int op) {
+  int receiver, child;
+  {
+    Hold hold(g_open_lock);
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair)) return -1;
+    receiver = fcntl(pair[0], F_DUPFD_CLOEXEC, fileport::kPrivate);
+    int error = errno;
+    close(pair[0]);
+    if (receiver < 0) {
+      close(pair[1]);
+      errno = error;
+      return -1;
+    }
+    OpenRequest request{name, flags, op, pair[1], mode, getpid()};
+    constexpr size_t size = 64 * 1024;
+    void* stack = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    child = stack == MAP_FAILED ? -1 :
+        clone(acquire_open, static_cast<char*>(stack) + size, 0, &request);
+    error = errno;
+    if (stack != MAP_FAILED) munmap(stack, size);
+    close(pair[1]);
+    if (child < 0) {
+      close(receiver);
+      errno = error;
+      return -1;
+    }
+    g_pending_opens.push_back(receiver);
   }
-  errno = error;
-  return -1;
+  int status, result;
+  do result = waitpid(child, &status, __WCLONE); while (result < 0 && errno == EINTR);
+  Hold hold(g_open_lock);
+  std::erase(g_pending_opens, receiver);
+  int error = result < 0 || !WIFEXITED(status) ? EIO : WEXITSTATUS(status);
+  int fd = -1;
+  if (!error) {
+    char byte;
+    iovec iov{&byte, 1};
+    alignas(cmsghdr) char control[CMSG_SPACE(sizeof fd)]{};
+    msghdr msg{};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control;
+    msg.msg_controllen = sizeof control;
+    int options = MSG_DONTWAIT | ((flags & O_CLOEXEC) ? MSG_CMSG_CLOEXEC : 0);
+    ssize_t n = recvmsg(receiver, &msg, options);
+    auto* c = CMSG_FIRSTHDR(&msg);
+    if (n == 1 && c && c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS)
+      memcpy(&fd, CMSG_DATA(c), sizeof fd);
+    else error = n < 0 ? errno : (msg.msg_flags & MSG_CTRUNC) ? EMFILE : EIO;
+  }
+  close(receiver);
+  if (error) errno = error;
+  return fd;
 }
 
 Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
@@ -535,42 +584,9 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   int lock = (dflags & d::O_EXLOCK_) ? LOCK_EX : (dflags & d::O_SHLOCK_) ? LOCK_SH : 0;
   LockedOpen reservation(lock != 0);
   if (lock && !reservation.active) return Sys::fail(d::EBUSY_);
-  bool truncate_after_lock = lock && (lflags & O_TRUNC);
   mode_t create_mode = narrow ? (want | 0600) : want;
-  // A named pipe has no data extent to truncate. Its two ends must be
-  // able to open concurrently, without the regular-file reservation.
-  struct stat node;
-  if (lock && !(lflags & O_NONBLOCK) && !lstat(host_path, &node) && S_ISFIFO(node.st_mode)) {
-    int pipe = open(host_path, lflags & ~O_TRUNC, create_mode);
-    if (pipe < 0) return host(pipe);
-    {
-      Hold hold(g_open_lock);
-      g_pending_opens.push_back(pipe);
-    }
-    int rc = flock(pipe, lock);
-    return host(finish_open(pipe, lflags, rc ? errno : 0));
-  }
-  int fd = lock ? pending_open(host_path, lflags, create_mode) : open(host_path, lflags, create_mode);
-  if (fd >= 0 && lock) {
-    int rc = 0;
-    if (!(lflags & O_NONBLOCK)) {
-      int status = fcntl(fd, F_GETFL);
-      rc = status < 0 ? -1 : fcntl(fd, F_SETFL, status & ~O_NONBLOCK);
-    }
-    if (!rc) rc = flock(fd, lock | ((lflags & O_NONBLOCK) ? LOCK_NB : 0));
-    if (!rc && truncate_after_lock) {
-      // ftruncate needs a writable fd. For a read-only open keep the
-      // requested access mode and truncate the locked inode by descriptor.
-      if ((lflags & O_ACCMODE) == O_RDONLY) {
-        char proc[64];
-        snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
-        rc = truncate(proc, 0);
-      } else {
-        rc = ftruncate(fd, 0);
-      }
-    }
-    fd = finish_open(fd, lflags, rc ? errno : 0);
-  }
+  int fd = lock ? locked_open(host_path, lflags, create_mode, lock)
+                : open(host_path, lflags, create_mode);
   if (fd >= 0 && download::writer(g_exe_path, host_path, lflags)) {
     if (int error = download::lock_writer(fd, host_path)) {
       close(fd);
@@ -1464,8 +1480,6 @@ void open_after_fork(bool child) {
     g_pending_opens.clear();
     g_opening = 0;
     g_execing = false;
-    for (const auto& item : g_deferred_opens) close(item.fd);
-    g_deferred_opens.clear();
   }
   g_open_lock.unlock();
 }

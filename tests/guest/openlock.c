@@ -18,33 +18,46 @@ static void *writer(void *name) {
   return NULL;
 }
 
-static void record_lock(int fd, const char *path) {
-  struct flock lock = {.l_type = F_RDLCK, .l_whence = SEEK_SET};
-  assert(!fcntl(fd, F_SETLK, &lock));
+static void record_lock(int fd, const char *path, int source) {
   int second = open(path, O_SHLOCK | O_RDONLY);
   assert(second >= 0);
-  int slot = dup(fd);
-  assert(slot >= 0);
-  // Closing a duplicate here would release the process lock. Leave it
-  // open until the child has observed the lock.
-  for (int i = 0; i < 32; ++i) {
-    assert(open(path, O_RDWR | O_EXLOCK | O_NONBLOCK) < 0 && errno == EWOULDBLOCK);
-  }
-  int after = dup(fd);
-  assert(after > slot && after <= slot + 2);
+  struct flock lock = {.l_type = F_RDLCK, .l_whence = SEEK_SET, .l_start = 64, .l_len = 32};
+  assert(!fcntl(fd, F_SETLK, &lock));
+  int ready[2], done[2];
+  assert(!pipe(ready) && !pipe(done));
   pid_t child = fork();
   assert(child >= 0);
+  char byte;
   if (!child) {
+    lock.l_start = 0;
+    assert(!fcntl(fd, F_SETLK, &lock));
+    assert(write(ready[1], "r", 1) == 1 && read(done[0], &byte, 1) == 1);
+    lock.l_start = 64;
     lock.l_type = F_WRLCK;
     assert(!fcntl(fd, F_GETLK, &lock));
     assert(lock.l_type == F_RDLCK && lock.l_pid == getppid());
     _exit(0);
   }
+  assert(read(ready[0], &byte, 1) == 1);
+  int slot = dup(source);
+  assert(slot >= 0 && !close(slot));
+  for (int i = 0; i < 4; ++i) {
+    assert(open(path, O_RDWR | O_EXLOCK | O_NONBLOCK) < 0 && errno == EWOULDBLOCK);
+    assert(write(slot, "x", 1) < 0 && errno == EBADF);
+    assert(dup2(source, slot) == slot && !close(slot));
+  }
+  lock.l_start = 0;
+  lock.l_type = F_WRLCK;
+  assert(!fcntl(fd, F_GETLK, &lock));
+  assert(lock.l_type == F_RDLCK && lock.l_pid == child);
+  assert(write(done[1], "d", 1) == 1);
   int status;
   assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
   close(second);
-  close(after);
-  close(slot);
+  for (int i = 0; i < 2; ++i) {
+    close(ready[i]);
+    close(done[i]);
+  }
 }
 
 static void *fifo_reader(void *name) {
@@ -66,18 +79,20 @@ static void setexec_race(const char *program, char *path, int source) {
     close(dest);
     pthread_t thread;
     assert(!pthread_create(&thread, NULL, writer, path));
-    // Wait for the blocked open to take its slot before trying to replace it.
-    while (fcntl(dest, F_GETFD) < 0) usleep(1000);
+    usleep(50000);
+    pid_t group = getpgrp();
+    assert(group != getpid());
     posix_spawn_file_actions_t actions;
     assert(!posix_spawn_file_actions_init(&actions));
     assert(!posix_spawn_file_actions_adddup2(&actions, source, dest));
     posix_spawnattr_t attr;
     assert(!posix_spawnattr_init(&attr));
-    assert(!posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETEXEC));
+    assert(!posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETEXEC | POSIX_SPAWN_SETPGROUP));
+    assert(!posix_spawnattr_setpgroup(&attr, 0));
     char *args[] = {(char *)program, "unexpected", NULL};
     pid_t pid;
     int error = posix_spawn(&pid, program, &actions, &attr, args, environ);
-    _exit(error == EBUSY ? 0 : 1);
+    _exit(error == EBUSY && getpgrp() == group ? 0 : 1);
   }
   int status;
   assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
@@ -90,7 +105,7 @@ int main(int argc, char **argv) {
   assert(reader >= 0 && source >= 0);
   unlink(other);
   assert(write(reader, "old", 3) == 3 && write(source, "keep", 4) == 4);
-  record_lock(reader, path);
+  record_lock(reader, path, source);
   assert(flock(reader, LOCK_SH) == 0);
   setexec_race(argv[0], path, source);
   int next = dup(source);
@@ -127,7 +142,6 @@ int main(int argc, char **argv) {
     int holder = open(path, O_RDWR | O_EXLOCK);
     assert(holder >= 0);
     assert(!pthread_create(&thread, NULL, fifo_reader, path));
-    usleep(50000);
     int gate[2];
     assert(!pipe(gate));
     pid_t child = fork();
