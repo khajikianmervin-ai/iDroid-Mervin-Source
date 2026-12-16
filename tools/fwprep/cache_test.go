@@ -1136,4 +1136,17 @@ func TestCameraPatchTransitions(t *testing.T) {
 	if got := teleStub(); got != 2.5 {
 		t.Fatalf("legacy transition: telephoto stub = %g, want 2.5", got)
 	}
+
+	// With neither a state file nor a restore file the patch cannot be verified: it is
+	// left in place, and the run still finishes instead of aborting the boot's updates.
+	if err := os.Remove(filepath.Join(dir, cameraPatchStateFile)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(dir, restoreFile)); err != nil {
+		t.Fatal(err)
+	}
+	apply(4.0)
+	if got := teleStub(); got != 2.5 {
+		t.Fatalf("unverifiable legacy: stub = %g, want it left at 2.5", got)
+	}
 }

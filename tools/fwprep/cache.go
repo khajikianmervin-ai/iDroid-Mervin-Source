@@ -1228,12 +1228,26 @@ func applyCodePatches(b []byte) (int, error) {
 					}
 				}
 				if !generated && len(p.original) == 0 {
+					ok := true
 					for i, w := range p.expect {
 						if have := le.Uint32(b[off+uint64(i)*4:]); have != w {
-							return 0, fmt.Errorf("patch at %#x: found %#x, not %#x", p.addr, have, w)
+							ok = false
+							break
 						}
 					}
-					if have := sha256.Sum256(b[off : off+uint64(len(p.words))*4]); p.sum != "" && hex.EncodeToString(have[:]) != p.sum {
+					if ok {
+						have := sha256.Sum256(b[off : off+uint64(len(p.words))*4])
+						ok = p.sum == "" || hex.EncodeToString(have[:]) == p.sum
+					}
+					if !ok {
+						if p.camera {
+							// An unverifiable generated patch (a root patched by an older
+							// build, with no restore file either): leave it in place
+							// rather than stop the boot's remaining updates.
+							fmt.Fprintf(os.Stderr, "fwprep: camera patch at %#x left as found (no verified original)\n", p.addr)
+							done++
+							break
+						}
 						return 0, fmt.Errorf("patch at %#x: not the code it was made for", p.addr)
 					}
 				}
