@@ -31,6 +31,7 @@
 #include "avc.h"
 #include "commpage.h"
 #include "darwin.h"
+#include "ipc.h"
 #include "isa_compat.h"
 #include "kevent.h"
 #include "loader.h"
@@ -173,6 +174,14 @@ ThreadHost* live_find(uint32_t port) {
   for (auto& slot : g_live) {
     ThreadHost* th = slot.load(std::memory_order_acquire);
     if (th && __atomic_load_n(&th->thread_port, __ATOMIC_ACQUIRE) == port) return th;
+  }
+  // task_threads can hand out another name for a thread whose own name was dropped: it
+  // names the same port, whose stable key the thread keeps.
+  uint64_t key = ipc::kobject_key(port, mig::Kobj::kThread);
+  if (!key) return nullptr;
+  for (auto& slot : g_live) {
+    ThreadHost* th = slot.load(std::memory_order_acquire);
+    if (th && __atomic_load_n(&th->thread_port_key, __ATOMIC_ACQUIRE) == key) return th;
   }
   return nullptr;
 }
@@ -874,6 +883,27 @@ void threads_retired_reset() {
 }
 
 bool thread_registered(const ThreadHost* th) { return live_has(th); }
+
+uint32_t live_threads(LiveThread* out, uint32_t max) {
+  // Held while the blocks are read: a thread that ends meanwhile keeps its block (it is
+  // neither unmapped nor given to a new thread) until this is let go.
+  RetiredHold h;
+  uint32_t n = 0;
+  for (auto& slot : g_live) {
+    ThreadHost* th = slot.load(std::memory_order_acquire);
+    if (!th || n >= max) continue;
+    uint32_t port = __atomic_load_n(&th->thread_port, __ATOMIC_ACQUIRE);
+    if (!port) continue;
+    // A thread that never asked for its own port (thread_self_trap) has no key yet.
+    uint64_t key = __atomic_load_n(&th->thread_port_key, __ATOMIC_ACQUIRE);
+    if (!key) {
+      key = ipc::kobject_key(port, mig::Kobj::kThread);
+      if (key) __atomic_store_n(&th->thread_port_key, key, __ATOMIC_RELEASE);
+    }
+    if (key) out[n++] = {port, key};
+  }
+  return n;
+}
 
 ThreadHost* thread_prepare() {
   // 256 KiB, aligned to its size so the handler finds the block from sp.

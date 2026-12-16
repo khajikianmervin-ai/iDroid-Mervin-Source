@@ -784,6 +784,30 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       n = r.simple(ipc::special_port_set(static_cast<int>(rq.kobj_data), arg<int32_t>(rq, 0), name));
       return 0;
     }
+    case gen::MIG_task_threads_from_user: {
+      // task_threads(task) -> act_list (an OOL array of send rights, one to each thread),
+      // act_listCnt. Only this process's own threads are known, as for thread_suspend: another
+      // task's get KERN_INVALID_ARGUMENT. An app that scans its own threads (by their names,
+      // against a debugger or an injected library) does not check the result: with no routine
+      // it went on with an array that was never filled in.
+      if (kind != Kobj::kTask || static_cast<int>(rq.kobj_data) != ipc::current_task()) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      constexpr uint32_t kMaxThreads = 1024;
+      static thread_local uint32_t names[kMaxThreads];
+      static thread_local LiveThread live[kMaxThreads];
+      uint32_t count = 0;
+      uint32_t found = live_threads(live, kMaxThreads);
+      for (uint32_t i = 0; i < found; ++i) {
+        // A new send right each time, as XNU makes them; the reply moves them to the caller.
+        uint32_t name = ipc::kobject_copyout_send(live[i].key, Kobj::kThread);
+        if (name) names[count++] = name;
+      }
+      ILOG(kTrap, "  task_threads task %llu -> %u of %u threads", (unsigned long long)rq.kobj_data, count, found);
+      n = r.ool_ports(names, count, MACH_MSG_TYPE_MOVE_SEND, &count, 4);
+      return 0;
+    }
     case gen::MIG_task_info_from_user: {
       // task_info's simple request carries exactly flavor and output capacity after NDR.
       if ((rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.data_size != 8) {
