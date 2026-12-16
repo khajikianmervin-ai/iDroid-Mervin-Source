@@ -2487,8 +2487,21 @@ int port_destroy(int task, uint32_t name, int32_t expected_pid) {
   if (was_pset) {
     if (port_alive(ep, ep_gen)) destroy_set(ep);
   } else if (!was_dead && port_alive(ep, ep_gen)) {
+    NotifyRef deferred_ns{};
+    uint32_t deferred_mscount = 0;
+    if (was_recv && send_urefs) {
+      Port& p = g->ports[ep];
+      // Match XNU ipc_right_destroy: emit NO_SENDERS after kill_port hands off any
+      // rescued receive right via PORT_DESTROYED, not before.
+      if (p.ns_notify && static_cast<int64_t>(p.srights) <= static_cast<int64_t>(send_urefs)) {
+        deferred_ns = p.ns_notify;
+        deferred_mscount = p.mscount;
+        p.ns_notify = {};
+      }
+    }
     for (uint32_t k = 0; k < send_urefs && port_alive(ep, ep_gen); ++k) drop_send(ep);
     if (was_recv && port_alive(ep, ep_gen)) kill_port(ep);
+    if (deferred_ns) notify(deferred_ns, 70 /*MACH_NOTIFY_NO_SENDERS*/, deferred_mscount);
     for (uint32_t k = 0; k < sonce && port_alive(ep, ep_gen); ++k) notify_send_once(ep);
   }
   if (dn) notify(dn, 65 /*MACH_NOTIFY_PORT_DELETED*/, name);
