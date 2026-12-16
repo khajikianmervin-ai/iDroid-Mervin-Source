@@ -1956,9 +1956,8 @@ void become_task(int t) {
   g_timers_by_id = false;
 }
 
-void task_destroy(int t, int32_t pid) {
+static void task_destroy_ipc(int t, int32_t pid) {
   IpcHold h;
-  if (t < 0 || t >= kMaxTasks) return;
   Task& tk = g->tasks[t];
   if (!tk.used || tk.pid != pid) return;
   Entry* tbl = names(t);
@@ -2015,6 +2014,14 @@ void task_destroy(int t, int32_t pid) {
   kill_port(tk.task_name_port);
   tk.used = false;
   memobj::task_gone(t);
+}
+
+void task_destroy(int t, int32_t pid) {
+  if (t < 0 || t >= kMaxTasks) return;
+  task_destroy_ipc(t, pid);
+  // Always drain tracked IOSurface refs for (t, pid) outside IpcHold, even if tk.used was
+  // already cleared (e.g. a process killed mid-teardown before task_gone finished).
+  iosurface::task_gone(t, pid);
 }
 
 void set_reclaim_buffer(uint64_t addr, uint64_t size) {
@@ -2202,6 +2209,7 @@ bool audit_session_has_port(int32_t asid) {
 
 uint32_t kobject_port(mig::Kobj kind, uint64_t data) {
   IpcHold h;
+  if (g_task < 0 || g_task >= kMaxTasks || !g->tasks[g_task].used) return 0;
   uint32_t id = alloc_port(Kind::kKobj);
   g->ports[id].kobj = kind;
   g->ports[id].kobj_data = data;

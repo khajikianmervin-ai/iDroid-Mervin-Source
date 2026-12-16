@@ -188,6 +188,11 @@ int take_task(Proc& p) {
   return p.task;
 }
 
+void reclaim_task_resources(int task, int surface_task, int32_t pid) {
+  if (task >= 0) ipc::task_destroy(task, pid);
+  else if (surface_task >= 0) iosurface::task_gone(surface_task, pid);
+}
+
 // A failed fork (host == 0), or a child reaped after a failed spawn. A watcher
 // or a concurrent wait4 may already have retired the task or the process.
 void discard_child(int pslot, int slot, int32_t pid, pid_t host) {
@@ -200,7 +205,7 @@ void discard_child(int pslot, int slot, int32_t pid, pid_t host) {
     p.used = false;
     task = take_task(p);
   }
-  if (task >= 0) ipc::task_destroy(task, pid);
+  reclaim_task_resources(task, slot, pid);
 }
 
 // p_comm as XNU sets it at exec: the last component of the full path, before `path` may
@@ -674,8 +679,10 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   trap::end_open_exec();
   ILOG(kLoad, "exec %s: fd0 %s", resolved, fcntl(0, F_GETFD) >= 0 ? "open" : "closed");
   bsd_aio::reset();
-  iosurface::reset();
+  // Close this process's GPU client before dropping its IOSurface refs so gpu-host can
+  // release its surface blocks before iosurface::reset() calls gpu::surface_gone().
   gpu::reset();
+  iosurface::reset();
   loader::reset_and_map_shared_cache(loader::shared_cache_dir());
   commpage::install();
   loader::Image exe;
@@ -1131,6 +1138,7 @@ bool poll_children() {
       continue;
     }
     int task = -1;
+    int surface_task = -1;
     bool posted = false;
     {
       shm::Hold h(g->lock);
@@ -1149,13 +1157,14 @@ bool poll_children() {
       if (!p.sigchld_posted) {
         p.sigchld_posted = true;
         posted = true;
+        surface_task = p.task;
       }
     }
     // A zombie the guest has not reaped yet stays here, and WNOWAIT keeps reporting it on every
     // pass; only the pass that learns of it releases, posts and wakes, so the watcher does not
     // spin on it until the guest reaps it with wait4.
     if (task < 0 && !posted) continue;
-    if (task >= 0) ipc::task_destroy(task, kids[i].pid);
+    reclaim_task_resources(task, surface_task, kids[i].pid);
     torch::release_process(static_cast<int32_t>(kids[i].host));
     if (posted) post_signal(self_pid(), 20 /*SIGCHLD*/);
     shm::wake_all(&g->events);
@@ -1481,6 +1490,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     trap::reset_sync_after_fork();
     guest_signals_on_fork(current_thread());
     trap::necp_reset(trap::NecpReset::Spawn);
+  } else {
+    stay_if_ending();
+    iosurface::prepare_exec();
   }
   // File actions.
   bool keep[1025] = {};
@@ -1670,8 +1682,8 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   threads::kill_others();
   threads::reset_after_fork();
   kevent::reset_after_fork();
+  iosurface::prepare_exec();
   gpu::reset_after_fork();
-  iosurface::reset_after_fork();
   iokit::reset_after_fork();
   trap::reset_sync_after_fork();
   note_exec();
@@ -2222,6 +2234,7 @@ void reap_auto_reaped_children() {
     int32_t out_pid = 0;
     int reap_task = -1;
     bool posted = false;
+    int surface_task = -1;
     {
       shm::Hold h(g->lock);
       Proc* p = by_host_pid(r);
@@ -2230,6 +2243,7 @@ void reap_auto_reaped_children() {
         if (WIFEXITED(st) || WIFSIGNALED(st)) {
           p->exited = true;
           p->used = false;
+          surface_task = p->task;
           reap_task = take_task(*p);
           // SIGCHLD once for this child, whichever place learns of it first.
           if (!p->sigchld_posted) {
@@ -2239,7 +2253,7 @@ void reap_auto_reaped_children() {
         }
       }
     }
-    if (reap_task >= 0) ipc::task_destroy(reap_task, out_pid);
+    reclaim_task_resources(reap_task, surface_task, out_pid);
     if (posted) post_signal(self_pid(), 20 /*SIGCHLD*/);
     if (WIFEXITED(st) || WIFSIGNALED(st)) torch::release_process(static_cast<int32_t>(r));
   }
@@ -2271,6 +2285,7 @@ trap::Sys wait4(trap::Ctx& c, const uint64_t* a) {
     int32_t out_pid = 0;
     int reap_task = -1;
     bool posted = false;
+    int surface_task = -1;
     {
       shm::Hold h(g->lock);
       Proc* p = by_host_pid(r);
@@ -2279,6 +2294,7 @@ trap::Sys wait4(trap::Ctx& c, const uint64_t* a) {
         if (WIFEXITED(st) || WIFSIGNALED(st)) {
           p->exited = true;
           p->used = false;
+          surface_task = p->task;
           reap_task = take_task(*p);
           if (!p->sigchld_posted) {
             p->sigchld_posted = true;
@@ -2288,7 +2304,7 @@ trap::Sys wait4(trap::Ctx& c, const uint64_t* a) {
       }
     }
     if (posted) post_signal(self_pid(), 20 /*SIGCHLD*/);
-    if (reap_task >= 0) ipc::task_destroy(reap_task, out_pid);  // when the child could not (killed)
+    reclaim_task_resources(reap_task, surface_task, out_pid);  // when the child could not (killed)
     if (WIFEXITED(st) || WIFSIGNALED(st)) torch::release_process(static_cast<int32_t>(r));
     if (autoreap && (WIFEXITED(st) || WIFSIGNALED(st))) continue;
     int dst = wait_status_to_darwin(st);

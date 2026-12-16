@@ -90,7 +90,15 @@ void collect() {}
 void port_gone(uint64_t) {}
 }
 namespace iosurface {
+static int g_task_gone_calls = 0;
+static int g_last_task_gone_task = -1;
+static int32_t g_last_task_gone_pid = 0;
 void port_gone(uint32_t) {}
+void task_gone(int task, int32_t pid) {
+  ++g_task_gone_calls;
+  g_last_task_gone_task = task;
+  g_last_task_gone_pid = pid;
+}
 }
 namespace mig {
 bool parse(Request&) { return false; }
@@ -2537,6 +2545,31 @@ int main() {
           "xname: MACH_PORT_NULL as the task is MACH_SEND_INVALID_DEST");
     ipc::become_task(me);
     ipc::task_destroy(broker, bpid);
+  }
+
+  // task_destroy always invokes iosurface::task_gone even after tk.used is cleared
+  // (e.g. a process killed mid-teardown), and kobject_port rejects a destroyed task.
+  {
+    const int me = ipc::current_task();
+    const int32_t cpid = 5432;
+    const int child = ipc::task_create_for_spawn(cpid, me);
+    check(child >= 0, "iosurface teardown: create child task");
+    if (child >= 0) {
+      const int before = iosurface::g_task_gone_calls;
+      ipc::task_destroy(child, cpid);
+      const bool first_ok = iosurface::g_task_gone_calls == before + 1 &&
+                            iosurface::g_last_task_gone_task == child &&
+                            iosurface::g_last_task_gone_pid == cpid;
+      ipc::task_destroy(child, cpid);  // tk.used is already false
+      const bool second_ok = iosurface::g_task_gone_calls == before + 2 &&
+                             iosurface::g_last_task_gone_task == child &&
+                             iosurface::g_last_task_gone_pid == cpid;
+      ipc::become_task(child);
+      const uint32_t dead_port = ipc::kobject_port(mig::Kobj::kIoSurface, 999);
+      ipc::become_task(me);
+      check(first_ok && second_ok, "task_destroy calls iosurface::task_gone even when tk.used is false");
+      check(dead_port == 0, "kobject_port returns 0 when current task is destroyed");
+    }
   }
 
   if (failures) {

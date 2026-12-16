@@ -7,6 +7,7 @@
 //   scripts/test-host.sh
 #include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -14,6 +15,7 @@
 
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <condition_variable>
 #include <cstdarg>
 #include <cstdint>
@@ -61,15 +63,33 @@ static std::condition_variable g_shm_cv;
 static std::atomic<uint64_t> g_lock_acquires{0};
 static std::atomic<int> g_locks_held{0};
 static std::atomic<int> g_quiesce_active{0};
-void* alloc(size_t n) { return calloc(1, n); }
-QuiesceGuard::QuiesceGuard() { g_quiesce_active.fetch_add(1, std::memory_order_relaxed); }
-QuiesceGuard::~QuiesceGuard() { g_quiesce_active.fetch_sub(1, std::memory_order_relaxed); }
+static std::atomic<const void*> g_last_lock{nullptr};
+void* alloc(size_t n) {
+  void* p = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  return p == MAP_FAILED ? nullptr : p;
+}
+QuiesceGuard::QuiesceGuard() { g_quiesce_active.fetch_add(1, std::memory_order_acq_rel); }
+QuiesceGuard::~QuiesceGuard() { g_quiesce_active.fetch_sub(1, std::memory_order_acq_rel); }
 void Lock::lock() {
-  std::unique_lock<std::mutex> lk(g_shm_cv_mtx);
-  g_shm_cv.wait(lk, [&] { return s_.load(std::memory_order_relaxed) == 0; });
-  s_.store(1, std::memory_order_release);
-  g_lock_acquires.fetch_add(1, std::memory_order_relaxed);
-  g_locks_held.fetch_add(1, std::memory_order_relaxed);
+  const uint32_t me = static_cast<uint32_t>(getpid());
+  for (;;) {
+    uint32_t cur = s_.load(std::memory_order_acquire);
+    if (cur == 0) {
+      if (s_.compare_exchange_weak(cur, me ? me : 1u, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+        g_last_lock.store(this, std::memory_order_release);
+        g_locks_held.fetch_add(1, std::memory_order_release);
+        g_lock_acquires.fetch_add(1, std::memory_order_release);
+        return;
+      }
+      continue;
+    }
+    if (cur != me && kill(static_cast<pid_t>(cur), 0) < 0 && errno == ESRCH) {
+      s_.compare_exchange_strong(cur, 0, std::memory_order_acq_rel, std::memory_order_relaxed);
+      continue;
+    }
+    std::unique_lock<std::mutex> lk(g_shm_cv_mtx);
+    g_shm_cv.wait_for(lk, std::chrono::milliseconds(1), [&] { return s_.load(std::memory_order_relaxed) == 0; });
+  }
 }
 void Lock::unlock() {
   {
@@ -97,6 +117,13 @@ void release(uint64_t addr, uint64_t len) {
 }  // namespace vm
 namespace ipc {
 uint32_t g_next_port = 0;
+std::atomic<int> g_cur_task{-1};
+std::atomic<int32_t> g_task_pids[kMaxTasks];
+int current_task() { return g_cur_task.load(std::memory_order_acquire); }
+int32_t pid_of_task(int t) {
+  if (t < 0 || t >= kMaxTasks) return -1;
+  return g_task_pids[t].load(std::memory_order_acquire);
+}
 mig::Kobj kobject_of(uint32_t, uint64_t*) { return mig::Kobj::kNone; }
 uint32_t kobject_port(mig::Kobj, uint64_t) { return g_next_port; }
 }  // namespace ipc
@@ -105,14 +132,23 @@ namespace gpu {
 uint32_t g_rows = 64;
 int g_ram_fd = -1;
 uint64_t g_ram_size = 0;
+std::atomic<int> g_surface_gone_calls{0};
+std::atomic<uint32_t> g_last_surface_gone_id{0};
+std::atomic<bool> g_surface_gone_result{true};
+bool (*g_surface_ram_hook)(int*, uint64_t*) = nullptr;
 uint32_t surface_row_alignment() { return g_rows; }
 bool surface_ram(int* fd, uint64_t* size) {
+  if (g_surface_ram_hook) return g_surface_ram_hook(fd, size);
   if (g_ram_fd < 0) return false;
   *fd = g_ram_fd;
   *size = g_ram_size;
   return true;
 }
-bool surface_gone(uint32_t) { return true; }
+bool surface_gone(uint32_t id) {
+  g_last_surface_gone_id.store(id, std::memory_order_relaxed);
+  g_surface_gone_calls.fetch_add(1, std::memory_order_relaxed);
+  return g_surface_gone_result.load(std::memory_order_acquire);
+}
 void surface_lock(uint32_t, bool) {}
 }  // namespace gpu
 }  // namespace idroid
@@ -2361,6 +2397,598 @@ int main() {
         iosurface::trap(5, rel);
         iosurface::trap(5, rel);
       }
+    }
+    // Per-task ref tracking, task_gone() exit/SIGKILL reclaim, SurfacePin + KV I/O
+    // coordination, unlocked attach() vs prepare_exec(), exec/SETEXEC isolation, and fork.
+    {
+      constexpr int32_t kNoMemory = static_cast<int32_t>(0xe00002bd);
+      constexpr int32_t kNotFound = static_cast<int32_t>(0xe00002f0);
+      constexpr uint64_t kTrapNotFound = 0xe00002f0u;
+
+      auto switch_task = [](int task, int32_t pid) {
+        if (task >= 0 && task < ipc::kMaxTasks) {
+          ipc::g_task_pids[task].store(pid, std::memory_order_release);
+        }
+        ipc::g_cur_task.store(task, std::memory_order_release);
+        iosurface::reset_after_fork();
+      };
+      auto make_surface = [](uint32_t* id_out, uint64_t* pixels_out = nullptr,
+                             uint64_t* alloc_out = nullptr) -> int32_t {
+        iosurface::Props p{};
+        p.width = p.height = 16;
+        p.pixel_format = 0x42475241;
+        std::vector<uint64_t> out;
+        std::vector<uint8_t> made;
+        int32_t rc = iosurface::method(0, {}, "", &p, out, made);
+        if (rc == 0 && made.size() >= 0x28) {
+          if (pixels_out) memcpy(pixels_out, made.data() + 0x00, 8);
+          if (id_out) memcpy(id_out, made.data() + 0x18, 4);
+          if (alloc_out) memcpy(alloc_out, made.data() + 0x20, 8);
+        }
+        return rc;
+      };
+      auto file_missing = [](const char* path) { return access(path, F_OK) != 0 && errno == ENOENT; };
+      auto wait_for_kv_pin_entry = [](uint64_t base_acq, const void* table_lock) {
+        if (!table_lock) return false;
+        for (int i = 0; i < 2000; ++i) {
+          if (shm::g_lock_acquires.load(std::memory_order_acquire) >= base_acq + 2 &&
+              shm::g_locks_held.load(std::memory_order_acquire) >= 1 &&
+              shm::g_quiesce_active.load(std::memory_order_acquire) >= 1 &&
+              shm::g_last_lock.load(std::memory_order_acquire) != table_lock) {
+            return true;
+          }
+          usleep(1000);
+        }
+        return false;
+      };
+
+      // 1. Self task_gone() uses eagerly cached g_owner even after IPC clears tk.used,
+      //    reclaims multiple client/hold refs, unlinks backing + KV files, and is idempotent.
+      {
+        switch_task(1, 1001);
+        uint32_t s1 = 0;
+        std::vector<uint64_t> out;
+        std::vector<uint8_t> looked, rep;
+        iosurface::Props hp{};
+        void* hbase = nullptr;
+        const bool created = make_surface(&s1) == 0 && s1 != 0;
+        const bool extra = created && iosurface::method(4, {s1}, "", nullptr, out, looked) == 0 &&
+                           iosurface::hold(s1, &hp, &hbase) &&
+                           iosurface::method(9, {}, make_set_one(s1, "ExitK", "ExitV"), nullptr, out, rep) == 0;
+        // Simulate ipc::task_destroy clearing tk.used before calling iosurface::task_gone().
+        ipc::g_task_pids[1].store(-1, std::memory_order_release);
+        iosurface::task_gone(1, 1001);
+        const bool rejects_during_teardown =
+            iosurface::method(4, {s1}, "", nullptr, out, looked) == kNoMemory &&
+            iosurface::method(9, {}, make_set_one(s1, "After", "V"), nullptr, out, rep) == kNoMemory &&
+            iosurface::method(10, {}, make_key_arg(s1, "ExitK"), nullptr, out, rep) == kNoMemory;
+        switch_task(2, 1002);
+        char spath[320], kvpath[320];
+        snprintf(spath, sizeof spath, "%s/ios-%u", path::g_shm_dir, s1);
+        snprintf(kvpath, sizeof kvpath, "%s/ios-%u-kv", path::g_shm_dir, s1);
+        const bool gone = iosurface::method(4, {s1}, "", nullptr, out, looked) == kNotFound;
+        const bool files_gone = file_missing(spath) && file_missing(kvpath);
+        iosurface::task_gone(1, 1001);  // idempotent repeat (fast-skip)
+        check(created && extra && rejects_during_teardown && gone && files_gone,
+              "task_gone reclaims client/hold refs and files using cached owner after tk.used clears");
+      }
+
+      // 2. Multi-task sharing and PID slot reuse isolation.
+      {
+        switch_task(1, 1010);
+        uint32_t s2 = 0;
+        std::vector<uint64_t> out;
+        std::vector<uint8_t> looked;
+        const bool c1 = make_surface(&s2) == 0 && s2 != 0;
+        switch_task(2, 1020);
+        const bool l2 = c1 && iosurface::method(4, {s2}, "", nullptr, out, looked) == 0 &&
+                        iosurface::method(4, {s2}, "", nullptr, out, looked) == 0;
+        // Task 1 dies remotely while Task 2 still holds 2 refs.
+        iosurface::task_gone(1, 1010);
+        const uint64_t tp[6] = {s2};
+        const bool alive_after_t1 = iosurface::trap(4, tp) == 0;
+        // Slot 1 reused by a new PID (1011) which looks up s2; stale reap of old PID 1010 must not drop it.
+        switch_task(1, 1011);
+        const bool l_reused = alive_after_t1 && iosurface::method(4, {s2}, "", nullptr, out, looked) == 0;
+        iosurface::task_gone(1, 1010);  // stale pid on reused slot 1
+        // Task 2 dies remotely; s2 must survive because (1, 1011) still holds its ref.
+        iosurface::task_gone(2, 1020);
+        const bool alive_for_reused = l_reused && iosurface::trap(4, tp) == 0;
+        // Releasing (1, 1011)'s ref finishes s2.
+        const bool rel_last = alive_for_reused && iosurface::trap(5, tp) == 0;
+        const bool gone_final = rel_last && iosurface::method(4, {s2}, "", nullptr, out, looked) == kNotFound;
+        check(c1 && l2 && alive_after_t1 && l_reused && alive_for_reused && rel_last && gone_final,
+              "multi-task sharing survives peer exit and ignores stale PID on reused task slot");
+      }
+
+      // 3. In-RAM on_gpu surface: self-exit defers GPU surface to parent reap without stranding;
+      //    exec (prepare_exec + reset) isolates mapping and reclaims on_gpu surface cleanly.
+      {
+        char ram_path[320];
+        snprintf(ram_path, sizeof ram_path, "%s/task-test-ram", path::g_shm_dir);
+        int ram_fd = open(ram_path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        unlink(ram_path);
+        constexpr uint64_t kRamBytes = 256 * 1024;
+        const bool ram_ok = ram_fd >= 0 && ftruncate(ram_fd, static_cast<off_t>(kRamBytes)) == 0;
+        check(ram_ok, "backing file for task-cleanup in-RAM tests");
+        if (ram_ok) {
+          gpu::g_ram_fd = ram_fd;
+          gpu::g_ram_size = kRamBytes;
+
+          // 3a. Self-exit defers on_gpu surface to parent reaper; local mapping isolated to scratch.
+          switch_task(3, 1030);
+          uint32_t g1 = 0;
+          uint64_t g1_pixels = 0, g1_alloc = 0, gpu_at = 0, gpu_len = 0;
+          const bool g1_ok = make_surface(&g1, &g1_pixels, &g1_alloc) == 0 &&
+                             iosurface::pages_for_gpu(g1, g1_pixels, g1_alloc, &gpu_at, &gpu_len);
+          if (g1_ok) {
+            uint32_t marker = 0x13572468u;
+            memcpy(reinterpret_cast<void*>(g1_pixels), &marker, 4);
+            gpu::g_surface_gone_calls.store(0, std::memory_order_relaxed);
+            gpu::g_surface_gone_result.store(false, std::memory_order_release);
+            iosurface::task_gone(3, 1030);  // self-exit while GPU sockets remain open
+            const int gone_calls_self = gpu::g_surface_gone_calls.load(std::memory_order_relaxed);
+            // Writing to the isolated scratch mapping must not SIGSEGV or touch ram_fd.
+            uint32_t poison = 0xdeadbeefu;
+            memcpy(reinterpret_cast<void*>(g1_pixels), &poison, 4);
+            uint32_t on_disk = 0;
+            const bool isolated_ok =
+                pread(ram_fd, &on_disk, 4, static_cast<off_t>(gpu_at)) == 4 && on_disk == marker;
+            // Parent reaper runs after _exit() closed GPU sockets -> surface_gone now succeeds.
+            gpu::g_surface_gone_result.store(true, std::memory_order_release);
+            switch_task(0, 1000);
+            iosurface::task_gone(3, 1030);
+            std::vector<uint64_t> out;
+            std::vector<uint8_t> looked;
+            const bool reaped_ok =
+                gpu::g_surface_gone_calls.load(std::memory_order_relaxed) == 1 &&
+                gpu::g_last_surface_gone_id.load(std::memory_order_relaxed) == g1 &&
+                iosurface::method(4, {g1}, "", nullptr, out, looked) == kNotFound;
+            check(gone_calls_self == 0 && isolated_ok && reaped_ok,
+                  "self task_gone isolates in-RAM mapping and defers on_gpu surface to parent reap");
+          } else {
+            check(false, "self task_gone isolates in-RAM mapping and defers on_gpu surface to parent reap");
+          }
+
+          // 3b. Exec (prepare_exec + reset) isolates mapping and drops on_gpu surface after gpu::reset.
+          switch_task(4, 1040);
+          uint32_t g2 = 0, g3 = 0;
+          uint64_t g2_pixels = 0, g2_alloc = 0;
+          const bool g2_ok = make_surface(&g2, &g2_pixels, &g2_alloc) == 0 &&
+                             iosurface::pages_for_gpu(g2, g2_pixels, g2_alloc, &gpu_at, &gpu_len);
+          if (g2_ok) {
+            uint32_t marker = 0x24681357u;
+            memcpy(reinterpret_cast<void*>(g2_pixels), &marker, 4);
+            gpu::g_surface_gone_calls.store(0, std::memory_order_relaxed);
+            iosurface::prepare_exec();
+            uint32_t poison = 0xcafebabeu;
+            memcpy(reinterpret_cast<void*>(g2_pixels), &poison, 4);
+            uint32_t on_disk = 0;
+            const bool exec_isolated =
+                pread(ram_fd, &on_disk, 4, static_cast<off_t>(gpu_at)) == 4 && on_disk == marker;
+            const bool blocked_in_exec = make_surface(&g3) == kNoMemory;
+            iosurface::reset();
+            std::vector<uint64_t> out;
+            std::vector<uint8_t> looked;
+            const bool g2_gone =
+                gpu::g_surface_gone_calls.load(std::memory_order_relaxed) == 1 &&
+                gpu::g_last_surface_gone_id.load(std::memory_order_relaxed) == g2 &&
+                iosurface::method(4, {g2}, "", nullptr, out, looked) == kNotFound;
+            const bool post_exec_ok = make_surface(&g3) == 0 && g3 != 0;
+            if (post_exec_ok) {
+              const uint64_t rel[6] = {g3};
+              iosurface::trap(5, rel);
+            }
+            check(exec_isolated && blocked_in_exec && g2_gone && post_exec_ok,
+                  "prepare_exec + reset isolates in-RAM mapping, frees on_gpu surface, and allows new image");
+          } else {
+            check(false, "prepare_exec + reset isolates in-RAM mapping, frees on_gpu surface, and allows new image");
+          }
+
+          // 3c. Unlocked attach(): prepare_exec() completes without blocking while a sibling
+          //     is inside gpu::surface_ram() in attach(), and the stale sibling aborts cleanly.
+          {
+            switch_task(7, 1070);
+            uint32_t before_id = 0;
+            const bool before_ok = make_surface(&before_id) == 0 && before_id != 0;
+            if (before_ok) {
+              const uint64_t rel[6] = {before_id};
+              iosurface::trap(5, rel);
+            }
+            static std::mutex hook_mtx;
+            static std::condition_variable hook_cv;
+            static int ram_calls = 0;
+            static bool in_attach_ram = false;
+            static bool release_ram = false;
+            ram_calls = 0;
+            in_attach_ram = false;
+            release_ram = false;
+            gpu::g_surface_ram_hook = +[](int* fd, uint64_t* size) -> bool {
+              int n = 0;
+              {
+                std::lock_guard<std::mutex> lk(hook_mtx);
+                n = ++ram_calls;
+                if (n == 2) {
+                  in_attach_ram = true;
+                  hook_cv.notify_all();
+                }
+              }
+              if (n == 2) {
+                std::unique_lock<std::mutex> lk(hook_mtx);
+                hook_cv.wait(lk, [] { return release_ram; });
+              }
+              if (gpu::g_ram_fd < 0) return false;
+              *fd = gpu::g_ram_fd;
+              *size = gpu::g_ram_size;
+              return true;
+            };
+            struct AttachArg {
+              int32_t rc = 0;
+            } aa;
+            auto create_fn = +[](void* vp) -> void* {
+              auto* a = static_cast<AttachArg*>(vp);
+              iosurface::Props p{};
+              p.width = p.height = 16;
+              p.pixel_format = 0x42475241;
+              std::vector<uint64_t> lo;
+              std::vector<uint8_t> made;
+              a->rc = iosurface::method(0, {}, "", &p, lo, made);
+              return nullptr;
+            };
+            alarm(30);
+            pthread_t th;
+            const bool th_ok = before_ok && pthread_create(&th, nullptr, create_fn, &aa) == 0;
+            if (th_ok) {
+              {
+                std::unique_lock<std::mutex> lk(hook_mtx);
+                hook_cv.wait(lk, [] { return in_attach_ram; });
+              }
+              iosurface::prepare_exec();
+              iosurface::reset();
+              {
+                std::lock_guard<std::mutex> lk(hook_mtx);
+                release_ram = true;
+                hook_cv.notify_all();
+              }
+              pthread_join(th, nullptr);
+            }
+            alarm(0);
+            gpu::g_surface_ram_hook = nullptr;
+            // Verify the exact aborted surface id (before_id + 1) was allocated and reclaimed.
+            const uint32_t aborted_id = before_id + 1;
+            uint32_t probe_id = 0;
+            const bool probe_ok = before_ok && make_surface(&probe_id) == 0 && probe_id == before_id + 2;
+            if (probe_ok) {
+              const uint64_t rel[6] = {probe_id};
+              iosurface::trap(5, rel);
+            }
+            std::vector<uint64_t> out;
+            std::vector<uint8_t> looked;
+            const bool aborted_gone =
+                before_ok && iosurface::method(4, {aborted_id}, "", nullptr, out, looked) == kNotFound;
+            check(th_ok && aa.rc == kNoMemory && probe_ok && aborted_gone,
+                  "prepare_exec does not deadlock against attach() blocked in gpu::surface_ram()");
+          }
+
+          // 3d. Fork child isolates inherited in-RAM mappings to scratch without corrupting parent.
+          {
+            switch_task(8, 1080);
+            uint32_t f1 = 0;
+            uint64_t f1_pixels = 0;
+            const bool f1_ok = make_surface(&f1, &f1_pixels) == 0 && f1 != 0;
+            bool fork_ok = false;
+            if (f1_ok) {
+              const uint32_t parent_val = 0x11223344u;
+              memcpy(reinterpret_cast<void*>(f1_pixels), &parent_val, 4);
+              fflush(stdout);
+              fflush(stderr);
+              iosurface::before_fork();
+              pid_t ch = ::fork();
+              iosurface::after_fork(ch == 0);
+              if (ch == 0) {
+                alarm(15);
+                const uint32_t child_val = 0xdeadbeefu;
+                memcpy(reinterpret_cast<void*>(f1_pixels), &child_val, 4);
+                uint32_t read_back = 0;
+                memcpy(&read_back, reinterpret_cast<void*>(f1_pixels), 4);
+                switch_task(10, 1100);
+                const uint64_t tp[6] = {f1};
+                const bool cok = read_back == child_val && iosurface::trap(4, tp) == kTrapNotFound &&
+                                 iosurface::trap(5, tp) == kTrapNotFound;
+                _exit(cok ? 0 : 1);
+              }
+              int st = 0;
+              if (ch > 0) {
+                while (waitpid(ch, &st, 0) < 0 && errno == EINTR) {}
+                uint32_t after_val = 0;
+                memcpy(&after_val, reinterpret_cast<void*>(f1_pixels), 4);
+                fork_ok = WIFEXITED(st) && WEXITSTATUS(st) == 0 && after_val == parent_val;
+              }
+              const uint64_t rel[6] = {f1};
+              iosurface::trap(5, rel);
+            }
+            check(f1_ok && fork_ok, "fork child isolates in-RAM mappings and cannot drop parent refs");
+          }
+
+          // 4. SurfacePin + KV I/O coordination during self task_gone(), prepare_exec() + reset(),
+          //    and real SIGKILL mid-KV I/O.
+          auto run_kv_teardown_race = [&](bool do_exec, bool use_ram, const char* label) {
+            if (!use_ram) {
+              gpu::g_ram_fd = -1;
+              gpu::g_ram_size = 0;
+            }
+            switch_task(5, do_exec ? 1051 : 1050);
+            uint32_t kid = 0;
+            uint64_t kid_pixels = 0, kid_alloc = 0;
+            if (make_surface(&kid, &kid_pixels, &kid_alloc) != 0 || kid == 0) {
+              check(false, label);
+              if (!use_ram) { gpu::g_ram_fd = ram_fd; gpu::g_ram_size = kRamBytes; }
+              return;
+            }
+            const uint64_t kid_state_va = kid_pixels - vm::kPage;
+            // On exec + in-RAM, also keep a surviving Mach port ref so kid stays alive across
+            // prepare_exec() + reset(), letting us verify BOTH zero SIGSEGV after vm::reset()
+            // overwrites kid_state_va with PROT_NONE AND that surviving peers observe the
+            // bumped kStAttachSeed/kStAttachSize via the real shared state page.
+            const bool keep_peer = do_exec && use_ram;
+            if (keep_peer) {
+              std::vector<uint64_t> po(1, 0);
+              std::vector<uint8_t> pl;
+              ipc::g_next_port = 17;
+              iosurface::method(35, {kid}, "", nullptr, po, pl);
+              ipc::g_next_port = 0;
+            }
+            char fifo_path[320], spath[320];
+            snprintf(fifo_path, sizeof fifo_path, "%s/ios-%u-kv", path::g_shm_dir, kid);
+            snprintf(spath, sizeof spath, "%s/ios-%u", path::g_shm_dir, kid);
+            unlink(fifo_path);
+            alarm(30);
+            if (mkfifo(fifo_path, 0600) != 0) {
+              alarm(0);
+              const uint64_t rel[6] = {kid};
+              iosurface::trap(5, rel);
+              check(false, label);
+              if (!use_ram) { gpu::g_ram_fd = ram_fd; gpu::g_ram_size = kRamBytes; }
+              return;
+            }
+            const uint64_t base_acq = shm::g_lock_acquires.load(std::memory_order_acquire);
+            const void* const table_lock = shm::g_last_lock.load(std::memory_order_acquire);
+            struct KvArg {
+              std::string arg;
+              std::atomic<bool> done{false};
+              int32_t rc = -1;
+            } ka{make_set_one(kid, "PinK", "PinV")};
+            auto fn = +[](void* vp) -> void* {
+              auto* a = static_cast<KvArg*>(vp);
+              std::vector<uint64_t> lo;
+              std::vector<uint8_t> rep;
+              a->rc = iosurface::method(9, {}, a->arg, nullptr, lo, rep);
+              a->done.store(true, std::memory_order_release);
+              return nullptr;
+            };
+            pthread_t th;
+            const bool th_ok = pthread_create(&th, nullptr, fn, &ka) == 0;
+            bool ok = false;
+            if (th_ok) {
+              const bool entered = wait_for_kv_pin_entry(base_acq, table_lock);
+              uint32_t post_id = 0;
+              bool prot_ok = true;
+              if (do_exec) {
+                iosurface::prepare_exec();
+                iosurface::reset();
+                // Simulate vm::reset() unmapping/protecting the old image's full guest VA mapping.
+                prot_ok = kid_alloc == vm::kPage &&
+                          mmap(reinterpret_cast<void*>(kid_state_va), vm::kPage + kid_alloc, PROT_NONE,
+                               MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != MAP_FAILED;
+              } else {
+                iosurface::task_gone(5, 1050);
+              }
+              const bool kept_alive = access(fifo_path, F_OK) == 0 && !ka.done.load(std::memory_order_acquire);
+              const bool new_image_ok = !do_exec || (make_surface(&post_id) == 0 && post_id != 0);
+              const bool unblocked = unblock_fifo(fifo_path);
+              pthread_join(th, nullptr);
+              if (do_exec && prot_ok) munmap(reinterpret_cast<void*>(kid_state_va), vm::kPage + kid_alloc);
+              alarm(0);
+              bool peer_saw_bump = true;
+              if (keep_peer) {
+                std::vector<uint64_t> po;
+                std::vector<uint8_t> pl;
+                uint64_t fresh_pixels = 0;
+                uint32_t pseed = 0, psize = 0;
+                if (iosurface::method(4, {kid}, "", nullptr, po, pl) == 0 && pl.size() >= 0x08) {
+                  memcpy(&fresh_pixels, pl.data() + 0x00, 8);
+                  memcpy(&pseed, reinterpret_cast<void*>(fresh_pixels - vm::kPage + 0x20), 4);
+                  memcpy(&psize, reinterpret_cast<void*>(fresh_pixels - vm::kPage + 0x28), 4);
+                  const uint64_t prel[6] = {kid};
+                  iosurface::trap(5, prel);
+                }
+                peer_saw_bump = (fresh_pixels != 0 && pseed >= 3 && psize > 0);
+                iosurface::port_gone(kid);
+              }
+              if (!do_exec) switch_task(0, 1000);
+              std::vector<uint64_t> out;
+              std::vector<uint8_t> looked;
+              const bool gone_after = iosurface::method(4, {kid}, "", nullptr, out, looked) == kNotFound;
+              const bool files_cleaned = file_missing(fifo_path) && (use_ram || file_missing(spath));
+              const uint64_t ptp[6] = {post_id};
+              const bool post_still_ok = !do_exec || (iosurface::trap(4, ptp) == 0);
+              if (do_exec && post_id) iosurface::trap(5, ptp);
+              ok = entered && prot_ok && kept_alive && new_image_ok && unblocked && ka.rc == 0 &&
+                   peer_saw_bump && gone_after && files_cleaned && post_still_ok;
+            } else {
+              unlink(fifo_path);
+              alarm(0);
+            }
+            if (!use_ram) {
+              gpu::g_ram_fd = ram_fd;
+              gpu::g_ram_size = kRamBytes;
+            }
+            check(ok, label);
+          };
+
+          run_kv_teardown_race(false, false,
+                               "self task_gone preserves in-flight SurfacePin KV op and cleans up on unwind");
+          run_kv_teardown_race(true, true,
+                               "prepare_exec + reset preserves in-flight in-RAM SurfacePin KV op without SIGSEGV");
+
+          gpu::g_ram_fd = -1;
+          gpu::g_ram_size = 0;
+          close(ram_fd);
+        } else if (ram_fd >= 0) {
+          close(ram_fd);
+        }
+      }
+
+      // 5. Real SIGKILL mid-KV I/O: child is killed while holding only a SurfacePin ref;
+      //    parent reaps via task_gone(child_task, child_pid) and reclaims surface + KV files.
+      {
+        int pfd[2];
+        const bool pipe_ok = pipe(pfd) == 0;
+        bool sigkill_ok = false;
+        if (pipe_ok) {
+          switch_task(0, 1000);
+          fflush(stdout);
+          fflush(stderr);
+          iosurface::before_fork();
+          pid_t ch = ::fork();
+          iosurface::after_fork(ch == 0);
+          if (ch == 0) {
+            close(pfd[0]);
+            alarm(15);
+            switch_task(9, 1090);
+            uint32_t kid = 0;
+            if (make_surface(&kid) != 0 || kid == 0) _exit(2);
+            std::vector<uint64_t> out(1, 0);
+            std::vector<uint8_t> looked;
+            ipc::g_next_port = 19;
+            if (iosurface::method(35, {kid}, "", nullptr, out, looked) != 0) _exit(3);
+            ipc::g_next_port = 0;
+            const uint64_t rel[6] = {kid};
+            // Drop client mapping so ONLY the port + upcoming SurfacePin hold kid.
+            if (iosurface::trap(5, rel) != 0) _exit(4);
+            char fifo_path[320];
+            snprintf(fifo_path, sizeof fifo_path, "%s/ios-%u-kv", path::g_shm_dir, kid);
+            unlink(fifo_path);
+            if (mkfifo(fifo_path, 0600) != 0) _exit(5);
+            const uint64_t base_acq = shm::g_lock_acquires.load(std::memory_order_acquire);
+            const void* const table_lock = shm::g_last_lock.load(std::memory_order_acquire);
+            std::string kv_arg = make_set_one(kid, "KillK", "KillV");
+            pthread_t th;
+            auto fn = +[](void* vp) -> void* {
+              auto* arg = static_cast<std::string*>(vp);
+              std::vector<uint64_t> lo;
+              std::vector<uint8_t> rep;
+              iosurface::method(9, {}, *arg, nullptr, lo, rep);
+              return nullptr;
+            };
+            if (pthread_create(&th, nullptr, fn, &kv_arg) != 0) _exit(6);
+            if (!wait_for_kv_pin_entry(base_acq, table_lock)) _exit(7);
+            if (write(pfd[1], &kid, sizeof kid) != static_cast<ssize_t>(sizeof kid)) _exit(8);
+            close(pfd[1]);
+            while (true) pause();
+          }
+          close(pfd[1]);
+          uint32_t kid = 0;
+          const bool got_id = ch > 0 && read(pfd[0], &kid, sizeof kid) == static_cast<ssize_t>(sizeof kid) && kid != 0;
+          close(pfd[0]);
+          if (ch > 0) {
+            kill(ch, SIGKILL);
+            int st = 0;
+            while (waitpid(ch, &st, 0) < 0 && errno == EINTR) {}
+          }
+          if (got_id) {
+            std::vector<uint64_t> out;
+            std::vector<uint8_t> looked;
+            // Drop the Mach port ref; only the killed child's SurfacePin ref remains.
+            iosurface::port_gone(kid);
+            const bool alive_before_reap = iosurface::method(4, {kid}, "", nullptr, out, looked) == 0;
+            if (alive_before_reap) {
+              const uint64_t rel[6] = {kid};
+              iosurface::trap(5, rel);
+            }
+            iosurface::task_gone(9, 1090);
+            char spath[320], kvpath[320];
+            snprintf(spath, sizeof spath, "%s/ios-%u", path::g_shm_dir, kid);
+            snprintf(kvpath, sizeof kvpath, "%s/ios-%u-kv", path::g_shm_dir, kid);
+            sigkill_ok = alive_before_reap &&
+                         iosurface::method(4, {kid}, "", nullptr, out, looked) == kNotFound &&
+                         file_missing(spath) && file_missing(kvpath);
+          }
+        }
+        check(pipe_ok && sigkill_ok, "SIGKILL mid-KV I/O SurfacePin ref is reclaimed by parent task_gone()");
+      }
+
+      // 6. TaskRef table churn across many surfaces & tasks (exercises hash probes and
+      //    backward-shift deletion), verifying every surviving ref drains cleanly.
+      {
+        switch_task(11, 1110);
+        std::vector<uint32_t> ids;
+        bool churn_ok = true;
+        for (int i = 0; i < 64 && churn_ok; ++i) {
+          uint32_t sid = 0;
+          if (make_surface(&sid) != 0 || sid == 0) churn_ok = false;
+          else ids.push_back(sid);
+        }
+        // Release every even surface via trap 5, then drain the remaining odd ones via task_gone.
+        for (size_t i = 0; i < ids.size() && churn_ok; i += 2) {
+          const uint64_t rel[6] = {ids[i]};
+          if (iosurface::trap(5, rel) != 0) churn_ok = false;
+        }
+        iosurface::task_gone(11, 1110);
+        switch_task(0, 1000);
+        for (uint32_t sid : ids) {
+          std::vector<uint64_t> out;
+          std::vector<uint8_t> looked;
+          if (iosurface::method(4, {sid}, "", nullptr, out, looked) != kNotFound) churn_ok = false;
+        }
+        check(churn_ok && ids.size() == 64,
+              "TaskRef hash probe and backward-shift deletion reclaim all 64 surfaces cleanly");
+      }
+
+      // 7. method(35) port creation owns a global ref without touching task_refs: task_gone
+      //    never double-drops the Mach port's ref, failed kobject_port rolls back cleanly,
+      //    and teardown rejects new ports.
+      {
+        switch_task(12, 1120);
+        uint32_t p1 = 0, p2 = 0;
+        std::vector<uint64_t> out(1, 0);
+        std::vector<uint8_t> looked;
+        const bool c1 = make_surface(&p1) == 0 && p1 != 0;
+        ipc::g_next_port = 0;
+        const bool fail_port = c1 && iosurface::method(35, {p1}, "", nullptr, out, looked) == kNoMemory;
+        ipc::g_next_port = 42;
+        const bool ok_port =
+            fail_port && iosurface::method(35, {p1}, "", nullptr, out, looked) == 0 && out[0] == 42;
+        ipc::g_next_port = 0;
+        // task_gone drops task 12's client ref only; the Mach port ref keeps p1 alive.
+        iosurface::task_gone(12, 1120);
+        switch_task(2, 1002);
+        const bool alive_via_port = ok_port && iosurface::method(4, {p1}, "", nullptr, out, looked) == 0;
+        if (alive_via_port) {
+          const uint64_t rel[6] = {p1};
+          iosurface::trap(5, rel);
+        }
+        iosurface::port_gone(p1);
+        char p1_path[320];
+        snprintf(p1_path, sizeof p1_path, "%s/ios-%u", path::g_shm_dir, p1);
+        const bool gone_after_port =
+            alive_via_port && iosurface::method(4, {p1}, "", nullptr, out, looked) == kNotFound &&
+            file_missing(p1_path);
+        const bool c2 = make_surface(&p2) == 0 && p2 != 0;
+        iosurface::prepare_exec();
+        ipc::g_next_port = 43;
+        const bool blocked_port = c2 && iosurface::method(35, {p2}, "", nullptr, out, looked) == kNoMemory;
+        ipc::g_next_port = 0;
+        iosurface::reset();
+        const bool p2_gone = blocked_port && iosurface::method(4, {p2}, "", nullptr, out, looked) == kNotFound;
+        check(c1 && fail_port && ok_port && alive_via_port && gone_after_port && c2 && blocked_port && p2_gone,
+              "method 35 port ref survives task_gone without double-drop and rolls back on failure/teardown");
+      }
+
+      // Restore untracked task state before final directory check.
+      iosurface::reset();
+      ipc::g_cur_task.store(-1, std::memory_order_release);
+      iosurface::reset_after_fork();
     }
     check(rmdir(path::g_shm_dir) == 0, "surface release cleans up ios-<id> and ios-<id>-kv");
   }
