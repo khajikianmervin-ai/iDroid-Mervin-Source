@@ -282,7 +282,7 @@ func TestCameraPadProfile(t *testing.T) {
 }
 
 // Video formats follow the continuous stream's size: a legacy inventory (still size only)
-// is capped at 1080p, and only a 4K continuous stream advertises UHD30.
+// is capped at 720p, and only a 4K continuous stream advertises UHD30.
 func TestCameraVideoFormatsFromContinuousSize(t *testing.T) {
 	device := map[string]any{"uniqueName": "Back Camera", "MultiStream": map[string]any{
 		"AVCaptureSessionPresets": map[string]any{"Common": map[string]any{}, "Photo": map[string]any{}, "High": map[string]any{}}}}
@@ -305,8 +305,11 @@ func TestCameraVideoFormatsFromContinuousSize(t *testing.T) {
 	if _, ok := legacy["UHD30"]; ok {
 		t.Error("a legacy 12 MP inventory advertises UHD30")
 	}
-	if _, ok := legacy["1080p30"]; !ok {
-		t.Error("the legacy inventory lost 1080p30")
+	if _, ok := legacy["1080p30"]; ok {
+		t.Error("a legacy inventory without continuous dimensions advertises 1080p30")
+	}
+	if _, ok := legacy["720p30"]; !ok {
+		t.Error("the legacy inventory lost the conservative 720p30")
 	}
 	uhd := formatsFor(cameraLens{Width: 4096, Height: 3072, VideoWidth: 3840, VideoHeight: 2160})
 	if _, ok := uhd["UHD30"]; !ok {

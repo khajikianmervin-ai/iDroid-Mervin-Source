@@ -260,11 +260,12 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens) ([]byte
 		}
 		// Video formats come from the continuous (repeating preview) stream's dimensions,
 		// not the still burst's: advertising UHD from a 12 MP still size would record
-		// upscaled preview frames. An older inventory recorded only the still size:
-		// cap it at 1080p rather than upscale a preview into UHD.
+		// upscaled preview frames. An older inventory recorded only the still size and
+		// says nothing of the continuous stream: conservatively offer 720p alone until
+		// the inventory is regenerated with continuous dimensions.
 		vw, vh := lens.VideoWidth, lens.VideoHeight
 		if vw == 0 || vh == 0 {
-			vw, vh = min(lens.Width, 1920), min(lens.Height, 1080)
+			vw, vh = min(lens.Width, 1280), min(lens.Height, 720)
 		}
 		// Keep the firmware's standard format names so CameraUI lists the video
 		// resolutions: 720p30, 1080p30 and UHD30 where the lens has the pixels.

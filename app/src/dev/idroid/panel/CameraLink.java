@@ -216,7 +216,8 @@ final class CameraLink implements Closeable {
             // (the logical camera that contains it is not exposed to third-party apps on
             // Xiaomi); a physical-only id that refuses a direct open falls through to the
             // next candidate instead of crashing the app.
-            java.util.List<String> teleCandidates = client.tele ? telephotoCandidates(manager) : null;
+            java.util.List<String> teleCandidates = client.tele
+                    ? (teleVerified != null ? teleVerified : telephotoCandidates(manager)) : null;
             Log.i("iDroidCamera", "tele open candidates=" + teleCandidates + " facing=" + facing);
             if (client.tele && teleCandidates.isEmpty()) { disconnect(client.socket); return; }
             Iterable<String> candidates = client.tele ? teleCandidates
@@ -590,6 +591,14 @@ final class CameraLink implements Closeable {
      * different sensor sizes.
      */
     private static java.util.List<String> telephotoCandidates(CameraManager manager) throws CameraAccessException {
+        return telephotoCandidates(manager, false);
+    }
+
+    /** The candidates the last discovery verified by a direct open; opening the guest's
+     * camera uses this list without probing again (probing would contend with the guest). */
+    private static volatile java.util.List<String> teleVerified;
+
+    private static java.util.List<String> telephotoCandidates(CameraManager manager, boolean probe) throws CameraAccessException {
         java.util.Set<String> candidates = new java.util.LinkedHashSet<>();
         for (String id : manager.getCameraIdList()) {
             CameraCharacteristics info = manager.getCameraCharacteristics(id);
@@ -617,28 +626,39 @@ final class CameraLink implements Closeable {
             }
         }
         ranked.sort((a, b) -> Double.compare(zooms.get(b), zooms.get(a)));
-        // A physical-only id may be readable yet impossible to open directly (accessible
-        // only through its logical parent). Advertise and open only what a direct open
-        // actually works for, so the inventory and the stream are always the same lens.
-        java.util.Set<String> enumerated = new java.util.HashSet<>(java.util.Arrays.asList(manager.getCameraIdList()));
-        ranked.removeIf(id -> {
-            if (enumerated.contains(id)) return false;
-            boolean usable = probeOpenable(manager, id);
-            if (!usable) Log.i("iDroidCamera", "telephoto candidate " + id + " cannot be opened directly; left out");
-            return !usable;
-        });
+        if (probe) {
+            // A physical-only id may be readable yet impossible to open directly
+            // (accessible only through its logical parent). Advertise and open only what
+            // a direct open works for, so the inventory and the stream stay the same
+            // lens. Probing happens at discovery alone, never while the guest is open.
+            java.util.Set<String> enumerated = new java.util.HashSet<>(java.util.Arrays.asList(manager.getCameraIdList()));
+            ranked.removeIf(id -> {
+                if (enumerated.contains(id)) return false;
+                Boolean usable = probeOpenable(manager, id);
+                if (usable == Boolean.FALSE) {
+                    Log.i("iDroidCamera", "telephoto candidate " + id + " cannot be opened directly; left out");
+                    return true;
+                }
+                // null means unknown (no permission yet, a busy camera, a timeout):
+                // keep the candidate rather than lose the lens for good.
+                return false;
+            });
+        }
         return ranked;
     }
 
-    /** Whether Camera2 lets this app open the camera directly, probed by a brief open/close. */
-    private static boolean probeOpenable(CameraManager manager, String id) {
+    /** Whether Camera2 lets this app open the camera directly, or null where it cannot be
+     * told (no permission yet, a busy camera, a timed-out probe). */
+    private static Boolean probeOpenable(CameraManager manager, String id) {
         final java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
         final java.util.concurrent.atomic.AtomicBoolean opened = new java.util.concurrent.atomic.AtomicBoolean(false);
+        final CameraDevice[] openedDevice = new CameraDevice[1];
         HandlerThread thread = new HandlerThread("iDroidCameraProbe");
         thread.start();
         try {
             manager.openCamera(id, new CameraDevice.StateCallback() {
                 @Override public void onOpened(CameraDevice device) {
+                    openedDevice[0] = device;
                     opened.set(true);
                     device.close();
                     done.countDown();
@@ -646,16 +666,22 @@ final class CameraLink implements Closeable {
                 @Override public void onDisconnected(CameraDevice device) { device.close(); done.countDown(); }
                 @Override public void onError(CameraDevice device, int error) { device.close(); done.countDown(); }
             }, new Handler(thread.getLooper()));
-            return done.await(2, java.util.concurrent.TimeUnit.SECONDS) && opened.get();
-        } catch (CameraAccessException | SecurityException | IllegalArgumentException | InterruptedException e) {
+            return done.await(2, java.util.concurrent.TimeUnit.SECONDS) ? opened.get() : null;
+        } catch (SecurityException e) {
+            return null; // no camera permission yet: not a refusal
+        } catch (CameraAccessException | IllegalArgumentException e) {
             return false;
+        } catch (InterruptedException e) {
+            return null;
         } finally {
+            if (openedDevice[0] != null) openedDevice[0].close(); // a late open must not leak
             thread.quitSafely();
         }
     }
 
     private static String telephotoPhysicalId(CameraManager manager) throws CameraAccessException {
-        java.util.List<String> candidates = telephotoCandidates(manager);
+        java.util.List<String> candidates = telephotoCandidates(manager, true);
+        teleVerified = candidates;
         return candidates.isEmpty() ? null : candidates.get(0);
     }
 
