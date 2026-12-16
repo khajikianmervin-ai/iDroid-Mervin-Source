@@ -10,6 +10,7 @@
 #include <thread>
 
 #include "../../gpu/host/display_gate.hpp"
+#include "../../kernel/display_link.h"
 
 namespace {
 
@@ -52,6 +53,25 @@ void test_classify_states() {
   check(DisplayGate::classify(/*linked=*/true, /*retired=*/false, /*showing=*/false,
                               /*hidden_by_app=*/true) == S::kHidden,
         "compatible explicitly hidden surface classifies as hidden");
+
+  // Foreground layer-creation failure (or older v1 APK with flags == 0) must stay on fallback.
+  const bool layer_failed_hidden =
+      DisplayGate::is_hidden_showing(/*compatible=*/true, /*showing=*/false, /*flags=*/0, kDisplayShowingHidden);
+  check(!layer_failed_hidden &&
+            DisplayGate::classify(/*linked=*/true, /*retired=*/false, /*showing=*/false, layer_failed_hidden) ==
+                S::kFallback,
+        "v1 packet without kDisplayShowingHidden stays on unpaced fallback");
+  const bool explicit_hidden = DisplayGate::is_hidden_showing(/*compatible=*/true, /*showing=*/false,
+                                                              kDisplayShowingHidden, kDisplayShowingHidden);
+  check(explicit_hidden &&
+            DisplayGate::classify(/*linked=*/true, /*retired=*/false, /*showing=*/false, explicit_hidden) == S::kHidden,
+        "v1 packet with kDisplayShowingHidden classifies as hidden");
+  check(!DisplayGate::is_hidden_showing(/*compatible=*/false, /*showing=*/false, kDisplayShowingHidden,
+                                        kDisplayShowingHidden),
+        "incompatible packet with hidden flag is ignored");
+  check(!DisplayGate::is_hidden_showing(/*compatible=*/true, /*showing=*/true, kDisplayShowingHidden,
+                                        kDisplayShowingHidden),
+        "visible showing packet is never hidden");
 }
 
 void test_fallback_never_paces() {

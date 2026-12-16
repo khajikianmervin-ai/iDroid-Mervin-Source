@@ -1504,6 +1504,19 @@ struct Swap {
 // How long a swap waits for its picture before it is shown as it is.
 constexpr uint32_t kSwapWaitMs = 1000;
 
+bool valid_picture_layout(const iosurface::Props& lay) {
+  const uint32_t w = static_cast<uint32_t>(lay.width), h = static_cast<uint32_t>(lay.height);
+  const bool rgba16f = lay.pixel_format == 0x52476841 && lay.bytes_per_element == 8;  // RGhA
+  const uint64_t bpp = rgba16f ? 8 : 4;
+  const uint64_t row_bytes = uint64_t{w} * bpp;
+  uint64_t tail_rows = 0;
+  return w && h && w <= 8192 && h <= 8192 && (rgba16f || lay.bytes_per_element == 4) &&
+         lay.plane_count == 0 && lay.offset == 0 && lay.element_width == 1 && lay.element_height == 1 &&
+         lay.bytes_per_row >= row_bytes &&
+         !__builtin_mul_overflow(uint64_t{h - 1}, lay.bytes_per_row, &tail_rows) &&
+         tail_rows <= lay.alloc_size && row_bytes <= lay.alloc_size - tail_rows;
+}
+
 // Hold a new front buffer before sending it to the host, but publish its pixels to
 // the panel link only after the GPU wait. Never hold g_front.lock across the wait.
 bool prepare_picture(uint32_t swap_id, uint32_t surface_id, hostlink::Picture* picture) {
@@ -1515,16 +1528,7 @@ bool prepare_picture(uint32_t swap_id, uint32_t surface_id, hostlink::Picture* p
   }
   uint32_t w = static_cast<uint32_t>(lay.width), h = static_cast<uint32_t>(lay.height);
   const bool rgba16f = lay.pixel_format == 0x52476841 && lay.bytes_per_element == 8;  // RGhA
-  const uint64_t bpp = rgba16f ? 8 : 4;
-  const uint64_t row_bytes = uint64_t{w} * bpp;
-  uint64_t tail_rows = 0;
-  const bool valid_layout =
-      w && h && w <= 8192 && h <= 8192 && (rgba16f || lay.bytes_per_element == 4) &&
-      lay.plane_count == 0 && lay.offset == 0 && lay.element_width == 1 && lay.element_height == 1 &&
-      lay.bytes_per_row >= row_bytes &&
-      !__builtin_mul_overflow(uint64_t{h - 1}, lay.bytes_per_row, &tail_rows) &&
-      tail_rows <= lay.alloc_size && row_bytes <= lay.alloc_size - tail_rows;
-  if (!valid_layout) {
+  if (!valid_picture_layout(lay)) {
     ILOG(kMissing,
          "framebuffer: swap %u surface %u invalid layout (%ux%u, bpe=%u, stride=%llu, planes=%u, elem=%ux%u, alloc=%llu)",
          swap_id, surface_id, w, h, lay.bytes_per_element,
@@ -1776,8 +1780,11 @@ void* show_swaps(void*) {
       g_swaps.pop_front();
     }
     if (swap.blank) {
-      // The GPU's host shows the surface no longer, so the compositor may let go of it.
+      // The GPU's host shows the surface no longer, so the compositor may let go of it
+      // and any pending release signals from the previous swap can fire immediately.
       if (g_front_on_host.exchange(false)) gpu::present_surface(0);
+      for (const SwapEvent& e : shown) gpu::event_signal(e.name, e.value);
+      shown.clear();
       continue;
     }
     const bool trace_frames = log_on(Log::kFrames);
@@ -1886,19 +1893,22 @@ void swap_end(Swap swap) {
     pthread_detach(thread);
     g_swaps_pid = getpid();
   }
+  bool presentable_surface = false;
   if (swap.surface && is_eventless_swap(swap)) {
     iosurface::Props lay;
     void* base = nullptr;
     swap.held = iosurface::hold(swap.surface, &lay, &base);
+    presentable_surface = swap.held && valid_picture_layout(lay);
   }
   swap.queued_ns = frames_now_ns();
   // Eventless swaps return immediately from SwapEnd; drop superseded older ones
   // so hidden-display pacing cannot build a backlog or replay stale frames on resume.
   // Only coalesce when the incoming swap is also eventless so an evented swap's
-  // waits cannot overtake an earlier swap that was about to release previous signals.
+  // waits cannot overtake an earlier swap that was about to release previous signals,
+  // and only displace a queued frame with a valid presentable replacement.
   std::vector<Swap> dropped;
   if (is_eventless_swap(swap)) {
-    const bool replaces_frame = swap.surface || Composer::composes(swap);
+    const bool replaces_frame = presentable_surface || Composer::composes(swap);
     while (!g_swaps.empty() && is_eventless_swap(g_swaps.back()) &&
            (replaces_frame || (!g_swaps.back().surface && !Composer::composes(g_swaps.back())))) {
       dropped.push_back(std::move(g_swaps.back()));

@@ -85,6 +85,20 @@ static int time_reads;
 uint64_t absolute_time() { ++time_reads; return 0; }
 }  // namespace commpage
 
+static constexpr uint32_t kSwapSurfBase = 100;
+static constexpr size_t kSwapSurfCount = 32;
+static constexpr uint32_t kInvalidLayoutSurf = kSwapSurfBase + kSwapSurfCount - 1;
+static std::atomic<int> g_swap_surf_holds[kSwapSurfCount];
+static std::mutex g_swap_test_lock;
+static std::condition_variable g_swap_test_cv;
+static pthread_t g_swap_main_tid;
+static bool g_swap_track_presents = false;
+static std::vector<uint32_t> g_swap_presented;
+static std::vector<std::pair<uint64_t, uint64_t>> g_swap_signaled;
+static uint32_t g_swap_block_on_surface = 0;
+static bool g_swap_blocked = false;
+static bool g_swap_release = false;
+
 namespace gpu {
 bool available = false, excluded = false;
 bool present() { return available; }
@@ -97,7 +111,14 @@ int32_t method(uint32_t, uint32_t, const std::vector<uint64_t>&, const std::stri
 uint64_t event_port_open() { return 0; }
 int32_t event_method(uint64_t, uint32_t, const std::vector<uint64_t>&, std::vector<uint64_t>&) { return 0; }
 bool event_wait(uint64_t, uint64_t, uint32_t) { return true; }
-void event_signal(uint64_t, uint64_t) {}
+void event_signal(uint64_t name, uint64_t value) {
+  if (!g_swap_track_presents) return;
+  {
+    std::lock_guard<std::mutex> lock(g_swap_test_lock);
+    g_swap_signaled.emplace_back(name, value);
+  }
+  g_swap_test_cv.notify_all();
+}
 gpulink::SwapResult swap_surface(uint32_t, uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, uint64_t, uint64_t) {
   return gpulink::SwapResult::Separate;
 }
@@ -165,17 +186,6 @@ bool enabled() { return false; }
 
 static uint8_t g_fake_cursor_bgra[128 * 128 * 4];
 static uint8_t g_fake_desktop_bgra[64 * 64 * 4];
-static constexpr uint32_t kSwapSurfBase = 100;
-static constexpr size_t kSwapSurfCount = 32;
-static std::atomic<int> g_swap_surf_holds[kSwapSurfCount];
-static std::mutex g_swap_test_lock;
-static std::condition_variable g_swap_test_cv;
-static pthread_t g_swap_main_tid;
-static bool g_swap_track_presents = false;
-static std::vector<uint32_t> g_swap_presented;
-static uint32_t g_swap_block_on_surface = 0;
-static bool g_swap_blocked = false;
-static bool g_swap_release = false;
 
 namespace iosurface {
 bool hold(uint32_t id, Props* out, void** base) {
@@ -216,9 +226,10 @@ bool hold(uint32_t id, Props* out, void** base) {
     out->element_height = 1;
     out->alloc_size = sizeof g_fake_desktop_bgra;
     out->pixel_format = 0x42475241u;  // 'BGRA'
+    if (id == kInvalidLayoutSurf) out->plane_count = 2;  // rejected by valid_picture_layout
     *base = g_fake_desktop_bgra;
     g_swap_surf_holds[id - kSwapSurfBase].fetch_add(1, std::memory_order_acq_rel);
-    if (g_swap_track_presents && !pthread_equal(pthread_self(), g_swap_main_tid)) {
+    if (id != kInvalidLayoutSurf && g_swap_track_presents && !pthread_equal(pthread_self(), g_swap_main_tid)) {
       std::lock_guard<std::mutex> lock(g_swap_test_lock);
       g_swap_presented.push_back(id);
       g_swap_test_cv.notify_all();
@@ -881,16 +892,15 @@ int main() {
           g_swap_test_cv.wait(lock, [] { return g_swap_release; });
         }
       };
-      auto sendFrame = [&](uint32_t swap_id, uint32_t surf_id, uint32_t signal_port = 0) {
+      auto sendFrame = [&](uint32_t swap_id, uint32_t surf_id, uint32_t signal_port = 0, uint64_t signal_val = 1) {
         std::string inband(0x2d0, '\0');
         const uint32_t ids[5] = {swap_id, surf_id, 0, 0, 0};
         const uint32_t mask = 1;
         memcpy(&inband[0x98], ids, sizeof ids);
         memcpy(&inband[0x14c], &mask, sizeof mask);
         if (signal_port) {
-          const uint64_t val = 1;
           memcpy(&inband[0x2bc], &signal_port, sizeof signal_port);
-          memcpy(&inband[0x78], &val, sizeof val);
+          memcpy(&inband[0x78], &signal_val, sizeof signal_val);
         }
         std::string req;
         put32(req, 5);  // SwapEnd
@@ -999,7 +1009,44 @@ int main() {
       unblock();
       check_child("evented swap 120 presented after eventless swap 119", wait_front(120));
 
-      const std::vector<uint32_t> want = {100, 110, 111, 112, 114, 115, 117, 118, 119, 120};
+      // E: Blanking after evented -> queued eventless still delivers the evented swap's release signal.
+      arm_block(121);
+      check_child("enqueue evented swap 121", sendFrame(121, 121, 0x3002, 42) == 0);
+      check_child("show_swaps blocked on evented swap 121", wait_blocked());
+      check_child("enqueue eventless swap 122", sendFrame(122, 122) == 0);
+      check_child("queued eventless swap 122 held before blank", holds_of(122) == 2);
+      check_child("RequestPowerChange(0) blanks queue after evented swap", sendPower(0) == 0);
+      check_child("swaps_blank dropped eventless swap 122", holds_of(122) == 0);
+      unblock();
+      {
+        std::unique_lock<std::mutex> lock(g_swap_test_lock);
+        const bool got_sig = g_swap_test_cv.wait_for(lock, std::chrono::seconds(2), [] {
+          for (const auto& s : g_swap_signaled)
+            if (s.first == 2 && s.second == 42) return true;
+          return false;
+        });
+        check_child("blank signaled earlier evented swap 121 release event", got_sig);
+      }
+
+      // F: Unusable surfaces (missing or invalid layout) must not displace a valid queued frame.
+      arm_block(123);
+      check_child("enqueue blocker swap 123", sendFrame(123, 123) == 0);
+      check_child("show_swaps blocked on surface 123", wait_blocked());
+      check_child("enqueue valid eventless swap 124", sendFrame(124, 124) == 0);
+      check_child("enqueue missing surface swap 999", sendFrame(125, 999) == 0);
+      check_child("enqueue invalid-layout surface swap", sendFrame(126, kInvalidLayoutSurf) == 0);
+      check_child("valid swap 124 preserved behind missing and invalid-layout swaps", holds_of(124) == 2);
+      unblock();
+      check_child("valid swap 124 presented after resume", wait_front(124));
+      {
+        std::unique_lock<std::mutex> lock(g_swap_test_lock);
+        const bool drained = g_swap_test_cv.wait_for(
+            lock, std::chrono::seconds(2), [&] { return holds_of(kInvalidLayoutSurf) == 0; });
+        check_child("invalid-layout swap drained and unheld", drained);
+      }
+      check_child("valid swap 124 stayed front buffer", holds_of(124) == 1);
+
+      const std::vector<uint32_t> want = {100, 110, 111, 112, 114, 115, 117, 118, 119, 120, 121, 123, 124};
       {
         std::lock_guard<std::mutex> lock(g_swap_test_lock);
         check_child("presented exact non-superseded sequence", g_swap_presented == want);

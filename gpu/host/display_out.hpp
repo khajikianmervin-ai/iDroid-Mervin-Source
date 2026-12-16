@@ -404,7 +404,7 @@ class DisplayOut {
           // 重新取得显示层后从首帧开始计时，同一层的重复通知保留当前统计。
           if (showing && !showing_) reset_counts_locked(0);
           showing_ = showing;
-          hidden_by_app_ = compatible && !showing;
+          hidden_by_app_ = DisplayGate::is_hidden_showing(compatible, showing, p.d, kDisplayShowingHidden);
           sync_gate_locked();
         }
         if (fence >= 0) close(fence);

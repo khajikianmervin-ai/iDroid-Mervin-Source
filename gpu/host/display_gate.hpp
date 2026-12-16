@@ -8,6 +8,7 @@
 
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <mutex>
 
 class DisplayGate {
@@ -17,6 +18,11 @@ class DisplayGate {
     kShowing,   // compatible app reported a visible display surface
     kHidden,    // compatible app explicitly reported no visible display surface
   };
+
+  static constexpr bool is_hidden_showing(bool compatible, bool showing, uint32_t flags,
+                                          uint32_t hidden_flag) {
+    return compatible && !showing && (flags & hidden_flag) != 0;
+  }
 
   static constexpr State classify(bool linked, bool retired, bool showing, bool hidden_by_app) {
     if (!linked || retired) return State::kFallback;

@@ -27,9 +27,11 @@
 //              With flags 0 the frame is already safe to reuse. A mismatched packet never
 //              releases the frame.
 //   showing:   'IDSH', 1 or 0, supports release fences (1 or 0). Sent at connection and at
-//              each surface change. The next word is the protocol version. Version 1 apps
-//              mark attached release fences and acknowledge only after release. A host that
-//              requires version 1 uses the copied panel link with older apps.
+//              each surface change. Word c is the protocol version; version 1 apps mark
+//              attached release fences and acknowledge only after release, and a host that
+//              requires version 1 uses the copied panel link with older apps. Word d carries
+//              flags: kDisplayShowingHidden is set when the app intentionally has no Android
+//              surface (distinct from a foreground layer-creation fallback).
 //
 // Plain C, so the app's native side, the relay and the host all include it.
 #pragma once
@@ -48,6 +50,7 @@ enum {
   kDisplayAcquireFence = 1u << 0,
   kDisplayReleaseFences = 1u << 1,
   kDisplayReleaseFence = 1u << 0,
+  kDisplayShowingHidden = 1u << 0,
 };
 
 enum { kDisplayVersion = 1 };
