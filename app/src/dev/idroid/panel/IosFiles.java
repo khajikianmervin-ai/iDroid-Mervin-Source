@@ -8,12 +8,17 @@ import android.database.Cursor;
 import android.database.MatrixCursor;
 import android.graphics.Point;
 import android.net.Uri;
+import android.os.Build;
 import android.os.CancellationSignal;
 import android.os.ParcelFileDescriptor;
 import android.provider.DocumentsContract;
 import android.provider.DocumentsContract.Document;
 import android.provider.DocumentsContract.Root;
 import android.provider.DocumentsProvider;
+import android.system.ErrnoException;
+import android.system.Os;
+import android.system.OsConstants;
+import android.system.StructStat;
 import android.util.Log;
 import android.webkit.MimeTypeMap;
 
@@ -54,17 +59,47 @@ public final class IosFiles extends DocumentsProvider {
     // Root ids: DEVICE.KIND, as "phone.files"; document ids: ROOT:PATH, as "phone.files:Notes/a.txt".
     private static final String LOCAL_STORAGE = "group.com.apple.FileProvider.LocalStorage";
     private static final String METADATA = ".com.apple.mobile_container_manager.metadata.plist";
+    private static final class MetaStat {
+        final long dev;
+        final long ino;
+        final long size;
+        final long mtimeSec;
+        final long mtimeNsec;
+        final long ctimeSec;
+        final long ctimeNsec;
+
+        MetaStat(long dev, long ino, long size,
+                long mtimeSec, long mtimeNsec, long ctimeSec, long ctimeNsec) {
+            this.dev = dev;
+            this.ino = ino;
+            this.size = size;
+            this.mtimeSec = mtimeSec;
+            this.mtimeNsec = mtimeNsec;
+            this.ctimeSec = ctimeSec;
+            this.ctimeNsec = ctimeNsec;
+        }
+
+        boolean matches(MetaStat other) {
+            return other != null
+                    && dev == other.dev
+                    && ino == other.ino
+                    && size == other.size
+                    && mtimeSec == other.mtimeSec
+                    && mtimeNsec == other.mtimeNsec
+                    && ctimeSec == other.ctimeSec
+                    && ctimeNsec == other.ctimeNsec;
+        }
+    }
+
     private static final class CachedStorage {
         final File storage;
         final File meta;
-        final long metaLen;
-        final long metaMtime;
+        final MetaStat metaStat;
 
-        CachedStorage(File storage, File meta, long metaLen, long metaMtime) {
+        CachedStorage(File storage, File meta, MetaStat metaStat) {
             this.storage = storage;
             this.meta = meta;
-            this.metaLen = metaLen;
-            this.metaMtime = metaMtime;
+            this.metaStat = metaStat;
         }
     }
 
@@ -114,9 +149,7 @@ public final class IosFiles extends DocumentsProvider {
         File appGroups = new File(mobileDir, "Containers/Shared/AppGroup");
         CachedStorage cached = LOCAL_STORAGE_CACHE.get(key);
         if (cached != null) {
-            if (cached.storage.isDirectory() && cached.meta.isFile()
-                    && cached.meta.length() == cached.metaLen
-                    && cached.meta.lastModified() == cached.metaMtime) {
+            if (cached.storage.isDirectory() && cached.metaStat.matches(statMeta(cached.meta))) {
                 String basePrefix = validAppGroupsPrefix(mobileDir, appGroups);
                 if (staysInside(basePrefix, cached.storage) && staysInside(basePrefix, cached.meta))
                     return cached.storage;
@@ -161,6 +194,24 @@ public final class IosFiles extends DocumentsProvider {
         }
     }
 
+    private static MetaStat statMeta(File meta) {
+        try {
+            StructStat st = Os.stat(meta.getPath());
+            if (st == null || !OsConstants.S_ISREG(st.st_mode)) return null;
+            // Include dev/ino and ctime so replacing or overwriting the plist with the same
+            // length and preserved mtime still invalidates the cached container.
+            if (Build.VERSION.SDK_INT >= 27 && st.st_mtim != null && st.st_ctim != null) {
+                return new MetaStat(st.st_dev, st.st_ino, st.st_size,
+                        st.st_mtim.tv_sec, st.st_mtim.tv_nsec,
+                        st.st_ctim.tv_sec, st.st_ctim.tv_nsec);
+            }
+            return new MetaStat(st.st_dev, st.st_ino, st.st_size,
+                    st.st_mtime, 0, st.st_ctime, 0);
+        } catch (ErrnoException e) {
+            return null;
+        }
+    }
+
     private static CachedStorage scanLocalStorage(File mobileDir, File appGroups) {
         localStorageScans.incrementAndGet();
         if (!appGroups.isDirectory()) return null;
@@ -173,11 +224,10 @@ public final class IosFiles extends DocumentsProvider {
             if (!storage.isDirectory() || !staysInside(basePrefix, storage)) continue;
             // The container manager's metadata names the group; a binary plist keeps the string whole.
             File meta = new File(g, METADATA);
-            if (!meta.isFile() || !staysInside(basePrefix, meta)) continue;
-            long len = meta.length();
-            long mtime = meta.lastModified();
-            if (len <= 0 || len > 65536) continue;
-            byte[] bytes = new byte[(int) len];
+            MetaStat metaStat = statMeta(meta);
+            if (metaStat == null || metaStat.size <= 0 || metaStat.size > 65536
+                    || !staysInside(basePrefix, meta)) continue;
+            byte[] bytes = new byte[(int) metaStat.size];
             int n = 0;
             try (FileInputStream in = new FileInputStream(meta)) {
                 for (int r; n < bytes.length && (r = in.read(bytes, n, bytes.length - n)) > 0; ) n += r;
@@ -185,7 +235,7 @@ public final class IosFiles extends DocumentsProvider {
                 continue;
             }
             if (new String(bytes, 0, n, StandardCharsets.ISO_8859_1).contains(LOCAL_STORAGE))
-                return new CachedStorage(storage, meta, len, mtime);
+                return new CachedStorage(storage, meta, metaStat);
         }
         return null;
     }

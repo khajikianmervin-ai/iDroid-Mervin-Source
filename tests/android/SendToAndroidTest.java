@@ -6,12 +6,18 @@ import android.content.Context;
 import android.content.ContextWrapper;
 import android.content.SharedPreferences;
 import android.net.Uri;
+import android.os.Build;
+import android.system.ErrnoException;
+import android.system.Os;
+import android.system.StructStat;
 
 import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -33,6 +39,7 @@ import java.util.stream.Stream;
  */
 public final class SendToAndroidTest {
     private static final String LOCAL_STORAGE = "group.com.apple.FileProvider.LocalStorage";
+    private static final String OTHER_SAME_LEN_STORAGE = "group.com.apple.FileProvider.OtherStorage";
     private static final String METADATA = ".com.apple.mobile_container_manager.metadata.plist";
 
     private static final class RecordingPrefs implements SharedPreferences {
@@ -160,6 +167,122 @@ public final class SendToAndroidTest {
         }
     }
 
+    private static StructStat statOrNull(Path p) {
+        try {
+            return Os.stat(p.toString());
+        } catch (ErrnoException e) {
+            return null;
+        }
+    }
+
+    private static boolean mtimeMatches(StructStat a, StructStat b) {
+        if (Build.VERSION.SDK_INT >= 27 && a.st_mtim != null && b.st_mtim != null) {
+            return a.st_mtim.tv_sec == b.st_mtim.tv_sec && a.st_mtim.tv_nsec == b.st_mtim.tv_nsec;
+        }
+        return a.st_mtime == b.st_mtime;
+    }
+
+    private static boolean ctimeChanged(StructStat a, StructStat b) {
+        if (Build.VERSION.SDK_INT >= 27 && a.st_ctim != null && b.st_ctim != null) {
+            return a.st_ctim.tv_sec != b.st_ctim.tv_sec || a.st_ctim.tv_nsec != b.st_ctim.tv_nsec;
+        }
+        return a.st_ctime != b.st_ctime;
+    }
+
+    // Wait until the filesystem's ctime clock ticks past target's ctime so an in-place
+    // overwrite does not land in the same coarse timer jiffy or whole-second bucket.
+    private static void waitForCtimeTick(Path dir, Path target) throws IOException, InterruptedException {
+        StructStat before = statOrNull(target);
+        if (before == null) return;
+        Path probe = dir.resolve(".ctime-probe");
+        long deadline = System.nanoTime() + 1_500_000_000L;
+        try {
+            while (System.nanoTime() < deadline) {
+                Files.write(probe, new byte[] {1});
+                StructStat now = statOrNull(probe);
+                if (now != null && ctimeChanged(before, now)) return;
+                Thread.sleep(5);
+            }
+        } finally {
+            Files.deleteIfExists(probe);
+        }
+    }
+
+    private static void testLocalStorageMetadataReplacement(Path tmp, RecordingPrefs prefs) throws Exception {
+        check(LOCAL_STORAGE.length() == OTHER_SAME_LEN_STORAGE.length(),
+                "replacement group identifier must match byte length");
+        Path replaceHome = tmp.resolve("homeReplace");
+        Files.createDirectories(replaceHome);
+        Context replaceCtx = testContext(replaceHome.toFile(), prefs);
+        Path replaceMobile = replaceHome.resolve("root/private/var/mobile");
+        byte[] otherPlist = ("bplist00" + OTHER_SAME_LEN_STORAGE).getBytes(StandardCharsets.ISO_8859_1);
+        // Align to a whole second in the past so setLastModified restores exact st_mtim.
+        long fixedMtime = ((System.currentTimeMillis() / 1000L) - 60L) * 1000L;
+
+        // Atomic replacement with a different same-length group identifier and preserved mtime.
+        Path storageA = makeGroup(replaceMobile, "REPL-A", LOCAL_STORAGE);
+        Path metaA = storageA.getParent().resolve(METADATA);
+        check(metaA.toFile().setLastModified(fixedMtime), "set initial mtime on REPL-A");
+        StructStat metaABefore = Os.stat(metaA.toString());
+
+        int scans = IosFiles.localStorageScans.get();
+        check(storageA.toFile().equals(IosFiles.localStorage(replaceCtx, Device.PHONE)), "should find REPL-A");
+        check(IosFiles.localStorageScans.get() == scans + 1, "REPL-A discovery should scan once");
+        check(storageA.toFile().equals(IosFiles.localStorage(replaceCtx, Device.PHONE)), "REPL-A cache hit");
+        check(IosFiles.localStorageScans.get() == scans + 1, "REPL-A cache hit must not rescan");
+
+        Path storageB = makeGroup(replaceMobile, "REPL-B", LOCAL_STORAGE);
+        Path metaB = storageB.getParent().resolve(METADATA);
+        check(metaB.toFile().setLastModified(fixedMtime), "set initial mtime on REPL-B");
+
+        Path tmpMeta = storageA.getParent().resolve(METADATA + ".tmp");
+        Files.write(tmpMeta, otherPlist);
+        check(tmpMeta.toFile().setLastModified(fixedMtime), "preserve mtime on replacement plist");
+        Files.move(tmpMeta, metaA, StandardCopyOption.REPLACE_EXISTING);
+
+        StructStat metaAAfter = Os.stat(metaA.toString());
+        check(metaAAfter.st_size == metaABefore.st_size, "atomic replacement must keep byte length");
+        check(mtimeMatches(metaABefore, metaAAfter) && metaA.toFile().lastModified() == fixedMtime,
+                "atomic replacement must preserve mtime");
+        check(metaAAfter.st_dev != metaABefore.st_dev || metaAAfter.st_ino != metaABefore.st_ino,
+                "atomic replacement must change metadata file identity");
+
+        check(storageB.toFile().equals(IosFiles.localStorage(replaceCtx, Device.PHONE)),
+                "atomic same-length preserved-mtime replacement must invalidate cache and switch to REPL-B");
+        check(IosFiles.localStorageScans.get() == scans + 2, "atomic replacement must rescan once");
+        check(storageB.toFile().equals(IosFiles.localStorage(replaceCtx, Device.PHONE)), "REPL-B cache hit");
+        check(IosFiles.localStorageScans.get() == scans + 2, "REPL-B cache hit must not rescan");
+
+        // In-place overwrite keeping inode, byte length and mtime when no other matching container exists.
+        StructStat metaBBefore = Os.stat(metaB.toString());
+        waitForCtimeTick(storageB.getParent(), metaB);
+        Files.write(metaB, otherPlist, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING);
+        check(metaB.toFile().setLastModified(fixedMtime), "preserve mtime after in-place overwrite");
+
+        StructStat metaBAfter = Os.stat(metaB.toString());
+        check(metaBAfter.st_size == metaBBefore.st_size, "in-place overwrite must keep byte length");
+        check(mtimeMatches(metaBBefore, metaBAfter) && metaB.toFile().lastModified() == fixedMtime,
+                "in-place overwrite must preserve mtime");
+        check(metaBAfter.st_dev == metaBBefore.st_dev && metaBAfter.st_ino == metaBBefore.st_ino,
+                "in-place overwrite should preserve dev/ino");
+        check(ctimeChanged(metaBBefore, metaBAfter), "in-place overwrite must advance ctime");
+
+        check(IosFiles.localStorage(replaceCtx, Device.PHONE) == null,
+                "in-place same-length preserved-mtime overwrite must invalidate cache and return null");
+        check(IosFiles.localStorageScans.get() == scans + 3, "in-place overwrite must rescan once");
+
+        // Replacing metadata with a directory invalidates cache cleanly.
+        Path storageC = makeGroup(replaceMobile, "REPL-C", LOCAL_STORAGE);
+        check(storageC.toFile().equals(IosFiles.localStorage(replaceCtx, Device.PHONE)), "should find REPL-C");
+        check(IosFiles.localStorageScans.get() == scans + 4, "REPL-C discovery should scan once");
+        Path metaC = storageC.getParent().resolve(METADATA);
+        Files.delete(metaC);
+        Files.createDirectory(metaC);
+        check(IosFiles.localStorage(replaceCtx, Device.PHONE) == null,
+                "metadata replaced by directory must invalidate cache");
+        check(IosFiles.localStorageScans.get() == scans + 5, "directory metadata replacement must rescan once");
+    }
+
     private static void testLocalStorageCache() throws Exception {
         Path tmp = Files.createTempDirectory("ios-local-storage-test");
         try {
@@ -205,6 +328,10 @@ public final class SendToAndroidTest {
             check(storage2.toFile().equals(resolvedAfterMetaDelete),
                     "deleting metadata must invalidate cache and rediscover UUID-2");
             check(IosFiles.localStorageScans.get() == scansBefore + 2, "invalidated cache should re-scan once");
+
+            // 3c. Replacing or overwriting metadata with a different same-length group id and
+            // preserved mtime still invalidates the cache via file identity and ctime.
+            testLocalStorageMetadataReplacement(tmp, prefs);
 
             // 4. Deleting the cached directory invalidates the cache and triggers a re-scan.
             Path storage2b = makeGroup(phoneMobileA, "UUID-2B", LOCAL_STORAGE);
