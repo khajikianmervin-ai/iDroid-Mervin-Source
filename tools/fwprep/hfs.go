@@ -611,11 +611,11 @@ func (u *hfsUnpack) size(e *hfsEntry) int64 {
 }
 
 // need is about what the volume's files take on the host: their contents, rounded up to
-// 4 KiB blocks, and a block for each folder and link, walked as extract walks them (hard links'
-// files counted once, each folder hard link's folder again, as it is copied there).
+// 4 KiB blocks, and a block for each folder and link, walked as extract walks them: each
+// folder hard link's folder again, as it is copied there, and each file hard link's file, as
+// it may be (linkOrCopy, where the host refuses the link).
 func (u *hfsUnpack) need(skip map[string]bool) int64 {
 	var total int64
-	counted := map[uint32]bool{}
 	onPath := map[uint32]bool{}
 	file := func(e *hfsEntry) {
 		total += (u.size(e) + 4095) &^ 4095
@@ -638,8 +638,8 @@ func (u *hfsUnpack) need(skip map[string]bool) int64 {
 				walk(e.id)
 			case e.kind == "slnkrhap":
 			case e.kind == "hlnkhfs+":
-				if in := u.inodes[e.special]; in != nil && !counted[e.special] {
-					counted[e.special] = true
+				// Each link as a copy: where Android refuses the hard link, linkOrCopy copies.
+				if in := u.inodes[e.special]; in != nil {
 					file(in)
 				}
 			case e.kind == "fdrpMACS":

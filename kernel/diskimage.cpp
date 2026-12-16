@@ -20,6 +20,7 @@
 #include <cstring>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "darwin.h"
 #include "log.h"
@@ -236,8 +237,8 @@ bool in_use(const char* host) {
   auto under = [&](const char* p) { return strncmp(p, host, n) == 0 && (p[n] == '/' || p[n] == 0); };
   // The guest's processes only (proc::host_pids): the whole of /proc is slow to look at as
   // the app's user, and no other process has the volume's files.
-  static int32_t pids[proc::kMaxProcs];
-  int count = proc::host_pids(pids, proc::kMaxProcs);
+  std::vector<int32_t> pids(proc::kMaxProcs);
+  int count = proc::host_pids(pids.data(), proc::kMaxProcs);
   pid_t self = getpid();
   for (int i = 0; i < count; ++i) {
     long pid = pids[i];
@@ -304,6 +305,14 @@ int attach(const char* image, const char* mount_point, bool browse, char* on, si
     return d::EINVAL_;
   }
   if (trap::volume_of_image(st.st_dev, st.st_ino, on, on_cap)) return 0;
+  if (mount_point) {
+    // Only in /Volumes (a reboot's cleanup knows no other place): refused before unpacking.
+    char mp_host[path::kMax], mp_guest[path::kMax];
+    if (path::resolve(mount_point, false, mp_host, mp_guest) != 0 || !volumes_child(mp_guest)) {
+      snprintf(error, error_cap, "%s: disk images attach in /Volumes only", mount_point);
+      return d::EINVAL_;
+    }
+  }
 
   char volumes[path::kMax];
   if (path::resolve("/Volumes", true, volumes) != 0) {
@@ -369,6 +378,14 @@ int attach(const char* image, const char* mount_point, bool browse, char* on, si
       snprintf(esc, sizeof esc, "%%%02X", c);
       from += esc;
     }
+  }
+  // f_mntfromname has room for so much: cut, but not in the middle of an escape.
+  constexpr size_t kFromMax = 127;
+  if (from.size() > kFromMax) {
+    size_t cut = kFromMax;
+    if (from[cut - 1] == '%') cut -= 1;
+    else if (from[cut - 2] == '%') cut -= 2;
+    from.resize(cut);
   }
   // Typed apfs, as every other volume here, whatever the image's file system: with "hfs",
   // LaunchServices refuses its apps ("executable is missing", lsregister -10813: Finder shows

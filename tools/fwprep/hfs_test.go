@@ -145,8 +145,8 @@ func TestDecmpfsTypes(t *testing.T) {
 	}
 }
 
-// The space check counts what extraction writes: a folder hard link's folder once more for
-// each link (it is copied), a file hard link's file once.
+// The space check counts what extraction may write: a folder hard link's folder once more for
+// each link (it is copied), a file hard link's file for each link (the host may refuse links).
 func TestHFSNeedCountsLinks(t *testing.T) {
 	data := func(size int64) []byte {
 		b := make([]byte, 80)
@@ -168,7 +168,7 @@ func TestHFSNeedCountsLinks(t *testing.T) {
 		dirs:   map[uint32]*hfsEntry{5: {id: 10, folder: true, name: "dir_5"}},
 		inodes: map[uint32]*hfsEntry{7: inode},
 	}
-	want := int64(4*4096 + 2*(4096+1<<20) + 8192)
+	want := int64(4*4096 + 2*(4096+1<<20) + 2*8192)
 	if got := u.need(nil); got != want {
 		t.Errorf("need %d, want %d", got, want)
 	}

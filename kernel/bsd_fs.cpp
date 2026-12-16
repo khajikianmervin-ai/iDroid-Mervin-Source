@@ -149,10 +149,9 @@ const Mount* active_mounts(int* count) {
   return t_mounts;
 }
 
-// The attached volume mounted at m (this thread's copy), or null for a fixed mount.
+// The attached volume mounted at m, or null for a fixed mount: from this thread's copy as
+// active_mounts last took it (when m was looked up), not taken again in the middle of a call.
 const VolumeCopy* attached_volume(const Mount& m) {
-  int n = 0;
-  active_mounts(&n);
   for (int i = 0; i < t_nvolumes; ++i)
     if (strcmp(t_volumes[i].on, m.on) == 0) return &t_volumes[i];
   return nullptr;
@@ -982,16 +981,17 @@ bool volumes_attached() { return g_volumes && g_volumes->count.load(std::memory_
 
 bool on_attached_volume(const char* host_path) {
   if (!host_path || !volumes_attached()) return false;
-  // The volumes' files are under the guest's root, at their mount points.
+  // The volumes' files are under the guest's root, at their mount points. Looked up in the
+  // table itself (not this thread's copy, which a caller in the middle of a call may hold).
   size_t rl = path::root_len();
   while (rl > 1 && path::root()[rl - 1] == '/') --rl;
   if (strncmp(host_path, path::root(), rl) != 0 || host_path[rl] != '/') return false;
   const char* guest = host_path + rl;
-  int n = 0;
-  active_mounts(&n);
-  for (int i = 0; i < t_nvolumes; ++i) {
-    size_t len = strlen(t_volumes[i].on);
-    if (strncmp(guest, t_volumes[i].on, len) == 0 && (guest[len] == 0 || guest[len] == '/')) return true;
+  shm::Hold h(g_volumes->lock);
+  for (const Volume& v : g_volumes->v) {
+    if (!v.used) continue;
+    size_t len = strlen(v.on);
+    if (strncmp(guest, v.on, len) == 0 && (guest[len] == 0 || guest[len] == '/')) return true;
   }
   return false;
 }
@@ -1144,6 +1144,18 @@ bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap) {
     if (budget <= 0) break;
   }
   return false;
+}
+
+// unmount(2) of an attached disk image's volume: true, with the result in *out, when guest
+// is one. Apart from fs_call, whose one frame every call's locals share: a trap runs on the
+// signal stack, which clonefile's recursion (clone_tree) already uses most of.
+[[gnu::noinline]] bool unmount_attached(const char* guest, uint64_t flags, Sys* out) {
+  if (!guest || !volumes_attached()) return false;
+  char host[path::kMax], on[path::kMax];
+  if (path::resolve(guest, true, host, on) != 0 || !is_volume(on)) return false;
+  int e = diskimage::detach(on, (flags & 0x80000) != 0);  // MNT_FORCE
+  *out = e ? Sys::fail(e) : Sys::ok();
+  return true;
 }
 
 // Returns true if n is one of the calls here, with its result in *out.
@@ -1979,14 +1991,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_mount: case B_unmount: case B_fmount: case B_funmount:
       // unmount(2) of an attached disk image's volume (Finder's eject, umount, diskutil):
       // it goes, and its files with it (kernel/diskimage.cpp).
-      if (n == B_unmount && gstr(a[0])) {
-        char on[path::kMax];
-        if (path::resolve(gstr(a[0]), true, hp, on) == 0 && is_volume(on)) {
-          int e = diskimage::detach(on, (a[1] & 0x80000) != 0);  // MNT_FORCE
-          *out = e ? Sys::fail(e) : Sys::ok();
-          return true;
-        }
-      }
+      if (n == B_unmount && unmount_attached(gstr(a[0]), a[1], out)) return true;
       if (n == B_mount || n == B_unmount)
         ILOG(kMissing, "%s %s: pretended", bsd_name(n), n == B_mount ? gstr(a[1]) : gstr(a[0]));
       else
