@@ -60,6 +60,7 @@ HOST_TESTS="
   gpuperftest
   cputopotest
   iosurfacetest
+  identitytest
   plainformtest
   panelreadtest
   regiontest
@@ -132,7 +133,7 @@ if [ -x "$CXX" ]; then
   # --gc-sections: each test calls into the kernel's own files and drops what it does not use.
   KFLAGS="--target=aarch64-linux-android33 -std=gnu++20 -O2 -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections -pthread"
   for k in bsd_aio bsd_fd bsd_fs bsd_lock bsd_net commpage counter cred darwin fileport hostlink \
-           iokit iosurface ipc kevent log memobj mig path proc scaler sem sensors shm signals \
+           identity iokit iosurface ipc kevent log memobj mig path proc scaler sem sensors shm signals \
            torch vm wifi; do
     # shellcheck disable=SC2086
     spawn "$CXX" $KFLAGS -c "kernel/$k.cpp" -o "$OBJ/$k.o"
@@ -175,6 +176,7 @@ if [ -x "$CXX" ]; then
   link_test gpuperftest    tests/host/gpuperftest.cpp
   link_test cputopotest    tests/host/cputopotest.cpp
   link_test iosurfacetest  tests/host/iosurfacetest.cpp "$OBJ/iosurface.o"
+  link_test identitytest   tests/host/identitytest.cpp "$OBJ/identity.o"
   link_test plainformtest  tests/host/plainformtest.cpp
   link_test panelreadtest  tests/host/panelreadtest.cpp
   link_test regiontest     tests/host/regiontest.cpp

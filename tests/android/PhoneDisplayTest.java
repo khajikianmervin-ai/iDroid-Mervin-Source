@@ -32,6 +32,14 @@ public final class PhoneDisplayTest {
         if (!new PhoneDisplay(406, 2).spec().equals("812x1756@2")) throw new AssertionError();
         if (!new PhoneDisplay(406, 3, false, 1220, 2712).spec().equals("1218x2706@3"))
             throw new AssertionError("406 pt on a tall phone");
+        // Immersive toggle: a 22:9 Razr 60 Ultra (1224x2992) fills top to bottom.
+        PhoneDisplay razr = new PhoneDisplay(390, 3, false, 1224, 2992, true);
+        if (!razr.spec().equals("1170x2862@3")) throw new AssertionError("immersive toggle " + razr.spec());
+        if (!new PhoneDisplay(390, 3, false, 1224, 2992).standard()) throw new AssertionError("toggle off");
+        if (!razr.effective(java.util.Arrays.asList("--phone-display", razr.spec())).spec().equals(razr.spec()))
+            throw new AssertionError("immersive toggle override");
+        if (!new PhoneDisplay(390, 3, false, 1000, 3000, true).spec().equals("1170x2928@3"))
+            throw new AssertionError("tall clamp");
         checkNativeRim();
         PhoneDisplay stock = new PhoneDisplay(390, 3);
         if (stock.effective(java.util.Collections.emptyList()) != null) throw new AssertionError();

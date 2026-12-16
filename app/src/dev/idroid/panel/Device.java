@@ -152,8 +152,10 @@ enum Device {
         int w = mode == null ? 0 : mode.getPhysicalWidth();
         int h = mode == null ? 0 : mode.getPhysicalHeight();
         android.os.PowerManager power = c.getSystemService(android.os.PowerManager.class);
+        boolean tall = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE)
+                .getBoolean(PhoneDisplay.IMMERSIVE, false);
         return new PhoneDisplay(points, quality, power != null && power.isPowerSaveMode(),
-                Math.min(w, h), Math.max(w, h));
+                Math.min(w, h), Math.max(w, h), tall);
     }
 
     /** Target display metrics {widthPixels, heightPixels, densityDpi} for macOS. */

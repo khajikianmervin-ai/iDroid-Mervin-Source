@@ -5,9 +5,13 @@ package dev.idroid.panel;
 final class PhoneDisplay {
     static final String PREFS = "phone-display", WIDTH = "points", SCALE = "scale";
     static final String PIXEL_PERFECT = "pixel-perfect";
+    /** Immersive: fill tall phones (past 21:9, such as a 22:9 Razr) top to bottom, up to 22.5:9. */
+    static final String IMMERSIVE = "immersive";
+    static final float TALL_MAX = 5f / 2;
     static final int AUTO = -1;
     static final int[] WIDTHS = {320, 346, 390, 406, 460, 520};
     private final int shortSide, longSide;
+    private final boolean fillTall;
     final int points, quality, scale, width, height;
 
     PhoneDisplay(int requested, int quality) {
@@ -19,6 +23,11 @@ final class PhoneDisplay {
     }
 
     PhoneDisplay(int requested, int quality, boolean saving, int shortSide, int longSide) {
+        this(requested, quality, saving, shortSide, longSide, false);
+    }
+
+    PhoneDisplay(int requested, int quality, boolean saving, int shortSide, int longSide, boolean fillTall) {
+        this.fillTall = fillTall;
         this.shortSide = shortSide;
         this.longSide = longSide;
         int valid = 390;
@@ -31,7 +40,9 @@ final class PhoneDisplay {
         // Extend the iPhone layout on tall phones, up to 21:9. Keep the stock
         // layout on tablets, foldable inner displays and unusually long screens.
         float ratio = shortSide > 0 ? (float) longSide / shortSide : 0;
-        if (ratio < 844f / 390 || ratio > 21f / 9) ratio = 844f / 390;
+        // With the immersive toggle on, a longer screen is filled up to 22.5:9 (clamped past that).
+        if (fillTall && ratio > 21f / 9) ratio = Math.min(ratio, TALL_MAX);
+        else if (ratio < 844f / 390 || ratio > 21f / 9) ratio = 844f / 390;
         height = 2 * Math.round(points * ratio / 2) * scale;
     }
 
@@ -52,7 +63,7 @@ final class PhoneDisplay {
             for (int w : WIDTHS) for (int s = 2; s <= 3; s++) {
                 PhoneDisplay candidate = new PhoneDisplay(w, s);
                 if (candidate.spec().equals(args.get(i + 1))) return candidate;
-                candidate = new PhoneDisplay(w, s, false, shortSide, longSide);
+                candidate = new PhoneDisplay(w, s, false, shortSide, longSide, fillTall);
                 if (candidate.spec().equals(args.get(i + 1))) return candidate;
             }
         }
