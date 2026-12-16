@@ -73,11 +73,13 @@ struct StreamState {
   bool hasStillOutput;
   int width, height;
   bool front;
+  bool hasAutoFocus;
   /* The kernel device the stream opens (its byte to the app: 5 back, 6 ultra wide, 7 front),
      the Fig port type and the profile's uniqueName (fwprep's iDroidStream, iDroidPortType). */
   const char *device;
   CFStringRef port;
   CFStringRef unique;
+  int sensorID; /* the sensor the capture stack matches its configuration to (fwprep's) */
   int control; /* fd + 1 while active, zero-initialized by Core Media */
   int torchFd; /* /dev/idroid-torch fd + 1 while active */
   float torchLevel;
@@ -315,6 +317,13 @@ static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
   *out = NULL;
   struct StreamState *state = CMBaseObjectGetDerivedStorage(o);
   enum { minFrameRate = 15, maxFrameRate = 30 };
+  // cameraInfoByPortType expects a 3x4 float matrix in an NSData object. With no
+  // physical cross-lens calibration, identity describes the unshifted camera view.
+  static const float identityCameraView[] = {
+    1, 0, 0, 0,
+    0, 1, 0, 0,
+    0, 0, 1, 0,
+  };
   NSDictionary *empty = [NSDictionary dictionary];
   NSDictionary *configuration =
       @{@"Width" : @(state->width),
@@ -333,9 +342,37 @@ static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
 
     @"SupportedColorSpaces" : @[ @0 ],
     @"FormatIndex" : @0,
+    // cameraInfoByPortType copies this dictionary into the preview stitcher's
+    // per-port camera information. Adaptive-correction registration requires
+    // both lowercase keys and fails graph creation when the property is absent.
+    @"SensorDimensions" : @{@"width" : @(state->width), @"height" : @(state->height)},
+    @"CameraViewMatrix" : [NSData dataWithBytes:identityCameraView length:sizeof(identityCameraView)],
+    @"OpticalCenterOffsetInPhysicalSensorDimensions" : @{@"X" : @0.0, @"Y" : @0.0},
     @"PortType" : (NSString *)state->port,
     @"UniqueID" : (NSString *)state->unique
   };
+  if (CFEqual(k, CFSTR("ModuleInfo"))) {
+    *out = CFRetain((CFTypeRef) @{
+      @"sensorID" : @(state->sensorID),
+      @"SensorID" : @(state->sensorID),
+      @"ModuleLensID" : @(state->hasAutoFocus ? 0 : 1),
+      @"ModuleFocusID" : @(state->hasAutoFocus ? 1 : 0),
+      @"ModuleActuatorID" : @0,
+      @"ModuleIntegratorID" : @0,
+      @"ModuleIRFilterID" : @0
+    });
+    return 0;
+  }
+  if (CFEqual(k, CFSTR("WhiteBalanceGain"))) {
+    *out = CFRetain((CFTypeRef) @{
+      @"RedGain" : @1.0, @"GreenGain" : @1.0, @"BlueGain" : @1.0
+    });
+    return 0;
+  }
+  if (CFEqual(k, CFSTR("DepthEngineSupportedOutputConfigurations"))) {
+    *out = CFRetain((CFTypeRef) @[]);
+    return 0;
+  }
   if (CFEqual(k, CFSTR("TorchLevel"))) {
     if (!torch_host_has_flash(state)) return -12784;
     pthread_mutex_lock(&state->lock);
@@ -363,6 +400,9 @@ static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
       props[@"TorchLevel"] = [NSDictionary dictionary];
     props[@"StillImageCaptureNow"] = [NSDictionary dictionary];
     props[@"SupportedFormatsArray"] = [NSDictionary dictionary];
+    props[@"ModuleInfo"] = [NSDictionary dictionary];
+    props[@"WhiteBalanceGain"] = [NSDictionary dictionary];
+    props[@"DepthEngineSupportedOutputConfigurations"] = [NSDictionary dictionary];
     *out = CFRetain((CFTypeRef)props);
     return 0;
   }
@@ -386,6 +426,7 @@ static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
             @{@"PrimaryScaler" : output, @"StillImage" : output},
         @"SensorWidth" : @(state->width),
         @"SensorHeight" : @(state->height),
+        @"SensorID" : @(state->sensorID),
         @"FormatDescription" : (id)fmt,
         @"VideoMaxFrameRate" : @(maxFrameRate),
         @"VideoMinFrameRate" : @(minFrameRate),
@@ -761,12 +802,14 @@ int ISPCaptureDeviceCreate(CFAllocatorRef alloc, CFTypeRef deviceID,
     if (!kind && [name isEqualToString:@"Back Camera"]) kind = 5;
     const char *path = kind == 5 ? "/dev/idroid-camera-stream"
                      : kind == 6 ? "/dev/idroid-camera-ultrawide-stream"
-                     : kind == 7 ? "/dev/idroid-camera-front-stream" : NULL;
+                     : kind == 7 ? "/dev/idroid-camera-front-stream"
+                     : kind == 8 ? "/dev/idroid-camera-telephoto-stream" : NULL;
     if (!path) continue;
     BOOL front = kind == 7;
     NSString *port = device[@"iDroidPortType"];
     if (![port isKindOfClass:[NSString class]])
-      port = front ? @"PortTypeFront" : kind == 6 ? @"PortTypeBackSuperWide" : @"PortTypeBack";
+      port = front ? @"PortTypeFront" : kind == 6 ? @"PortTypeBackSuperWide"
+           : kind == 8 ? @"PortTypeBackTelephoto" : @"PortTypeBack";
     NSDictionary *formats = device[@"MultiStream"][@"FigCaptureStreamFormats"];
     // Prepared profiles have one physical stream format per wide-angle lens.
     NSDictionary *format = formats.count == 1 ? [formats allValues].firstObject : nil;
@@ -780,7 +823,9 @@ int ISPCaptureDeviceCreate(CFAllocatorRef alloc, CFTypeRef deviceID,
     state->lockInit = true;
     state->width = [format[@"SensorWidth"] intValue];
     state->height = [format[@"SensorHeight"] intValue];
+    state->sensorID = [format[@"SensorID"] intValue];
     state->front = front;
+    state->hasAutoFocus = [device[@"hasAutoFocus"] boolValue];
     state->device = path;
     state->port = CFRetain((CFStringRef)port);
     state->unique = CFRetain((CFStringRef)name);

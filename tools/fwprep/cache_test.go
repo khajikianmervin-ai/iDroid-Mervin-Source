@@ -7,11 +7,14 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"fmt"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"sort"
 	"strings"
 	"testing"
 )
@@ -895,5 +898,346 @@ func TestRefreshSoftPacga(t *testing.T) {
 	}
 	if got := at("dyld_shared_cache_arm64e.01", 0x1000); got != pacgaInsn {
 		t.Errorf("done again though stamped: %#08x", got)
+	}
+}
+
+// The camera inventory drives the CameraUI patches on every layout the cache is patched
+// in, and only for the iPhone's cache: the plain and Cryptex roots of a prepared system,
+// a standalone directory (with or without -camera-inventory), and refreshCachePatches'
+// version stamp resolves the same parameters the patcher applies.
+func TestCameraInventoryLayouts(t *testing.T) {
+	oldParams, oldOverride := activeCameraPatchParams, cameraInventoryOverride
+	defer func() { activeCameraPatchParams, cameraInventoryOverride = oldParams, oldOverride }()
+
+	inventory := `{"Back Ultra Wide Camera":{"DisplayZoom":0.6},"Back Telephoto Camera":{"DisplayZoom":3.2}}`
+	writeInventory := func(t *testing.T, path string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(inventory), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	phoneHeader := func(t *testing.T, dir string) {
+		t.Helper()
+		id, err := hex.DecodeString(phoneCacheUUID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := make([]byte, 0x100)
+		copy(b[0x58:], id)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "dyld_shared_cache_arm64e"), b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const cacheRel = "System/Library/Caches/com.apple.dyld"
+	for _, c := range []struct {
+		name     string
+		cacheRel string // the cache directory below the root
+	}{
+		{"plain root", cacheRel},
+		{"cryptex root", "private/preboot/Cryptexes/OS/" + cacheRel},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			base := t.TempDir()
+			root := filepath.Join(base, "root")
+			dir := filepath.Join(root, filepath.FromSlash(c.cacheRel))
+			phoneHeader(t, dir)
+			writeInventory(t, filepath.Join(base, "camera-capabilities.json"))
+			selectCodePatches(dir)
+			want := cameraPatchParams{present: true, ultra: true, ultraDisplay: 0.6, tele: true, teleDisplay: 3.2}
+			if activeCameraPatchParams != want {
+				t.Fatalf("params = %+v, want %+v", activeCameraPatchParams, want)
+			}
+			// The stamp's parameters are the ones the patcher just used.
+			if got := readCameraPatchParams(root); got != activeCameraPatchParams {
+				t.Fatalf("stamp params %+v differ from applied %+v", got, activeCameraPatchParams)
+			}
+			if !slices.ContainsFunc(activePatches, func(p codePatch) bool { return p.addr == 0x1BF3D1DA0 }) {
+				t.Error("phone cache: the telephoto capability patch is missing")
+			}
+			if !slices.ContainsFunc(activePatches, func(p codePatch) bool { return p.addr == 0x1BF326BC8 }) {
+				t.Error("phone cache: the 720p30 format-menu patch is missing")
+			}
+		})
+	}
+
+	t.Run("another cache gets none", func(t *testing.T) {
+		base := t.TempDir()
+		root := filepath.Join(base, "root")
+		dir := filepath.Join(root, filepath.FromSlash(cacheRel))
+		phoneHeader(t, dir)
+		writeInventory(t, filepath.Join(base, "camera-capabilities.json"))
+		id, err := hex.DecodeString(strings.Repeat("ab", 16))
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := make([]byte, 0x100)
+		copy(b[0x58:], id)
+		if err := os.WriteFile(filepath.Join(dir, "dyld_shared_cache_arm64e"), b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		selectCodePatches(dir)
+		if slices.ContainsFunc(activePatches, func(p codePatch) bool { return p.addr == 0x1BF3D1DA0 }) {
+			t.Error("a cache that is not the iPhone's got the CameraUI patches")
+		}
+	})
+
+	t.Run("standalone beside the cache", func(t *testing.T) {
+		base := t.TempDir()
+		dir := filepath.Join(base, "cache", "24B156")
+		phoneHeader(t, dir)
+		writeInventory(t, filepath.Join(base, "cache", "camera-capabilities.json"))
+		selectCodePatches(dir)
+		if !activeCameraPatchParams.tele {
+			t.Fatal("standalone cache: no inventory resolved")
+		}
+	})
+
+	t.Run("standalone override", func(t *testing.T) {
+		dir := t.TempDir()
+		phoneHeader(t, dir)
+		path := filepath.Join(t.TempDir(), "camera-capabilities.json")
+		writeInventory(t, path)
+		cameraInventoryOverride = path
+		defer func() { cameraInventoryOverride = "" }()
+		selectCodePatches(dir)
+		if !activeCameraPatchParams.tele {
+			t.Fatal("-camera-inventory was not used")
+		}
+	})
+
+	t.Run("no inventory, no camera patches", func(t *testing.T) {
+		dir := t.TempDir()
+		phoneHeader(t, dir)
+		selectCodePatches(dir)
+		if slices.ContainsFunc(activePatches, func(p codePatch) bool { return p.addr == 0x1BF3D1DA0 }) {
+			t.Error("CameraUI patches applied without an inventory")
+		}
+	})
+}
+
+// A changed inventory re-patches an already patched cache, and removing it restores the
+// firmware's own words: the generated forms are transitions, not one-way patches.
+func TestCameraPatchTransitions(t *testing.T) {
+	oldPatches, oldParams, oldOverride := activePatches, activeCameraPatchParams, cameraInventoryOverride
+	defer func() {
+		activePatches, activeCameraPatchParams, cameraInventoryOverride = oldPatches, oldParams, oldOverride
+	}()
+
+	dir := t.TempDir()
+	inventory := filepath.Join(dir, "camera-capabilities.json")
+	writeInventory := func(zoom float64) {
+		data := fmt.Sprintf(`{"Back Ultra Wide Camera":{"DisplayZoom":0.6},"Back Telephoto Camera":{"DisplayZoom":%g}}`, zoom)
+		if err := os.WriteFile(inventory, []byte(data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Discover once to learn every generated patch address, then shape the fake cache
+	// around them: one mapping per address, each holding sixteen NOP words as the
+	// stand-in firmware bytes. A header-only cache file is written first so the
+	// discovery recognizes the phone cache and selects the camera patches.
+	head := make([]byte, 0x100)
+	copy(head, "dyld_v1  arm64e")
+	id, err := hex.DecodeString(phoneCacheUUID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copy(head[0x58:], id)
+	if err := os.WriteFile(filepath.Join(dir, "dyld_shared_cache_arm64e"), head, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeInventory(3.2)
+	selectCodePatches(dir)
+	addrs := map[uint64]bool{}
+	sizes := map[uint64]uint64{}
+	for i := range activePatches {
+		p := &activePatches[i]
+		if p.camera {
+			addrs[p.addr] = true
+			if n := uint64(len(p.words)) * 4; n > sizes[p.addr] {
+				sizes[p.addr] = n
+			}
+		}
+	}
+	var list []uint64
+	for a := range addrs {
+		list = append(list, a)
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i] < list[j] })
+	total := 0
+	for _, a := range list {
+		total += int(sizes[a])
+	}
+	b := make([]byte, 0x1000+total+len(list)*0x20)
+	copy(b, "dyld_v1  arm64e")
+	copy(b[0x58:], id)
+	le.PutUint32(b[0x10:], 0x100)
+	le.PutUint32(b[0x14:], uint32(len(list)))
+	offsets := map[uint64]uint64{}
+	foff := uint64(0x1000)
+	for _, a := range list {
+		offsets[a] = foff
+		e := b[0x100:]
+		_ = e
+		n := int(sizes[a]) / 4
+		for j := 0; j < n; j++ {
+			le.PutUint32(b[foff+uint64(j)*4:], 0xD503201F) // the "firmware's" filler words
+		}
+		foff += uint64(sizes[a])
+	}
+	for i, a := range list {
+		e := b[0x100+i*32:]
+		le.PutUint64(e, a)
+		le.PutUint64(e[8:], sizes[a])
+		le.PutUint64(e[16:], offsets[a])
+	}
+	if err := os.WriteFile(filepath.Join(dir, "dyld_shared_cache_arm64e"), b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	slotOff := offsets[0x1BF2AA4DC]
+	teleStub := func() float64 {
+		bits := uint64(le.Uint32(b[slotOff+28:]))<<32 | uint64(le.Uint32(b[slotOff+24:]))
+		return math.Float64frombits(bits)
+	}
+	firstPass := true
+	firstDebug := true
+	apply := func(zoom float64) {
+		t.Helper()
+		writeInventory(zoom)
+		selectCodePatches(dir)
+		state := cameraPatchTransitions(dir)
+		for i := range activePatches {
+			p := &activePatches[i]
+			if !p.camera || len(p.previous) > 0 || !firstPass {
+				continue
+			}
+			// The fake cache's bytes stand in for the firmware's on the first pass.
+			off := offsets[p.addr]
+			sum := sha256.Sum256(b[off : off+uint64(len(p.words))*4])
+			p.sum = hex.EncodeToString(sum[:])
+		}
+		if firstDebug {
+			for i := range activePatches {
+				p := &activePatches[i]
+				if p.camera && p.sum == "" {
+					t.Logf("debug: camera patch %#x has NO sum override (words=%d)", p.addr, len(p.words))
+				}
+			}
+		}
+		n, err := applyCodePatches(b)
+		if firstDebug {
+			t.Logf("debug: %d patch sites, skipped=%v", n, cameraPatchesSkipped)
+			firstDebug = false
+		}
+		firstPass = false
+		if err != nil {
+			t.Fatalf("zoom %g: %v", zoom, err)
+		}
+		if err := recordCameraPatchState(dir, state); err != nil {
+			t.Fatal(err)
+		}
+	}
+	apply(3.2)
+	if got := teleStub(); got != 3.2 {
+		var words [8]uint32
+		for j := range words {
+			words[j] = le.Uint32(b[slotOff+uint64(j)*4:])
+		}
+		t.Fatalf("first patch: telephoto stub = %g, want 3.2; slot words = %08x %08x %08x %08x %08x %08x %08x %08x",
+			got, words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7])
+	}
+	apply(2.5) // a changed factor must not be rejected as "not the code it was made for"
+	if got := teleStub(); got != 2.5 {
+		t.Fatalf("second patch: telephoto stub = %g, want 2.5", got)
+	}
+
+	// The inventory goes away: every override returns to the firmware's own words.
+	if err := os.Remove(inventory); err != nil {
+		t.Fatal(err)
+	}
+	selectCodePatches(dir)
+	state := cameraPatchTransitions(dir)
+	if _, err := applyCodePatches(b); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	if err := recordCameraPatchState(dir, state); err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range list {
+		if got := le.Uint32(b[offsets[a]:]); got != 0xD503201F {
+			t.Errorf("%#x: %#08x left behind, want the original NOP", a, got)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, cameraPatchStateFile)); !os.IsNotExist(err) {
+		t.Error("the camera patch state file was not removed with the overrides")
+	}
+
+	// A root patched before the state file existed (an older build): the restore file
+	// proves the firmware's originals, so re-patching and removal still work.
+	firstPass = true // the removal left the "firmware's" words again: sums may be recomputed
+	apply(3.2)
+	if err := os.Remove(filepath.Join(dir, cameraPatchStateFile)); err != nil {
+		t.Fatal(err)
+	}
+	var restore strings.Builder
+	restore.WriteString("uuid " + phoneCacheUUID + "\n")
+	for _, a := range list {
+		for j := 0; j < 16; j++ {
+			fmt.Fprintf(&restore, "%x %08x\n", a+uint64(j)*4, 0xD503201F)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, restoreFile), []byte(restore.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	apply(2.5) // rejected as "not the code it was made for" without the legacy path
+	if got := teleStub(); got != 2.5 {
+		t.Fatalf("legacy transition: telephoto stub = %g, want 2.5", got)
+	}
+
+	// With neither a state file nor a restore file the patch cannot be verified: it is
+	// left in place, and the run still finishes instead of aborting the boot's updates.
+	if err := os.Remove(filepath.Join(dir, cameraPatchStateFile)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(dir, restoreFile)); err != nil {
+		t.Fatal(err)
+	}
+	apply(4.0)
+	if got := teleStub(); got != 2.5 {
+		t.Fatalf("unverifiable legacy: stub = %g, want it left at 2.5", got)
+	}
+	if !cameraPatchesSkipped {
+		t.Error("a skipped transition was not flagged")
+	}
+	if _, err := os.Stat(filepath.Join(dir, cameraPatchStateFile)); !os.IsNotExist(err) {
+		t.Error("a skipped transition still wrote its state as complete")
+	}
+
+	// A dependent getter must not go in over an unverifiable stub, even where its own
+	// digest passes: the CameraUI set is applied as a group or not at all.
+	le.PutUint32(b[offsets[0x1BF3D1DA0]:], 0xD503201F) // as if the getter was never patched
+	selectCodePatches(dir)
+	state = cameraPatchTransitions(dir)
+	for i := range activePatches {
+		p := &activePatches[i]
+		if p.addr == 0x1BF3D1DA0 {
+			off := offsets[p.addr]
+			sum := sha256.Sum256(b[off : off+8])
+			p.sum = hex.EncodeToString(sum[:]) // this patch alone verifies fine
+		}
+	}
+	if _, err := applyCodePatches(b); err != nil {
+		t.Fatalf("dependent skip: %v", err)
+	}
+	if err := recordCameraPatchState(dir, state); err != nil {
+		t.Fatal(err)
+	}
+	if got := le.Uint32(b[offsets[0x1BF3D1DA0]:]); got != 0xD503201F {
+		t.Errorf("dependent patch %#08x applied over an unverifiable stub", got)
 	}
 }

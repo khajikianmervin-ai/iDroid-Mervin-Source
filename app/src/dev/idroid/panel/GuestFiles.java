@@ -49,10 +49,11 @@ final class GuestFiles {
         if (device == Device.PHONE) MicLink.prepare(c, root.getParentFile());
         copyCached(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
         copyCached(c, "assets/daemons/", new File(root, "usr/libexec"));
-        daemonJobs(c, root);
         shallowFramebuffer(root);
         timeZone(root, device);
         registry(c, root);
+        // The camera inventory (camera-capabilities.json) comes before fwprep job: the job's
+        // cache patches take the display zoom factors from the phone's lenses.
         if (enableCamera) camera(c, root);
         try {
             SileoBootstrap.installOrRefresh(
@@ -60,6 +61,7 @@ final class GuestFiles {
         } catch (IOException e) {
             Log.w(TAG, "cannot prepare rootless bootstrap", e);
         }
+        daemonJobs(c, root);
     }
 
     private static void camera(Context c, File root) {
