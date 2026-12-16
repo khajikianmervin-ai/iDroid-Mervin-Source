@@ -12,6 +12,7 @@
 #include <signal.h>
 #include <sys/eventfd.h>
 #include <sys/file.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -117,6 +118,8 @@ bool write_all(int fd, const void* p, size_t n) {
 
 // Reads the client's input until it closes the connection.
 void* touch_main(void* arg) {
+  pthread_setname_np(pthread_self(), "panel-touch");
+  setpriority(PRIO_PROCESS, 0, -8);
   PanelClient* client = static_cast<PanelClient*>(arg);
   const int fd = client->fd;
   PanelReader reader;
@@ -922,6 +925,8 @@ constexpr uint32_t kAudioMagic = 0x55414449;  // 'IDAU'
 // What the guest's driver writes to `in` (one record per write), out to the socket's
 // client. Ends when the guest has closed the device.
 void* audio_main(void* arg) {
+  pthread_setname_np(pthread_self(), "audio-link");
+  setpriority(PRIO_PROCESS, 0, -8);
   const int in = static_cast<int>(reinterpret_cast<intptr_t>(arg));
   const int ls_unix = g_audio_socket ? listen_unix(g_audio_socket, "audio") : -1;
   if (ls_unix >= 0) logf("ikernel: audio link on %s", g_audio_socket);
