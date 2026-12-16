@@ -116,10 +116,13 @@ void* host_thread_main(void* arg) {
   // XNU writes the thread's port into its TSD slot along with the TSD base.
   *reinterpret_cast<uint32_t*>(s.regs.x18 + g_reg.mach_thread_self_offset) = th->thread_port;
   // pthread_create_suspended_np: the creator sets the thread up and thread_resume's it. The
-  // count is up before the creator learns of the thread, so its thread_resume finds it.
-  if (s.suspended) __atomic_store_n(&th->suspend_count, 1, __ATOMIC_SEQ_CST);
+  // count is up before the creator learns of the thread, so its thread_resume finds it. A thread
+  // the live table has no room for cannot be found, so it could never be resumed: it starts at
+  // once (as every thread did before), rather than wait for ever.
+  const bool hold = s.suspended && thread_registered(th);
+  if (hold) __atomic_store_n(&th->suspend_count, 1, __ATOMIC_SEQ_CST);
   if (s.ready) sem_post(s.ready);
-  for (int32_t c; s.suspended && (c = __atomic_load_n(&th->suspend_count, __ATOMIC_SEQ_CST)) > 0;)
+  for (int32_t c; hold && (c = __atomic_load_n(&th->suspend_count, __ATOMIC_SEQ_CST)) > 0;)
     futex(&th->suspend_count, FUTEX_WAIT_PRIVATE, c);
   idroid_enter_guest_regs(&s.regs.x[0]);
 }
@@ -475,7 +478,7 @@ void kevent_request(bool manager) {
                                : (0x00040000 | 0x00004000 | 4 | kFlagKevent)});
 }
 
-int spawn(const GuestRegs& r, uint32_t port, bool suspended = false) {
+int spawn(const GuestRegs& r, uint32_t port, bool suspended) {
   sem_t ready;
   if (sem_init(&ready, 0, 0)) return errno;
   auto* s = new Start{r, port, ipc::kobject_key(port, mig::Kobj::kThread)};

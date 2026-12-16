@@ -162,6 +162,12 @@ void live_remove(ThreadHost* th) {
   }
 }
 
+bool live_has(const ThreadHost* th) {
+  for (auto& slot : g_live)
+    if (slot.load(std::memory_order_acquire) == th) return true;
+  return false;
+}
+
 ThreadHost* live_find(uint32_t port) {
   if (!port) return nullptr;
   for (auto& slot : g_live) {
@@ -866,6 +872,8 @@ void threads_retired_reset() {
   for (auto& slot : g_live)
     if (slot.load() != g_tls_th) slot.store(nullptr);
 }
+
+bool thread_registered(const ThreadHost* th) { return live_has(th); }
 
 ThreadHost* thread_prepare() {
   // 256 KiB, aligned to its size so the handler finds the block from sp.

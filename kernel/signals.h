@@ -79,6 +79,8 @@ static_assert(sizeof(ThreadHost) <= ThreadHost::kAltStackOffset);
 // Sets up the calling host thread to run guest code: alternate stack with its
 // ThreadHost, pointer-authentication keys off. Returns the block.
 ThreadHost* thread_prepare();
+// Whether thread_suspend_port / thread_resume_port can find this thread (the table holds 1024).
+bool thread_registered(const ThreadHost* th);
 // The calling thread is about to end (pthread_exit follows): its block may be reused once
 // it is gone.
 void thread_retire();
