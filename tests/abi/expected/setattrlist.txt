@@ -146,6 +146,9 @@ a creation time ahead: r=0 errno=0
 after utimes of the current time: the modification time
 an earlier modification time of a new file: r=0 errno=0
 a new file after an earlier modification time: creation 1500000000.000000000
+a record lock, seen by another process: exit 0
+a record lock after futimes: exit 0
+a record lock after futimens: exit 0
 the creation time of a link: r=0 errno=0
 a link's creation time: kept
 end: reached

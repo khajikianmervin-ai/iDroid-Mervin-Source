@@ -78,6 +78,13 @@ static void birth(const char* key, const char* name, int flag) {
   else REC(key, "creation %lld.%09ld", (long long)st.st_birthtimespec.tv_sec, st.st_birthtimespec.tv_nsec);
 }
 
+// Whether another process sees the write lock this one holds on "locked" (exit 0 if so).
+static void lock_seen(void) {
+  int f = openat(g_dir, "locked", O_RDWR);
+  struct flock l = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+  _exit(f >= 0 && fcntl(f, F_GETLK, &l) == 0 && l.l_type == F_WRLCK ? 0 : 1);
+}
+
 // A link's own: the modification time only (walking through a link may count as access).
 static void link_time(const char* key) {
   struct stat st;
@@ -551,6 +558,20 @@ int main(void) {
   set_at("an earlier modification time of a new file", "fresh", ATTR_CMN_MODTIME, &early_mod, sizeof early_mod, 0);
   birth("a new file after an earlier modification time", "fresh", 0);
   unlinkat(g_dir, "fresh", 0);
+
+  // Setting a file's times by its descriptor leaves the process's record locks on it.
+  int locked = openat(g_dir, "locked", O_CREAT | O_RDWR, 0644);
+  struct flock wr = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+  if (locked < 0 || fcntl(locked, F_SETLK, &wr) != 0) REC("a record lock", "errno=%d", errno);
+  abi_child("a record lock, seen by another process", lock_seen);
+  struct timeval locked_tv[2] = {{1300000000, 0}, {1300000000, 0}};
+  futimes(locked, locked_tv);
+  abi_child("a record lock after futimes", lock_seen);
+  struct timespec locked_ts[2] = {{0, UTIME_OMIT}, {1200000000, 0}};
+  futimens(locked, locked_ts);
+  abi_child("a record lock after futimens", lock_seen);
+  close(locked);
+  unlinkat(g_dir, "locked", 0);
 
   // A link keeps a creation time of its own.
   struct timespec link_born = {1400000000, 0};

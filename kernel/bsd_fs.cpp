@@ -315,10 +315,8 @@ int clone_entry(char* src, char* dst, bool own, CloneScratch& scratch, int depth
     // The firmware's own attributes (not the ones the mode and owner are kept in).
     auto& names = scratch.names;
     auto& value = scratch.value;
-    bool recorded = false;
     ssize_t n = llistxattr(src, names, sizeof names);
     for (ssize_t i = 0; i < n; i += static_cast<ssize_t>(strlen(names + i)) + 1) {
-      recorded |= strcmp(names + i, "user.idroid.crtime") == 0;
       if (strncmp(names + i, "user.", 5) != 0 || strncmp(names + i, "user.idroid.", 12) == 0) continue;
       ssize_t v = lgetxattr(src, names + i, value, sizeof value);
       if (v >= 0) lsetxattr(dst, names + i, value, static_cast<size_t>(v), 0);
@@ -328,7 +326,7 @@ int clone_entry(char* src, char* dst, bool own, CloneScratch& scratch, int depth
     // as its creation time.
     if (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) {
       int64_t sec = st.st_ctim.tv_sec, nsec = st.st_ctim.tv_nsec;
-      if (recorded) d::get_guest_crtime(src, -1, false, &sec, &nsec);
+      d::get_guest_crtime(src, -1, false, &sec, &nsec);  // leaves them where none is recorded
       d::set_guest_crtime(dst, -1, sec, nsec, false);
     }
     uint32_t gperms = guest.st_mode & 07777;
@@ -705,6 +703,17 @@ constexpr uint64_t kFsoptRestrictedLookup = kFsoptResolveBeneath;
 
 // Whether the caller may write the file, by the guest's owner and mode of it (the host's
 // say nothing: every guest user is the one host user).
+// The file a descriptor refers to, held by a descriptor of its own: an O_PATH one, opened
+// through /proc/self/fd/N. Not a duplicate (F_DUPFD): closing any ordinary descriptor of a
+// file releases the process's POSIX record locks on it (fileport.cpp queue_file), and the
+// guest's are the host's (bsd_lock.cpp). -1 where fd is no descriptor.
+int hold_file(int fd) {
+  if (fd < 0) return -1;
+  char proc[32];
+  snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+  return open(proc, O_PATH | O_CLOEXEC);
+}
+
 bool guest_may_write(const struct stat& st, const proc::Cred& cr) {
   if (cr.euid == 0) return true;
   if (st.st_uid == cr.euid) return (st.st_mode & 0200) != 0;
@@ -1365,13 +1374,13 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       }
       // A modification time before the creation time takes the creation time back with it
       // (darwin.h lower_guest_crtime). The file is held from the first look to the last
-      // change, as setattrlist holds it: a duplicate of the descriptor, or the path's file
-      // opened with O_PATH, changed through its /proc/self/fd/N name.
+      // change, as setattrlist holds it, opened with O_PATH (hold_file) and changed through
+      // its /proc/self/fd/N name.
       int held;
       if (n == B_futimes) {
         int fd = static_cast<int>(a[0]);
         if (d::is_macos_sealed_fd(fd)) { *out = Sys::fail(d::EROFS_); return true; }
-        held = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+        held = hold_file(fd);
         if (held < 0) { *out = Sys::fail(d::EBADF_); return true; }
       } else {
         if ((e = path::resolve(gstr(a[0]), true, hp))) { *out = Sys::fail(e); return true; }
@@ -1589,7 +1598,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (n == B_fsetattrlist) {
         int fd = static_cast<int>(a[0]);
         // The file as it is now, whatever becomes of the number meanwhile.
-        int held = fd < 0 ? -1 : fcntl(fd, F_DUPFD_CLOEXEC, 0);
+        int held = hold_file(fd);
         if (held < 0) { *out = Sys::fail(d::EBADF_); return true; }
         // Of a file: XNU refuses what is no vnode (a socket, a pipe, a kqueue) before it reads
         // the list. Those have no path on the host either: /proc names them "kind:[...]".
