@@ -101,15 +101,17 @@ final class Kernel {
         BootStats boot = new BootStats(android.os.SystemClock.elapsedRealtime(), DisplayLink.frames());
         stats = boot;
         File home = home(c);
+        Device device = Device.current(c);
         java.util.List<String> extra = safe ? java.util.Collections.emptyList() : lines(new File(home, "ikernel.args"));
+        if (device != Device.PHONE) extra = BootStats.withoutPhonePackageFlags(extra);
         java.util.List<String> decoders = takeDecoderOptions(extra);
         String customSerial = serial(c);
         String bootSerial = resolveBootSerial(defaultSerial(c), customSerial, extra);
+        SafeModeNotice.forget(c);
         HomeReady.forget(c);  // the new system says again when its Home Screen is up
         OrientationLockSync.forget(c);
         new InstallJobs(home).discardPreviews();
         String panelSocket = PanelLink.socketPath(c).getPath();
-        Device device = Device.current(c);
         java.util.List<String> program = safe ? java.util.Collections.emptyList() : lines(new File(home, "ikernel.run"));
         if (device == Device.PHONE && program.isEmpty() && panelEnabled(extra, panelSocket))
             boot.watchPhone(Setup.firstBoot(c));
@@ -136,9 +138,16 @@ final class Kernel {
             cmd.add(WifiLink.socketPath(c).getPath());
         }
         // Read once so a change during startup takes effect on the next boot.
-        boolean camera = device != Device.PHONE || !safe && c.getSharedPreferences("panel", Context.MODE_PRIVATE)
-                .getBoolean(CameraLink.ENABLED, true);
-        GuestFiles.install(c, new File(home, "root"), camera);
+        File root = new File(home, "root");
+        android.content.SharedPreferences panelPrefs = c.getSharedPreferences("panel", Context.MODE_PRIVATE);
+        boolean camera = device != Device.PHONE || !safe && panelPrefs.getBoolean(CameraLink.ENABLED, true);
+        boolean sileo = !safe && device == Device.PHONE
+                && panelPrefs.getBoolean(SileoBootstrap.ENABLED + device.model, false);
+        GuestFiles.install(c, root, camera, sileo);
+        sileo = sileo && SileoBootstrap.isInstalled(root);
+        boolean tweaks = sileo && panelPrefs.getBoolean(SileoBootstrap.TWEAKS_ENABLED + device.model, false);
+        if (sileo && !extra.contains("--sileo")) cmd.add("--sileo");
+        if (tweaks && !extra.contains("--tweaks")) cmd.add("--tweaks");
         syncAppliedSerial(home, bootSerial);
         // Hardware rendering, where the GPU's host starts.
         PhoneDisplay display = null;
@@ -471,6 +480,17 @@ final class Kernel {
         if (Device.current(c) != Device.PHONE || !hasFirmware(c)) return;
         switchTo(c, Device.PHONE);
         boot(c);
+    }
+
+    /** Accept a delayed package reboot only while its original guest boot still owns it. */
+    static synchronized boolean restartPhoneIfCurrent(Context c, int expectedGeneration) {
+        synchronized (bootLock) {
+            if (generation != expectedGeneration || Device.current(c) != Device.PHONE
+                    || !hasFirmware(c)) return false;
+            ++generation;  // claim the request before an end watcher can advance this boot
+        }
+        restartPhone(c);
+        return true;
     }
 
     /** Recheck the confirmed boot under the switch lock. The Home signal can beat its observer. */
