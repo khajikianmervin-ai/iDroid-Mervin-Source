@@ -40,6 +40,7 @@
 #include "path.h"
 #include "shm.h"
 #include "signals.h"
+#include "spawn_file_actions.h"
 #include "threads.h"
 #include "vm.h"
 
@@ -1151,78 +1152,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     guest_signals_on_fork(current_thread());
     trap::necp_reset(trap::NecpReset::Spawn);
   }
-  // File actions.
-  bool keep[1025] = {};
-  if (fa) {
-    int count;
-    memcpy(&count, reinterpret_cast<uint8_t*>(fa) + 4, 4);
-    for (int i = 0; i < count && i < 256; ++i) {
-      const uint8_t* act = reinterpret_cast<const uint8_t*>(fa) + 8 + i * 1040;
-      int type, fd;
-      memcpy(&type, act, 4);
-      memcpy(&fd, act + 4, 4);
-      if (type >= 0 && type <= 3 && (fileport::is_endpoint(fd) || is_image_fd(fd))) continue;
-      if (type == 2) {
-        int nfd;
-        memcpy(&nfd, act + 8, 4);
-        if (fileport::is_endpoint(nfd) || is_image_fd(nfd)) continue;
-        if (nfd >= 0 && nfd < 1024) keep[nfd] = true;
-      } else if (fd >= 0 && fd < 1024 && type != 1) keep[fd] = true;
-      // POSIX_SPAWN_SETEXEC keeps this process's kevent state (no reset_after_fork): drop
-      // the old socket or kqueue association on close or replacement.
-      if (type == 1) {
-        if (setexec) kevent::fd_gone(fd);
-        trap::net_fd_closed(fd);
-      }
-      switch (type) {
-        case 0: {  // OPEN
-          int oflag;
-          uint16_t mode;
-          memcpy(&oflag, act + 8, 4);
-          memcpy(&mode, act + 12, 2);
-          char hp[path::kMax];
-          const char* gpth = reinterpret_cast<const char*>(act + 14);
-          if (path::resolve(gpth, !(oflag & (d::O_NOFOLLOW_ | d::O_SYMLINK_)), hp) == 0) {
-            int lflags = d::open_flags_to_linux(oflag, hp);
-            if (path::has_nofollow_prefix(gpth)) lflags |= O_NOFOLLOW;
-            int nfd = open(hp, lflags, mode);
-            if (nfd >= 0 && nfd != fd) {
-              if (dup2(nfd, fd) >= 0) {
-                if (setexec) kevent::fd_gone(fd);
-                trap::net_fd_closed(fd);
-              }
-              close(nfd);
-            }
-          }
-          break;
-        }
-        case 1: close(fd); break;                                      // CLOSE
-        case 2: {  // DUP2
-          int nfd;
-          memcpy(&nfd, act + 8, 4);
-          if (dup2(fd, nfd) >= 0 && fd != nfd) {
-            if (setexec) kevent::fd_duplicated(fd, nfd);
-            trap::net_fd_closed(nfd);
-            trap::necp_duplicated(fd, nfd);
-          }
-          break;
-        }
-        case 3: { int fl = fcntl(fd, F_GETFD); if (fl >= 0) fcntl(fd, F_SETFD, fl & ~FD_CLOEXEC); break; }
-        case 5:  // CHDIR
-          if (path::chdir(reinterpret_cast<const char*>(act + 8)) == 0) set_cwd(path::process_cwd());
-          break;
-        default: ILOG(kMissing, "posix_spawn file action %d", type); break;
-      }
-    }
-  }
-  if (flags & 0x4000) {  // CLOEXEC_DEFAULT: descriptors no action named are closed
-    for (int fd = 0; fd < 1024; ++fd)
-      if (!keep[fd] && fd != kLogFd) {
-        if (setexec) kevent::fd_gone(fd);
-        trap::net_fd_closed(fd);
-        close(fd);
-      }
-  }
+  // File actions: applied in order, then, for CLOEXEC_DEFAULT, the descriptors they did
+  // not name are closed (POSIX_SPAWN_CLOEXEC_DEFAULT, 0x4000).
+  spawn::apply_file_actions(reinterpret_cast<const void*>(fa), (flags & 0x4000) != 0, kLogFd, setexec);
   if (flags & 0x400) (void)proc::setsid();  // POSIX_SPAWN_SETSID
   else if (want_setpgroup && !setexec) (void)proc::setpgid(0, spawn_pgroup);  // also set by the parent
   if (flags & 0x04) {  // POSIX_SPAWN_SETSIGDEF: reset specified signals to SIG_DFL

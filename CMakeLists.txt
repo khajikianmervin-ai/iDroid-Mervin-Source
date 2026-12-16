@@ -52,6 +52,7 @@ add_executable(ikernel
   kernel/shm.cpp
   kernel/sem.cpp
   kernel/proc.cpp
+  kernel/spawn_file_actions.cpp
   kernel/memobj.cpp
   kernel/iokit.cpp
   kernel/battery.cpp

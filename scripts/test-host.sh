@@ -39,6 +39,7 @@ HOST_TESTS="
   socktest
   stattest
   xattrtest
+  spawnactionstest
   bundletest
   torchtest
   wifitest
@@ -133,7 +134,7 @@ if [ -x "$CXX" ]; then
   KFLAGS="--target=aarch64-linux-android33 -std=gnu++20 -O2 -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections -pthread"
   for k in bsd_aio bsd_fd bsd_fs bsd_lock bsd_net commpage counter cred darwin fileport hostlink \
            iokit iosurface ipc kevent log memobj mig path proc scaler sem sensors shm signals \
-           torch vm wifi; do
+           spawn_file_actions torch vm wifi; do
     # shellcheck disable=SC2086
     spawn "$CXX" $KFLAGS -c "kernel/$k.cpp" -o "$OBJ/$k.o"
   done
@@ -152,6 +153,7 @@ if [ -x "$CXX" ]; then
   link_test socktest       tests/host/socktest.cpp "$OBJ/bsd_net.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o"
   link_test stattest       tests/host/stattest.cpp "$OBJ/darwin.o" "$OBJ/path.o"
   link_test xattrtest      tests/host/xattrtest.cpp "$OBJ/darwin.o" "$OBJ/path.o"
+  link_test spawnactionstest tests/host/spawnactionstest.cpp "$OBJ/spawn_file_actions.o" "$OBJ/darwin.o" "$OBJ/path.o"
   link_test bundletest     tests/host/bundletest.cpp "$OBJ/darwin.o" "$OBJ/path.o" "$OBJ/log.o"
   link_test fileporttest   -Wl,-z,separate-code tests/host/fileporttest.cpp "$OBJ/fileport.o" "$OBJ/ipc.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/log.o"
   link_test torchtest      -Wl,-z,separate-code tests/host/torchtest.cpp "$OBJ/torch.o" "$OBJ/hostlink.o" "$OBJ/shm.o" "$OBJ/counter.o"
@@ -202,7 +204,7 @@ if [ "$TARGET" = local ]; then
     [ -f "$b" ] && chmod 755 "$b"
   done
 fi
-# fdtest, xattrtest and machotest need nothing of Android: without the NDK, this machine builds them.
+# fdtest, xattrtest, machotest and spawnactionstest need nothing of Android: without the NDK, this machine builds them.
 if [ "$TARGET" = local ] && [ ! -x build/host/fdtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/fdtest.cpp kernel/bsd_fd.cpp kernel/darwin.cpp kernel/path.cpp -o build/host/fdtest
@@ -224,6 +226,11 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/xattrtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/xattrtest.cpp kernel/darwin.cpp kernel/path.cpp -o build/host/xattrtest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/spawnactionstest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/spawnactionstest.cpp kernel/spawn_file_actions.cpp kernel/darwin.cpp kernel/path.cpp \
+    -o build/host/spawnactionstest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/bundletest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
