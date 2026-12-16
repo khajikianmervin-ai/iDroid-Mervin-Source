@@ -2442,6 +2442,48 @@ int port_get_refs(int task, uint32_t name, uint32_t right, uint32_t* refs) {
   return 0;
 }
 
+int port_destroy(int task, uint32_t name, int32_t expected_pid) {
+  IpcHold h;
+  if (task < 0 || task >= kMaxTasks || !g->tasks[task].used ||
+      (expected_pid >= 0 && g->tasks[task].pid != expected_pid))
+    return 16;  // KERN_INVALID_TASK
+  if (!name || name == kDead) return 0;
+  Entry* e = entry_in(task, name);
+  if (!e) return 15;  // KERN_INVALID_NAME
+  // Task self is pinned in XNU (KERN_INVALID_CAPABILITY). Host/host_priv/clock stay
+  // pinned here because host_self_trap returns the fixed name without adding a ref
+  // (unlike XNU, which would destroy the name).
+  if (!e->dead_urefs && !e->pset && port_alive(e->port, e->port_gen) &&
+      fixed_kobj(g->ports[e->port])) {
+    if (name == kTaskName) return 20;  // KERN_INVALID_CAPABILITY
+    if (name == kHostName || name == kHostPrivName || name == kClockName) {
+      if (e->send_urefs > 1) e->send_urefs = 1;
+      return 0;
+    }
+  }
+  uint32_t idx = index_of(name);
+  uint32_t ep = e->port;
+  uint32_t ep_gen = e->port_gen;
+  bool was_pset = e->pset;
+  bool was_recv = e->recv;
+  bool was_dead = e->dead_urefs != 0;
+  uint32_t send_urefs = e->send_urefs;
+  uint32_t sonce = e->sonce;
+  NotifyRef dn = e->dn_notify;
+  detach_dn_notify(task, idx, *e);
+  clear_rev(task, ep, idx);
+  *e = {};
+  if (was_pset) {
+    if (port_alive(ep, ep_gen)) destroy_set(ep);
+  } else if (!was_dead && port_alive(ep, ep_gen)) {
+    for (uint32_t k = 0; k < send_urefs && port_alive(ep, ep_gen); ++k) drop_send(ep);
+    if (was_recv && port_alive(ep, ep_gen)) kill_port(ep);
+    for (uint32_t k = 0; k < sonce && port_alive(ep, ep_gen); ++k) notify_send_once(ep);
+  }
+  if (dn) notify(dn, 65 /*MACH_NOTIFY_PORT_DELETED*/, name);
+  return 0;
+}
+
 int port_mod_refs(uint32_t name, uint32_t right, int32_t delta) {
   if (right > 4) return 18;  // KERN_INVALID_VALUE
   if (!name || name == kDead) return (right == 0 || right == 2) ? 0 : 15;

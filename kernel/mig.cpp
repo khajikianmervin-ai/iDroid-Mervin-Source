@@ -1301,6 +1301,18 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       n = r.simple(kr);
       return 0;
     }
+    case gen::MIG_mach_port_destroy: {
+      if ((rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.data_size != 4) {
+        n = r.simple(-304 /*MIG_BAD_ARGUMENTS*/);
+        return 0;
+      }
+      if (kind != Kobj::kTask) {
+        n = r.simple(16 /*KERN_INVALID_TASK*/);
+        return 0;
+      }
+      n = r.simple(ipc::port_destroy(static_cast<int>(rq.kobj_data), arg<uint32_t>(rq, 0), rq.kobj_pid));
+      return 0;
+    }
     case gen::MIG_mach_port_get_refs: {
       if (kind != Kobj::kTask) {
         n = r.simple(KERN_INVALID_ARGUMENT);

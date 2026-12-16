@@ -518,6 +518,255 @@ int main() {
     ipc::mk_timer_destroy(t2);
   }
 
+  // ipc::port_destroy (MIG 3205 mach_port_destroy): destroys all rights for a name.
+  {
+    const int orig = ipc::current_task();
+    const int32_t orig_pid = ipc::pid_of_task(orig);
+    uint32_t tsz = 0, base_inuse = 0, inuse = 0, type = 0, refs = 0;
+    check(ipc::port_space_basic_info(orig, tsz, base_inuse), "port_destroy baseline inuse");
+
+    // 1. Special names, invalid names, and invalid/mismatched tasks.
+    check(ipc::port_destroy(orig, 0) == 0, "port_destroy MACH_PORT_NULL returns KERN_SUCCESS");
+    check(ipc::port_destroy(orig, ~0u) == 0, "port_destroy MACH_PORT_DEAD returns KERN_SUCCESS");
+    check(ipc::port_destroy(orig, 0x999903u) == 15, "port_destroy absent name returns KERN_INVALID_NAME");
+    check(ipc::port_destroy(orig, 0x1234u) == 15, "port_destroy malformed name returns KERN_INVALID_NAME");
+    check(ipc::port_destroy(-1, 0) == 16, "port_destroy invalid task returns KERN_INVALID_TASK");
+    check(ipc::port_destroy(orig, 0, orig_pid + 1) == 16,
+          "port_destroy pid mismatch returns KERN_INVALID_TASK even for MACH_PORT_NULL");
+    check(ipc::port_destroy(orig, ~0u, orig_pid + 1) == 16,
+          "port_destroy pid mismatch returns KERN_INVALID_TASK even for MACH_PORT_DEAD");
+
+    // 2. Receive-only port: freed completely and invalid afterward.
+    {
+      uint32_t p = ipc::port_allocate(1);
+      check(p != 0 && ipc::port_destroy(orig, p, orig_pid) == 0, "port_destroy receive-only succeeds");
+      check(ipc::port_type(p, &type) == 15, "receive-only name invalid after port_destroy");
+      check(ipc::port_destroy(orig, p) == 15, "second port_destroy returns KERN_INVALID_NAME");
+      check(ipc::port_space_basic_info(orig, tsz, inuse) && inuse == base_inuse,
+            "receive-only port_destroy restores inuse");
+    }
+
+    // 3. Receive + multiple send urefs on one name, with NO_SENDERS armed.
+    {
+      uint32_t p = ipc::port_allocate(1);
+      uint32_t ns_rx = ipc::port_allocate(1);
+      uint32_t prev = 0;
+      check(ipc::port_insert_right(p, p, 20 /*MAKE_SEND*/) == 0 &&
+                ipc::port_mod_refs(p, 0, +2) == 0,
+            "build combined receive + 3 send entry");
+      check(ipc::port_request_notification(p, 70 /*NO_SENDERS*/, 1, ns_rx, 21 /*MAKE_SEND_ONCE*/, &prev) == 0 &&
+                prev == 0,
+            "arm NO_SENDERS on combined entry");
+      check(ipc::port_destroy(orig, p) == 0, "port_destroy combined entry succeeds");
+      check(ipc::port_type(p, &type) == 15, "combined name invalid after port_destroy");
+      uint8_t nbuf[64] = {};
+      uint32_t nsz = 0, nid = 0;
+      check(ipc::receive_into(ns_rx, 2, reinterpret_cast<uint64_t>(nbuf), sizeof nbuf, &nsz) == 0 &&
+                nsz >= 24 && (memcpy(&nid, nbuf + 20, 4), nid == 70),
+            "port_destroy combined entry fires NO_SENDERS");
+      check(ipc::port_destroy(orig, ns_rx) == 0, "cleanup ns_rx");
+      check(ipc::port_space_basic_info(orig, tsz, inuse) && inuse == base_inuse,
+            "combined port_destroy restores inuse");
+    }
+
+    // 4. Send-only right (multiple urefs), send-once right (live and stale), and PORT_DELETED.
+    {
+      const int32_t peer_pid = 301;
+      int peer = ipc::task_create_for_spawn(peer_pid, orig);
+      check(peer >= 0, "create peer task for cross-task port_destroy tests");
+      if (peer >= 0) {
+        auto send_right = [](uint32_t bridge_tx, uint32_t right_port, uint32_t disp) {
+          uint8_t msg[24] = {};
+          uint32_t bits = 19 /*COPY_SEND*/ | (disp << 8);
+          uint32_t sz = sizeof msg, id = 0x5501;
+          memcpy(msg, &bits, 4);
+          memcpy(msg + 4, &sz, 4);
+          memcpy(msg + 8, &bridge_tx, 4);
+          memcpy(msg + 12, &right_port, 4);
+          memcpy(msg + 20, &id, 4);
+          trap::Ctx ctx{};
+          ipc::MsgArgs a{};
+          a.options = 1;
+          a.bits = bits;
+          a.send_size = sz;
+          a.remote = bridge_tx;
+          a.local = right_port;
+          a.id = id;
+          a.buf = reinterpret_cast<uint64_t>(msg);
+          return ipc::mach_msg(ctx, a) == ipc::MACH_MSG_SUCCESS;
+        };
+        auto recv_right = [](uint32_t bridge_rx, uint32_t* out_name) {
+          uint8_t rcv[64] = {};
+          uint32_t osz = 0;
+          if (ipc::receive_into(bridge_rx, 2, reinterpret_cast<uint64_t>(rcv), sizeof rcv, &osz) != 0)
+            return false;
+          memcpy(out_name, rcv + 8, 4);
+          return *out_name != 0;
+        };
+
+        uint32_t bridge_rx = ipc::port_allocate(1);
+        check(ipc::special_port_set(peer, 4, bridge_rx) == 0, "publish bridge to peer");
+        ipc::become_task(peer);
+        uint32_t bridge_tx = 0;
+        check(ipc::special_port_get(peer, 4, &bridge_tx) == 0 && bridge_tx != 0, "peer gets bridge");
+        check(ipc::special_port_set(peer, 4, 0) == 0, "clear bridge special slot");
+
+        uint32_t peer_rx = ipc::port_allocate(1);
+        uint32_t peer_ns = ipc::port_allocate(1);
+        uint32_t prev = 0;
+        check(send_right(bridge_tx, peer_rx, 20 /*MAKE_SEND*/), "peer sends send right");
+        check(ipc::port_request_notification(peer_rx, 70 /*NO_SENDERS*/, 1, peer_ns, 21 /*MAKE_SEND_ONCE*/, &prev) == 0,
+              "peer arms NO_SENDERS");
+
+        ipc::become_task(orig);
+        uint32_t orig_send = 0;
+        check(recv_right(bridge_rx, &orig_send) && ipc::port_mod_refs(orig_send, 0, +2) == 0,
+              "orig receives send right and bumps to 3 urefs");
+        check(ipc::port_destroy(orig, orig_send) == 0, "orig port_destroy send-only right succeeds");
+        check(ipc::port_type(orig_send, &type) == 15, "orig send-only name invalid after port_destroy");
+
+        ipc::become_task(peer);
+        uint8_t nbuf[64] = {};
+        uint32_t nsz = 0, nid = 0;
+        check(ipc::receive_into(peer_ns, 2, reinterpret_cast<uint64_t>(nbuf), sizeof nbuf, &nsz) == 0 &&
+                  nsz >= 24 && (memcpy(&nid, nbuf + 20, 4), nid == 70),
+              "dropping last send urefs via port_destroy fires peer NO_SENDERS");
+        check(ipc::port_type(peer_rx, &type) == 0 && type == ipc::TYPE_RECEIVE,
+              "peer receive right stays alive after sender port_destroy");
+
+        // Dead-name notification armed on a send right -> PORT_DELETED on port_destroy.
+        check(send_right(bridge_tx, peer_rx, 20 /*MAKE_SEND*/), "peer sends second send right");
+        ipc::become_task(orig);
+        uint32_t orig_dn = 0;
+        uint32_t dn_rx = ipc::port_allocate(1);
+        check(recv_right(bridge_rx, &orig_dn) &&
+                  ipc::port_request_notification(orig_dn, 72 /*DEAD_NAME*/, 0, dn_rx, 21 /*MAKE_SEND_ONCE*/, &prev) == 0,
+              "orig arms DEAD_NAME on send right");
+        check(ipc::port_destroy(orig, orig_dn) == 0, "orig destroys send right with DEAD_NAME armed");
+        uint32_t del_id = 0, del_name = 0;
+        check(ipc::receive_into(dn_rx, 2, reinterpret_cast<uint64_t>(nbuf), sizeof nbuf, &nsz) == 0 &&
+                  nsz >= 36 && (memcpy(&del_id, nbuf + 20, 4), memcpy(&del_name, nbuf + 32, 4),
+                                del_id == 65 && del_name == orig_dn),
+              "port_destroy delivers MACH_NOTIFY_PORT_DELETED for armed DEAD_NAME");
+        check(ipc::port_destroy(orig, dn_rx) == 0, "cleanup dn_rx");
+
+        // Send-once right: live port receives MACH_NOTIFY_SEND_ONCE; dead port cleans up safely.
+        ipc::become_task(peer);
+        check(send_right(bridge_tx, peer_rx, 21 /*MAKE_SEND_ONCE*/), "peer sends live send-once");
+        uint32_t peer_die = ipc::port_allocate(1);
+        check(send_right(bridge_tx, peer_die, 21 /*MAKE_SEND_ONCE*/), "peer sends send-once to dying port");
+        ipc::become_task(orig);
+        uint32_t orig_so = 0, orig_stale_so = 0;
+        check(recv_right(bridge_rx, &orig_so) && recv_right(bridge_rx, &orig_stale_so),
+              "orig receives live and stale send-once rights");
+        check(ipc::port_destroy(orig, orig_so) == 0 && ipc::port_type(orig_so, &type) == 15,
+              "orig destroys live send-once right");
+        ipc::become_task(peer);
+        check(ipc::receive_into(peer_rx, 2, reinterpret_cast<uint64_t>(nbuf), sizeof nbuf, &nsz) == 0 &&
+                  nsz >= 24 && (memcpy(&nid, nbuf + 20, 4), nid == 71),
+              "port_destroy send-once fires MACH_NOTIFY_SEND_ONCE");
+        check(ipc::port_destroy(peer, peer_die) == 0, "peer destroys second port before stale send-once");
+        uint32_t peer_target = ipc::port_allocate(1);
+
+        ipc::become_task(orig);
+        check(ipc::port_destroy(orig, orig_stale_so) == 0 && ipc::port_type(orig_stale_so, &type) == 15,
+              "port_destroy stale send-once succeeds cleanly");
+        // Cross-task port_destroy targeting peer's space.
+        check(ipc::port_destroy(peer, peer_target, peer_pid) == 0, "cross-task port_destroy succeeds");
+        ipc::become_task(peer);
+        check(ipc::port_type(peer_target, &type) == 15, "cross-task destroyed name invalid in peer");
+        check(ipc::port_destroy(peer, peer_ns) == 0 && ipc::port_destroy(peer, peer_rx) == 0 &&
+                  ipc::port_destroy(peer, bridge_tx) == 0,
+              "peer cleanup");
+
+        ipc::become_task(orig);
+        ipc::task_destroy(peer, peer_pid);
+        check(ipc::port_destroy(peer, 0) == 16, "port_destroy dead task returns KERN_INVALID_TASK");
+        check(ipc::port_destroy(orig, bridge_rx) == 0, "cleanup bridge_rx");
+        check(ipc::port_space_basic_info(orig, tsz, inuse) && inuse == base_inuse,
+              "cross-task tests restore orig inuse");
+      }
+    }
+
+    // 5. Port set: removes members and frees port set while preserving members and other sets.
+    {
+      uint32_t pset1 = ipc::port_allocate(3);
+      uint32_t pset2 = ipc::port_allocate(3);
+      uint32_t m1 = ipc::port_allocate(1);
+      uint32_t m2 = ipc::port_allocate(1);
+      check(ipc::port_insert_member(m1, pset1) == 0 && ipc::port_insert_member(m1, pset2) == 0 &&
+                ipc::port_insert_member(m2, pset1) == 0,
+            "populate port sets for port_destroy");
+      check(ipc::port_destroy(orig, pset1) == 0, "port_destroy port set succeeds");
+      check(ipc::port_type(pset1, &type) == 15, "destroyed port set name invalid");
+      check(ipc::port_type(m1, &type) == 0 && type == ipc::TYPE_RECEIVE &&
+                ipc::port_type(m2, &type) == 0 && type == ipc::TYPE_RECEIVE,
+            "port set members survive port_destroy");
+      check(ipc::port_extract_member(m1, pset2) == 0, "member remains in second port set");
+      check(ipc::port_destroy(orig, pset2) == 0 && ipc::port_destroy(orig, m1) == 0 &&
+                ipc::port_destroy(orig, m2) == 0,
+            "cleanup port set test ports");
+      check(ipc::port_space_basic_info(orig, tsz, inuse) && inuse == base_inuse,
+            "port set port_destroy restores inuse");
+    }
+
+    // 6. Dead-name entry with multiple urefs removed in one call.
+    {
+      uint32_t dead = ipc::port_allocate(4);
+      check(dead != 0 && ipc::port_mod_refs(dead, 4, +3) == 0, "create dead name with 4 urefs");
+      check(ipc::port_destroy(orig, dead) == 0, "port_destroy dead name succeeds");
+      check(ipc::port_type(dead, &type) == 15, "dead name invalid immediately after port_destroy");
+      check(ipc::port_space_basic_info(orig, tsz, inuse) && inuse == base_inuse,
+            "dead name port_destroy restores inuse");
+    }
+
+    // 7. Constructed unguarded port with send right inserted.
+    {
+      uint32_t flags = 0x10u /*MPO_INSERT_SEND_RIGHT*/;
+      uint32_t gp = ipc::port_construct(reinterpret_cast<uint64_t>(&flags), 0);
+      check(gp != 0 && ipc::port_destroy(orig, gp) == 0 && ipc::port_type(gp, &type) == 15,
+            "port_destroy constructed unguarded port frees receive and send rights");
+      check(ipc::port_space_basic_info(orig, tsz, inuse) && inuse == base_inuse,
+            "constructed port_destroy restores inuse");
+    }
+
+    // 8. Handle kobject with multiple send urefs and fixed task/host ports.
+    {
+      uint32_t wk = ipc::kobject_port(mig::Kobj::kWorkInterval, 777);
+      check(wk != 0 && ipc::port_mod_refs(wk, 0, +2) == 0 && ipc::port_destroy(orig, wk) == 0 &&
+                ipc::kobject_of(wk) == mig::Kobj::kNone && ipc::port_type(wk, &type) == 15,
+            "port_destroy handle kobject drops all send urefs and frees backing port");
+      uint32_t task_refs = 0;
+      check(ipc::port_get_refs(orig, ipc::kTaskName, 0, &task_refs) == 0 &&
+                ipc::port_destroy(orig, ipc::kTaskName) == 20 &&
+                ipc::port_get_refs(orig, ipc::kTaskName, 0, &refs) == 0 && refs == task_refs &&
+                ipc::kobject_of(ipc::kTaskName) == mig::Kobj::kTask,
+            "port_destroy on pinned task self port returns KERN_INVALID_CAPABILITY");
+      check(ipc::port_mod_refs(ipc::kHostName, 0, +2) == 0 &&
+                ipc::port_destroy(orig, ipc::kHostName) == 0 &&
+                ipc::port_get_refs(orig, ipc::kHostName, 0, &refs) == 0 && refs == 1 &&
+                ipc::kobject_of(ipc::kHostName) == mig::Kobj::kHost,
+            "port_destroy on fixed host port clamps extra urefs and keeps fixed entry");
+      check(ipc::port_space_basic_info(orig, tsz, inuse) && inuse == base_inuse,
+            "handle and fixed port tests restore inuse");
+    }
+
+    // 9. Churn > kMaxPorts (65,536) allocate + port_destroy cycles to prove zero port leaks.
+    {
+      bool churn_ok = true;
+      for (int i = 0; i < 66000; ++i) {
+        uint32_t p = ipc::port_allocate(1);
+        if (!p || ipc::port_destroy(orig, p) != 0) {
+          churn_ok = false;
+          break;
+        }
+      }
+      check(churn_ok, "66000 allocate+port_destroy cycles without exhausting port table");
+      check(ipc::port_space_basic_info(orig, tsz, inuse) && inuse == base_inuse,
+            "66000 port_destroy churn leaves zero leaked namespace entries");
+    }
+  }
+
   if (failures) {
     fprintf(stderr, "msgtest: %d failed\n", failures);
     return 1;
