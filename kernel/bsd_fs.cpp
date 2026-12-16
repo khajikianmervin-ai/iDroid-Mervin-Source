@@ -312,21 +312,24 @@ int clone_entry(char* src, char* dst, bool own, CloneScratch& scratch, int depth
     return d::ENOTSUP_;
   }
   if (!S_ISLNK(st.st_mode)) {
-    // The firmware's own attributes (not the ones the mode and owner are kept in), and the
-    // creation time, which XNU's clone keeps (copyfile's COPYFILE_ALL does not;
-    // tests/abi/setattrlist.c).
+    // The firmware's own attributes (not the ones the mode and owner are kept in).
     auto& names = scratch.names;
     auto& value = scratch.value;
+    bool recorded = false;
     ssize_t n = llistxattr(src, names, sizeof names);
     for (ssize_t i = 0; i < n; i += static_cast<ssize_t>(strlen(names + i)) + 1) {
-      if (strcmp(names + i, "user.idroid.crtime") == 0) {
-        if (int64_t sec, nsec; d::get_guest_crtime(src, -1, false, &sec, &nsec))
-          d::set_guest_crtime(dst, -1, sec, nsec, false);
-        continue;
-      }
+      recorded |= strcmp(names + i, "user.idroid.crtime") == 0;
       if (strncmp(names + i, "user.", 5) != 0 || strncmp(names + i, "user.idroid.", 12) == 0) continue;
       ssize_t v = lgetxattr(src, names + i, value, sizeof value);
       if (v >= 0) lsetxattr(dst, names + i, value, static_cast<size_t>(v), 0);
+    }
+    // The creation time, which XNU's clone keeps (copyfile's COPYFILE_ALL does not;
+    // tests/abi/setattrlist.c): the one recorded, else the change time the source reports
+    // as its creation time.
+    if (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) {
+      int64_t sec = st.st_ctim.tv_sec, nsec = st.st_ctim.tv_nsec;
+      if (recorded) d::get_guest_crtime(src, -1, false, &sec, &nsec);
+      d::set_guest_crtime(dst, -1, sec, nsec, false);
     }
     uint32_t gperms = guest.st_mode & 07777;
     uint32_t hperms = (st.st_mode & 07777) | (S_ISDIR(st.st_mode) ? 0700 : 0600);
@@ -384,6 +387,35 @@ struct InoCache {
   InoCacheSlot slots[kInoCacheSize];
 };
 InoCache* g_ino_cache = nullptr;
+
+// Setting a file's times and moving its creation time back with them
+// (darwin.h lower_guest_crtime) read and then write the creation time: a stripe, by
+// inode, held across both keeps two processes' calls on one file from losing the earlier
+// of their times.
+constexpr size_t kTimeStripes = 64;
+struct TimeStripe {
+  shm::Lock lock;
+  uint8_t pad[60];
+};
+TimeStripe* g_time_stripes = nullptr;
+class TimeHold {
+ public:
+  explicit TimeHold(const struct stat& st)
+      : l_(g_time_stripes ? &g_time_stripes[(st.st_ino ^ (static_cast<uint64_t>(st.st_dev) * 0x9e3779b97f4a7c15ull)) %
+                                            kTimeStripes]
+                                 .lock
+                          : nullptr) {
+    if (l_) l_->lock();
+  }
+  ~TimeHold() {
+    if (l_) l_->unlock();
+  }
+  TimeHold(const TimeHold&) = delete;
+  TimeHold& operator=(const TimeHold&) = delete;
+
+ private:
+  shm::Lock* l_;
+};
 
 size_t ino_slot(int32_t fsid, uint64_t ino) {
   return static_cast<size_t>((static_cast<uint64_t>(static_cast<uint32_t>(fsid)) ^ ino) % kInoCacheSize);
@@ -855,6 +887,11 @@ Sys do_setattrlist(int held, uint64_t alist, uint64_t buf, uint64_t size, uint64
   if (has_flags) {
     if (int e = d::set_guest_flags(host_path, fd, new_flags, follow)) return Sys::fail(e);
   }
+  // The times and the creation time, under the file's time stripe; the change time from
+  // before is read under it as well.
+  TimeHold time_hold(st);
+  struct stat before;
+  if (fstat(held, &before) != 0) before = st;
   if (ts[0].tv_nsec != UTIME_OMIT || ts[1].tv_nsec != UTIME_OMIT) {
     if (utimensat(AT_FDCWD, host_path, ts, 0) != 0) return Sys::fail(d::err(errno));
   }
@@ -866,7 +903,7 @@ Sys do_setattrlist(int held, uint64_t alist, uint64_t buf, uint64_t size, uint64
   } else if (ts[1].tv_nsec != UTIME_OMIT && !is_link) {
     // A modification time before the creation time takes the creation time back with it,
     // unless the same call gives the creation time (tests/abi/setattrlist.c).
-    d::lower_guest_crtime(host_path, fd, st.st_ctim, follow);
+    d::lower_guest_crtime(host_path, fd, before.st_ctim, follow);
   }
   return Sys::ok();
 }
@@ -875,6 +912,7 @@ Sys do_setattrlist(int held, uint64_t alist, uint64_t buf, uint64_t size, uint64
 
 void init_ino_cache() {
   if (!g_ino_cache) g_ino_cache = shm::make<InoCache>();
+  if (!g_time_stripes) g_time_stripes = shm::make<TimeStripe>(kTimeStripes);
 }
 
 void record_inode_path(int32_t fsid, uint64_t ino, const char* guest_path, bool listed) {
@@ -1326,21 +1364,33 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         tp = tv;
       }
       // A modification time before the creation time takes the creation time back with it
-      // (darwin.h lower_guest_crtime).
-      struct stat before;
+      // (darwin.h lower_guest_crtime). The file is held from the first look to the last
+      // change, as setattrlist holds it: a duplicate of the descriptor, or the path's file
+      // opened with O_PATH, changed through its /proc/self/fd/N name.
+      int held;
       if (n == B_futimes) {
         int fd = static_cast<int>(a[0]);
         if (d::is_macos_sealed_fd(fd)) { *out = Sys::fail(d::EROFS_); return true; }
-        bool known = fstat(fd, &before) == 0;
-        *out = host(futimes(fd, tp));
-        if (known && !out->err) d::lower_guest_crtime(nullptr, fd, before.st_ctim);
-        return true;
+        held = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+        if (held < 0) { *out = Sys::fail(d::EBADF_); return true; }
+      } else {
+        if ((e = path::resolve(gstr(a[0]), true, hp))) { *out = Sys::fail(e); return true; }
+        if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
+        held = open(hp, O_PATH | O_CLOEXEC);
+        if (held < 0) { *out = Sys::fail(d::err(errno)); return true; }
       }
-      if ((e = path::resolve(gstr(a[0]), true, hp))) { *out = Sys::fail(e); return true; }
-      if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
-      bool known = stat(hp, &before) == 0;
-      *out = host(utimes(hp, tp));
-      if (known && !out->err) d::lower_guest_crtime(hp, -1, before.st_ctim);
+      char name[32];
+      snprintf(name, sizeof name, "/proc/self/fd/%d", held);
+      struct stat before;
+      if (fstat(held, &before) != 0) {
+        *out = Sys::fail(d::err(errno));
+      } else {
+        TimeHold time_hold(before);
+        fstat(held, &before);
+        *out = host(utimes(name, tp));
+        if (!out->err) d::lower_guest_crtime(name, -1, before.st_ctim);
+      }
+      close(held);
       return true;
     }
     case B_truncate:

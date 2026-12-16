@@ -127,6 +127,8 @@ the creation time of a file to clone: r=0 errno=0
 clonefile of a directory: r=0 errno=0
 the clone of a directory: creation 1500000000.000000007
 the clone of a file in it: creation 1500000000.000000009
+clonefile of a file never stamped: r=0 errno=0
+the clone of a file never stamped: the source's creation time
 a creation time to move back: r=0 errno=0
 an earlier modification time: r=0 errno=0
 after an earlier modification time: creation 1500000000.000000000

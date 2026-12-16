@@ -485,6 +485,22 @@ int main(void) {
   unlinkat(g_dir, "born-clone", AT_REMOVEDIR);
   unlinkat(g_dir, "born/inner", 0);
   unlinkat(g_dir, "born", AT_REMOVEDIR);
+  // And a file whose creation time was never set: the clone's is the source's.
+  close(openat(g_dir, "plain", O_CREAT | O_RDWR, 0644));
+  errno = 0;
+  r = clonefileat(g_dir, "plain", g_dir, "plain-clone", 0);
+  REC("clonefile of a file never stamped", "r=%d errno=%d", r, r ? errno : 0);
+  struct stat plain_st, plain_clone_st;
+  if (fstatat(g_dir, "plain", &plain_st, 0) != 0 || fstatat(g_dir, "plain-clone", &plain_clone_st, 0) != 0)
+    REC("the clone of a file never stamped", "errno=%d", errno);
+  else
+    REC("the clone of a file never stamped", "%s",
+        plain_st.st_birthtimespec.tv_sec == plain_clone_st.st_birthtimespec.tv_sec &&
+                plain_st.st_birthtimespec.tv_nsec == plain_clone_st.st_birthtimespec.tv_nsec
+            ? "the source's creation time"
+            : "another");
+  unlinkat(g_dir, "plain-clone", 0);
+  unlinkat(g_dir, "plain", 0);
 
   // A modification time set before the creation time takes it back with it (APFS), by
   // setattrlist, utimes, futimes and futimens; but not when the same setattrlist gives the
