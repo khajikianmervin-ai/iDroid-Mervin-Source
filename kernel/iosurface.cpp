@@ -25,6 +25,7 @@
 #include "memobj.h"
 #include "path.h"
 #include "shm.h"
+#include "surface_index.h"
 #include "vm.h"
 
 namespace idroid { extern char g_exe_path[1024]; }
@@ -79,6 +80,7 @@ struct Table {
   shm::Lock lock;
   uint32_t next_id;
   Surface s[kMaxSurfaces];
+  SurfaceIndex<kMaxSurfaces, 8192> index;
   KvStripe kv_locks[kKvLockStripes];
 };
 
@@ -434,9 +436,10 @@ bool kv_save(uint32_t id, const std::vector<KvEntry>& entries) {
 }
 
 Surface* find(uint32_t id) {
-  for (auto& s : g->s)
-    if (s.used && !s.dying && s.id == id) return &s;
-  return nullptr;
+  const int slot = g->index.find(id);
+  if (slot < 0) return nullptr;
+  Surface& s = g->s[slot];
+  return s.used && !s.dying && s.id == id ? &s : nullptr;
 }
 
 // Room for `len` bytes in the surface RAM of `size` bytes, among the surfaces there (g->lock
@@ -589,7 +592,10 @@ void drop_global(uint32_t id) {
       gone = true;
       in_ram = s->in_ram, on_gpu = s->on_gpu, ram_at = s->ram_at, ram_len = s->ram_len;
       if (in_ram) s->dying = true;  // its part of the surface RAM stays its own for now
-      else s->used = false;
+      else {
+        g->index.erase(static_cast<size_t>(s - g->s));
+        s->used = false;
+      }
     }
   }
   if (!gone) return;
@@ -617,8 +623,14 @@ void drop_global(uint32_t id) {
   if (gpu::surface_ram(&fd, &ram_size))
     fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, static_cast<off_t>(ram_at), static_cast<off_t>(ram_len));
   shm::Hold h(g->lock);
-  for (auto& s : g->s)
-    if (s.used && s.dying && s.id == id) s.used = false;
+  const int slot = g->index.find(id);
+  if (slot >= 0) {
+    Surface& s = g->s[slot];
+    if (s.used && s.dying && s.id == id) {
+      g->index.erase(static_cast<size_t>(slot));
+      s.used = false;
+    }
+  }
 }
 
 // The create/lookup reply ("lock result"): 0x88 bytes, then one 0x98-byte record per
@@ -982,6 +994,7 @@ static std::atomic<uint32_t> g_fails_logged{0};
 static std::atomic<uint32_t> g_fallbacks_logged{0};
 
 void reset() {
+  // Table and its id index are shared across processes; only local mappings reset.
   new (&g_local_lock) std::mutex();
   g_local.clear();
   g_fork_orphans.clear();
@@ -1003,6 +1016,7 @@ void after_fork(bool child) {
 }
 
 void reset_after_fork() {
+  // Keep the inherited shared Table/index intact, just as in reset().
   // Held, perhaps, by another thread on execve (which does not run before_fork).
   // Never call vm::release() here: inherited VM/memobj locks are not reset until
   // trap::reset_sync_after_fork(), and spawn/exec paths drop the address space in reset().
@@ -1069,6 +1083,17 @@ static int32_t change_bulk_attachments(uint32_t id, const uint8_t* from, uint64_
 
 int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::string& struct_in,
                const Props* props, std::vector<uint64_t>& out, std::vector<uint8_t>& struct_out) {
+  // Preserve the vector API: selector 35 has historically grown an empty scalar output.
+  uint64_t port = 0;
+  const bool grow = selector == 35 && out.empty();
+  const int32_t ret = method_view(selector, in, struct_in, props,
+                                  grow ? std::span<uint64_t>(&port, 1) : std::span<uint64_t>(out), struct_out);
+  if (!ret && grow) out.push_back(port);
+  return ret;
+}
+
+int32_t method_view(uint32_t selector, std::span<const uint64_t> in, std::string_view struct_in,
+                    const Props* props, std::span<uint64_t> out, std::vector<uint8_t>& struct_out) {
   switch (selector) {
     case 0: {  // create(parent id; serialized properties) -> lock result
       if (!props) return kIOReturnBadArgument;
@@ -1100,9 +1125,10 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
         in_ram = in_ram && ram_room(ram_len, ram_size, &ram_at);
         for (auto& s : g->s)
           if (!s.used) {
-            id = g->next_id++;
-            if (!id) id = g->next_id++;
+            // Zero is reserved; wrapping must not reuse a live or dying id.
+            do { id = g->next_id++; } while (!id || g->index.find(id) >= 0);
             s = {true, id, 1, p, in_ram, false, false, ram_at, ram_len};
+            g->index.insert(static_cast<size_t>(&s - g->s), id);
             break;
           }
       }
@@ -1163,8 +1189,7 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
         drop_global(id);
         return kIOReturnNoMemory;
       }
-      if (out.empty()) out.resize(1);
-      out[0] = port;
+      if (!out.empty()) out[0] = port;
       return 0;
     }
     case 9: {  // set_value(IOSurfaceValueArgs: u32 id, u32 pad, u32 flags, OSSerializeBinary) -> u32 seed

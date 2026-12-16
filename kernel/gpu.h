@@ -13,7 +13,9 @@
 //    features, device info, context and completion wait, and nothing the device would carry out.
 #pragma once
 #include <cstdint>
+#include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "gpu_link.h"
@@ -62,6 +64,10 @@ void reset_after_fork();
 int32_t method(uint32_t type, uint32_t selector, const std::vector<uint64_t>& in,
                const std::string& struct_in, uint64_t struct_out_max, std::vector<uint64_t>& out,
                std::vector<uint8_t>& struct_out);
+// Same call with per-call bounded buffers owned by IOKit.
+int32_t method_view(uint32_t type, uint32_t selector, std::span<const uint64_t> in,
+                    std::string_view struct_in, uint64_t struct_out_max, std::span<uint64_t> out,
+                    std::vector<uint8_t>& struct_out);
 
 // ---- shared events across processes (with a host) ------------------------------------------------
 //
@@ -78,6 +84,8 @@ uint64_t event_port_open();
 // A call on the port `name`. Returns an IOReturn; out keeps the count asked for.
 int32_t event_method(uint64_t name, uint32_t selector, const std::vector<uint64_t>& in,
                      std::vector<uint64_t>& out);
+int32_t event_method_view(uint64_t name, uint32_t selector, std::span<const uint64_t> in,
+                          std::span<uint64_t> out);
 // The port's last send right is gone. Called with the IPC tables locked: the host hears of
 // it at this or another process's next call.
 void event_port_gone(uint64_t name);

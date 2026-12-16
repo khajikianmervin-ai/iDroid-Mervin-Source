@@ -89,8 +89,11 @@ int32_t open(uint32_t) { return 0; }
 void close(uint32_t) {}
 int32_t method(uint32_t, uint32_t, const std::vector<uint64_t>&, const std::string&, uint64_t,
                std::vector<uint64_t>&, std::vector<uint8_t>&) { return 0; }
+int32_t method_view(uint32_t, uint32_t, std::span<const uint64_t>, std::string_view, uint64_t,
+                    std::span<uint64_t>, std::vector<uint8_t>&) { return 0; }
 uint64_t event_port_open() { return 0; }
 int32_t event_method(uint64_t, uint32_t, const std::vector<uint64_t>&, std::vector<uint64_t>&) { return 0; }
+int32_t event_method_view(uint64_t, uint32_t, std::span<const uint64_t>, std::span<uint64_t>) { return 0; }
 bool event_wait(uint64_t, uint64_t, uint32_t) { return true; }
 void event_signal(uint64_t, uint64_t) {}
 gpulink::SwapResult swap_surface(uint32_t, uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, uint64_t, uint64_t) {
@@ -193,11 +196,13 @@ void cpu_reads(uint32_t) {}
 void cpu_writes(uint32_t) {}
 int32_t method(uint32_t, const std::vector<uint64_t>&, const std::string&, const Props*,
                std::vector<uint64_t>&, std::vector<uint8_t>&) { return -1; }
+int32_t method_view(uint32_t, std::span<const uint64_t>, std::string_view, const Props*,
+                    std::span<uint64_t>, std::vector<uint8_t>&) { return -1; }
 uint64_t trap(uint32_t, const uint64_t*) { return 0; }
 }  // namespace iosurface
 
 namespace scaler {
-int32_t method(uint32_t, const std::string&) { return 0; }
+int32_t method(uint32_t, std::string_view) { return 0; }
 bool knows(const iosurface::Props&) { return false; }
 void copy(const iosurface::Props&, const uint8_t*, Rect, const iosurface::Props&, uint8_t*, Box, uint32_t, bool) {}
 }  // namespace scaler
@@ -759,6 +764,49 @@ int main() {
   };
 
   const uint32_t c_ids[5] = {1, 0, 9, 0, 0};
+  // Buffer capacity is not an argument limit. Larger inputs still reach the
+  // selector unchanged; output counts keep their historical clamps.
+  auto callWithSizes = [&](bool async, uint32_t count, uint32_t bytes, uint32_t selector,
+                           uint32_t want_bytes, uint32_t want_scalars, std::string* payload) {
+    std::string req;
+    if (async) put32(req, 0);  // no async references
+    put32(req, selector);
+    put32(req, count);
+    for (uint32_t i = 0; i < count; ++i) put64(req, 0x1234000000000000ull + i);
+    put32(req, bytes);
+    req.append(bytes, static_cast<char>(0xa5));
+    while (req.size() & 3) req.push_back(0);
+    put64(req, 0);
+    put64(req, 0);
+    put32(req, want_bytes);
+    put32(req, want_scalars);
+    put64(req, 0);
+    put64(req, 0);
+    return ask(async ? 2866 : 2865, static_cast<uint32_t>(fb_conn), req, payload,
+               mig::Kobj::kIoConnect);
+  };
+  for (bool async : {false, true}) {
+    for (uint32_t n : {0u, 1u, 16u, 17u}) {
+      for (uint32_t bytes : {0u, 1u, 4095u, 4096u, 4097u}) {
+        std::string payload;
+        const int32_t r = callWithSizes(async, n, bytes, 8, 4097, 17, &payload);
+        bool ok = !r && payload.size() == 4 + 4096 + 4 + 16 * 8 + 8;
+        if (ok) {
+          ok = u32At(payload, 0) == 4096 && u32At(payload, 4100) == 16;
+          uint64_t w = 0, h = 0;
+          memcpy(&w, payload.data() + 4104, 8);
+          memcpy(&h, payload.data() + 4112, 8);
+          ok &= w == 1170 && h == 2532;
+          for (size_t i = 4; i < 4100; ++i) ok &= payload[i] == 0;
+          for (size_t i = 4120; i < payload.size(); ++i) ok &= payload[i] == 0;
+        }
+        expect("sync/async buffer boundaries preserve output clamps and zero fill", ok ? 0 : 1, 0);
+      }
+    }
+  }
+  std::string short_swap;
+  expect("wrong-sized SwapEnd keeps historical success with no present",
+         callWithSizes(false, 0, 1, 5, 0, 0, &short_swap), 0);
   const int32_t c_dst1[4] = {100, 200, 128, 128};
   expect("SwapEnd cursor-only (no --panel)", sendSwap(c_ids, c_dst1, 2), 0);
   expect("cursor-only swap skipped present", g_changed_calls, 0);

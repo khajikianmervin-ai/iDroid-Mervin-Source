@@ -7,14 +7,14 @@
 // the call returns.
 #pragma once
 #include <cstdint>
-#include <string>
+#include <string_view>
 
 #include "iosurface.h"
 
 namespace idroid::scaler {
 
 // A user-client method: `in` is the structure input. Returns an IOReturn.
-int32_t method(uint32_t selector, const std::string& in);
+int32_t method(uint32_t selector, std::string_view in);
 
 // The source rectangle, in pixels (a fraction where the caller gives one).
 struct Rect {

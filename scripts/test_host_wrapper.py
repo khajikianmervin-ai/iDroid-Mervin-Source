@@ -44,6 +44,7 @@ EXPECTED_HOST_ORDER = [
     "gpuperftest",
     "cputopotest",
     "iosurfacetest",
+    "kerneliotest",
     "plainformtest",
     "panelreadtest",
     "regiontest",

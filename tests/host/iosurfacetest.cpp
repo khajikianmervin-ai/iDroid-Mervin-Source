@@ -1806,6 +1806,41 @@ int main() {
         }
       }
     }
+    // Reusing the first free slot must never resolve a former occupant by id.
+    {
+      iosurface::Props p{};
+      p.width = p.height = 16;
+      p.pixel_format = 0x42475241;
+      std::vector<uint64_t> out;
+      std::vector<uint8_t> made, looked;
+      uint32_t previous = 0;
+      bool ok = true;
+      for (int i = 0; i < 128 && ok; ++i) {
+        made.clear();
+        ok = iosurface::method(0, {}, "", &p, out, made) == 0 && made.size() >= 0x1c;
+        if (!ok) break;
+        uint32_t id = 0;
+        memcpy(&id, made.data() + 0x18, 4);
+        ok = id && id != previous;
+        if (previous)
+          ok &= iosurface::method(4, {previous}, "", nullptr, out, looked) ==
+                static_cast<int32_t>(0xe00002f0);
+        if (!i) {
+          // Fork reset keeps live local mappings and the shared id index.
+          iosurface::reset_after_fork();
+          iosurface::finish_fork_cleanup();
+        }
+        ok &= iosurface::method(4, {id}, "", nullptr, out, looked) == 0;
+        const uint64_t rel[6] = {id};
+        ok &= iosurface::trap(5, rel) == 0;  // lookup reference
+        ok &= iosurface::trap(5, rel) == 0;  // creation reference, retained across fork reset
+        ok &= iosurface::trap(4, rel) == static_cast<uint32_t>(0xe00002f0);
+        ok &= iosurface::method(4, {id}, "", nullptr, out, looked) ==
+                static_cast<int32_t>(0xe00002f0);
+        previous = id;
+      }
+      check(ok, "128 slot reuses reject stale ids; fork reset keeps the live shared index");
+    }
     check(rmdir(path::g_shm_dir) == 0, "surface release cleans up ios-<id> and ios-<id>-kv");
   }
 

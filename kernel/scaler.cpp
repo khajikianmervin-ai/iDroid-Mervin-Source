@@ -501,7 +501,7 @@ uint64_t now_us() {
   return uint64_t(ts.tv_sec) * 1000000 + uint64_t(ts.tv_nsec) / 1000;
 }
 
-int32_t transfer(const std::string& in) {
+int32_t transfer(std::string_view in) {
   if (in.size() < kRequestSize) return kIOReturnBadArgument;
   auto u32 = [&](size_t o) {
     uint32_t v;
@@ -546,7 +546,7 @@ int32_t transfer(const std::string& in) {
 
 }  // namespace
 
-int32_t method(uint32_t selector, const std::string& in) {
+int32_t method(uint32_t selector, std::string_view in) {
   switch (selector) {
     case 1:  // transfer
       return transfer(in);
