@@ -517,6 +517,7 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
     if (__atomic_load_n(&self().suspend_count, __ATOMIC_ACQUIRE) <= 0) break;
     shm::wait(&self().suspend_seq, seq, -1);
   }
+  threads::qos_nice_sync_process_clamp();
 
   ILOG(kLoad, "exec %s: dyld %#llx sp %#llx", resolved, (unsigned long long)dyld.entry,
        (unsigned long long)sp);
@@ -1363,7 +1364,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   // Other threads of the old image end with it (exec keeps only the calling thread).
   stay_if_ending();
   threads::kill_others();
-  threads::reset_after_fork();
+  threads::reset_on_exec();
   kevent::reset_after_fork();
   gpu::reset_after_fork();
   iosurface::reset_after_fork();
@@ -2132,12 +2133,18 @@ bool bg_clamp_self() { return g && self().bg_clamp.load(std::memory_order_relaxe
 
 int bg_clamp_of(int32_t pid) {
   if (!g) return 0;
-  if (pid == 0)
-    return (self().bg_clamp.load(std::memory_order_acquire) & qos_policy::kBgProcessAny) ? 1 : 0;
+  if (pid == 0 || pid == self().pid)
+    return qos_policy::decode_process_bg_clamp(self().bg_clamp.load(std::memory_order_acquire),
+                                               /*is_self=*/true)
+               ? 1
+               : 0;
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
   if (!p || p->exited) return -1;
-  return (p->bg_clamp.load(std::memory_order_acquire) & qos_policy::kBgProcessAny) ? 1 : 0;
+  return qos_policy::decode_process_bg_clamp(p->bg_clamp.load(std::memory_order_acquire),
+                                             /*is_self=*/false)
+             ? 1
+             : 0;
 }
 
 int set_bg_clamp(int32_t pid, bool on) {

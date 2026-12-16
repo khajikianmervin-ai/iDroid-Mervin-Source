@@ -6,8 +6,11 @@
 
 #include <sys/resource.h>
 
+#include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 
+#include "commpage.h"
 #include "cpu_topo.h"
 
 namespace idroid::qos_policy {
@@ -46,10 +49,16 @@ inline constexpr uint8_t kBgProcessExt = 1u << 2;   // PRIO_DARWIN_PROCESS (exte
 inline constexpr uint8_t kBgRole = 1u << 3;         // PRIO_DARWIN_ROLE_DARWIN_BG
 inline constexpr uint8_t kBgSuppression = 1u << 4;  // TASK_SUPPRESSION_POLICY
 inline constexpr uint8_t kBgBaseQos = 1u << 5;      // TASK_BASE_QOS_POLICY
-inline constexpr uint8_t kBgProcessAny = kBgSpawn | kBgProcessSelf | kBgProcessExt;
 
 inline constexpr uint32_t kDefaultRtPriority = 97u;  // BASEPRI_RTQUEUES
 inline constexpr uint32_t kMaxRtPriority = 127u;     // MAXPRI (NRQS_MAX - 1)
+// XNU real-time computation bounds in guest Mach absolute time ticks (50 us .. 50 ms).
+inline constexpr uint32_t kMinRtQuantum =
+    static_cast<uint32_t>((commpage::kFrequency * 50ull) / 1000000ull);
+inline constexpr uint32_t kMaxRtQuantum =
+    static_cast<uint32_t>((commpage::kFrequency * 50ull) / 1000ull);
+// struct task_suppression_policy has 16 integer_t fields (osfmk/mach/task_policy_private.h).
+inline constexpr uint32_t kTaskSuppressionPolicyCount = 16u;
 
 inline constexpr int32_t kDarwinRoleDefault = 0;
 inline constexpr int32_t kDarwinRoleUiFocal = 1;
@@ -82,30 +91,50 @@ inline constexpr uint64_t kPthreadSetSelfTimeshareFlag = 0x8ull;
 inline constexpr uint64_t kPthreadSetSelfQosOverrideFlag = 0x40ull;
 inline constexpr uint64_t kQosOverrideResourceWildcard = ~uint64_t{0};
 
-// Compact per-thread table tracking active BSDTHREAD_CTL_QOS_OVERRIDE_START/END
-// explicit overrides by resource identifier and refcount.
+// Per-thread table tracking active BSDTHREAD_CTL_QOS_OVERRIDE_START/END explicit overrides
+// by resource identifier and refcount. Keeps the first 16 distinct resources inline and
+// spills additional distinct resources to a heap array so resource identity is never lost.
 struct ExplicitOverrideTable {
-  static constexpr int kCapacity = 16;
-  uint64_t resource[kCapacity] = {};
-  uint8_t qos[kCapacity] = {};
-  uint8_t count[kCapacity] = {};
-  uint8_t overflow_qos = 0;
-  uint16_t overflow_count = 0;
+  struct Entry {
+    uint64_t resource = 0;
+    uint8_t qos = 0;
+    uint16_t count = 0;
+  };
+  static constexpr int kInlineCapacity = 16;
+  Entry inline_entries[kInlineCapacity] = {};
+  Entry* extra = nullptr;
+  size_t extra_len = 0;
+  size_t extra_cap = 0;
+
+  ExplicitOverrideTable() = default;
+  ~ExplicitOverrideTable() { std::free(extra); }
+  ExplicitOverrideTable(const ExplicitOverrideTable&) = delete;
+  ExplicitOverrideTable& operator=(const ExplicitOverrideTable&) = delete;
 
   void clear() {
-    for (int i = 0; i < kCapacity; ++i) {
-      resource[i] = 0;
-      qos[i] = 0;
-      count[i] = 0;
-    }
-    overflow_qos = 0;
-    overflow_count = 0;
+    for (int i = 0; i < kInlineCapacity; ++i) inline_entries[i] = {};
+    std::free(extra);
+    extra = nullptr;
+    extra_len = 0;
+    extra_cap = 0;
+  }
+
+  // Fork-child reset: drops any inherited heap pointer without calling free() in case
+  // another parent thread held the allocator lock during fork().
+  void reset_after_fork() {
+    for (int i = 0; i < kInlineCapacity; ++i) inline_entries[i] = {};
+    extra = nullptr;
+    extra_len = 0;
+    extra_cap = 0;
   }
 
   uint8_t max_qos() const {
-    uint8_t m = overflow_qos;
-    for (int i = 0; i < kCapacity; ++i) {
-      if (count[i] > 0 && qos[i] > m) m = qos[i];
+    uint8_t m = 0;
+    for (int i = 0; i < kInlineCapacity; ++i) {
+      if (inline_entries[i].count > 0 && inline_entries[i].qos > m) m = inline_entries[i].qos;
+    }
+    for (size_t i = 0; i < extra_len; ++i) {
+      if (extra[i].count > 0 && extra[i].qos > m) m = extra[i].qos;
     }
     return m;
   }
@@ -113,58 +142,78 @@ struct ExplicitOverrideTable {
   uint8_t add(uint64_t res, uint8_t q) {
     if (q < kQosMaintenance || q > kQosUserInteractive) return max_qos();
     int free_idx = -1;
-    for (int i = 0; i < kCapacity; ++i) {
-      if (count[i] > 0) {
-        if (resource[i] == res) {
-          if (count[i] < 255) ++count[i];
-          if (q > qos[i]) qos[i] = q;
+    for (int i = 0; i < kInlineCapacity; ++i) {
+      if (inline_entries[i].count > 0) {
+        if (inline_entries[i].resource == res) {
+          if (inline_entries[i].count < UINT16_MAX) ++inline_entries[i].count;
+          if (q > inline_entries[i].qos) inline_entries[i].qos = q;
           return max_qos();
         }
       } else if (free_idx < 0) {
         free_idx = i;
       }
     }
-    if (free_idx >= 0) {
-      resource[free_idx] = res;
-      qos[free_idx] = q;
-      count[free_idx] = 1;
-    } else {
-      if (overflow_count < 65535u) ++overflow_count;
-      if (q > overflow_qos) overflow_qos = q;
+    for (size_t i = 0; i < extra_len; ++i) {
+      if (extra[i].resource == res) {
+        if (extra[i].count < UINT16_MAX) ++extra[i].count;
+        if (q > extra[i].qos) extra[i].qos = q;
+        return max_qos();
+      }
     }
+    if (free_idx >= 0) {
+      inline_entries[free_idx] = {res, q, 1};
+      return max_qos();
+    }
+    if (extra_len == extra_cap) {
+      const size_t next_cap = extra_cap ? extra_cap * 2 : 16;
+      if (next_cap < extra_cap || next_cap > SIZE_MAX / sizeof(Entry)) return max_qos();
+      auto* next = static_cast<Entry*>(std::realloc(extra, next_cap * sizeof(Entry)));
+      if (!next) return max_qos();
+      extra = next;
+      extra_cap = next_cap;
+    }
+    extra[extra_len++] = {res, q, 1};
     return max_qos();
   }
 
   uint8_t remove(uint64_t res) {
     if (res == kQosOverrideResourceWildcard) {
-      for (int i = 0; i < kCapacity; ++i) {
-        if (count[i] > 0) {
-          --count[i];
-          if (count[i] == 0) {
-            resource[i] = 0;
-            qos[i] = 0;
-          }
+      for (int i = 0; i < kInlineCapacity; ++i) {
+        if (inline_entries[i].count > 0 && --inline_entries[i].count == 0) inline_entries[i] = {};
+      }
+      size_t dst = 0;
+      for (size_t i = 0; i < extra_len; ++i) {
+        if (extra[i].count > 0 && --extra[i].count > 0) {
+          if (dst != i) extra[dst] = extra[i];
+          ++dst;
         }
       }
-      if (overflow_count > 0) {
-        --overflow_count;
-        if (overflow_count == 0) overflow_qos = 0;
+      extra_len = dst;
+      if (extra_len == 0 && extra) {
+        std::free(extra);
+        extra = nullptr;
+        extra_cap = 0;
       }
       return max_qos();
     }
-    for (int i = 0; i < kCapacity; ++i) {
-      if (count[i] > 0 && resource[i] == res) {
-        --count[i];
-        if (count[i] == 0) {
-          resource[i] = 0;
-          qos[i] = 0;
-        }
+    for (int i = 0; i < kInlineCapacity; ++i) {
+      if (inline_entries[i].count > 0 && inline_entries[i].resource == res) {
+        if (--inline_entries[i].count == 0) inline_entries[i] = {};
         return max_qos();
       }
     }
-    if (overflow_count > 0) {
-      --overflow_count;
-      if (overflow_count == 0) overflow_qos = 0;
+    for (size_t i = 0; i < extra_len; ++i) {
+      if (extra[i].resource == res) {
+        if (--extra[i].count == 0) {
+          extra[i] = extra[--extra_len];
+          if (extra_len == 0) {
+            std::free(extra);
+            extra = nullptr;
+            extra_cap = 0;
+          }
+        }
+        return max_qos();
+      }
     }
     return max_qos();
   }
@@ -294,24 +343,45 @@ inline bool valid_darwin_process_prio(int32_t prio) {
   return prio == 0 || prio == kPrioDarwinBg || prio == kPrioDarwinNonUi;
 }
 
-// Validates THREAD_TIME_CONSTRAINT_POLICY (2) and THREAD_TIME_CONSTRAINT_WITH_PRIORITY_POLICY (10)
-// parameters before mutating thread scheduling state.
-inline bool valid_rt_policy(uint32_t flavor, const uint32_t* info, uint32_t count) {
-  if (!info) return false;
+struct RtPolicyParams {
+  uint32_t period = 0;
+  uint32_t computation = 120000;
+  uint32_t constraint = 240000;
+  uint32_t preemptible = 1;
+  uint32_t priority = kDefaultRtPriority;
+};
+
+// Validates and normalizes THREAD_TIME_CONSTRAINT_POLICY (2) and
+// THREAD_TIME_CONSTRAINT_WITH_PRIORITY_POLICY (10) per XNU thread_policy.c:
+// enforces computation in [50 us, 50 ms] and computation <= constraint with no period
+// restriction, and raises computation below constraint/2 up to min(constraint/2, 50 ms).
+inline bool decode_rt_policy(uint32_t flavor, const uint32_t* info, uint32_t count,
+                             RtPolicyParams* out) {
+  if (!info || !out) return false;
+  uint32_t priority = kDefaultRtPriority;
   if (flavor == 2 /*THREAD_TIME_CONSTRAINT_POLICY*/) {
     if (count < 4) return false;
   } else if (flavor == 10 /*THREAD_TIME_CONSTRAINT_WITH_PRIORITY_POLICY*/) {
     if (count < 5) return false;
-    const uint32_t priority = info[4];
+    priority = info[4];
     if (priority < kDefaultRtPriority || priority > kMaxRtPriority) return false;
   } else {
     return false;
   }
   const uint32_t period = info[0];
-  const uint32_t computation = info[1];
+  uint32_t computation = info[1];
   const uint32_t constraint = info[2];
-  if (computation == 0 || computation > constraint) return false;
-  if (period > 0 && constraint > period) return false;
+  if (constraint < computation || computation < kMinRtQuantum || computation > kMaxRtQuantum)
+    return false;
+  if (computation < constraint / 2) {
+    computation = constraint / 2;
+    if (computation > kMaxRtQuantum) computation = kMaxRtQuantum;
+  }
+  out->period = period;
+  out->computation = computation;
+  out->constraint = constraint;
+  out->preemptible = info[3];
+  out->priority = priority;
   return true;
 }
 
@@ -319,6 +389,12 @@ inline bool decode_darwin_role_bg(int32_t role) { return role == kDarwinRoleDarw
 
 inline uint8_t update_bg_mask(uint8_t mask, uint8_t bit, bool on) {
   return on ? static_cast<uint8_t>(mask | bit) : static_cast<uint8_t>(mask & ~bit);
+}
+
+// getpriority(PRIO_DARWIN_PROCESS) reports only the matching internal (self) or external
+// request bit, matching XNU TASK_POLICY_INTERNAL / TASK_POLICY_EXTERNAL separation.
+inline bool decode_process_bg_clamp(uint8_t mask, bool is_self) {
+  return (mask & (is_self ? kBgProcessSelf : kBgProcessExt)) != 0;
 }
 
 // THREAD_BACKGROUND_POLICY uses THREAD_BACKGROUND_POLICY_DARWIN_BG (0x1000) / 0 in XNU.
@@ -330,6 +406,20 @@ inline uint32_t encode_thread_bg_policy(bool bg) {
   return bg ? static_cast<uint32_t>(kPrioDarwinBg) : 0u;
 }
 
+inline bool valid_latency_qos_tier(uint32_t tier) {
+  if (tier == 0) return true;
+  const uint32_t tag = tier & 0xFFFF0000u;
+  const uint32_t idx = tier & 0xFFFFu;
+  return tag == kLatencyQosTag && idx >= 1 && idx <= 6;
+}
+
+inline bool valid_throughput_qos_tier(uint32_t tier) {
+  if (tier == 0) return true;
+  const uint32_t tag = tier & 0xFFFF0000u;
+  const uint32_t idx = tier & 0xFFFFu;
+  return tag == kThroughputQosTag && idx >= 1 && idx <= 6;
+}
+
 // Decodes TASK_BASE_QOS_POLICY {latency_tier, throughput_tier}: keys CPU BG clamp off
 // throughput_tier only (matching XNU, where latency_tier governs timer coalescing).
 // Returns true and sets *bg_out when both tiers are valid (THROUGHPUT_QOS_TIER_UNSPECIFIED
@@ -337,33 +427,25 @@ inline uint32_t encode_thread_bg_policy(bool bg) {
 inline bool decode_task_base_qos_bg(uint32_t latency_tier, uint32_t throughput_tier,
                                     bool* bg_out) {
   if (!bg_out) return false;
-  if (latency_tier != 0) {
-    const uint32_t lat_tag = latency_tier & 0xFFFF0000u;
-    const uint32_t lat_idx = latency_tier & 0xFFFFu;
-    if (lat_tag != kLatencyQosTag || lat_idx < 1 || lat_idx > 6) return false;
-  }
-  if (throughput_tier == 0) {
+  if (!valid_latency_qos_tier(latency_tier) || !valid_throughput_qos_tier(throughput_tier))
+    return false;
+  *bg_out = (throughput_tier == (kThroughputQosTag | 6u));
+  return true;
+}
+
+// Validates and decodes TASK_SUPPRESSION_POLICY (16 integer_t words: active, lowpri_cpu,
+// timer_throttle, disk_throttle, cpu_limit, suspend, throughput_qos, suppressed_cpu,
+// background_sockets, reserved[7]). Requires all 16 words and valid latency/throughput
+// QoS tiers; sets *bg_out when active and a CPU suppression field is set.
+inline bool decode_task_suppression_bg(const uint32_t* words, uint32_t count, bool* bg_out) {
+  if (!words || !bg_out || count < kTaskSuppressionPolicyCount) return false;
+  if (!valid_latency_qos_tier(words[2]) || !valid_throughput_qos_tier(words[6])) return false;
+  if (words[0] == 0) {
     *bg_out = false;
     return true;
   }
-  const uint32_t tp_tag = throughput_tier & 0xFFFF0000u;
-  const uint32_t tp_idx = throughput_tier & 0xFFFFu;
-  if (tp_tag == kThroughputQosTag && tp_idx >= 1 && tp_idx <= 6) {
-    *bg_out = (tp_idx == 6);
-    return true;
-  }
-  return false;
-}
-
-// Decodes TASK_SUPPRESSION_POLICY {active, lowpri_cpu, timer_throttle, disk_throttle,
-// cpu_limit, suspend, throughput_qos, suppressed_cpu, ...}: requires at least the 8
-// core fields and engages BG clamp only when active and a CPU suppression field
-// (lowpri_cpu, suppressed_cpu, or THROUGHPUT_QOS_TIER_5) is set.
-inline bool decode_task_suppression_bg(const uint32_t* words, uint32_t count) {
-  if (!words || count < 8 || words[0] == 0) return false;
-  if (words[1] != 0 || words[7] != 0) return true;
-  if ((words[6] & 0xFFFF0000u) == kThroughputQosTag && (words[6] & 0xFFFFu) == 6) return true;
-  return false;
+  *bg_out = (words[1] != 0 || words[7] != 0 || words[6] == (kThroughputQosTag | 6u));
+  return true;
 }
 
 }  // namespace idroid::qos_policy

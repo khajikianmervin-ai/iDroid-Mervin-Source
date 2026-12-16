@@ -33,9 +33,12 @@ trap::Sys bsdthread_create(trap::Ctx& c, const uint64_t* a);
 trap::Sys bsdthread_terminate(trap::Ctx& c, const uint64_t* a);
 trap::Sys workq_kernreturn(trap::Ctx& c, const uint64_t* a);
 
-// In a new process (fork) or after exec: forget the workqueue and workers of
-// the old image (their host threads are gone).
+// In a forked child (single host thread): rebuild locks and forget the parent's
+// workqueue and thread slots.
 void reset_after_fork();
+// On execve (where sibling host threads are not stopped yet): forget the old image's
+// workqueue under lock without reconstructing scheduling locks or recycling live slots.
+void reset_on_exec();
 // exec: other guest threads of the process end.
 void kill_others();
 

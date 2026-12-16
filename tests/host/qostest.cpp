@@ -228,6 +228,11 @@ int main() {
     check(qos::decode_pthread_priority_qos(no_ovr_flag) == 2 &&
               qos::decode_pthread_priority_override_qos(no_ovr_flag) == 0,
           "override bits without OVERRIDE_QOS_FLAG ignored");
+    const uint32_t ovr_only =
+        qos::encode_pthread_priority_qos_and_override(0, 6, qos::kPthreadPriorityCooperativeFlag);
+    check(qos::decode_pthread_priority_qos(ovr_only) == 0 &&
+              qos::decode_pthread_priority_override_qos(ovr_only) == 6,
+          "override bits (14..21) never bleed into base QoS decode when bits 8..13 are 0");
     const uint32_t sched_ovr = qos::encode_pthread_priority_qos_and_override(
         2, 5, qos::kPthreadPrioritySchedPriFlag);
     check(qos::decode_pthread_priority_qos(sched_ovr) == 0 &&
@@ -297,22 +302,29 @@ int main() {
     // role, suppression, and base QoS are independent and never clobber one another.
     uint8_t mask = 0;
     mask = qos::update_bg_mask(mask, qos::kBgSpawn, true);
-    mask = qos::update_bg_mask(mask, qos::kBgProcessSelf, true);
+    check(mask != 0 && !qos::decode_process_bg_clamp(mask, true) &&
+              !qos::decode_process_bg_clamp(mask, false),
+          "DAEMON_BACKGROUND alone clamps scheduling but reads 0 for self/ext PRIO_DARWIN_PROCESS");
     mask = qos::update_bg_mask(mask, qos::kBgProcessExt, true);
+    check(!qos::decode_process_bg_clamp(mask, true) && qos::decode_process_bg_clamp(mask, false),
+          "external PRIO_DARWIN_PROCESS reads 0 for self and 1 for external");
+    mask = qos::update_bg_mask(mask, qos::kBgProcessSelf, true);
+    check(qos::decode_process_bg_clamp(mask, true) && qos::decode_process_bg_clamp(mask, false),
+          "self PRIO_DARWIN_PROCESS reads 1 for self independently of external");
     mask = qos::update_bg_mask(mask, qos::kBgRole, true);
     mask = qos::update_bg_mask(mask, qos::kBgSuppression, true);
     mask = qos::update_bg_mask(mask, qos::kBgBaseQos, true);
     check(mask == 0x3fu, "all 6 bg_clamp source bits are distinct");
     mask = qos::update_bg_mask(mask, qos::kBgProcessSelf, false);
-    check((mask & qos::kBgProcessSelf) == 0 && (mask & qos::kBgSpawn) != 0 &&
-              (mask & qos::kBgProcessExt) != 0 && (mask & qos::kBgProcessAny) != 0,
+    check(!qos::decode_process_bg_clamp(mask, true) && (mask & qos::kBgSpawn) != 0 &&
+              qos::decode_process_bg_clamp(mask, false),
           "clearing PRIO_DARWIN_PROCESS self preserves DAEMON_BACKGROUND and external PID BG");
     mask = qos::update_bg_mask(mask, qos::kBgProcessExt, false);
-    check((mask & qos::kBgProcessExt) == 0 && (mask & qos::kBgSpawn) != 0 &&
-              (mask & qos::kBgProcessAny) != 0,
+    check(!qos::decode_process_bg_clamp(mask, false) && (mask & qos::kBgSpawn) != 0,
           "clearing external PRIO_DARWIN_PROCESS preserves DAEMON_BACKGROUND");
     mask = qos::update_bg_mask(mask, qos::kBgSpawn, false);
-    check((mask & qos::kBgProcessAny) == 0 && (mask & qos::kBgRole) != 0,
+    check((mask & (qos::kBgSpawn | qos::kBgProcessSelf | qos::kBgProcessExt)) == 0 &&
+              (mask & qos::kBgRole) != 0,
           "clearing all process BG bits leaves kBgRole/suppression/base_qos active");
     mask = qos::update_bg_mask(mask, qos::kBgRole, false);
     mask = qos::update_bg_mask(mask, qos::kBgSuppression, false);
@@ -344,23 +356,45 @@ int main() {
     check(!qos::decode_task_base_qos_bg(0x00FF0007u, 0, &bg) && bg,
           "TASK_BASE_QOS_POLICY rejects invalid latency tier without mutating bg_out");
 
-    const uint32_t sup_lowpri[8] = {1, 1, 0, 0, 0, 0, 0, 0};
-    const uint32_t sup_cpu[8] = {1, 0, 0, 0, 0, 0, 0, 1};
-    const uint32_t sup_tp5[8] = {1, 0, 0, 0, 0, 0, 0x00FE0006u, 0};
-    const uint32_t sup_timer_only[8] = {1, 0, 1, 0, 0, 0, 0, 0};
-    const uint32_t sup_off[8] = {0, 1, 0, 0, 0, 0, 0, 1};
-    check(!qos::decode_task_suppression_bg(sup_lowpri, 1) &&
-              !qos::decode_task_suppression_bg(sup_lowpri, 7),
-          "TASK_SUPPRESSION_POLICY rejects truncated counts (<8)");
-    check(qos::decode_task_suppression_bg(sup_lowpri, 8), "TASK_SUPPRESSION_POLICY lowpri_cpu -> bg_clamp");
-    check(qos::decode_task_suppression_bg(sup_cpu, 8), "TASK_SUPPRESSION_POLICY suppressed_cpu -> bg_clamp");
-    check(qos::decode_task_suppression_bg(sup_tp5, 8), "TASK_SUPPRESSION_POLICY throughput TIER_5 -> bg_clamp");
-    check(!qos::decode_task_suppression_bg(sup_timer_only, 8),
-          "TASK_SUPPRESSION_POLICY timer-only does not clamp CPU");
-    check(!qos::decode_task_suppression_bg(sup_off, 8), "TASK_SUPPRESSION_POLICY active=0 clears bg_clamp");
+    const uint32_t sup_lowpri[16] = {1, 1, 0, 0, 0, 0, 0, 0};
+    const uint32_t sup_cpu[16] = {1, 0, 0, 0, 0, 0, 0, 1};
+    const uint32_t sup_tp5[16] = {1, 0, 0, 0, 0, 0, 0x00FE0006u, 0};
+    const uint32_t sup_timer_only[16] = {1, 0, 0x00FF0006u, 0, 0, 0, 0, 0};
+    const uint32_t sup_off[16] = {0, 1, 0, 0, 0, 0, 0, 1};
+    const uint32_t sup_bad_timer[16] = {1, 1, 1, 0, 0, 0, 0, 0};
+    const uint32_t sup_bad_timer_inactive[16] = {0, 0, 0x00FF0007u, 0, 0, 0, 0, 0};
+    const uint32_t sup_bad_tp[16] = {1, 1, 0, 0, 0, 0, 0x00FE0007u, 0};
+    const uint32_t sup_bad_tp_inactive[16] = {0, 0, 0, 0, 0, 0, 1, 0};
+    bg = true;
+    check(!qos::decode_task_suppression_bg(sup_lowpri, 1, &bg) &&
+              !qos::decode_task_suppression_bg(sup_lowpri, 8, &bg) &&
+              !qos::decode_task_suppression_bg(sup_lowpri, 15, &bg) && bg,
+          "TASK_SUPPRESSION_POLICY rejects truncated counts (<16) without mutating bg_out");
+    bg = false;
+    check(qos::decode_task_suppression_bg(sup_lowpri, 16, &bg) && bg,
+          "TASK_SUPPRESSION_POLICY 16-word lowpri_cpu -> bg_clamp");
+    bg = false;
+    check(qos::decode_task_suppression_bg(sup_cpu, 16, &bg) && bg,
+          "TASK_SUPPRESSION_POLICY 16-word suppressed_cpu -> bg_clamp");
+    bg = false;
+    check(qos::decode_task_suppression_bg(sup_tp5, 16, &bg) && bg,
+          "TASK_SUPPRESSION_POLICY 16-word throughput TIER_5 -> bg_clamp");
+    bg = true;
+    check(qos::decode_task_suppression_bg(sup_timer_only, 16, &bg) && !bg,
+          "TASK_SUPPRESSION_POLICY valid LATENCY_QOS_TIER_5 timer-only does not clamp CPU");
+    bg = true;
+    check(qos::decode_task_suppression_bg(sup_off, 16, &bg) && !bg,
+          "TASK_SUPPRESSION_POLICY active=0 clears bg_clamp");
+    bg = true;
+    check(!qos::decode_task_suppression_bg(sup_bad_timer, 16, &bg) &&
+              !qos::decode_task_suppression_bg(sup_bad_timer_inactive, 16, &bg) && bg,
+          "TASK_SUPPRESSION_POLICY rejects invalid timer_throttle (active or inactive)");
+    check(!qos::decode_task_suppression_bg(sup_bad_tp, 16, &bg) &&
+              !qos::decode_task_suppression_bg(sup_bad_tp_inactive, 16, &bg) && bg,
+          "TASK_SUPPRESSION_POLICY rejects invalid throughput_qos (active or inactive)");
   }
 
-  // 9. ExplicitOverrideTable: per-resource tracking, overlapping end orders, refcounts, overflow
+  // 9. ExplicitOverrideTable: per-resource tracking, overlapping end orders, refcounts, >16 exact tracking
   {
     qos::ExplicitOverrideTable tbl{};
     constexpr uint64_t kResA = 0x10001000ull;
@@ -390,41 +424,102 @@ int main() {
     tbl.add(kResB, qos::kQosUtility);
     check(tbl.remove(qos::kQosOverrideResourceWildcard) == 0, "wildcard END decrements all active entries");
 
-    // >16 distinct resources safely spill to overflow and drain cleanly back to 0.
+    // >16 distinct resources preserve exact resource identity, ignore unmatched END, and
+    // recompute the exact remaining maximum on every END.
     for (uint64_t i = 1; i <= 16; ++i) tbl.add(i, qos::kQosUtility);
     check(tbl.add(17, qos::kQosUserInteractive) == qos::kQosUserInteractive,
-          "17th distinct resource tracked in overflow at Interactive (6)");
+          "17th distinct resource tracked at Interactive (6)");
     check(tbl.add(18, qos::kQosDefault) == qos::kQosUserInteractive,
-          "18th distinct resource keeps overflow max Interactive (6)");
-    for (uint64_t i = 1; i <= 16; ++i) tbl.remove(i);
-    check(tbl.max_qos() == qos::kQosUserInteractive, "overflow max persists after slotted entries end");
-    check(tbl.remove(17) == qos::kQosUserInteractive, "first overflow END keeps second overflow entry");
-    check(tbl.remove(18) == 0, "final overflow END drains cleanly to 0");
+          "18th distinct resource keeps max Interactive (6)");
+    // Re-adding a spilled resource after an inline slot frees must increment the existing entry.
+    tbl.remove(1);
+    check(tbl.add(17, qos::kQosUserInteractive) == qos::kQosUserInteractive,
+          "nested add on spilled resource 17 increments existing entry");
+    check(tbl.remove(17) == qos::kQosUserInteractive,
+          "first END on nested spilled resource 17 leaves refcount=1");
+    for (uint64_t i = 2; i <= 16; ++i) tbl.remove(i);
+    check(tbl.max_qos() == qos::kQosUserInteractive, "spilled max persists after inline entries end");
+    check(tbl.remove(0xDEADBEEFull) == qos::kQosUserInteractive,
+          "unmatched END does not consume spilled entries");
+    check(tbl.remove(17) == qos::kQosDefault,
+          "ending spilled resource 17 drops immediately to resource 18 Default (4)");
+    check(tbl.remove(18) == 0, "ending final spilled resource 18 drains cleanly to 0");
+
+    // Wildcard END across both inline and spilled (>16) entries with nested refcounts.
+    for (uint64_t i = 1; i <= 20; ++i) tbl.add(i, qos::kQosUtility);
+    tbl.add(20, qos::kQosUserInteractive);
+    check(tbl.remove(qos::kQosOverrideResourceWildcard) == qos::kQosUserInteractive,
+          "wildcard END decrements inline + spilled entries, keeping nested resource 20");
+    check(tbl.remove(qos::kQosOverrideResourceWildcard) == 0,
+          "second wildcard END drains remaining nested spilled entry");
+
+    // Inline-only fork reset clears active inline entries.
+    tbl.add(kResA, qos::kQosUserInteractive);
+    tbl.reset_after_fork();
+    check(tbl.max_qos() == 0, "reset_after_fork clears inline entries");
   }
 
-  // 10. THREAD_TIME_CONSTRAINT(_WITH_PRIORITY)_POLICY validation
+  // 10. THREAD_TIME_CONSTRAINT(_WITH_PRIORITY)_POLICY validation and normalization
   {
+    check(qos::kMinRtQuantum == 1200u && qos::kMaxRtQuantum == 1200000u,
+          "RT quantum bounds match 50 us (1200) .. 50 ms (1200000) at 24 MHz");
+
+    qos::RtPolicyParams out{};
     const uint32_t rt_ok[4] = {240000, 120000, 240000, 1};
     const uint32_t rt_aperiodic[4] = {0, 120000, 240000, 1};
+    const uint32_t rt_constr_gt_period[4] = {100000, 120000, 240000, 1};
+    const uint32_t rt_min_ok[4] = {0, 1200, 1200, 1};
+    const uint32_t rt_min_too_low[4] = {0, 1199, 240000, 1};
+    const uint32_t rt_max_ok[4] = {0, 1200000, 1200000, 1};
+    const uint32_t rt_max_too_high[4] = {0, 1200001, 2000000, 1};
     const uint32_t rt_zero_comp[4] = {240000, 0, 240000, 1};
     const uint32_t rt_comp_gt_constr[4] = {240000, 250000, 240000, 1};
-    const uint32_t rt_constr_gt_period[4] = {200000, 120000, 240000, 1};
-    check(qos::valid_rt_policy(2, rt_ok, 4), "valid RT flavor 2 accepted");
-    check(qos::valid_rt_policy(2, rt_aperiodic, 4), "aperiodic (period=0) RT flavor 2 accepted");
-    check(!qos::valid_rt_policy(2, rt_ok, 3), "RT flavor 2 short count rejected");
-    check(!qos::valid_rt_policy(2, rt_zero_comp, 4), "RT computation == 0 rejected");
-    check(!qos::valid_rt_policy(2, rt_comp_gt_constr, 4), "RT computation > constraint rejected");
-    check(!qos::valid_rt_policy(2, rt_constr_gt_period, 4), "RT constraint > period (period > 0) rejected");
+    const uint32_t rt_norm_half[4] = {500000, 20000, 400000, 1};
+    const uint32_t rt_norm_cap[4] = {5000000, 200000, 3000000, 0};
+
+    check(qos::decode_rt_policy(2, rt_ok, 4, &out) && out.computation == 120000 &&
+              out.constraint == 240000 && out.priority == 97,
+          "valid RT flavor 2 accepted");
+    check(qos::decode_rt_policy(2, rt_aperiodic, 4, &out) && out.period == 0,
+          "aperiodic (period=0) RT flavor 2 accepted");
+    check(qos::decode_rt_policy(2, rt_constr_gt_period, 4, &out) && out.period == 100000 &&
+              out.constraint == 240000,
+          "RT constraint > period accepted (matches XNU)");
+    check(qos::decode_rt_policy(2, rt_min_ok, 4, &out) && out.computation == 1200,
+          "RT computation == 50 us (1200 ticks) accepted");
+    check(qos::decode_rt_policy(2, rt_max_ok, 4, &out) && out.computation == 1200000,
+          "RT computation == 50 ms (1200000 ticks) accepted");
+    check(qos::decode_rt_policy(2, rt_norm_half, 4, &out) && out.computation == 200000 &&
+              out.constraint == 400000,
+          "RT computation < constraint/2 normalized up to constraint/2");
+    check(qos::decode_rt_policy(2, rt_norm_cap, 4, &out) && out.computation == 1200000 &&
+              out.constraint == 3000000 && out.preemptible == 0,
+          "RT computation normalized from huge constraint clamps at 50 ms");
+
+    const qos::RtPolicyParams saved = out;
+    check(!qos::decode_rt_policy(2, rt_ok, 3, &out), "RT flavor 2 short count rejected");
+    check(!qos::decode_rt_policy(2, rt_zero_comp, 4, &out), "RT computation == 0 rejected");
+    check(!qos::decode_rt_policy(2, rt_min_too_low, 4, &out), "RT computation < 50 us rejected");
+    check(!qos::decode_rt_policy(2, rt_max_too_high, 4, &out), "RT computation > 50 ms rejected");
+    check(!qos::decode_rt_policy(2, rt_comp_gt_constr, 4, &out), "RT computation > constraint rejected");
+    check(out.computation == saved.computation && out.constraint == saved.constraint,
+          "rejected RT policies leave output untouched");
 
     const uint32_t rtp_min[5] = {240000, 120000, 240000, 1, 97};
     const uint32_t rtp_max[5] = {240000, 120000, 240000, 1, 127};
+    const uint32_t rtp_norm[5] = {0, 10000, 300000, 1, 110};
     const uint32_t rtp_low[5] = {240000, 120000, 240000, 1, 96};
     const uint32_t rtp_high[5] = {240000, 120000, 240000, 1, 128};
-    check(qos::valid_rt_policy(10, rtp_min, 5), "RT flavor 10 priority BASEPRI_RTQUEUES (97) accepted");
-    check(qos::valid_rt_policy(10, rtp_max, 5), "RT flavor 10 priority MAXPRI (127) accepted");
-    check(!qos::valid_rt_policy(10, rtp_min, 4), "RT flavor 10 short count rejected");
-    check(!qos::valid_rt_policy(10, rtp_low, 5), "RT flavor 10 priority < 97 rejected");
-    check(!qos::valid_rt_policy(10, rtp_high, 5), "RT flavor 10 priority > 127 rejected");
+    check(qos::decode_rt_policy(10, rtp_min, 5, &out) && out.priority == 97,
+          "RT flavor 10 priority BASEPRI_RTQUEUES (97) accepted");
+    check(qos::decode_rt_policy(10, rtp_max, 5, &out) && out.priority == 127,
+          "RT flavor 10 priority MAXPRI (127) accepted");
+    check(qos::decode_rt_policy(10, rtp_norm, 5, &out) && out.computation == 150000 &&
+              out.priority == 110,
+          "RT flavor 10 normalizes computation below constraint/2");
+    check(!qos::decode_rt_policy(10, rtp_min, 4, &out), "RT flavor 10 short count rejected");
+    check(!qos::decode_rt_policy(10, rtp_low, 5, &out), "RT flavor 10 priority < 97 rejected");
+    check(!qos::decode_rt_policy(10, rtp_high, 5, &out), "RT flavor 10 priority > 127 rejected");
   }
 
   // 11. sched_setaffinity invalid CPU mask returns EINVAL cleanly (no crash)

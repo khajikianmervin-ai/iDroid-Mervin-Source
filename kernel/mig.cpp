@@ -1572,18 +1572,23 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
         uint32_t cnt = arg<uint32_t>(rq, 4);
         uint32_t avail = (rq.data_size - 8) / 4;
         if (flavor == 3 /*TASK_SUPPRESSION_POLICY*/) {
-          // XNU rejects TASK_SUPPRESSION_POLICY on embedded targets (task_policy.c).
-          if (!identity::mac() || cnt < 8 || cnt > avail) {
+          // XNU rejects TASK_SUPPRESSION_POLICY on embedded targets and requires all 16
+          // fields with valid latency/throughput QoS tiers (osfmk/kern/task_policy.c).
+          if (!identity::mac() || cnt < qos_policy::kTaskSuppressionPolicyCount || cnt > avail) {
+            n = r.simple(KERN_INVALID_ARGUMENT);
+            return 0;
+          }
+          uint32_t words[qos_policy::kTaskSuppressionPolicyCount] = {};
+          memcpy(words, rq.data + 8, sizeof words);
+          bool bg = false;
+          if (!qos_policy::decode_task_suppression_bg(
+                  words, qos_policy::kTaskSuppressionPolicyCount, &bg)) {
             n = r.simple(KERN_INVALID_ARGUMENT);
             return 0;
           }
           if (proc::mig_set_bg_clamp_task) {
             int target_task = resolve_task();
             if (target_task >= 0) {
-              uint32_t words[16] = {};
-              uint32_t nwords = cnt > 16 ? 16 : cnt;
-              memcpy(words, rq.data + 8, nwords * 4);
-              bool bg = qos_policy::decode_task_suppression_bg(words, nwords);
               bool is_self = proc::mig_set_bg_clamp_task(target_task, qos_policy::kBgSuppression, bg);
               if (is_self && threads::mig_qos_nice_refresh) threads::mig_qos_nice_refresh();
             }
