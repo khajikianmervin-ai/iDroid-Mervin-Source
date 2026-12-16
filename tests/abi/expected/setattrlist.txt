@@ -9,6 +9,7 @@ the modification time, with bytes after it: r=0 errno=0
 after the one with bytes after it: access 1700000100.123456789 modification 1700000350.000000007
 creation, modification, access, Finder info, mode, flags: r=0 errno=0
 times after the six: access 1700000500.000000000 modification 1700000400.000000000
+creation after the six: stat 1600000000.000000000 getattrlist 1600000000.000000000
 mode and flags after the six: mode 640 flags 0x8000
 a mode with the type's bits: r=0 errno=0
 no flags: r=0 errno=0

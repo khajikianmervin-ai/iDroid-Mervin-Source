@@ -51,6 +51,24 @@ static void times(const char* key, const char* name, int flag) {
       (long long)st.st_mtimespec.tv_sec, st.st_mtimespec.tv_nsec);
 }
 
+// The creation time, as stat and getattrlist report it (Safari's download bundles depend on it).
+static void creation(const char* key) {
+  struct stat st;
+  struct attrlist al = {0};
+  al.bitmapcount = ATTR_BIT_MAP_COUNT;
+  al.commonattr = ATTR_CMN_CRTIME;
+  struct {
+    uint32_t len;
+    struct timespec t;
+  } __attribute__((packed)) out;
+  if (fstatat(g_dir, "file", &st, 0) != 0 || getattrlistat(g_dir, "file", &al, &out, sizeof out, 0) != 0) {
+    REC(key, "errno=%d", errno);
+    return;
+  }
+  REC(key, "stat %lld.%09ld getattrlist %lld.%09ld", (long long)st.st_birthtimespec.tv_sec, st.st_birthtimespec.tv_nsec,
+      (long long)out.t.tv_sec, out.t.tv_nsec);
+}
+
 // A link's own: the modification time only (walking through a link may count as access).
 static void link_time(const char* key) {
   struct stat st;
@@ -105,6 +123,7 @@ int main(void) {
          ATTR_CMN_CRTIME | ATTR_CMN_MODTIME | ATTR_CMN_ACCTIME | ATTR_CMN_FNDRINFO | ATTR_CMN_ACCESSMASK | ATTR_CMN_FLAGS,
          &many, sizeof many, 0);
   times("times after the six", "file", 0);
+  creation("creation after the six");
   mode_flags("mode and flags after the six");
   uint32_t word = S_IFREG | 0600;
   set_at("a mode with the type's bits", "file", ATTR_CMN_ACCESSMASK, &word, 4, 0);

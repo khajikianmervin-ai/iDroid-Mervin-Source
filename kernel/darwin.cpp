@@ -191,6 +191,38 @@ int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow) 
   return 0;
 }
 
+namespace {
+constexpr const char* kCrtimeAttr = "user.idroid.crtime";
+}
+
+int set_guest_crtime(const char* host_path, int fd, int64_t sec, int64_t nsec, bool follow) {
+  if (host_path ? is_macos_sealed_host_path(host_path) : is_macos_sealed_fd(fd)) return EROFS_;
+  struct ::stat st;
+  int r = fd >= 0 ? fstat(fd, &st) : (follow ? stat(host_path, &st) : lstat(host_path, &st));
+  if (r != 0) return err(errno);
+  // user.* xattrs only on regular files and directories (set_guest_flags).
+  if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return 0;
+  int64_t v[2] = {sec, nsec};
+  r = fd >= 0 ? fsetxattr(fd, kCrtimeAttr, v, sizeof v, 0)
+              : (follow ? setxattr(host_path, kCrtimeAttr, v, sizeof v, 0)
+                        : lsetxattr(host_path, kCrtimeAttr, v, sizeof v, 0));
+  if (r != 0 && errno != ENOTSUP && errno != EOPNOTSUPP) return err(errno);
+  return 0;
+}
+
+bool get_guest_crtime(const char* host_path, int fd, bool follow, int64_t* sec, int64_t* nsec) {
+  if (fd < 0 && !host_path) return false;
+  if (host_path && is_immutable_system_path(host_path)) return false;  // no xattr lookups there
+  int64_t v[2];
+  ssize_t n = fd >= 0 ? fgetxattr(fd, kCrtimeAttr, v, sizeof v)
+                      : (follow ? getxattr(host_path, kCrtimeAttr, v, sizeof v)
+                                : lgetxattr(host_path, kCrtimeAttr, v, sizeof v));
+  if (n != static_cast<ssize_t>(sizeof v)) return false;
+  *sec = v[0];
+  *nsec = v[1];
+  return true;
+}
+
 bool g_macos_ssv = false;
 
 bool is_macos_sealed_guest_path(const char* guest_path) {

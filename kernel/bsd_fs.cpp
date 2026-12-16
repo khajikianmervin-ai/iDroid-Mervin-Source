@@ -501,7 +501,12 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
       case 0x20: case 0x40: o.put64(st.st_ino); break;
       case 0x80: o.put64(parent_ino); break;
       case 0x100: o.put32(0); break;
-      case 0x200: ts(st.st_ctim); break;
+      case 0x200: {  // CRTIME: the recorded one (setattrlist), else the change time
+        int64_t v[2];
+        if (d::get_guest_crtime(fd >= 0 ? nullptr : host_path, fd, !nofollow, &v[0], &v[1])) o.put(v, 16);
+        else ts(st.st_ctim);
+        break;
+      }
       case 0x400: ts(st.st_mtim); break;
       case 0x800: ts(st.st_ctim); break;
       case 0x1000: ts(st.st_atim); break;
@@ -706,6 +711,8 @@ Sys do_setattrlist(int held, uint64_t alist, uint64_t buf, uint64_t size, uint64
   bool has_times = false, has_uid = false, has_gid = false, has_mode = false, has_flags = false;
   bool mode_given = false, owner_given = false;
   struct timespec ts[2] = {{0, UTIME_OMIT}, {0, UTIME_OMIT}};  // access, modification
+  struct timespec crtime{};
+  bool has_crtime = false;
   uint32_t new_uid = 0, new_gid = 0, new_mode = 0, new_flags = 0, dropped = 0;
   for (int b = 0; b < 31; ++b) {
     if (!(common & (1u << b))) continue;
@@ -734,7 +741,11 @@ Sys do_setattrlist(int held, uint64_t alist, uint64_t buf, uint64_t size, uint64
         read_time(ts[0]);
         has_times = true;
         break;
-      case 0x200: case 0x800: case 0x2000: case 0x10000000:  // CRTIME, CHGTIME, BKUPTIME, ADDEDTIME
+      case 0x200:  // ATTR_CMN_CRTIME: kept in an xattr (darwin.h set_guest_crtime)
+        read_time(crtime);
+        has_times = has_crtime = true;
+        break;
+      case 0x800: case 0x2000: case 0x10000000:  // CHGTIME, BKUPTIME, ADDEDTIME
         has_times = true;
         dropped |= 1u << b;
         break;
@@ -835,6 +846,9 @@ Sys do_setattrlist(int held, uint64_t alist, uint64_t buf, uint64_t size, uint64
   }
   if (ts[0].tv_nsec != UTIME_OMIT || ts[1].tv_nsec != UTIME_OMIT) {
     if (utimensat(AT_FDCWD, host_path, ts, 0) != 0) return Sys::fail(d::err(errno));
+  }
+  if (has_crtime && !is_link) {
+    if (int e = d::set_guest_crtime(host_path, fd, crtime.tv_sec, crtime.tv_nsec, follow)) return Sys::fail(e);
   }
   return Sys::ok();
 }
