@@ -4,6 +4,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <linux/futex.h>
+#include <linux/magic.h>
 #include <netinet/in.h>
 #include <signal.h>
 #include <string>
@@ -13,6 +14,7 @@
 #include <sys/random.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/vfs.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/syscall.h>
@@ -583,11 +585,53 @@ Sys duplicated(int from, int to, bool clofork = false) {
   return host(to);
 }
 
+// F_SETNOSIGPIPE belongs to the open file description. On anonymous pipes there
+// is no file access time to maintain, so a Linux flag hidden from Darwin keeps
+// the bit across dup, fork and descriptor passing, and drops it on last close.
+bool anonymous_pipe(int fd) {
+  struct statfs fs;
+  return fstatfs(fd, &fs) == 0 && fs.f_type == PIPEFS_MAGIC;
+}
+
+// A broken pipe still reports EPIPE. Block SIGPIPE only for this writer and
+// consume only a newly pending signal before restoring the thread's mask.
+template <typename Write>
+ssize_t pipe_write(int fd, Write op) {
+  int flags = fcntl(fd, F_GETFL);
+  if (flags < 0 || !(flags & O_NOATIME) || !anonymous_pipe(fd)) return op();
+  sigset_t set, old, pending;
+  sigemptyset(&set);
+  sigaddset(&set, SIGPIPE);
+  int error = pthread_sigmask(SIG_BLOCK, &set, &old);
+  if (error) {
+    errno = error;
+    return -1;
+  }
+  bool had = sigpending(&pending) != 0 || sigismember(&pending, SIGPIPE);
+  ssize_t result = op();
+  int saved = errno;
+  if (result < 0 && saved == EPIPE && !had) {
+    timespec zero{};
+    while (sigtimedwait(&set, nullptr, &zero) < 0 && errno == EINTR) {}
+  }
+  pthread_sigmask(SIG_SETMASK, &old, nullptr);
+  errno = saved;
+  return result;
+}
+
 Sys do_fcntl(const uint64_t* a) {
   int fd = static_cast<int>(a[0]);
   int cmd = static_cast<int>(a[1]);
   uint64_t arg = a[2];
   switch (cmd) {
+    case 73:  // F_SETNOSIGPIPE (Darwin sys/fcntl.h)
+    case 74: {  // F_GETNOSIGPIPE
+      int flags = fcntl(fd, F_GETFL);
+      if (flags < 0) return host(flags);
+      if (!anonymous_pipe(fd)) return Sys::fail(d::EINVAL_);
+      if (cmd == 74) return Sys::ok((flags & O_NOATIME) != 0);
+      return host(fcntl(fd, F_SETFL, arg ? flags | O_NOATIME : flags & ~O_NOATIME));
+    }
     case 0: return duplicated(fd, fcntl(fd, F_DUPFD, static_cast<int>(arg)));
     case 67: return duplicated(fd, fcntl(fd, F_DUPFD_CLOEXEC, static_cast<int>(arg)));
     case 1: {
@@ -607,6 +651,7 @@ Sys do_fcntl(const uint64_t* a) {
       int cur = fcntl(fd, F_GETFL);
       if (cur < 0) return host(cur);
       int next = d::open_flags_to_linux(static_cast<int>(arg)) & (O_NONBLOCK | O_APPEND);
+      next |= cur & O_NOATIME;  // Keep the pipe's F_SETNOSIGPIPE bit.
       // Preserve Linux's O_DIRECT packet-mode flag on pipes (e.g. /dev/idroid-torch one-way opens).
       if (cur & O_DIRECT) {
         struct stat st;
@@ -1476,7 +1521,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         iovec iov{buf, len};
         return net_dgram_write(fd, &iov, 1);
       }
-      long r = write(fd, buf, len);
+      long r = pipe_write(fd, [&] { return write(fd, buf, len); });
       if (!guarded && r < 0 && errno == EBADF && (fd == 1 || fd == 2)) {
         // stdout/stderr closed by the guest's setup: keep the text in the kernel log.
         logf("[pid %d fd %d] %.*s", proc::self_pid(), fd,
@@ -1547,7 +1592,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         }
       }
       if (dgram) return net_dgram_write(fd, v, count);
-      return transfer(fd, true, host(writev(fd, v, count)));
+      return transfer(fd, true, host(pipe_write(fd, [&] { return writev(fd, v, count); })));
     }
     case B_guarded_close_np:
     case B_close: case B_close_nocancel: {
