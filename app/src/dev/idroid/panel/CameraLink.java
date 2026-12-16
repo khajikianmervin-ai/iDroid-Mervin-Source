@@ -386,7 +386,14 @@ final class CameraLink implements Closeable {
         for (String id : manager.getCameraIdList()) {
             // A resumed connection cannot renegotiate sizes if a preference changed while away.
             if (fixedId != null && !fixedId.equals(id)) continue;
-            CameraCharacteristics info = manager.getCameraCharacteristics(id);
+            CameraCharacteristics info;
+            try {
+                info = manager.getCameraCharacteristics(id);
+            } catch (IllegalArgumentException e) {
+                // This ID disappeared after getCameraIdList(). Keep any rear fallback
+                // and check the remaining IDs for the requested lens.
+                continue;
+            }
             Integer facing = info.get(CameraCharacteristics.LENS_FACING);
             if (facing == null || (facing != CameraCharacteristics.LENS_FACING_FRONT &&
                                   facing != CameraCharacteristics.LENS_FACING_BACK)) continue;
