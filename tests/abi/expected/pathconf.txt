@@ -1,0 +1,10 @@
+file: value 255 errno 0
+name characters: value 255 errno 0
+file size bits: value 56 errno 0
+gone: value -1 errno 2
+open after unlink: value 255 errno 0
+unknown: value -1 errno 22
+closed: value -1 errno 9
+atomic writes: value 512 errno 0
+pipe name: value -1 errno 22
+end: reached
