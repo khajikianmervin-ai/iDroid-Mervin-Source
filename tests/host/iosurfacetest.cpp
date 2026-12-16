@@ -579,6 +579,321 @@ int main() {
           "planar surface clears unchecked top-level IOSurfaceOffset");
   }
 
+  // CMPhoto odd-height 4:2:0 JPEG decode ('420f' 1216x2633 with ext_bottom=1 on luma):
+  // explicit bpr/size/offsets must be preserved under both 64B and 256B host alignment.
+  for (uint64_t align : {64ull, 256ull}) {
+    gpu::g_rows = align;
+    iosurface::Props p{};
+    p.width = 1216;
+    p.height = 2633;
+    p.pixel_format = 0x34323066;  // '420f'
+    p.plane_count = 2;
+    p.planes[0] = {1216, 2633, 0, 1216, 2634ull * 1216, 1, 1, 1};
+    p.planes[0].ext_bottom = 1;
+    p.planes[1] = {608, 1317, 2634ull * 1216, 1216, 1317ull * 1216, 2, 1, 1};
+    p.alloc_size = (2634ull + 1317ull) * 1216;
+    check(iosurface::layout(p) && p.planes[0].bytes_per_row == 1216 &&
+              p.planes[0].size == 2634ull * 1216 && p.planes[0].offset == 0 &&
+              p.planes[0].base == 0 && p.planes[0].ext_bottom == 1 &&
+              p.planes[1].offset == 2634ull * 1216 && p.planes[1].size == 1317ull * 1216,
+          align == 64 ? "420f 1216x2633 ext_bottom=1 preserves explicit layout at 64B"
+                      : "420f 1216x2633 ext_bottom=1 preserves explicit layout at 256B");
+  }
+  gpu::g_rows = 64;
+
+  // 4K 10-bit 'x420' with IOSurfacePlaneBase and all four extended borders set:
+  // lead (offset - base) must not be double-counted against ext_top.
+  {
+    iosurface::Props p{};
+    p.width = 3840;
+    p.height = 2160;
+    p.pixel_format = 0x78343230;  // 'x420'
+    p.bytes_per_row = 12612;
+    p.bytes_per_element = 1;
+    p.alloc_size = 0x19fae00;
+    p.plane_count = 2;
+    p.planes[0] = {3840, 2160, 0x7c280, 7936, 0x1151000, 2, 1, 1, 0x200, true, true};
+    p.planes[0].ext_left = p.planes[0].ext_right = p.planes[0].ext_top = p.planes[0].ext_bottom = 64;
+    p.planes[1] = {1920, 1080, 0x118f280, 7936, 0x8a8800, 4, 1, 1, 0x1151200, true, true};
+    p.planes[1].ext_left = p.planes[1].ext_right = p.planes[1].ext_top = p.planes[1].ext_bottom = 32;
+    check(iosurface::layout(p) && p.planes[0].base == 0x200 && p.planes[0].offset == 0x7c280 &&
+              p.planes[0].ext_left == 64 && p.planes[0].ext_right == 64 &&
+              p.planes[0].ext_top == 64 && p.planes[0].ext_bottom == 64 &&
+              p.planes[1].ext_left == 32 && p.planes[1].ext_bottom == 32,
+          "4K x420 with PlaneBase and matching ext_left/right/top/bottom accepted");
+  }
+
+  // Omitted stride, size, and offset derive backing for (width + ext_left + ext_right)
+  // by (height + ext_top + ext_bottom), placing visible pixel (0, 0) past top/left border.
+  {
+    iosurface::Props p{};
+    p.width = 64;
+    p.height = 32;
+    p.plane_count = 2;
+    p.planes[0] = {64, 32, 0, 0, 0, 1, 1, 1};
+    p.planes[0].ext_left = 2;
+    p.planes[0].ext_right = 3;
+    p.planes[0].ext_top = 4;
+    p.planes[0].ext_bottom = 5;
+    p.planes[1] = {32, 16, 0, 0, 0, 2, 1, 1};
+    p.planes[1].ext_left = 1;
+    p.planes[1].ext_right = 1;
+    p.planes[1].ext_top = 2;
+    p.planes[1].ext_bottom = 3;
+    check(iosurface::layout(p), "omitted bpr/size/offset with extended pixels lays out");
+    // Plane 0: total_w=69 -> bpr=128, total_h=41 -> size=5248, offset=4*128+2=514.
+    // Plane 1: base=5248, total_w=34*2=68 -> bpr=128, total_h=21 -> size=2688, offset=5248+2*128+2.
+    check(p.planes[0].bytes_per_row == 128 && p.planes[0].size == 41 * 128 &&
+              p.planes[0].base == 0 && p.planes[0].offset == 4 * 128 + 2 &&
+              p.planes[1].base == 41 * 128 && p.planes[1].bytes_per_row == 128 &&
+              p.planes[1].size == 21 * 128 && p.planes[1].offset == 41 * 128 + 2 * 128 + 2 &&
+              p.alloc_size == vm::round_up((41 + 21) * 128),
+          "omitted bpr/size/offset derives extended backing and non-overlapping second plane");
+  }
+  {
+    // Odd width + height with right/bottom extension only (omitted bpr/size).
+    iosurface::Props p{};
+    p.width = 1215;
+    p.height = 2633;
+    p.pixel_format = 0x34323066;  // '420f'
+    p.plane_count = 2;
+    p.planes[0] = {1215, 2633, 0, 0, 0, 1, 1, 1};
+    p.planes[0].ext_right = 1;
+    p.planes[0].ext_bottom = 1;
+    p.planes[1] = {608, 1317, 0, 0, 0, 2, 1, 1};
+    check(iosurface::layout(p) && p.planes[0].bytes_per_row == 1216 &&
+              p.planes[0].size == 2634ull * 1216 && p.planes[0].offset == 0 &&
+              p.planes[1].offset == 2634ull * 1216 && p.planes[1].bytes_per_row == 1216,
+          "420f 1215x2633 ext_right=1 ext_bottom=1 derives 1216 bpr and 2634 rows");
+  }
+
+  // Lead validation, 256B -> 64B alignment fallback, base recovery when IOSurfacePlaneBase is
+  // omitted, and explicit zero offset with non-zero top/left extended pixels.
+  {
+    // has_base = true with lead < top_lead must be rejected (no underflow before base).
+    iosurface::Props p{};
+    p.plane_count = 1;
+    p.planes[0] = {64, 32, 0x200, 128, 0x4000, 1, 1, 1, 0x200, true, true};
+    p.planes[0].ext_top = 64;
+    p.alloc_size = 0x8000;
+    check(!iosurface::layout(p), "has_base with offset == base and ext_top > 0 refused");
+
+    iosurface::Props q{};
+    q.plane_count = 1;
+    q.planes[0] = {64, 32, 0x200 + 64 * 128 - 1, 128, 0x4000, 1, 1, 1, 0x200, true, true};
+    q.planes[0].ext_top = 64;
+    q.alloc_size = 0x8000;
+    check(!iosurface::layout(q), "has_base with lead 1 byte short of top_lead refused");
+
+    iosurface::Props r{};
+    r.plane_count = 1;
+    r.planes[0] = {64, 32, 0x200 + 3, 128, 0x4000, 1, 1, 1, 0x200, true, true};
+    r.planes[0].ext_left = 4;
+    r.alloc_size = 0x8000;
+    check(!iosurface::layout(r), "has_base with lead 1 byte short of left_bytes refused");
+  }
+  {
+    // 256B -> 64B host-alignment fallback when bpr=0, size=0, has_base=true, base=0, offset=516
+    // (4 * 128 + 4) with 64x32 bpe=1 ext_left=4 ext_top=4: 256B stride needs top_lead=1028 > 516,
+    // so layout() falls back cleanly to 64B stride 128.
+    gpu::g_rows = 256;
+    iosurface::Props p{};
+    p.width = 64;
+    p.height = 32;
+    p.plane_count = 1;
+    p.planes[0] = {64, 32, 516, 0, 0, 1, 1, 1, 0, true, true};
+    p.planes[0].ext_left = 4;
+    p.planes[0].ext_top = 4;
+    check(iosurface::layout(p) && p.planes[0].bytes_per_row == 128 &&
+              p.planes[0].base == 0 && p.planes[0].offset == 516 &&
+              p.planes[0].size == 36 * 128 && p.alloc_size == vm::round_up(36 * 128),
+          "256B -> 64B alignment fallback when explicit offset fits 64B top_lead only");
+    gpu::g_rows = 64;
+  }
+  {
+    // has_base = false with explicit offset = top_lead recovers base = 0 and fits tightly in alloc_size.
+    iosurface::Props p{};
+    p.width = 64;
+    p.height = 32;
+    p.plane_count = 1;
+    p.planes[0] = {64, 32, 516, 128, 36 * 128, 1, 1, 1};
+    p.planes[0].ext_left = 4;
+    p.planes[0].ext_top = 4;
+    p.alloc_size = 36 * 128;
+    check(iosurface::layout(p) && p.planes[0].base == 0 && p.planes[0].offset == 516 &&
+              p.planes[0].size == 36 * 128 && p.alloc_size == vm::round_up(36 * 128),
+          "omitted PlaneBase with offset == top_lead recovers base=0 and fits tight alloc_size");
+
+    // Packed 2-plane layout omitting IOSurfacePlaneBase recovers true plane bases without
+    // false planes_overlap or alloc_size overshoot.
+    iosurface::Props q{};
+    q.width = 64;
+    q.height = 32;
+    q.plane_count = 2;
+    q.planes[0] = {64, 32, 4 * 128 + 4, 128, 40 * 128, 1, 1, 1};
+    q.planes[0].ext_left = q.planes[0].ext_right = q.planes[0].ext_top = q.planes[0].ext_bottom = 4;
+    q.planes[1] = {32, 16, 40 * 128 + 2 * 128 + 4, 128, 20 * 128, 2, 1, 1};
+    q.planes[1].ext_left = q.planes[1].ext_right = q.planes[1].ext_top = q.planes[1].ext_bottom = 2;
+    q.alloc_size = (40 + 20) * 128;
+    check(iosurface::layout(q) && q.planes[0].base == 0 && q.planes[0].offset == 4 * 128 + 4 &&
+              q.planes[1].base == 40 * 128 && q.planes[1].offset == 40 * 128 + 2 * 128 + 4 &&
+              q.alloc_size == vm::round_up((40 + 20) * 128),
+          "packed 2-plane layout without PlaneBase recovers bases without false overlap");
+
+    // has_base = false with explicit offset < top_lead must be rejected (no underflow).
+    iosurface::Props r{};
+    r.plane_count = 1;
+    r.planes[0] = {64, 32, 515, 128, 36 * 128, 1, 1, 1};
+    r.planes[0].ext_left = 4;
+    r.planes[0].ext_top = 4;
+    check(!iosurface::layout(r), "omitted PlaneBase with offset < top_lead refused");
+  }
+  {
+    // Explicit has_offset = true, offset = 0 with ext_top > 0 must be rejected cleanly,
+    // while omitted offset (has_offset = false) derives offset = base + top_lead.
+    iosurface::Props p{};
+    p.plane_count = 1;
+    p.planes[0] = {64, 32, 0, 128, 36 * 128, 1, 1, 1, 0, false, true};
+    p.planes[0].ext_top = 4;
+    check(!iosurface::layout(p), "explicit has_offset=true offset=0 with ext_top>0 refused");
+
+    iosurface::Props q{};
+    q.plane_count = 1;
+    q.planes[0] = {64, 32, 0, 128, 36 * 128, 1, 1, 1, 0, true, true};
+    q.planes[0].ext_top = 4;
+    check(!iosurface::layout(q), "has_base=true base=0 with explicit offset=0 and ext_top>0 refused");
+
+    iosurface::Props r{};
+    r.width = 64;
+    r.height = 32;
+    r.pixel_format = 0x34323066;  // '420f'
+    r.plane_count = 2;
+    r.planes[0] = {64, 32, 0, 128, 36 * 128, 1, 1, 1, 0, false, true};
+    r.planes[0].ext_top = 4;
+    r.planes[1] = {32, 16, 36 * 128, 128, 16 * 128, 2, 1, 1};
+    check(!iosurface::layout(r), "420f explicit offset=0 with ext_top>0 refused without fallback");
+
+    iosurface::Props s{};
+    s.plane_count = 1;
+    s.planes[0] = {64, 32, 0, 128, 36 * 128, 1, 1, 1, 0, true, false};
+    s.planes[0].ext_top = 4;
+    check(iosurface::layout(s) && s.planes[0].base == 0 && s.planes[0].offset == 4 * 128,
+          "has_base=true with omitted offset derives offset = base + top_lead");
+  }
+
+  // Short size, short stride, compressed normalize, and overflow/invalid extended counts.
+  {
+    // 1 row short of ext_bottom=1 must fail and must not fall back to dropping ext_bottom.
+    iosurface::Props p{};
+    p.width = 1216;
+    p.height = 2633;
+    p.pixel_format = 0x34323066;  // '420f'
+    p.plane_count = 2;
+    p.planes[0] = {1216, 2633, 0, 1216, 2633ull * 1216, 1, 1, 1};
+    p.planes[0].ext_bottom = 1;
+    p.planes[1] = {608, 1317, 2633ull * 1216, 1216, 1317ull * 1216, 2, 1, 1};
+    p.alloc_size = (2633ull + 1317ull) * 1216;
+    check(!iosurface::layout(p), "420f plane size short of ext_bottom refused");
+  }
+  {
+    iosurface::Props p{};
+    p.width = 1215;
+    p.height = 2633;
+    p.plane_count = 1;
+    p.planes[0] = {1215, 2633, 0, 1215, 2634ull * 1216, 1, 1, 1};
+    p.planes[0].ext_right = 1;
+    check(!iosurface::layout(p), "explicit bpr narrower than width + ext_right refused");
+  }
+  {
+    // Compressed '&b38' strips plane extended pixels and has_offset alongside base/tile geometry.
+    iosurface::Props p{};
+    p.width = 128;
+    p.height = 128;
+    p.pixel_format = 0x26623338;  // '&b38'
+    p.plane_count = 2;
+    p.planes[0] = {128, 128, 0, 0, 0, 1024, 16, 16, 0x100, true, true};
+    p.planes[0].ext_left = 2;
+    p.planes[0].ext_right = 3;
+    p.planes[0].ext_top = 4;
+    p.planes[0].ext_bottom = 5;
+    p.planes[1] = {128, 128, 0x10000, 0, 0, 256, 16, 16, 0x200, true, true};
+    p.planes[1].ext_left = p.planes[1].ext_right = p.planes[1].ext_top = p.planes[1].ext_bottom = 1;
+    check(iosurface::layout(p) && !p.planes[0].has_offset && !p.planes[1].has_offset &&
+              p.planes[0].offset == 0 && p.planes[1].offset == p.planes[0].size &&
+              p.planes[0].ext_left == 0 && p.planes[0].ext_right == 0 &&
+              p.planes[0].ext_top == 0 && p.planes[0].ext_bottom == 0 &&
+              p.planes[1].ext_left == 0 && p.planes[1].ext_right == 0 &&
+              p.planes[1].ext_top == 0 && p.planes[1].ext_bottom == 0,
+          "&b38 compress_normalize clears extended pixel counts and has_offset");
+  }
+  {
+    iosurface::Props p{};
+    p.width = 16;
+    p.height = 16;
+    p.pixel_format = 0x34323066;  // '420f'
+    p.plane_count = 2;
+    p.planes[0] = {16, 16, 0, 0, 0, 1, 1, 1};
+    p.planes[0].ext_right = 0x80000000u;
+    p.planes[1] = {8, 8, 0, 0, 0, 2, 1, 1};
+    check(!iosurface::layout(p), "ext_right > INT32_MAX refused without biplanar fallback");
+  }
+  {
+    iosurface::Props p{};
+    p.width = 16;
+    p.height = 16;
+    p.plane_count = 1;
+    p.planes[0] = {16, 16, 0, 0, 0, 1, 1, 1};
+    p.planes[0].ext_left = 0x40000000u;
+    p.planes[0].ext_right = 0x40000000u;
+    check(!iosurface::layout(p), "ext_left + ext_right > INT32_MAX refused");
+  }
+  {
+    iosurface::Props p{};
+    p.width = 16;
+    p.height = 16;
+    p.plane_count = 1;
+    p.planes[0] = {16, 16, 0, 0, 0, 1, 1, 1};
+    p.planes[0].ext_top = 0x40000000u;
+    p.planes[0].ext_bottom = 0x40000000u;
+    check(!iosurface::layout(p), "ext_top + ext_bottom > INT32_MAX refused");
+  }
+  {
+    iosurface::Props p{};
+    p.width = std::numeric_limits<uint64_t>::max() - 2;
+    p.height = 1;
+    p.plane_count = 1;
+    p.planes[0] = {std::numeric_limits<uint64_t>::max() - 2, 1, 0, 0, 0, 1, 1, 1};
+    p.planes[0].ext_right = 5;
+    check(!iosurface::layout(p), "width + ext_right uint64 overflow refused");
+  }
+  {
+    iosurface::Props p{};
+    p.width = 1;
+    p.height = std::numeric_limits<uint64_t>::max() - 2;
+    p.plane_count = 1;
+    p.planes[0] = {1, std::numeric_limits<uint64_t>::max() - 2, 0, 0, 0, 1, 1, 1};
+    p.planes[0].ext_bottom = 5;
+    check(!iosurface::layout(p), "height + ext_bottom uint64 overflow refused");
+  }
+  {
+    iosurface::Props p{};
+    p.width = 1216;
+    p.height = 2633;
+    p.pixel_format = 0x34323066;  // '420f'
+    p.plane_count = 2;
+    p.planes[0] = {1216, 2633, 0, 0, 0, 1, 1, 1};
+    p.planes[0].ext_bottom = 100000000u;
+    p.planes[1] = {608, 1317, 0, 0, 0, 2, 1, 1};
+    check(!iosurface::layout(p), "ext_bottom exceeding 2 GiB alloc bound refused");
+  }
+  {
+    iosurface::Props p{};
+    p.plane_count = 1;
+    p.planes[0] = {0, 16, 0, 0, 0, 1, 1, 1};
+    p.planes[0].ext_bottom = 4;
+    check(!iosurface::layout(p), "non-zero extended pixels on zero-width plane refused");
+  }
+
   {
     // Bulk attachments: only the fields of the mask change, and together they are all there is.
     uint8_t at[iosurface::kBulkAttachments], from[sizeof at];
@@ -1804,6 +2119,84 @@ int main() {
                     keep_seed == seed_before && blocked_absent && gone_final && files_gone,
                 "failed fallback state-page mapping rejects KV calls without mutating KV or state");
         }
+      }
+    }
+    // Verify reply() serializes plane extended pixels at exact IOSurface.framework offsets
+    // (o + 0x88 right, o + 0x8c bottom, o + 0x90 left, o + 0x94 top) on both create and lookup.
+    {
+      auto reply_u32 = [](const std::vector<uint8_t>& buf, size_t off) {
+        uint32_t v = 0;
+        if (off + 4 <= buf.size()) memcpy(&v, buf.data() + off, 4);
+        return v;
+      };
+
+      // CMPhoto 1216x2633 '420f' with ext_bottom=1 on plane 0.
+      iosurface::Props p{};
+      p.width = 1216;
+      p.height = 2633;
+      p.pixel_format = 0x34323066;  // '420f'
+      p.plane_count = 2;
+      p.planes[0] = {1216, 2633, 0, 1216, 2634ull * 1216, 1, 1, 1};
+      p.planes[0].ext_bottom = 1;
+      p.planes[1] = {608, 1317, 2634ull * 1216, 1216, 1317ull * 1216, 2, 1, 1};
+      p.alloc_size = (2634ull + 1317ull) * 1216;
+      std::vector<uint64_t> out;
+      std::vector<uint8_t> made, looked;
+      check(iosurface::method(0, {}, "", &p, out, made) == 0 && made.size() == 0x88 + 2 * 0x98,
+            "create 1216x2633 420f surface with ext_bottom=1");
+      if (made.size() == 0x88 + 2 * 0x98) {
+        uint32_t sid = reply_u32(made, 0x18);
+        const size_t o0 = 0x88, o1 = 0x88 + 0x98;
+        check(reply_u32(made, o0 + 0x88) == 0 && reply_u32(made, o0 + 0x8c) == 1 &&
+                  reply_u32(made, o0 + 0x90) == 0 && reply_u32(made, o0 + 0x94) == 0 &&
+                  reply_u32(made, o1 + 0x88) == 0 && reply_u32(made, o1 + 0x8c) == 0 &&
+                  reply_u32(made, o1 + 0x90) == 0 && reply_u32(made, o1 + 0x94) == 0,
+              "420f create reply writes ext_bottom=1 at o + 0x8c on plane 0 only");
+        check(iosurface::method(4, {sid}, "", nullptr, out, looked) == 0 &&
+                  looked.size() == 0x88 + 2 * 0x98 && reply_u32(looked, o0 + 0x8c) == 1,
+              "420f lookup reply preserves ext_bottom=1");
+        const uint64_t rel[6] = {sid};
+        iosurface::trap(5, rel);
+        iosurface::trap(5, rel);
+      }
+
+      // All four distinct non-zero extended values on two planes (verify no swapped fields).
+      iosurface::Props q{};
+      q.width = 64;
+      q.height = 32;
+      q.plane_count = 2;
+      q.planes[0] = {64, 32, 0, 0, 0, 1, 1, 1};
+      q.planes[0].ext_left = 2;
+      q.planes[0].ext_right = 3;
+      q.planes[0].ext_top = 4;
+      q.planes[0].ext_bottom = 5;
+      q.planes[1] = {32, 16, 0, 0, 0, 2, 1, 1};
+      q.planes[1].ext_left = 6;
+      q.planes[1].ext_right = 7;
+      q.planes[1].ext_top = 8;
+      q.planes[1].ext_bottom = 9;
+      made.clear();
+      looked.clear();
+      check(iosurface::method(0, {}, "", &q, out, made) == 0 && made.size() == 0x88 + 2 * 0x98,
+            "create 2-plane surface with distinct ext_left/right/top/bottom");
+      if (made.size() == 0x88 + 2 * 0x98) {
+        uint32_t qid = reply_u32(made, 0x18);
+        const size_t o0 = 0x88, o1 = 0x88 + 0x98;
+        check(reply_u32(made, o0 + 0x88) == 3 && reply_u32(made, o0 + 0x8c) == 5 &&
+                  reply_u32(made, o0 + 0x90) == 2 && reply_u32(made, o0 + 0x94) == 4 &&
+                  reply_u32(made, o1 + 0x88) == 7 && reply_u32(made, o1 + 0x8c) == 9 &&
+                  reply_u32(made, o1 + 0x90) == 6 && reply_u32(made, o1 + 0x94) == 8,
+              "create reply maps right/bottom/left/top to o+0x88/0x8c/0x90/0x94");
+        check(iosurface::method(4, {qid}, "", nullptr, out, looked) == 0 &&
+                  looked.size() == 0x88 + 2 * 0x98 &&
+                  reply_u32(looked, o0 + 0x88) == 3 && reply_u32(looked, o0 + 0x8c) == 5 &&
+                  reply_u32(looked, o0 + 0x90) == 2 && reply_u32(looked, o0 + 0x94) == 4 &&
+                  reply_u32(looked, o1 + 0x88) == 7 && reply_u32(looked, o1 + 0x8c) == 9 &&
+                  reply_u32(looked, o1 + 0x90) == 6 && reply_u32(looked, o1 + 0x94) == 8,
+              "lookup reply preserves all four extended pixel fields on both planes");
+        const uint64_t rel[6] = {qid};
+        iosurface::trap(5, rel);
+        iosurface::trap(5, rel);
       }
     }
     check(rmdir(path::g_shm_dir) == 0, "surface release cleans up ios-<id> and ios-<id>-kv");
