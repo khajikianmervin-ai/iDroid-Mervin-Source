@@ -1,4 +1,4 @@
-drained then written: events 0 then 1 data 2
-first kept: events 1 pair 0
-last kept: events 1 pair 199
+drained then written: seen 1 events 0 then 1 data 2
+first kept: seen 200 events 1 pair 0
+last kept: seen 200 events 1 pair 199
 end: reached
