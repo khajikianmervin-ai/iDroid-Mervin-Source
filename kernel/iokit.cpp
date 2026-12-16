@@ -3882,6 +3882,12 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         if (inband_out < sizeof state) { out.ret = kIOReturnNoSpace; return true; }
         inband_out = sizeof state;
         memcpy(obytes.data(), state, sizeof state);
+      } else if (cls == "AppleKeyStore" && selector == 43) {
+        // aks_ref_key_create(handle, params): a key kept in the SEP (CryptoTokenKit's
+        // TKLocalSEPRefKey, a Secure Enclave key). There is no SEP here. Saying "done" with an
+        // empty blob made the guest read key type 0 and throw (TikTok); say it is unsupported.
+        out.ret = kIOReturnUnsupported;
+        return true;
       } else if (cls == "IOPMrootDomain" && selector == 17 && scalar_out >= 1) {
         // kPMRequestIdleSleepRevert -> bool (1 = awake / revert succeeded).
         // powerd calls this in IOPMAssertionDeclareSystemActivityWithProperties;
