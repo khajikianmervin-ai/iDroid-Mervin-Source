@@ -1149,6 +1149,12 @@ func TestCameraPatchTransitions(t *testing.T) {
 	if got := teleStub(); got != 2.5 {
 		t.Fatalf("unverifiable legacy: stub = %g, want it left at 2.5", got)
 	}
+	if !cameraPatchesSkipped {
+		t.Error("a skipped transition was not flagged")
+	}
+	if _, err := os.Stat(filepath.Join(dir, cameraPatchStateFile)); !os.IsNotExist(err) {
+		t.Error("a skipped transition still wrote its state as complete")
+	}
 
 	// A dependent getter must not go in over an unverifiable stub, even where its own
 	// digest passes: the CameraUI set is applied as a group or not at all.

@@ -527,20 +527,21 @@ final class CameraLink implements Closeable {
             // The last verified lens survives restarts and an inconclusive rediscovery.
             String saved = context.getSharedPreferences("panel", Context.MODE_PRIVATE).getString("telephoto_ids", "");
             if (!saved.isEmpty()) {
-                // A saved id can be stale (another build, a ROM change): only what still
-                // describes a usable back camera is kept; anything else is never opened.
+                // A saved id can be stale (another build, a ROM change, an id reassigned
+                // to a wide lens): only what is still a telephoto is kept.
                 java.util.List<String> valid = new java.util.ArrayList<>();
                 for (String id : saved.split(",")) {
                     try {
                         CameraCharacteristics c = manager.getCameraCharacteristics(id);
                         Integer f = c.get(CameraCharacteristics.LENS_FACING);
-                        if (f != null && f == CameraCharacteristics.LENS_FACING_BACK && yuvSizes(c) != null)
+                        if (f != null && f == CameraCharacteristics.LENS_FACING_BACK && yuvSizes(c) != null
+                                && telephotoOpticalZoom(manager, c) > 1.4)
                             valid.add(id);
                     } catch (CameraAccessException | IllegalArgumentException e) {
                         // stale: dropped
                     }
                 }
-                if (!valid.isEmpty()) teleAdvertised = valid;
+                if (!valid.isEmpty()) teleVerifiedSaved = valid;
             }
         }
         JSONObject telephoto = null;
@@ -600,9 +601,9 @@ final class CameraLink implements Closeable {
             }
         }
         if (telephoto != null) lenses.put(TELEPHOTO, telephoto);
-        if (teleAdvertised != null) {
+        if (teleVerifiedSaved != null) {
             context.getSharedPreferences("panel", Context.MODE_PRIVATE).edit()
-                    .putString("telephoto_ids", String.join(",", teleAdvertised)).apply();
+                    .putString("telephoto_ids", String.join(",", teleVerifiedSaved)).apply();
         }
         return lenses;
     }
@@ -659,11 +660,11 @@ final class CameraLink implements Closeable {
             // a busy camera, a timeout) keeps the candidate for opening later without
             // advertising it, so contention never costs the lens for good.
             java.util.Set<String> enumerated = new java.util.HashSet<>(java.util.Arrays.asList(manager.getCameraIdList()));
-            java.util.List<String> advertised = new java.util.ArrayList<>();
+            java.util.List<String> verified = new java.util.ArrayList<>();
             probePermissionDenied = false;
             for (String id : ranked) {
                 if (enumerated.contains(id)) {
-                    advertised.add(id);
+                    verified.add(id);
                     continue;
                 }
                 Boolean usable = probeOpenable(manager, id);
@@ -671,11 +672,15 @@ final class CameraLink implements Closeable {
                     Log.i("iDroidCamera", "telephoto candidate " + id + " cannot be opened directly; left out");
                     continue;
                 }
-                // Permission is still being granted: advertise tentatively so the first
-                // boot has the lens; the next discovery verifies it for real.
-                if (usable == Boolean.TRUE || probePermissionDenied) advertised.add(id);
+                if (usable == Boolean.TRUE) verified.add(id);
             }
-            if (!advertised.isEmpty() || teleAdvertised == null) teleAdvertised = advertised;
+            // Only verified ids are persisted. Permission still pending: this boot's
+            // list is tentative (ranked), kept in memory alone; a later discovery
+            // verifies or drops it. Temporary contention keeps the last verified list.
+            if (!verified.isEmpty() || teleVerifiedSaved == null) teleVerifiedSaved = verified;
+            teleAdvertised = verified;
+            if (teleAdvertised.isEmpty() && probePermissionDenied) teleAdvertised = ranked;
+            if (teleAdvertised.isEmpty()) teleAdvertised = teleVerifiedSaved;
             return teleAdvertised;
         }
         return ranked;
@@ -684,6 +689,8 @@ final class CameraLink implements Closeable {
     /** The candidates the last discovery verified by a direct open; opening the guest's
      * camera uses this list without probing again (probing would contend with the guest). */
     private static volatile java.util.List<String> teleAdvertised;
+    /** Only the verified subset is persisted, never a tentative one. */
+    private static volatile java.util.List<String> teleVerifiedSaved;
 
     /** Whether Camera2 lets this app open the camera directly, or null where it cannot be
      * told (no permission yet, a busy camera, a timed-out probe). */

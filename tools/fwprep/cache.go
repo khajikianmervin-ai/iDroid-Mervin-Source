@@ -318,6 +318,10 @@ type cameraPatchState struct {
 // cameraWritten is the pre-patch content of this patchCache run's camera patches.
 var cameraWritten = map[uint64][]uint32{}
 
+// cameraPatchesSkipped is set when a generated CameraUI set could not be verified: the
+// transition is not complete, so no state is recorded and no stamp is written for it.
+var cameraPatchesSkipped bool
+
 const cameraPatchStateFile = "idroid-camera-patches.json"
 
 func readCameraPatchState(dir string) (string, map[uint64]cameraPatchState) {
@@ -1269,6 +1273,7 @@ func applyCodePatches(b []byte) (int, error) {
 			}
 		}
 		todo = kept
+		cameraPatchesSkipped = true
 		fmt.Fprintln(os.Stderr, "fwprep: CameraUI patches left as found (no verified original)")
 	}
 	replaced.Lock()
@@ -1510,6 +1515,7 @@ func legacyCameraOriginals(dir string) map[uint64]uint32 {
 // patches and queues restores for overrides the inventory dropped, returning the state
 // recordCameraPatchState folds the run into.
 func cameraPatchTransitions(dir string) map[uint64]cameraPatchState {
+	cameraPatchesSkipped = false
 	uuid, state := readCameraPatchState(dir)
 	if uuid != activeCacheUUID {
 		// Another firmware's state in this directory: neither a base nor something to
@@ -1548,6 +1554,9 @@ func cameraPatchTransitions(dir string) map[uint64]cameraPatchState {
 // recordCameraPatchState writes the run's generated camera state, keeping the firmware's
 // original words from the first patch.
 func recordCameraPatchState(dir string, state map[uint64]cameraPatchState) error {
+	if cameraPatchesSkipped {
+		return nil // the old state still describes what is on the device
+	}
 	newState := map[uint64]cameraPatchState{}
 	for _, p := range activePatches {
 		if !p.camera || p.unpatch {
@@ -1635,6 +1644,9 @@ func refreshCachePatches(root string) error {
 	}
 	if err := patchCache(dir); err != nil {
 		return err
+	}
+	if cameraPatchesSkipped {
+		return nil // no stamp for a transition that did not happen: the next boot retries
 	}
 	if err := os.MkdirAll(filepath.Dir(stamp), 0o755); err != nil {
 		return err
