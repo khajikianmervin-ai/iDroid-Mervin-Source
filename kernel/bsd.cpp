@@ -28,6 +28,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <new>
 #include <utility>
 #include <vector>
 
@@ -46,6 +47,7 @@
 #include "darwin.h"
 #include "download.h"
 #include "loader.h"
+#include "lock.h"
 #include "log.h"
 #include "memobj.h"
 #include "path.h"
@@ -1068,12 +1070,10 @@ struct RwQueue {
 constexpr int kRwQueues = 512;
 constexpr int64_t kRwIdleSeconds = 10;  // XNU frees a queue nobody used for this long
 RwQueue g_rw_queues[kRwQueues];
-std::atomic<int> g_rw_lock{0};
+Lock g_rw_lock;
 
-void rw_table_lock() {
-  while (g_rw_lock.exchange(1, std::memory_order_acquire)) sched_yield();
-}
-void rw_table_unlock() { g_rw_lock.store(0, std::memory_order_release); }
+void rw_table_lock() { g_rw_lock.lock(); }
+void rw_table_unlock() { g_rw_lock.unlock(); }
 
 // The lock's queue, made if it has none. Null when every queue has waiters.
 RwQueue* rw_queue(uint64_t addr) {
@@ -1290,7 +1290,7 @@ struct UlockWaiters {
 };
 constexpr int kUlockSlots = 512;
 UlockWaiters g_ulock_waiters[kUlockSlots];
-std::atomic<int> g_ulock_waiters_lock{0};
+Lock g_ulock_waiters_lock;
 
 }  // namespace
 
@@ -1301,13 +1301,13 @@ void reset_sync_after_fork() {
   memobj::reset_lock_after_fork();
   vm::reset_reclaim_lock_after_fork();
   for (auto& w : g_ulock_waiters) w = {0, 0};
-  g_ulock_waiters_lock.store(0);
+  new (&g_ulock_waiters_lock) Lock();
   for (auto& g : g_mutex_grants) {
     g.addr.store(0);
     g.grants.store(0);
   }
   for (auto& q : g_rw_queues) q = RwQueue{};
-  g_rw_lock.store(0);
+  new (&g_rw_lock) Lock();
 }
 
 namespace {
@@ -1333,36 +1333,28 @@ Sys psynch_mutexdrop(uint64_t m) {
   return Sys::ok(0);
 }
 
-void ulock_waiters_lock() {
-  while (g_ulock_waiters_lock.exchange(1, std::memory_order_acquire)) sched_yield();
-}
-void ulock_waiters_unlock() { g_ulock_waiters_lock.store(0, std::memory_order_release); }
-
 void ulock_waiter_enter(uint64_t addr) {
-  ulock_waiters_lock();
+  Hold h(g_ulock_waiters_lock);
   int free_slot = -1;
   for (int i = 0; i < kUlockSlots; ++i) {
     if (g_ulock_waiters[i].n > 0 && g_ulock_waiters[i].addr == addr) {
       ++g_ulock_waiters[i].n;
-      ulock_waiters_unlock();
       return;
     }
     if (free_slot < 0 && g_ulock_waiters[i].n == 0) free_slot = i;
   }
   if (free_slot >= 0) g_ulock_waiters[free_slot] = {addr, 1};
-  ulock_waiters_unlock();
 }
 
 // Leaves and returns the waiters that remain.
 int ulock_waiter_leave(uint64_t addr) {
-  ulock_waiters_lock();
+  Hold h(g_ulock_waiters_lock);
   int left = 0;
   for (auto& w : g_ulock_waiters)
     if (w.n > 0 && w.addr == addr) {
       left = --w.n;
       break;
     }
-  ulock_waiters_unlock();
   return left;
 }
 
