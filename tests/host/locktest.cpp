@@ -10,6 +10,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <atomic>
+#include <cerrno>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -20,6 +22,7 @@
 
 #include "../../kernel/bsd_lock.h"
 #include "../../kernel/commpage.h"
+#include "../../kernel/lock.h"
 #include "../../kernel/proc.h"
 #include "../../kernel/shm.h"
 #include "../../kernel/vm.h"
@@ -107,6 +110,214 @@ static void check_query(const char* what, const char* path, int fd, int cmd, DFl
   int st = 0;
   waitpid(c, &st, 0);
   if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) failures++;
+}
+
+static std::atomic<int> g_lock_sigusr1_seen{0};
+static_assert(std::atomic<int>::is_always_lock_free);
+
+static void on_lock_sigusr1(int) {
+  g_lock_sigusr1_seen.fetch_add(1, std::memory_order_release);
+}
+
+static bool thread_is_sleeping(int tid) {
+  char path[64];
+  snprintf(path, sizeof path, "/proc/self/task/%d/stat", tid);
+  int fd = open(path, O_RDONLY);
+  if (fd < 0) return false;
+  char buf[512];
+  ssize_t n = read(fd, buf, sizeof(buf) - 1);
+  close(fd);
+  if (n <= 0) return false;
+  buf[n] = '\0';
+  const char* rparen = strrchr(buf, ')');
+  return rparen && rparen[1] == ' ' && rparen[2] == 'S';
+}
+
+static bool wait_thread_sleeping(int tid, double timeout_s) {
+  const double deadline = now() + timeout_s;
+  while (now() < deadline) {
+    if (thread_is_sleeping(tid)) return true;
+    struct timespec ts{0, 200 * 1000};
+    nanosleep(&ts, nullptr);
+  }
+  return false;
+}
+
+static int wait_atomic_nonzero(const std::atomic<int>& v, double timeout_s) {
+  const double deadline = now() + timeout_s;
+  for (;;) {
+    int cur = v.load(std::memory_order_acquire);
+    if (cur != 0) return cur;
+    if (now() >= deadline) return 0;
+    struct timespec ts{0, 100 * 1000};
+    nanosleep(&ts, nullptr);
+  }
+}
+
+struct LockErrnoState {
+  idroid::Lock lock;
+  std::atomic<int> w1_tid{0};
+  std::atomic<int> w1_acquired{0};
+  std::atomic<int> w1_release_go{0};
+  std::atomic<int> w2_tid{0};
+  int w1_errno_after_lock = 0;
+  int w1_errno_after_unlock = 0;
+  int w2_errno_after_lock = 0;
+  int w2_errno_after_unlock = 0;
+};
+
+static constexpr int kErrnoUncontendedLock = ENOENT;
+static constexpr int kErrnoUncontendedHold = EAGAIN;
+static constexpr int kErrnoMainUnlock = EPIPE;
+static constexpr int kErrnoW1Acquire = ENOENT;
+static constexpr int kErrnoW1Unlock = EACCES;
+static constexpr int kErrnoW2 = ESRCH;
+
+static void* lock_errno_worker1(void* arg) {
+  auto* st = static_cast<LockErrnoState*>(arg);
+  const int tid = static_cast<int>(gettid());
+  errno = kErrnoW1Acquire;
+  st->w1_tid.store(tid, std::memory_order_release);
+  st->lock.lock();
+  st->w1_errno_after_lock = errno;
+  st->w1_acquired.store(1, std::memory_order_release);
+  while (st->w1_release_go.load(std::memory_order_acquire) == 0) {
+    futex_call(&st->w1_release_go, FUTEX_WAIT_PRIVATE, 0);
+  }
+  errno = kErrnoW1Unlock;
+  st->lock.unlock();
+  st->w1_errno_after_unlock = errno;
+  return nullptr;
+}
+
+static void* lock_errno_worker2(void* arg) {
+  auto* st = static_cast<LockErrnoState*>(arg);
+  const int tid = static_cast<int>(gettid());
+  errno = kErrnoW2;
+  st->w2_tid.store(tid, std::memory_order_release);
+  st->lock.lock();
+  st->w2_errno_after_lock = errno;
+  st->lock.unlock();
+  st->w2_errno_after_unlock = errno;
+  return nullptr;
+}
+
+static void test_kernel_lock_errno(int& failures) {
+  bool ok = true;
+
+  // Uncontended lock/unlock and Hold must not disturb errno.
+  {
+    idroid::Lock lock;
+    errno = kErrnoUncontendedLock;
+    lock.lock();
+    if (errno != kErrnoUncontendedLock) ok = false;
+    lock.unlock();
+    if (errno != kErrnoUncontendedLock) ok = false;
+
+    errno = kErrnoUncontendedHold;
+    {
+      idroid::Hold h(lock);
+      if (errno != kErrnoUncontendedHold) ok = false;
+    }
+    if (errno != kErrnoUncontendedHold) ok = false;
+  }
+
+  // Install SIGUSR1 without SA_RESTART so FUTEX_WAIT_PRIVATE returns EINTR internally.
+  g_lock_sigusr1_seen.store(0, std::memory_order_relaxed);
+  struct sigaction sa {};
+  struct sigaction old_sa {};
+  sa.sa_handler = on_lock_sigusr1;
+  sigemptyset(&sa.sa_mask);
+  sa.sa_flags = 0;
+  sigset_t sigusr1_set;
+  sigset_t old_mask;
+  sigemptyset(&sigusr1_set);
+  sigaddset(&sigusr1_set, SIGUSR1);
+  const bool mask_changed = pthread_sigmask(SIG_UNBLOCK, &sigusr1_set, &old_mask) == 0;
+  const bool sa_installed = sigaction(SIGUSR1, &sa, &old_sa) == 0;
+  if (!mask_changed || !sa_installed) ok = false;
+
+  LockErrnoState st;
+  st.lock.lock();
+
+  pthread_t th1{};
+  pthread_t th2{};
+  bool th1_started = false;
+  bool th2_started = false;
+
+  if (ok) {
+    th1_started = pthread_create(&th1, nullptr, lock_errno_worker1, &st) == 0;
+    if (!th1_started) ok = false;
+  }
+
+  if (th1_started) {
+    const int tid1 = wait_atomic_nonzero(st.w1_tid, 2.0);
+    if (tid1 == 0 || !wait_thread_sleeping(tid1, 2.0)) {
+      ok = false;
+    } else if (pthread_kill(th1, SIGUSR1) != 0) {
+      ok = false;
+    } else if (wait_atomic_nonzero(g_lock_sigusr1_seen, 2.0) == 0) {
+      ok = false;
+    } else if (!wait_thread_sleeping(tid1, 2.0)) {
+      ok = false;
+    } else if (st.w1_acquired.load(std::memory_order_acquire) != 0) {
+      ok = false;
+    }
+  }
+
+  // Release the lock while preserving main's sentinel errno across the contended wake.
+  errno = kErrnoMainUnlock;
+  st.lock.unlock();
+  const int main_errno_after_unlock = errno;
+  if (main_errno_after_unlock != kErrnoMainUnlock) ok = false;
+
+  if (th1_started) {
+    if (wait_atomic_nonzero(st.w1_acquired, 2.0) == 0) {
+      ok = false;
+    } else {
+      // Queue a second contender before worker 1 unlocks so worker 1 also exercises
+      // contended FUTEX_WAKE_PRIVATE while holding its sentinel errno.
+      th2_started = pthread_create(&th2, nullptr, lock_errno_worker2, &st) == 0;
+      if (!th2_started) {
+        ok = false;
+      } else {
+        const int tid2 = wait_atomic_nonzero(st.w2_tid, 2.0);
+        if (tid2 == 0 || !wait_thread_sleeping(tid2, 2.0)) ok = false;
+      }
+    }
+    st.w1_release_go.store(1, std::memory_order_release);
+    futex_call(&st.w1_release_go, FUTEX_WAKE_PRIVATE, 1);
+    pthread_join(th1, nullptr);
+  }
+  if (th2_started) pthread_join(th2, nullptr);
+
+  if (sa_installed) sigaction(SIGUSR1, &old_sa, nullptr);
+  if (mask_changed) pthread_sigmask(SIG_SETMASK, &old_mask, nullptr);
+
+  if (th1_started) {
+    if (st.w1_errno_after_lock != kErrnoW1Acquire || st.w1_errno_after_unlock != kErrnoW1Unlock) {
+      ok = false;
+    }
+  }
+  if (th2_started) {
+    if (st.w2_errno_after_lock != kErrnoW2 || st.w2_errno_after_unlock != kErrnoW2) {
+      ok = false;
+    }
+  }
+
+  // Verify the lock remains usable after contended/interrupted acquisition and release.
+  {
+    errno = kErrnoUncontendedLock;
+    idroid::Hold h(st.lock);
+    if (errno != kErrnoUncontendedLock) ok = false;
+  }
+  if (errno != kErrnoUncontendedLock) ok = false;
+
+  printf("kernel lock errno: %s (sigusr1=%d, main=%d, w1=%d/%d, w2=%d/%d)\n", ok ? "ok" : "FAILED",
+         g_lock_sigusr1_seen.load(std::memory_order_relaxed), main_errno_after_unlock,
+         st.w1_errno_after_lock, st.w1_errno_after_unlock, st.w2_errno_after_lock,
+         st.w2_errno_after_unlock);
+  if (!ok) failures++;
 }
 
 int main() {
@@ -576,6 +787,9 @@ int main() {
              g_recoveries.load(std::memory_order_relaxed) == reset_rec_before;
   printf("reset_after_fork: %s\n", reset_ok ? "ok" : "FAILED");
   if (!reset_ok) failures++;
+
+  // 8. idroid::Lock preserves host errno across uncontended and contended/interrupted waits.
+  test_kernel_lock_errno(failures);
 
   printf(failures ? "FAILED\n" : "done\n");
   return failures != 0;
