@@ -51,7 +51,7 @@ final class UpdateCheck {
     private static final String API = "https://api.github.com/repos/" + REPO + "/releases/";
     static final String BETA_TAG = UpdateSite.BETA_TAG;  // the pre-release apk.yml keeps at the latest beta build
     private static final String PREFS = "update", SKIPPED = "skipped", LATER = "later-version", LATER_UNTIL = "later-until",
-            BETA = "beta", FEED_ETAG = "feed-etag";
+            BETA = "beta";
     private static final long LATER_FOR = 24 * 3600 * 1000L;
     private static boolean launched;  // one check a process (a start of the app)
     // A start's offer not answered yet, and the activity to show it on: an activity made anew
@@ -272,35 +272,45 @@ final class UpdateCheck {
         }
     }
 
+    /** One lock for the cache's reads and writes: a reader sees the entry and its ETag whole. */
+    private static final Object cacheLock = new Object();
+
     /** What the feed said of the release of a tag, as it was read (keep); null where nothing was. */
     private static UpdateFeed.Entry kept(Context c, String tag) throws IOException {
-        File f = new File(new File(Kernel.home(c), "update-feed"), tag.replace('/', '_') + ".txt");
-        if (!f.isFile()) return null;
-        String all = new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8);
-        int etag = all.indexOf('\n'), title = all.indexOf('\n', etag + 1), link = all.indexOf('\n', title + 1);
-        if (etag < 0 || title < 0 || link < 0) return null;
-        // The ETag is kept with the entry it was read with, so a 304 names the same thing.
-        return new UpdateFeed.Entry(all.substring(title + 1, link), all.substring(etag + 1, title), all.substring(link + 1));
+        synchronized (cacheLock) {
+            File f = new File(new File(Kernel.home(c), "update-feed"), tag.replace('/', '_') + ".txt");
+            if (!f.isFile()) return null;
+            String all = new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8);
+            int etag = all.indexOf('\n'), title = all.indexOf('\n', etag + 1), link = all.indexOf('\n', title + 1);
+            if (etag < 0 || title < 0 || link < 0) return null;
+            // The ETag is kept with the entry it was read with, so a 304 names the same thing.
+            return new UpdateFeed.Entry(all.substring(title + 1, link), all.substring(etag + 1, title), all.substring(link + 1));
+        }
     }
 
     /** The ETag of the entry the file holds, before the request is made. */
     private static String etag(Context c) throws IOException {
-        File f = new File(new File(Kernel.home(c), "update-feed"), BETA_TAG + ".txt");
-        if (!f.isFile()) return null;
-        String all = new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8);
-        int end = all.indexOf('\n');
-        return end < 0 ? null : all.substring(0, end);
+        synchronized (cacheLock) {
+            File f = new File(new File(Kernel.home(c), "update-feed"), BETA_TAG + ".txt");
+            if (!f.isFile()) return null;
+            String all = new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8);
+            int end = all.indexOf('\n');
+            return end < 0 ? null : all.substring(0, end);
+        }
     }
 
     private static void keep(Context c, String tag, UpdateFeed.Entry e, String etag) throws IOException {
-        File dir = new File(Kernel.home(c), "update-feed");
-        Files.createDirectories(dir.toPath());
-        File f = new File(dir, tag.replace('/', '_') + ".txt"), next = new File(f.getPath() + ".new");
-        // Written whole or not at all: a reader never sees a half-written entry and its ETag.
-        Files.write(next.toPath(), (etag + "\n" + e.title + "\n" + e.link + "\n" + e.html).getBytes(StandardCharsets.UTF_8));
-        if (!next.renameTo(f)) {
-            next.delete();
-            throw new IOException("cannot rename " + next);
+        synchronized (cacheLock) {
+            File dir = new File(Kernel.home(c), "update-feed");
+            Files.createDirectories(dir.toPath());
+            File f = new File(dir, tag.replace('/', '_') + ".txt"),
+                    next = new File(f.getPath() + "." + Thread.currentThread().getId() + ".new");
+            // Written whole or not at all: a reader never sees a half-written entry and its ETag.
+            Files.write(next.toPath(), (etag + "\n" + e.title + "\n" + e.link + "\n" + e.html).getBytes(StandardCharsets.UTF_8));
+            if (!next.renameTo(f)) {
+                next.delete();
+                throw new IOException("cannot rename " + next);
+            }
         }
     }
 
