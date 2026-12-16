@@ -180,7 +180,7 @@ final class UpdateCheck {
             if (e == null) {  // a new release: what the feed says of it is read once
                 UpdateFeed feed = feed(c, null, current);
                 e = feed == null ? null : feed.of(tag);
-                if (e != null) keep(c, tag, e);
+                if (e != null) keep(c, tag, e, prefs(c).getString(FEED_ETAG, null));
             }
             newer = release(version, e == null ? "" : UpdateFeed.notes(e.html, chinese), tag, false, null);
         }
@@ -191,7 +191,7 @@ final class UpdateCheck {
                 feed = feed(c, null, current);
                 e = feed == null ? null : feed.of(BETA_TAG);
             }
-            if (feed != null && e != null) keep(c, BETA_TAG, e);
+            if (feed != null && e != null) keep(c, BETA_TAG, e, prefs(c).getString(FEED_ETAG, null));
             Release build = e == null ? null : build(e, c, current, chinese);
             if (build != null && compareBuild(build.version, current) > 0
                     && (newer == null || compareBuild(build.version, newer.version) > 0)) newer = build;
@@ -262,16 +262,19 @@ final class UpdateCheck {
         File f = new File(new File(Kernel.home(c), "update-feed"), tag.replace('/', '_') + ".txt");
         if (!f.isFile()) return null;
         String all = new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8);
-        int title = all.indexOf('\n'), link = all.indexOf('\n', title + 1);
-        if (title < 0 || link < 0) return null;
-        return new UpdateFeed.Entry(all.substring(title + 1, link), all.substring(0, title), all.substring(link + 1));
+        int etag = all.indexOf('\n'), title = all.indexOf('\n', etag + 1), link = all.indexOf('\n', title + 1);
+        if (etag < 0 || title < 0 || link < 0) return null;
+        // The ETag is kept with the entry it was read with, so a 304 names the same thing.
+        prefs(c).edit().putString(FEED_ETAG, all.substring(0, etag)).apply();
+        return new UpdateFeed.Entry(all.substring(title + 1, link), all.substring(etag + 1, title), all.substring(link + 1));
     }
 
-    private static void keep(Context c, String tag, UpdateFeed.Entry e) throws IOException {
+    private static void keep(Context c, String tag, UpdateFeed.Entry e, String etag) throws IOException {
         File dir = new File(Kernel.home(c), "update-feed");
         Files.createDirectories(dir.toPath());
         Files.write(new File(dir, tag.replace('/', '_') + ".txt").toPath(),
-                (e.title + "\n" + e.link + "\n" + e.html).getBytes(StandardCharsets.UTF_8));
+                (etag + "\n" + e.title + "\n" + e.link + "\n" + e.html).getBytes(StandardCharsets.UTF_8));
+        prefs(c).edit().putString(FEED_ETAG, etag).apply();
     }
 
     /** What the address has, as text (redirects followed). */
