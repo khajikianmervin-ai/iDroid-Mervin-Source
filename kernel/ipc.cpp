@@ -521,7 +521,8 @@ void post_hook(Port& p, uint32_t id) {
   wake_watch(t);
 }
 
-void wake(uint32_t id, bool all = true) {
+// Threads blocked receiving on port `id` look again (its hook is not told).
+void wake_receivers(uint32_t id, bool all = true) {
   Port& p = g->ports[id];
   p.seq.fetch_add(1, std::memory_order_release);
   if (p.waiters.load(std::memory_order_relaxed) > 0) {
@@ -529,7 +530,11 @@ void wake(uint32_t id, bool all = true) {
     else if (all) shm::futex_wake_all(&p.seq);
     else shm::futex_wake_one(&p.seq);
   }
-  post_hook(p, id);
+}
+
+void wake(uint32_t id, bool all = true) {
+  wake_receivers(id, all);
+  post_hook(g->ports[id], id);
 }
 
 // Lists of port ids in the shared arena (a port's sets, a set's members).
@@ -966,6 +971,8 @@ uint32_t insert_in(int t, uint32_t id, uint8_t right) {
   else if (right == R_RECEIVE) {
     e->recv = true;
     p.recv_task = t;
+    // Messages that came while the right was away were not told to this task's hook.
+    if (p.hook_task == t && p.head) post_hook(p, id);
     if (p.kind == Kind::kTimer && t == g_task) {
       if (g_ntimers < kTimerList) g_timers[g_ntimers++] = id;
       else g_timers_all = true;
@@ -1011,13 +1018,14 @@ bool copyin_in(int t, uint32_t name, uint32_t disposition, uint32_t* id_out, uin
       if (!e->recv) return false;
       e->recv = false;
       ILOG(kLoad, "ipc: receive right of port %u leaves task %d (name %#x)", id, p.recv_task, name);
-      // Set membership and a receive hook belong to the space the right leaves (XNU's
-      // ipc_port_clear_receiver takes the port out of its sets, its knotes vanish): neither
-      // a set there nor that task's kevent may take the port's messages any more.
+      // Set membership belongs to the space the right leaves (XNU's ipc_port_clear_receiver
+      // takes the port out of its sets): no set there may take the port's messages any more.
+      // A thread there blocked on the port wakes to find it is no longer its receiver. The
+      // receive hook stays: the watcher passes it over while the port's receiver is another
+      // task's (watch_main), and the knote behind it works again if the right comes back.
       leave_sets(id);
       p.recv_task = -1;
-      p.hook_task = -1;
-      p.hook_posted = false;
+      wake_receivers(id);
       if (!e->send_urefs && !e->sonce) free_name_in(t, name);
       *right_out = R_RECEIVE;
       break;
@@ -1630,7 +1638,8 @@ void* watch_main(void*) {
         t.ring_overflow = false;
         for (uint32_t id = 1; id < g->port_hi; ++id) {
           const Port& p = g->ports[id];
-          if (p.used && p.hook_task == g_task && (p.head || p.kind == Kind::kSet)) overflow.push_back(p.hook_cookie);
+          if (p.used && p.hook_task == g_task && (p.kind == Kind::kSet || (p.head && p.recv_task == g_task)))
+            overflow.push_back(p.hook_cookie);
         }
       }
       while (nbatch < 32 && t.ring_head != t.ring_tail) {
@@ -1639,7 +1648,9 @@ void* watch_main(void*) {
         Port& p = g->ports[id];
         if (p.used && p.hook_task == g_task) {
           p.hook_posted = false;
-          batch[nbatch++] = p.hook_cookie;
+          // A port whose receive right has left this task (in a message, or extracted by
+          // another task) is not this task's kevent's to hear of.
+          if (p.kind == Kind::kSet || p.recv_task == g_task) batch[nbatch++] = p.hook_cookie;
         }
       }
       if (overflow.empty() && nbatch == 0 && t.ring_head == t.ring_tail && !t.ring_overflow) {
@@ -2383,12 +2394,14 @@ bool task_matches(int t, int32_t expected_pid) {
 
 // The task whose space a call that names `task` (a name in this task's space) acts on, under
 // the IPC lock: another task's through its task port; this task's for its own task port and
-// for any name that is no task port. -1, KERN_INVALID_TASK: a dead name, or a task port whose
-// task has ended (its port died) or whose slot another task has taken since (another port).
-// The caller acts on the space in the same hold, so it is the one whose port was named.
+// for any other right this space holds. -1, KERN_INVALID_TASK: a name this space does not hold
+// (a released task port: the call would otherwise land on a same-numbered name here), a dead
+// name, or a task port whose task has ended (its port died) or whose slot another task has
+// taken since (another port). The caller acts on the space in the same hold, so it is the one
+// whose port was named.
 int target_task_locked(uint32_t task) {
   Entry* e = entry(task);
-  if (!e) return g_task;
+  if (!e) return -1;
   if (e->dead_urefs || e->port == kDead) return -1;
   const Port& p = g->ports[e->port];
   if (p.kind != Kind::kKobj || p.kobj != mig::Kobj::kTask) return g_task;
@@ -2757,6 +2770,7 @@ int port_insert_right_into(int t, uint32_t name, uint32_t poly, uint32_t disposi
   } else {
     te->recv = true;
     g->ports[id].recv_task = t;
+    if (g->ports[id].hook_task == t && g->ports[id].head) post_hook(g->ports[id], id);
     ILOG(kLoad, "ipc: receive right of port %u inserted in task %d (pid %d) as %#x", id, t,
          g->tasks[t].pid, name);
   }

@@ -279,6 +279,55 @@ static bool send_empty(uint32_t port, uint32_t id) {
   return ipc::mach_msg(ctx, a) == ipc::MACH_MSG_SUCCESS;
 }
 
+// Sends `right` (a name here, with `disposition`) in a port descriptor to `port` (MAKE_SEND).
+static bool send_right(uint32_t port, uint32_t right, uint8_t disposition) {
+  uint8_t msg[24 + 4 + 12] = {};
+  uint32_t bits = 0x80000000u | 20, sz = sizeof msg, id = 0x7272, ndesc = 1;
+  memcpy(msg, &bits, 4);
+  memcpy(msg + 4, &sz, 4);
+  memcpy(msg + 8, &port, 4);
+  memcpy(msg + 20, &id, 4);
+  memcpy(msg + 24, &ndesc, 4);
+  memcpy(msg + 28, &right, 4);
+  msg[28 + 10] = disposition;
+  msg[28 + 11] = 0;  // MACH_MSG_PORT_DESCRIPTOR
+  trap::Ctx ctx{};
+  ipc::MsgArgs a{};
+  a.options = 1;
+  a.bits = bits;
+  a.send_size = sz;
+  a.remote = port;
+  a.id = id;
+  a.buf = reinterpret_cast<uint64_t>(msg);
+  return ipc::mach_msg(ctx, a) == ipc::MACH_MSG_SUCCESS;
+}
+
+// A thread blocked receiving on `name` (no timeout) in whatever task this process is.
+struct BlockedRecv {
+  uint32_t name;
+  std::atomic<bool> done{false};
+  std::atomic<uint64_t> result{~0ull};
+};
+
+static void* blocked_recv(void* arg) {
+  BlockedRecv& b = *static_cast<BlockedRecv*>(arg);
+  uint8_t rcv[128] = {};
+  trap::Ctx ctx{};
+  ipc::MsgArgs a{};
+  a.options = 2;  // MACH_RCV_MSG, no timeout
+  a.buf = reinterpret_cast<uint64_t>(rcv);
+  a.rcv_size = sizeof rcv;
+  a.rcv_name = b.name;
+  b.result.store(ipc::mach_msg(ctx, a), std::memory_order_release);
+  b.done.store(true, std::memory_order_release);
+  return nullptr;
+}
+
+static bool wait_flag(const std::atomic<bool>& f, int ms) {
+  for (int i = 0; i < ms / 5 && !f.load(std::memory_order_acquire); ++i) usleep(5000);
+  return f.load(std::memory_order_acquire);
+}
+
 int main() {
   shm::init();
   ipc::init(static_cast<int32_t>(getpid()));
@@ -1331,6 +1380,38 @@ int main() {
   }
 
 
+  // A receive right that leaves its space and comes back (sent in a message to this task while
+  // the task keeps a send right, so it returns under the same name) keeps its kevent watch:
+  // a message after the round trip still reaches the ready hook.
+  {
+    static std::atomic<uint64_t> seen{0};
+    ipc::set_ready_batch_hook([](const uint64_t* cookies, int count) {
+      for (int i = 0; i < count; ++i)
+        if (cookies[i] == 0xb0b0ULL) seen.store(cookies[i], std::memory_order_release);
+    });
+    uint32_t q = ipc::port_allocate(1), carrier = ipc::port_allocate(1), type = 0;
+    check(ipc::port_insert_right(q, q, 20 /*MAKE_SEND*/) == 0, "hook trip: a port with a send right kept");
+    ipc::set_ready_hook(q, [](uint64_t) {}, 0xb0b0ULL);
+    check(send_right(carrier, q, 16 /*MOVE_RECEIVE*/) && ipc::port_type(q, &type) == 0 &&
+              type == ipc::TYPE_SEND,
+          "hook trip: the receive right leaves in a message");
+    uint8_t rcv[128] = {};
+    uint32_t osz = 0, back = 0;
+    check(ipc::receive_into(carrier, 2, reinterpret_cast<uint64_t>(rcv), sizeof rcv, &osz) == 0 &&
+              (memcpy(&back, rcv + 28, 4), back == q) && ipc::port_type(q, &type) == 0 &&
+              type == (ipc::TYPE_SEND | ipc::TYPE_RECEIVE),
+          "hook trip: it comes back under the same name");
+    seen.store(0, std::memory_order_release);
+    check(send_empty(q, 0x7373), "hook trip: a message after the round trip");
+    for (int w = 0; w < 100 && seen.load(std::memory_order_acquire) == 0; ++w) usleep(2000);
+    check(seen.load(std::memory_order_acquire) == 0xb0b0ULL, "hook trip: the ready hook still hears of it");
+    check(ipc::receive_into(q, 2, reinterpret_cast<uint64_t>(rcv), sizeof rcv, &osz) == 0,
+          "hook trip: and the message is received");
+    ipc::clear_ready_hook(q, 0xb0b0ULL);
+    ipc::port_destroy(ipc::current_task(), q);
+    ipc::port_destroy(ipc::current_task(), carrier);
+  }
+
   // A broker (a fresh task, so that its names and its child's both start at index 0x10) works
   // on names in its child's space: the name-taking calls act there and never on the broker's
   // own port of the same number. Then a receive right extracted from the child leaves the
@@ -1429,7 +1510,55 @@ int main() {
               ipc::port_get_refs(broker, own1, 1, &refs) == 0 && refs == 1 &&
               ipc::port_get_refs(broker, own2, 1, &refs) == 0 && refs == 1,
           "xname: the ended child's task port is KERN_INVALID_TASK");
+    // Its dead name released too: the task name is gone from the broker's space, and a
+    // cleanup on it still must not land on the broker's port of that number.
+    check(ipc::port_get_refs(broker, tp, 4, &refs) == 0 && refs > 0 &&
+              ipc::port_mod_refs(tp, 4 /*DEAD_NAME*/, -static_cast<int32_t>(refs)) == 0 &&
+              ipc::port_get_refs(broker, tp, 4, &refs) == 15,
+          "xname: the broker releases the ended child's task name");
+    check(ipc::port_mod_refs_task(tp, own1, 1 /*RECEIVE*/, -1) == 16 && ipc::port_deallocate_task(tp, own2) == 16 &&
+              ipc::port_get_refs(broker, own1, 1, &refs) == 0 && refs == 1 &&
+              ipc::port_get_refs(broker, own2, 0, &refs) == 0 && refs == 1,
+          "xname: a released task name is KERN_INVALID_TASK, the broker's ports stay");
+    check(ipc::port_mod_refs_task(0, own1, 1, -1) == 16 && ipc::port_get_refs(broker, own1, 1, &refs) == 0 &&
+              refs == 1,
+          "xname: MACH_PORT_NULL as the task is KERN_INVALID_TASK");
     ipc::become_task(me);
+    ipc::task_destroy(broker, bpid);
+  }
+
+  // A child thread blocked receiving on its port when the broker extracts the receive right:
+  // it wakes and finds the port no longer its own, without another message.
+  {
+    const int me = ipc::current_task();
+    const int32_t bpid = 611, cpid = 612;
+    uint32_t out = 0, disp = 0;
+    int broker = ipc::task_create_for_spawn(bpid, me);
+    int child = ipc::task_create_for_spawn(cpid, me);
+    ipc::become_task(broker);
+    uint32_t tp = ipc::task_port_name(child, cpid);
+    ipc::become_task(child);
+    BlockedRecv b;
+    b.name = ipc::port_allocate(1);
+    pthread_t th;
+    pthread_create(&th, nullptr, blocked_recv, &b);
+    usleep(100000);
+    check(!b.done.load(std::memory_order_acquire), "xwake: the child's receiver is blocked");
+    ipc::become_task(broker);
+    check(ipc::port_extract_right(child, cpid, b.name, 16 /*MOVE_RECEIVE*/, &out, &disp) == 0 && disp == 16,
+          "xwake: the broker extracts the receive right");
+    bool woke = wait_flag(b.done, 2000);
+    check(woke && b.result.load(std::memory_order_acquire) != ipc::MACH_MSG_SUCCESS,
+          "xwake: the blocked receiver returns an error without a message");
+    if (!woke) {
+      send_empty(out, 0x7474);  // unblock it to join
+      wait_flag(b.done, 2000);
+    }
+    pthread_join(th, nullptr);
+    ipc::port_destroy(broker, out);
+    ipc::port_deallocate(tp);
+    ipc::become_task(me);
+    ipc::task_destroy(child, cpid);
     ipc::task_destroy(broker, bpid);
   }
 

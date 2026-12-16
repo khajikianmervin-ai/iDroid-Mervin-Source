@@ -134,8 +134,9 @@ int port_extract_right(int task, int32_t expected_pid, uint32_t name, uint32_t d
                        uint32_t* out_name, uint32_t* out_disposition);
 // The task whose space a task-taking call naming `task` (a name in this task's space) acts
 // on: another task's through its live task port; this task's for its own task port and for
-// names that are no task port. -1 (KERN_INVALID_TASK): a dead name, or a task port whose task
-// ended or whose slot another task has taken since.
+// other rights it holds. -1 (KERN_INVALID_TASK): a name it does not hold (MACH_PORT_NULL, a
+// released task port), a dead name, or a task port whose task ended or whose slot another
+// task has taken since.
 int task_target(uint32_t task);
 // The *_task forms act in that space (KERN_INVALID_TASK for -1), resolved under the same lock
 // hold as the operation: `name` is a name there, rights passed in (poly, notify) come from
