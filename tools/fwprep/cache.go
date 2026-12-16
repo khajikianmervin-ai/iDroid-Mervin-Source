@@ -61,6 +61,7 @@ type codePatch struct {
 	expect      []uint32
 	words       []uint32
 	previous    []uint32 // an earlier generated form, accepted instead of the sum's original bytes
+	original    []uint32 // the firmware's own words, proven by the GPU restore file (legacy roots)
 	sum         string   // the SHA-256, in hex, of the bytes that words replaces
 }
 
@@ -1226,7 +1227,7 @@ func applyCodePatches(b []byte) (int, error) {
 						}
 					}
 				}
-				if !generated {
+				if !generated && len(p.original) == 0 {
 					for i, w := range p.expect {
 						if have := le.Uint32(b[off+uint64(i)*4:]); have != w {
 							return 0, fmt.Errorf("patch at %#x: found %#x, not %#x", p.addr, have, w)
@@ -1455,6 +1456,28 @@ func mapFile(path string, fn func(b []byte) error) error {
 }
 
 // patchCache makes the code patches alone, in a prepared cache: for a patch added since.
+// legacyCameraOriginals reads the firmware's words the GPU restore file kept for this
+// cache: a root patched before the camera state file existed still has its originals here.
+func legacyCameraOriginals(dir string) map[uint64]uint32 {
+	words := map[uint64]uint32{}
+	b, err := os.ReadFile(filepath.Join(dir, restoreFile))
+	if err != nil {
+		return words
+	}
+	lines := strings.Split(string(b), "\n")
+	if len(lines) == 0 || lines[0] != "uuid "+activeCacheUUID {
+		return map[uint64]uint32{}
+	}
+	for _, l := range lines[1:] {
+		var a uint64
+		var w uint32
+		if n, _ := fmt.Sscanf(l, "%x %x", &a, &w); n == 2 {
+			words[a] = w
+		}
+	}
+	return words
+}
+
 // cameraPatchTransitions attaches the previous generated state to the selected camera
 // patches and queues restores for overrides the inventory dropped, returning the state
 // recordCameraPatchState folds the run into.
@@ -1467,6 +1490,7 @@ func cameraPatchTransitions(dir string) map[uint64]cameraPatchState {
 	}
 	cameraWritten = map[uint64][]uint32{}
 	covered := map[uint64]bool{}
+	legacy := legacyCameraOriginals(dir)
 	for i := range activePatches {
 		if !activePatches[i].camera {
 			continue
@@ -1474,6 +1498,14 @@ func cameraPatchTransitions(dir string) map[uint64]cameraPatchState {
 		covered[activePatches[i].addr] = true
 		if st, ok := state[activePatches[i].addr]; ok {
 			activePatches[i].previous = st.Curr
+		} else if len(legacy) > 0 {
+			// A root patched before the state file existed: the restore file proves the
+			// firmware's own words, so any generated form is a valid base.
+			orig := make([]uint32, len(activePatches[i].words))
+			for j := range orig {
+				orig[j] = legacy[activePatches[i].addr+4*uint64(j)]
+			}
+			activePatches[i].original = orig
 		}
 	}
 	for addr, st := range state {
@@ -1494,6 +1526,9 @@ func recordCameraPatchState(dir string, state map[uint64]cameraPatchState) error
 			continue
 		}
 		orig := cameraWritten[p.addr]
+		if len(p.original) > 0 {
+			orig = p.original // the restore file's, for a root patched before the state file
+		}
 		if st, ok := state[p.addr]; ok {
 			orig = st.Orig // the firmware's words, from the first patch
 		}

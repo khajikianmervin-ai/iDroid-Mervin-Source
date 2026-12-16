@@ -1055,6 +1055,7 @@ func TestCameraPatchTransitions(t *testing.T) {
 		t.Fatal(err)
 	}
 	inventory := filepath.Join(dir, "camera-capabilities.json")
+	firstPass := true
 	apply := func(zoom float64) {
 		t.Helper()
 		data := fmt.Sprintf(`{"Back Ultra Wide Camera":{"DisplayZoom":0.6},"Back Telephoto Camera":{"DisplayZoom":%g}}`, zoom)
@@ -1065,7 +1066,7 @@ func TestCameraPatchTransitions(t *testing.T) {
 		state := cameraPatchTransitions(dir)
 		for i := range activePatches {
 			p := &activePatches[i]
-			if !p.camera || len(p.previous) > 0 {
+			if !p.camera || len(p.previous) > 0 || !firstPass {
 				continue
 			}
 			// The fake cache's bytes stand in for the firmware's on the first pass.
@@ -1079,6 +1080,7 @@ func TestCameraPatchTransitions(t *testing.T) {
 		if err := recordCameraPatchState(dir, state); err != nil {
 			t.Fatal(err)
 		}
+		firstPass = false
 	}
 	teleStub := func() float64 {
 		bits := uint64(le.Uint32(b[offsets[0x1BF2AA4DC]+28:]))<<32 | uint64(le.Uint32(b[offsets[0x1BF2AA4DC]+24:]))
@@ -1112,5 +1114,26 @@ func TestCameraPatchTransitions(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, cameraPatchStateFile)); !os.IsNotExist(err) {
 		t.Error("the camera patch state file was not removed with the overrides")
+	}
+
+	// A root patched before the state file existed (an older build): the restore file
+	// proves the firmware's originals, so re-patching and removal still work.
+	firstPass = true // the removal left the "firmware's" words again: sums may be recomputed
+	apply(3.2)
+	if err := os.Remove(filepath.Join(dir, cameraPatchStateFile)); err != nil {
+		t.Fatal(err)
+	}
+	restore := "uuid " + phoneCacheUUID + "\n"
+	for _, a := range addrs {
+		for j := 0; j < 16; j++ {
+			restore += fmt.Sprintf("%x %08x\n", a+uint64(j)*4, 0xD503201F)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, restoreFile), []byte(restore), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	apply(2.5) // rejected as "not the code it was made for" without the legacy path
+	if got := teleStub(); got != 2.5 {
+		t.Fatalf("legacy transition: telephoto stub = %g, want 2.5", got)
 	}
 }

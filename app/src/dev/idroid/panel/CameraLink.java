@@ -608,6 +608,10 @@ final class CameraLink implements Closeable {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P)
                 candidates.addAll(info.getPhysicalCameraIds());
         }
+        // On Xiaomi the logical camera holding the telephoto is not exposed to third-party
+        // apps, and getPhysicalCameraIds can be empty there too: probe the small numeric
+        // ids as well. A candidate that is not readable or not a telephoto drops out below.
+        for (int i = 0; i <= 9; i++) candidates.add(String.valueOf(i));
         java.util.List<String> ranked = new java.util.ArrayList<>();
         java.util.Map<String, Double> zooms = new java.util.HashMap<>();
         for (String id : candidates) {
@@ -627,25 +631,38 @@ final class CameraLink implements Closeable {
         }
         ranked.sort((a, b) -> Double.compare(zooms.get(b), zooms.get(a)));
         if (probe) {
-            // A physical-only id may be readable yet impossible to open directly
-            // (accessible only through its logical parent). Advertise and open only what
-            // a direct open works for, so the inventory and the stream stay the same
-            // lens. Probing happens at discovery alone, never while the guest is open.
+            // A physical-only id may be readable yet impossible to open directly. The
+            // inventory advertises only sources a direct open proved (or enumerated
+            // cameras, always openable); a probe that cannot answer (no permission yet,
+            // a busy camera, a timeout) keeps the candidate for opening later without
+            // advertising it, so contention never costs the lens for good.
             java.util.Set<String> enumerated = new java.util.HashSet<>(java.util.Arrays.asList(manager.getCameraIdList()));
-            ranked.removeIf(id -> {
-                if (enumerated.contains(id)) return false;
+            java.util.List<String> advertised = new java.util.ArrayList<>();
+            java.util.List<String> tried = new java.util.ArrayList<>();
+            for (String id : ranked) {
+                if (enumerated.contains(id)) {
+                    advertised.add(id);
+                    tried.add(id);
+                    continue;
+                }
                 Boolean usable = probeOpenable(manager, id);
                 if (usable == Boolean.FALSE) {
                     Log.i("iDroidCamera", "telephoto candidate " + id + " cannot be opened directly; left out");
-                    return true;
+                    continue;
                 }
-                // null means unknown (no permission yet, a busy camera, a timeout):
-                // keep the candidate rather than lose the lens for good.
-                return false;
-            });
+                tried.add(id);
+                if (usable == Boolean.TRUE) advertised.add(id);
+            }
+            teleVerified = tried;
+            teleAdvertised = advertised;
+            return advertised;
         }
         return ranked;
     }
+
+    /** The candidates the last discovery verified by a direct open; opening the guest's
+     * camera uses this list without probing again (probing would contend with the guest). */
+    private static volatile java.util.List<String> teleAdvertised;
 
     /** Whether Camera2 lets this app open the camera directly, or null where it cannot be
      * told (no permission yet, a busy camera, a timed-out probe). */
@@ -653,6 +670,7 @@ final class CameraLink implements Closeable {
         final java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
         final java.util.concurrent.atomic.AtomicBoolean opened = new java.util.concurrent.atomic.AtomicBoolean(false);
         final CameraDevice[] openedDevice = new CameraDevice[1];
+        final int[] errorCode = {-1};
         HandlerThread thread = new HandlerThread("iDroidCameraProbe");
         thread.start();
         try {
@@ -664,13 +682,21 @@ final class CameraLink implements Closeable {
                     done.countDown();
                 }
                 @Override public void onDisconnected(CameraDevice device) { device.close(); done.countDown(); }
-                @Override public void onError(CameraDevice device, int error) { device.close(); done.countDown(); }
+                @Override public void onError(CameraDevice device, int error) {
+                    openedDevice[0] = device;
+                    errorCode[0] = error;
+                    device.close();
+                    done.countDown();
+                }
             }, new Handler(thread.getLooper()));
-            return done.await(2, java.util.concurrent.TimeUnit.SECONDS) ? opened.get() : null;
+            if (!done.await(2, java.util.concurrent.TimeUnit.SECONDS)) return null;
+            if (opened.get()) return true;
+            // In use elsewhere is a temporary condition, not proof the id cannot open.
+            return errorCode[0] == CameraDevice.StateCallback.ERROR_CAMERA_IN_USE ? null : false;
         } catch (SecurityException e) {
             return null; // no camera permission yet: not a refusal
         } catch (CameraAccessException | IllegalArgumentException e) {
-            return false;
+            return null; // busy or otherwise undecided: try again at the next discovery
         } catch (InterruptedException e) {
             return null;
         } finally {
@@ -681,7 +707,6 @@ final class CameraLink implements Closeable {
 
     private static String telephotoPhysicalId(CameraManager manager) throws CameraAccessException {
         java.util.List<String> candidates = telephotoCandidates(manager, true);
-        teleVerified = candidates;
         return candidates.isEmpty() ? null : candidates.get(0);
     }
 
