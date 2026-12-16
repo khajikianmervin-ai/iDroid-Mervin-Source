@@ -4,8 +4,10 @@
 
 #include <mutex>
 #include <new>
+#include <optional>
 
 #include <fcntl.h>
+#include <signal.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -66,7 +68,9 @@ struct Surface {
   // No longer a surface (find passes it by): its part of the surface RAM is not given out
   // again until the GPU's host uses it no more.
   bool dying;
-  bool on_gpu;  // the GPU was asked to work on it in place
+  bool on_gpu;                // the GPU was asked to work on it in place
+  bool no_ram_reuse;          // a holder failed to isolate its mapping: keep RAM range reserved
+  int32_t deferred_host_pid;  // >0: self-exit left GPU sockets open; finish_dead after it exits
   uint64_t ram_at, ram_len;
 };
 
@@ -80,6 +84,7 @@ struct TaskRef {
 struct Table {
   shm::Lock lock;
   uint32_t next_id;
+  std::atomic<uint32_t> deferred_gpu_count;
   Surface s[kMaxSurfaces];
   uint32_t task_ref_total;
   bool task_ref_full_logged;
@@ -100,10 +105,42 @@ std::atomic<uint64_t> g_owner{0};
 // Set while this process is exiting or exec'ing so sibling threads cannot add new refs
 // or map surface RAM that is being released.
 std::atomic<bool> g_tearing_down{false};
+// False during self-exit when gpu::reset_on_exit() could not acquire gpu's lock so
+// this process's GPU connections stay open until _exit().
+std::atomic<bool> g_gpu_disconnected{true};
 // Tracks whether this process's local in-RAM mappings have been replaced with private
 // scratch pages during teardown (kPending until isolated; kFailed if an mmap failed).
 enum class IsolateState : uint8_t { kPending, kOk, kFailed };
 std::atomic<IsolateState> g_isolate_state{IsolateState::kPending};
+
+bool self_exit_gpu_pending() {
+  return g_tearing_down.load(std::memory_order_acquire) &&
+         !g_gpu_disconnected.load(std::memory_order_acquire);
+}
+
+void mark_no_ram_reuse_locked(uint32_t id) {
+  for (auto& s : g->s) {
+    if (s.used && s.id == id && s.in_ram) {
+      s.no_ram_reuse = true;
+      return;
+    }
+  }
+}
+
+bool host_pid_dead(int32_t hpid) {
+  if (hpid <= 0) return true;
+  if (::kill(hpid, 0) != 0 && errno == ESRCH) return true;
+  char path[40], buf[128];
+  snprintf(path, sizeof path, "/proc/%d/stat", hpid);
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return errno == ENOENT;
+  ssize_t n = read(fd, buf, sizeof buf - 1);
+  close(fd);
+  if (n <= 0) return true;
+  buf[n] = 0;
+  const char* paren = strrchr(buf, ')');
+  return paren && (paren[2] == 'Z' || paren[2] == 'X');
+}
 
 uint64_t pack_owner(int task, int32_t pid) {
   return (static_cast<uint64_t>(static_cast<uint32_t>(task + 1)) << 32) |
@@ -198,7 +235,12 @@ bool isolate_local_mappings(bool bounded) {
   const IsolateState st = g_isolate_state.load(std::memory_order_acquire);
   if (st == IsolateState::kOk) return true;
   if (st == IsolateState::kFailed) return false;
-  if (!lock_local(bounded)) return false;
+  if (!lock_local(bounded)) {
+    IsolateState expected = IsolateState::kPending;
+    g_isolate_state.compare_exchange_strong(expected, IsolateState::kFailed,
+                                            std::memory_order_acq_rel, std::memory_order_acquire);
+    return g_isolate_state.load(std::memory_order_acquire) == IsolateState::kOk;
+  }
   const IsolateState after = g_isolate_state.load(std::memory_order_acquire);
   if (after != IsolateState::kPending) {
     t_holding_local_lock = false;
@@ -207,6 +249,9 @@ bool isolate_local_mappings(bool bounded) {
   }
   bool ok = true;
   bool remapped = false;
+  uint32_t failed_ids[64];
+  size_t nfailed = 0;
+  std::vector<uint32_t> failed_extra;
   for (const auto& l : g_local) {
     if (!l.in_ram) continue;
     if (mmap(reinterpret_cast<void*>(l.addr), l.len, PROT_READ | PROT_WRITE,
@@ -214,6 +259,8 @@ bool isolate_local_mappings(bool bounded) {
       remapped = true;
     } else {
       ok = false;
+      if (nfailed < 64) failed_ids[nfailed++] = l.id;
+      else failed_extra.push_back(l.id);
     }
   }
   g_local.clear();
@@ -221,6 +268,11 @@ bool isolate_local_mappings(bool bounded) {
   g_isolate_state.store(ok ? IsolateState::kOk : IsolateState::kFailed, std::memory_order_release);
   t_holding_local_lock = false;
   g_local_lock.unlock();
+  if (!ok && g) {
+    shm::Hold h(g->lock);
+    for (size_t i = 0; i < nfailed; ++i) mark_no_ram_reuse_locked(failed_ids[i]);
+    for (uint32_t id : failed_extra) mark_no_ram_reuse_locked(id);
+  }
   return ok;
 }
 
@@ -686,6 +738,8 @@ struct DeadSurface {
   uint32_t id;
   bool in_ram;
   bool on_gpu;
+  bool no_ram_reuse;
+  bool deferred;
   uint64_t ram_at;
   uint64_t ram_len;
 };
@@ -767,14 +821,24 @@ void log_task_ref_full() {
   logf("ikernel: IOSurface task-ref table full (%u entries); falling back to untracked refs", kTaskRefMaxLoad);
 }
 
-bool release_refs_locked(uint32_t id, int32_t count, DeadSurface* dead) {
+bool release_refs_locked(uint32_t id, int32_t count, DeadSurface* dead,
+                         bool mark_no_reuse = false, bool defer_gpu = false) {
   Surface* s = find(id);
   if (!s) return false;
+  if (mark_no_reuse && s->in_ram) s->no_ram_reuse = true;
   s->refs -= count;
   if (s->refs > 0) return false;
-  *dead = {s->id, s->in_ram, s->on_gpu, s->ram_at, s->ram_len};
-  if (s->in_ram) s->dying = true;  // its part of the surface RAM stays its own for now
-  else s->used = false;
+  const bool deferred = defer_gpu && s->in_ram && s->on_gpu && !s->no_ram_reuse;
+  *dead = {s->id, s->in_ram, s->on_gpu, s->no_ram_reuse, deferred, s->ram_at, s->ram_len};
+  if (s->in_ram) {
+    s->dying = true;  // its part of the surface RAM stays its own for now
+    if (deferred) {
+      s->deferred_host_pid = static_cast<int32_t>(getpid());
+      g->deferred_gpu_count.fetch_add(1, std::memory_order_release);
+    }
+  } else {
+    s->used = false;
+  }
   return true;
 }
 
@@ -790,11 +854,12 @@ void finish_dead(const DeadSurface& d, bool reuse_ram = true) {
     unlink(f);
     return;
   }
-  if (!reuse_ram) {
+  if (!reuse_ram || d.no_ram_reuse) {
     logf("ikernel: IOSurface %u is gone while local mappings could not be isolated: its %llu bytes stay unused",
          d.id, (unsigned long long)d.ram_len);
     return;
   }
+  if (d.deferred) return;
   // The GPU's host writes its copy of a surface to the pixels as it lets go of them, after the
   // surface's last holder has: the part is given out again only once it has.
   if (d.on_gpu && !gpu::surface_gone(d.id)) {
@@ -810,15 +875,19 @@ void finish_dead(const DeadSurface& d, bool reuse_ram = true) {
               static_cast<off_t>(d.ram_len));
   shm::Hold h(g->lock);
   for (auto& s : g->s)
-    if (s.used && s.dying && s.id == d.id) s.used = false;
+    if (s.used && s.dying && s.id == d.id) {
+      if (!s.no_ram_reuse) s.used = false;
+    }
 }
 
 void drop_global(uint32_t id) {
   DeadSurface d{};
   bool gone = false;
+  const bool mark_no_reuse = g_isolate_state.load(std::memory_order_acquire) == IsolateState::kFailed;
+  const bool defer_gpu = self_exit_gpu_pending();
   {
     shm::Hold h(g->lock);
-    gone = release_refs_locked(id, 1, &d);
+    gone = release_refs_locked(id, 1, &d, mark_no_reuse, defer_gpu);
   }
   if (gone) finish_dead(d);
 }
@@ -826,12 +895,13 @@ void drop_global(uint32_t id) {
 void drop_task_ref(Owner o, uint32_t id) {
   DeadSurface d{};
   bool gone = false;
+  const bool defer_gpu = self_exit_gpu_pending();
   {
     shm::Hold h(g->lock);
     // Only decrement the surface's global refcount if this task still owns a tracked ref;
     // task_gone() may have already drained it concurrently on process exit.
     if (!task_ref_sub_locked(o, id)) return;
-    gone = release_refs_locked(id, 1, &d);
+    gone = release_refs_locked(id, 1, &d, false, defer_gpu);
   }
   if (gone) finish_dead(d);
 }
@@ -1079,21 +1149,32 @@ bool layout(Props& p) {
   return layout_at(p, kRowAlign) && !planes_overlap(p);
 }
 
-void begin_exit() {
+void begin_exit(bool gpu_disconnected) {
+  g_gpu_disconnected.store(gpu_disconnected, std::memory_order_release);
+  g_tearing_down.store(true, std::memory_order_release);
+  isolate_local_mappings(/*bounded=*/true);
+}
+
+void prepare_exec() {
   g_tearing_down.store(true, std::memory_order_release);
   isolate_local_mappings(/*bounded=*/true);
 }
 
 void port_gone(uint32_t id) { drop_global(id); }
 
-void task_gone(int task, int32_t pid) {
+namespace {
+
+void task_gone_internal(int task, int32_t pid, std::optional<bool> pre_isolated) {
   if (!g || task < 0 || task >= ipc::kMaxTasks || pid <= 0) return;
   const Owner self = cached_owner();
+  const bool is_self = (self.task == task && self.pid == pid);
   bool can_reuse_ram = true;
-  if (self.task == task && self.pid == pid) {
+  if (is_self) {
     g_tearing_down.store(true, std::memory_order_release);
-    can_reuse_ram = isolate_local_mappings(/*bounded=*/true);
+    can_reuse_ram = pre_isolated.has_value() ? *pre_isolated
+                                             : isolate_local_mappings(/*bounded=*/true);
   }
+  const bool defer_gpu = is_self && !g_gpu_disconnected.load(std::memory_order_acquire);
   std::vector<DeadSurface> dead;
   {
     shm::Hold h(g->lock);
@@ -1114,16 +1195,67 @@ void task_gone(int task, int32_t pid) {
       const int32_t count = r.refs;
       task_ref_erase_slot_locked(i);
       DeadSurface d{};
-      if (count > 0 && release_refs_locked(id, count, &d)) dead.push_back(d);
+      if (count > 0 && release_refs_locked(id, count, &d, /*mark_no_reuse=*/!can_reuse_ram, defer_gpu)) {
+        dead.push_back(d);
+      }
     }
     if (!saw_other_pid) g->task_ref_count[task] = 0;
   }
   for (const auto& d : dead) finish_dead(d, can_reuse_ram);
 }
 
+}  // namespace
+
+void task_gone(int task, int32_t pid) { task_gone_internal(task, pid, std::nullopt); }
+
+void reap_deferred(int32_t host_pid) {
+  if (!g || g->deferred_gpu_count.load(std::memory_order_acquire) == 0) return;
+  std::vector<DeadSurface> dead;
+  if (host_pid > 0) {
+    shm::Hold h(g->lock);
+    if (g->deferred_gpu_count.load(std::memory_order_relaxed) == 0) return;
+    for (auto& s : g->s) {
+      if (!s.used || !s.dying || s.deferred_host_pid != host_pid) continue;
+      s.deferred_host_pid = 0;
+      g->deferred_gpu_count.fetch_sub(1, std::memory_order_acq_rel);
+      dead.push_back({s.id, s.in_ram, s.on_gpu, s.no_ram_reuse, false, s.ram_at, s.ram_len});
+    }
+  } else {
+    // Sweep deferred surfaces whose exiting host process has already died or turned zombie.
+    std::vector<int32_t> candidates;
+    {
+      shm::Hold h(g->lock);
+      if (g->deferred_gpu_count.load(std::memory_order_relaxed) == 0) return;
+      for (const auto& s : g->s) {
+        if (!s.used || !s.dying || s.deferred_host_pid <= 0) continue;
+        if (std::find(candidates.begin(), candidates.end(), s.deferred_host_pid) == candidates.end())
+          candidates.push_back(s.deferred_host_pid);
+      }
+    }
+    std::vector<int32_t> gone_pids;
+    for (int32_t hpid : candidates) {
+      if (host_pid_dead(hpid)) gone_pids.push_back(hpid);
+    }
+    if (gone_pids.empty()) return;
+    {
+      shm::Hold h(g->lock);
+      for (auto& s : g->s) {
+        if (!s.used || !s.dying || s.deferred_host_pid <= 0) continue;
+        if (std::find(gone_pids.begin(), gone_pids.end(), s.deferred_host_pid) == gone_pids.end())
+          continue;
+        s.deferred_host_pid = 0;
+        g->deferred_gpu_count.fetch_sub(1, std::memory_order_acq_rel);
+        dead.push_back({s.id, s.in_ram, s.on_gpu, s.no_ram_reuse, false, s.ram_at, s.ram_len});
+      }
+    }
+  }
+  for (const auto& d : dead) finish_dead(d);
+}
+
 void init() {
   if (!g) g = shm::make<Table>();
   g->next_id = 1;
+  g->deferred_gpu_count.store(0, std::memory_order_relaxed);
   g->task_ref_total = 0;
   g->task_ref_full_logged = false;
   memset(g->task_ref_count, 0, sizeof g->task_ref_count);
@@ -1131,6 +1263,7 @@ void init() {
   refresh_owner();
   g_isolate_state.store(IsolateState::kPending, std::memory_order_release);
   g_tearing_down.store(false, std::memory_order_release);
+  g_gpu_disconnected.store(true, std::memory_order_release);
 }
 
 // How many refused creates this process has logged: allocation failures, and the compressed
@@ -1145,27 +1278,45 @@ void before_fork() {
 }
 
 void after_fork(bool child) {
+  bool remapped = false;
   if (child) {
+    // Isolate inherited in-RAM mappings with private scratch pages (without calling vm::release)
+    // so a forked child cannot read or corrupt surface RAM later reused by another process.
+    for (const auto& l : g_local) {
+      if (!l.in_ram) continue;
+      if (mmap(reinterpret_cast<void*>(l.addr), l.len, PROT_READ | PROT_WRITE,
+               MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) != MAP_FAILED) {
+        remapped = true;
+      } else if (g) {
+        shm::Hold h(g->lock);
+        mark_no_ram_reuse_locked(l.id);
+      }
+    }
     g_local.clear();
     g_isolate_state.store(IsolateState::kPending, std::memory_order_release);
+    g_tearing_down.store(false, std::memory_order_release);
+    g_gpu_disconnected.store(true, std::memory_order_release);
   }
   t_holding_local_lock = false;
   g_local_lock.unlock();
+  if (remapped) memobj::bump_maps_gen();
 }
 
 void reset() {
   g_tearing_down.store(true, std::memory_order_release);
-  isolate_local_mappings(/*bounded=*/false);
+  g_gpu_disconnected.store(true, std::memory_order_release);
+  const bool isolated = isolate_local_mappings(/*bounded=*/true);
   g_fails_logged = 0;
   g_fallbacks_logged = 0;
   const Owner owner = refresh_owner();
-  if (owner.task >= 0 && owner.pid > 0) task_gone(owner.task, owner.pid);
+  if (owner.task >= 0 && owner.pid > 0) task_gone_internal(owner.task, owner.pid, isolated);
   g_isolate_state.store(IsolateState::kPending, std::memory_order_release);
   g_tearing_down.store(false, std::memory_order_release);
 }
 
 void reset_after_fork() {
-  // On execve(), threads::kill_others() may have ended a thread holding g_local_lock.
+  // Runs in a forked child after after_fork(true) isolated inherited mappings and
+  // ipc::become_task() switched to the child's task.
   new (&g_local_lock) std::mutex();
   t_holding_local_lock = false;
   g_local.clear();
@@ -1174,6 +1325,7 @@ void reset_after_fork() {
   refresh_owner();
   g_isolate_state.store(IsolateState::kPending, std::memory_order_release);
   g_tearing_down.store(false, std::memory_order_release);
+  g_gpu_disconnected.store(true, std::memory_order_release);
 }
 
 // A surface that could not be made: a picture that stays blank (a wallpaper, a widget, a
@@ -1254,6 +1406,10 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       uint64_t ram_size = 0, ram_at = 0;
       const uint64_t ram_len = kStatePage + p.alloc_size;
       bool in_ram = gpu::surface_ram(&ram_fd, &ram_size);
+      if (in_ram && !g_tearing_down.load(std::memory_order_acquire) &&
+          g->deferred_gpu_count.load(std::memory_order_acquire) > 0) {
+        reap_deferred(0);
+      }
       {
         shm::Hold h(g->lock);
         if (g_tearing_down.load(std::memory_order_acquire)) {
@@ -1275,7 +1431,7 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
               id = cand_id;
               g->next_id = cand_id + 1;
               if (!g->next_id) g->next_id = 1;
-              s = {true, id, 1, p, in_ram, false, false, ram_at, ram_len};
+              s = {true, id, 1, p, in_ram, false, false, false, 0, ram_at, ram_len};
               break;
             }
         }

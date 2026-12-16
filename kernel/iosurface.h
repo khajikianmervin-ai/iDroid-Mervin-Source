@@ -51,13 +51,19 @@ void reset();
 // Keep local mapping state stable across the host fork.
 void before_fork();
 void after_fork(bool child);
-// In a fork's child: a lock a thread of the parent's held is not held here.
+// In a fork's child: reset child-local state after after_fork(true) isolated inherited mappings.
 void reset_after_fork();
+// On execve: mark teardown and isolate this image's in-RAM mappings before exec_image() resets refs.
+void prepare_exec();
 // Marks this process as exiting and detaches in-RAM local mappings before task teardown.
-void begin_exit();
+// When gpu_disconnected is false, on-GPU surface release is deferred until the process exits.
+void begin_exit(bool gpu_disconnected = true);
 void port_gone(uint32_t id);
 // Releases all client surface references held by a task that has ended or exec'd.
 void task_gone(int task, int32_t pid);
+// Finishes deferred on-GPU surface releases after an exiting host process has terminated.
+// host_pid > 0 claims that process's deferred surfaces; 0 sweeps any whose host process is gone.
+void reap_deferred(int32_t host_pid);
 
 // A user-client method (io_connect_method on IOSurfaceRoot). props is set for selector 0.
 // Returns an IOReturn; struct_out is resized to the bytes produced.

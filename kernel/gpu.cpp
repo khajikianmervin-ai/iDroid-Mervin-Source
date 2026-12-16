@@ -732,20 +732,21 @@ void reset() {
   give_back();
 }
 
-void reset_on_exit() {
+bool reset_on_exit() {
   {
     std::unique_lock<std::mutex> hold(g_calls_lock, std::try_to_lock);
     if (hold.owns_lock()) g_calls = {};
   }
   std::unique_lock<std::mutex> hold(g_lock, std::try_to_lock);
-  if (!hold.owns_lock()) return;
+  if (!hold.owns_lock()) return false;
   g_opens = 0;
   g_window = 0;
   if (!g_host.empty()) {
     end_client();
-    return;
+    return true;
   }
   give_back();
+  return true;
 }
 
 void before_fork() { g_plain_lock.lock(); }
@@ -762,6 +763,11 @@ void reset_after_fork() {
   new (&g_plain_lock) std::mutex();
   close_plain();  // also called on execve without a fork
   new (&g_ram_lock) std::mutex();
+  // Drop any inherited surface RAM fd so spawn file actions (e.g. CLOEXEC_DEFAULT)
+  // cannot close or reassign it under the child; the child reacquires one on demand.
+  if (g_ram_fd >= 0) ::close(g_ram_fd);
+  g_ram_fd = -1;
+  g_ram_size = 0;
   new (&g_calls_lock) std::mutex();
   g_calls = {};
   if (g_host.empty()) {
@@ -972,6 +978,13 @@ bool surface_ram(int* fd, uint64_t* size) {
       std::vector<uint8_t> bytes;
       int file = -1;
       if (exchange(link, rq, nullptr, rp, bytes, &file) && rp.result == 0 && file >= 0 && rp.out[0] != 0) {
+        if (file < fileport::kPrivate) {
+          const int high = fcntl(file, F_DUPFD_CLOEXEC, fileport::kPrivate);
+          if (high >= 0) {
+            ::close(file);
+            file = high;
+          }
+        }
         g_ram_fd = file;
         g_ram_size = rp.out[0];
       } else if (file >= 0) {

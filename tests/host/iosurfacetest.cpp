@@ -9,6 +9,7 @@
 #include <pthread.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -129,6 +130,8 @@ namespace gpu {
 uint32_t g_rows = 64;
 int g_ram_fd = -1;
 uint64_t g_ram_size = 0;
+std::atomic<uint32_t> g_surface_gone_calls{0};
+std::atomic<bool> g_surface_gone_ret{true};
 uint32_t surface_row_alignment() { return g_rows; }
 bool surface_ram(int* fd, uint64_t* size) {
   if (g_ram_fd < 0) return false;
@@ -136,7 +139,10 @@ bool surface_ram(int* fd, uint64_t* size) {
   *size = g_ram_size;
   return true;
 }
-bool surface_gone(uint32_t) { return true; }
+bool surface_gone(uint32_t) {
+  g_surface_gone_calls.fetch_add(1, std::memory_order_relaxed);
+  return g_surface_gone_ret.load(std::memory_order_acquire);
+}
 void surface_lock(uint32_t, bool) {}
 }  // namespace gpu
 }  // namespace idroid
@@ -1652,6 +1658,354 @@ int main() {
         check(iosurface::method(4, {s_busy}, "", nullptr, out, looked) == kNotFound,
               "task 40 surface is freed once task 40 ends");
         vm::release_all_stub_maps();
+      }
+
+      // (i) Real execve ordering (prepare_exec before reset) with a concurrent writer:
+      // in-RAM mappings must be isolated before task refs are drained and surface RAM is reused.
+      auto find_ram_offset = [](int fd, uint64_t bytes, uint64_t pix_addr, uint64_t sentinel) -> int64_t {
+        memcpy(reinterpret_cast<void*>(pix_addr), &sentinel, sizeof sentinel);
+        for (uint64_t off = vm::kPage; off < bytes; off += vm::kPage) {
+          uint64_t got = 0;
+          if (pread(fd, &got, sizeof got, static_cast<off_t>(off)) == static_cast<ssize_t>(sizeof got) &&
+              got == sentinel) {
+            return static_cast<int64_t>(off);
+          }
+        }
+        return -1;
+      };
+      {
+        char ram_path[320] = {};
+        constexpr uint64_t kRamBytes = 256 * 1024;
+        int ram_fd = open_ram("surface-ram-execve.bin", kRamBytes, ram_path, sizeof ram_path);
+        check(ram_fd >= 0, "open temporary surface RAM for execve isolation test");
+        if (ram_fd >= 0) {
+          set_task(50, 6050);
+          iosurface::reset_after_fork();
+          uint32_t s1 = 0;
+          uint64_t st1 = 0, pix1 = 0;
+          check(make_one(&s1, &st1, &pix1) && st1 != 0 && pix1 != 0,
+                "task 50 creates in-RAM surface before execve");
+          const int64_t off1 = find_ram_offset(ram_fd, kRamBytes, pix1, 0x1122334455667788ull);
+          check(off1 >= static_cast<int64_t>(vm::kPage), "locate s1 pixel offset in surface RAM");
+          auto* p1 = reinterpret_cast<volatile uint8_t*>(pix1);
+
+          struct WriterArg {
+            volatile uint8_t* ptr;
+            std::atomic<bool> started{false};
+            std::atomic<bool> stop{false};
+          } warg{p1};
+          auto writer_fn = +[](void* vp) -> void* {
+            auto* w = static_cast<WriterArg*>(vp);
+            w->started.store(true, std::memory_order_release);
+            while (!w->stop.load(std::memory_order_acquire)) {
+              for (int i = 0; i < 64; ++i) w->ptr[i] = 0xdd;
+            }
+            return nullptr;
+          };
+          pthread_t wth;
+          pthread_create(&wth, nullptr, writer_fn, &warg);
+          while (!warg.started.load(std::memory_order_acquire)) usleep(200);
+          usleep(2000);
+
+          // Real execve() calls prepare_exec() before exec_image() calls reset().
+          iosurface::prepare_exec();
+          check(iosurface::method(4, {s1}, "", nullptr, out, looked) == kNoMem,
+                "prepare_exec rejects new lookups before exec_image reset");
+          iosurface::reset();
+          check(iosurface::method(4, {s1}, "", nullptr, out, looked) == kNotFound,
+                "execve prepare_exec + reset drains old image surface");
+
+          uint32_t s2 = 0;
+          uint64_t st2 = 0, pix2 = 0;
+          check(make_one(&s2, &st2, &pix2) && st2 != 0 && pix2 != 0,
+                "new image creates s2 reusing freed surface RAM");
+          const int64_t off2 = find_ram_offset(ram_fd, kRamBytes, pix2, 0x2233445566778899ull);
+          auto* p2 = reinterpret_cast<uint8_t*>(pix2);
+          memset(p2, 0x22, 64);
+          usleep(15000);  // let concurrent writer keep hammering old pix1 pointer
+          warg.stop.store(true, std::memory_order_release);
+          pthread_join(wth, nullptr);
+
+          bool intact = true;
+          for (int i = 0; i < 64; ++i)
+            if (p2[i] != 0x22) intact = false;
+          uint64_t rid2 = 0;
+          memcpy(&rid2, reinterpret_cast<const void*>(st2), 8);
+          uint8_t raw_pix[64] = {};
+          const ssize_t nread = pread(ram_fd, raw_pix, sizeof raw_pix, static_cast<off_t>(off1));
+          check(off2 == off1 && intact && rid2 == 0x100001000ull + s2 && p1[0] == 0xdd &&
+                    nread == static_cast<ssize_t>(sizeof raw_pix) && raw_pix[0] == 0x22,
+                "execve prepare_exec isolates in-RAM mapping against concurrent writer before RAM reuse");
+
+          const uint64_t rel_s2[6] = {s2};
+          check(iosurface::trap(5, rel_s2) == 0, "release post-exec s2");
+          vm::release_all_stub_maps();
+          close_ram(ram_fd, ram_path);
+        }
+      }
+
+      // (j) Real ::fork() test: after_fork(true) isolates inherited in-RAM mappings so a
+      // forked child's retained pointer cannot read or corrupt a new surface reusing that RAM.
+      {
+        char ram_path[320] = {};
+        constexpr uint64_t kRamBytes = 256 * 1024;
+        int ram_fd = open_ram("surface-ram-fork.bin", kRamBytes, ram_path, sizeof ram_path);
+        check(ram_fd >= 0, "open temporary surface RAM for real fork isolation test");
+        if (ram_fd >= 0) {
+          set_task(51, 6051);
+          iosurface::reset_after_fork();
+          uint32_t s1 = 0;
+          uint64_t st1 = 0, pix1 = 0;
+          check(make_one(&s1, &st1, &pix1) && st1 != 0 && pix1 != 0,
+                "parent creates in-RAM surface before real fork");
+          const int64_t off1 = find_ram_offset(ram_fd, kRamBytes, pix1, 0x33445566778899aauLL);
+          check(off1 >= static_cast<int64_t>(vm::kPage), "locate parent s1 offset in surface RAM");
+          memset(reinterpret_cast<void*>(pix1), 0x11, 64);
+
+          int p2c[2] = {-1, -1}, c2p[2] = {-1, -1};
+          check(pipe(p2c) == 0 && pipe(c2p) == 0, "create sync pipes for real fork test");
+          if (p2c[0] >= 0 && c2p[0] >= 0) {
+            fflush(stdout);
+            fflush(stderr);
+            const uint32_t rel_before = vm::g_releases.load(std::memory_order_relaxed);
+            iosurface::before_fork();
+            pid_t child = ::fork();
+            iosurface::after_fork(child == 0);
+            if (child == 0) {
+              close(p2c[1]);
+              close(c2p[0]);
+              set_task(52, 6052);
+              iosurface::reset_after_fork();
+              const bool no_vm_release = (vm::g_releases.load(std::memory_order_relaxed) == rel_before);
+              char ready = no_vm_release ? 'R' : 'V';
+              (void)write(c2p[1], &ready, 1);
+              char go = 0;
+              bool ok = no_vm_release && read(p2c[0], &go, 1) == 1 && go == 'G';
+              auto* cpix = reinterpret_cast<volatile uint8_t*>(pix1);
+              auto* cst = reinterpret_cast<volatile uint8_t*>(st1);
+              // Isolated private anonymous pages must be zeroed and must not reveal parent's s2.
+              if (cpix[0] == 0x22 || cpix[63] == 0x22) ok = false;
+              for (int i = 0; i < 64; ++i) cpix[i] = 0xdd;
+              for (int i = 0; i < 16; ++i) cst[i] = 0xee;
+              if (cpix[0] != 0xdd) ok = false;
+              char done = ok ? 'D' : 'F';
+              (void)write(c2p[1], &done, 1);
+              close(p2c[0]);
+              close(c2p[1]);
+              _exit(ok ? 0 : 1);
+            }
+            check(child > 0, "fork child process for surface isolation check");
+            close(p2c[0]);
+            close(c2p[1]);
+            char ready = 0;
+            check(read(c2p[0], &ready, 1) == 1 && ready == 'R',
+                  "forked child isolated mappings without calling vm::release");
+
+            const uint64_t rel_s1[6] = {s1};
+            check(iosurface::trap(5, rel_s1) == 0, "parent releases s1 after fork");
+            uint32_t s2 = 0;
+            uint64_t st2 = 0, pix2 = 0;
+            check(make_one(&s2, &st2, &pix2) && st2 != 0 && pix2 != 0,
+                  "parent creates s2 reusing freed RAM offset");
+            const int64_t off2 = find_ram_offset(ram_fd, kRamBytes, pix2, 0x445566778899aabbuLL);
+            auto* p2 = reinterpret_cast<uint8_t*>(pix2);
+            memset(p2, 0x22, 64);
+
+            char go = 'G';
+            check(write(p2c[1], &go, 1) == 1, "signal forked child to access retained pointer");
+            char done = 0;
+            const ssize_t got = read(c2p[0], &done, 1);
+            int wst = 0;
+            waitpid(child, &wst, 0);
+            close(p2c[1]);
+            close(c2p[0]);
+
+            bool intact = true;
+            for (int i = 0; i < 64; ++i)
+              if (p2[i] != 0x22) intact = false;
+            uint64_t rid2 = 0;
+            memcpy(&rid2, reinterpret_cast<const void*>(st2), 8);
+            uint8_t raw_pix[64] = {};
+            const ssize_t nread = pread(ram_fd, raw_pix, sizeof raw_pix, static_cast<off_t>(off1));
+            check(off2 == off1 && got == 1 && done == 'D' && WIFEXITED(wst) && WEXITSTATUS(wst) == 0 &&
+                      intact && rid2 == 0x100001000ull + s2 &&
+                      nread == static_cast<ssize_t>(sizeof raw_pix) && raw_pix[0] == 0x22,
+                  "forked child's retained pointer neither sees nor corrupts reused surface RAM");
+
+            const uint64_t rel_s2[6] = {s2};
+            check(iosurface::trap(5, rel_s2) == 0, "parent releases s2");
+          }
+          vm::release_all_stub_maps();
+          close_ram(ram_fd, ram_path);
+        }
+      }
+
+      // (k) Failed isolation protects in-RAM surfaces even when another task or Mach port
+      // still holds a surviving reference until that last holder later releases it.
+      {
+        char ram_path[320] = {};
+        constexpr uint64_t kRamBytes = 256 * 1024;
+        int ram_fd = open_ram("surface-ram-surv-ref.bin", kRamBytes, ram_path, sizeof ram_path);
+        check(ram_fd >= 0, "open temporary surface RAM for surviving-reference no_ram_reuse test");
+        if (ram_fd >= 0) {
+          set_task(53, 6053);
+          iosurface::reset_after_fork();
+          uint32_t s_surv = 0, s_port_surv = 0;
+          uint64_t st_surv = 0, pix_surv = 0;
+          uint64_t st_ps = 0, pix_ps = 0;
+          check(make_one(&s_surv, &st_surv, &pix_surv) && pix_surv != 0 &&
+                    make_one(&s_port_surv, &st_ps, &pix_ps) && pix_ps != 0,
+                "task 53 creates two in-RAM surfaces for surviving-holder test");
+          const int64_t off_surv = find_ram_offset(ram_fd, kRamBytes, pix_surv, 0x5566778899aabbccull);
+          const int64_t off_ps = find_ram_offset(ram_fd, kRamBytes, pix_ps, 0x66778899aabbccddull);
+          check(off_surv >= static_cast<int64_t>(vm::kPage) && off_ps >= static_cast<int64_t>(vm::kPage) &&
+                    off_surv != off_ps,
+                "locate surviving-holder surface offsets in surface RAM");
+          memset(reinterpret_cast<void*>(pix_surv), 0x11, 64);
+          memset(reinterpret_cast<void*>(pix_ps), 0x12, 64);
+          out.assign(1, 0);
+          ipc::g_next_port = 77;
+          check(iosurface::method(35, {s_port_surv}, "", nullptr, out, looked) == 0 && out[0] == 77,
+                "attach Mach port ref to s_port_surv");
+          ipc::g_next_port = 0;
+
+          // Task 54 takes a surviving client ref on s_surv.
+          set_task(54, 6054);
+          iosurface::reset_after_fork();
+          check(iosurface::method(4, {s_surv}, "", nullptr, out, looked) == 0,
+                "task 54 retains surviving ref on s_surv");
+
+          // Task 53 exits with failed isolation while task 54 and the Mach port still hold refs.
+          set_task(53, 6053);
+          iosurface::reset_after_fork();
+          iosurface::before_fork();
+          iosurface::begin_exit();
+          iosurface::task_gone(53, 6053);
+          iosurface::after_fork(false);
+
+          // Both surfaces are still alive because of their surviving holders.
+          set_task(54, 6054);
+          iosurface::reset_after_fork();
+          check(iosurface::method(4, {s_surv}, "", nullptr, out, looked) == 0,
+                "s_surv stays alive for surviving task 54");
+          const uint64_t rel_tmp[6] = {s_surv};
+          check(iosurface::trap(5, rel_tmp) == 0, "drop task 54 temporary lookup ref on s_surv");
+
+          // Now task 54 cleanly exits (its own isolation succeeds) and the Mach port dies:
+          // both surfaces must honor no_ram_reuse and leave their RAM slots unused.
+          const uint32_t iso_logs_before = g_not_isolated_logs.load(std::memory_order_relaxed);
+          iosurface::task_gone(54, 6054);
+          iosurface::port_gone(s_port_surv);
+          check(g_not_isolated_logs.load(std::memory_order_relaxed) == iso_logs_before + 2,
+                "surviving-holder releases honor no_ram_reuse for both task-held and port-held surfaces");
+
+          set_task(55, 6055);
+          iosurface::reset_after_fork();
+          check(iosurface::method(4, {s_surv}, "", nullptr, out, looked) == kNotFound &&
+                    iosurface::method(4, {s_port_surv}, "", nullptr, out, looked) == kNotFound,
+                "both surfaces become unfindable once surviving holders release");
+
+          uint32_t s_after = 0;
+          uint64_t st_after = 0, pix_after = 0;
+          check(make_one(&s_after, &st_after, &pix_after) && pix_after != 0,
+                "task 55 allocates new in-RAM surface after surviving-holder releases");
+          const int64_t off_after = find_ram_offset(ram_fd, kRamBytes, pix_after, 0x778899aabbccddeeuLL);
+          memset(reinterpret_cast<void*>(pix_after), 0x55, 64);
+          // Writes through task 53's un-isolated old pointers must land in the reserved old slots,
+          // never corrupting s_after.
+          memset(reinterpret_cast<void*>(pix_surv), 0xaa, 64);
+          memset(reinterpret_cast<void*>(pix_ps), 0xbb, 64);
+          uint8_t raw0[64] = {}, raw1[64] = {};
+          const ssize_t nread0 = pread(ram_fd, raw0, sizeof raw0, static_cast<off_t>(off_surv));
+          const ssize_t nread1 = pread(ram_fd, raw1, sizeof raw1, static_cast<off_t>(off_ps));
+          const auto* p_after = reinterpret_cast<const uint8_t*>(pix_after);
+          check(off_after != off_surv && off_after != off_ps &&
+                    nread0 == static_cast<ssize_t>(sizeof raw0) && raw0[0] == 0xaa &&
+                    nread1 == static_cast<ssize_t>(sizeof raw1) && raw1[0] == 0xbb &&
+                    p_after[0] == 0x55 && p_after[63] == 0x55,
+                "no_ram_reuse keeps surviving-holder RAM slots unallocated after final release");
+
+          const uint64_t rel_after[6] = {s_after};
+          check(iosurface::trap(5, rel_after) == 0, "release s_after");
+          vm::release_all_stub_maps();
+          close_ram(ram_fd, ram_path);
+        }
+      }
+
+      // (l) Deferred on-GPU cleanup when self-exit could not disconnect GPU sockets:
+      // self-teardown skips gpu::surface_gone() and reap_deferred() finishes it after exit.
+      {
+        char ram_path[320] = {};
+        constexpr uint64_t kRamBytes = 256 * 1024;
+        int ram_fd = open_ram("surface-ram-defer-gpu.bin", kRamBytes, ram_path, sizeof ram_path);
+        check(ram_fd >= 0, "open temporary surface RAM for deferred on-GPU cleanup test");
+        if (ram_fd >= 0) {
+          set_task(56, 6056);
+          iosurface::reset_after_fork();
+          uint32_t s_gpu = 0, s_gpu_port = 0;
+          uint64_t st_g = 0, pix_g = 0, st_gp = 0, pix_gp = 0;
+          check(make_one(&s_gpu, &st_g, &pix_g) && pix_g != 0 &&
+                    make_one(&s_gpu_port, &st_gp, &pix_gp) && pix_gp != 0,
+                "task 56 creates two in-RAM surfaces for deferred GPU cleanup");
+          const int64_t off_gpu = find_ram_offset(ram_fd, kRamBytes, pix_g, 0x8899aabbccddeeffull);
+          const int64_t off_gp = find_ram_offset(ram_fd, kRamBytes, pix_gp, 0x99aabbccddeeff00ull);
+          check(off_gpu >= static_cast<int64_t>(vm::kPage) && off_gp >= static_cast<int64_t>(vm::kPage) &&
+                    off_gpu != off_gp,
+                "locate deferred on-GPU surface offsets in surface RAM");
+          uint64_t gpu_at = 0, gpu_len = 0;
+          check(iosurface::pages_for_gpu(s_gpu, pix_g, vm::kPage, &gpu_at, &gpu_len) &&
+                    iosurface::pages_for_gpu(s_gpu_port, pix_gp, vm::kPage, &gpu_at, &gpu_len),
+                "mark both surfaces on_gpu via pages_for_gpu");
+          out.assign(1, 0);
+          ipc::g_next_port = 88;
+          check(iosurface::method(35, {s_gpu_port}, "", nullptr, out, looked) == 0 && out[0] == 88,
+                "create Mach port ref on s_gpu_port");
+          ipc::g_next_port = 0;
+          const uint64_t rel_gp[6] = {s_gpu_port};
+          check(iosurface::trap(5, rel_gp) == 0, "drop client ref on s_gpu_port leaving Mach port ref");
+
+          const uint32_t gone_before = gpu::g_surface_gone_calls.load(std::memory_order_relaxed);
+          iosurface::begin_exit(/*gpu_disconnected=*/false);
+          iosurface::port_gone(s_gpu_port);
+          iosurface::task_gone(56, 6056);
+          check(gpu::g_surface_gone_calls.load(std::memory_order_relaxed) == gone_before,
+                "self-exit with gpu_disconnected=false defers gpu::surface_gone for both task and port refs");
+
+          set_task(57, 6057);
+          iosurface::reset_after_fork();
+          check(iosurface::method(4, {s_gpu}, "", nullptr, out, looked) == kNotFound &&
+                    iosurface::method(4, {s_gpu_port}, "", nullptr, out, looked) == kNotFound,
+                "deferred on-GPU surfaces are hidden from lookup while awaiting reap");
+
+          // While deferred surfaces are un-reaped, a new surface must not reuse their RAM offsets.
+          uint32_t s_hold = 0;
+          uint64_t st_h = 0, pix_h = 0;
+          check(make_one(&s_hold, &st_h, &pix_h) && pix_h != 0,
+                "create s_hold while deferred GPU surfaces still reserve their offsets");
+          const int64_t off_hold = find_ram_offset(ram_fd, kRamBytes, pix_h, 0xaabbccddeeff0011ull);
+          check(off_hold != off_gpu && off_hold != off_gp,
+                "deferred on-GPU surfaces keep their RAM offsets reserved until reaped");
+          const uint64_t rel_hold[6] = {s_hold};
+          check(iosurface::trap(5, rel_hold) == 0, "release s_hold");
+
+          // Reaping the exited host pid invokes gpu::surface_gone and frees the RAM offsets for reuse.
+          iosurface::reap_deferred(static_cast<int32_t>(getpid()));
+          check(gpu::g_surface_gone_calls.load(std::memory_order_relaxed) == gone_before + 2,
+                "reap_deferred invokes gpu::surface_gone for both deferred surfaces");
+
+          uint32_t s_reused = 0;
+          uint64_t st_r = 0, pix_r = 0;
+          check(make_one(&s_reused, &st_r, &pix_r) && pix_r != 0,
+                "create s_reused after reap_deferred");
+          const int64_t off_reused = find_ram_offset(ram_fd, kRamBytes, pix_r, 0xbbccddeeff001122ull);
+          check(off_reused == off_gpu,
+                "reap_deferred frees surface RAM so next surface reuses s_gpu's offset");
+          const uint64_t rel_r[6] = {s_reused};
+          check(iosurface::trap(5, rel_r) == 0, "release s_reused");
+
+          vm::release_all_stub_maps();
+          close_ram(ram_fd, ram_path);
+        }
       }
 
       set_task(-1, 0);
