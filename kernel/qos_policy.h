@@ -92,7 +92,7 @@ inline constexpr uint64_t kPthreadSetSelfQosOverrideFlag = 0x40ull;
 inline constexpr uint64_t kQosOverrideResourceWildcard = ~uint64_t{0};
 
 // Per-thread table tracking active BSDTHREAD_CTL_QOS_OVERRIDE_START/END explicit overrides
-// by resource identifier and refcount. Keeps the first 16 distinct resources inline and
+// by resource identifier and refcount. Keeps the first 4 distinct resources inline and
 // spills additional distinct resources to a heap array so resource identity is never lost.
 struct ExplicitOverrideTable {
   struct Entry {
@@ -100,7 +100,7 @@ struct ExplicitOverrideTable {
     uint8_t qos = 0;
     uint16_t count = 0;
   };
-  static constexpr int kInlineCapacity = 16;
+  static constexpr int kInlineCapacity = 4;
   Entry inline_entries[kInlineCapacity] = {};
   Entry* extra = nullptr;
   size_t extra_len = 0;

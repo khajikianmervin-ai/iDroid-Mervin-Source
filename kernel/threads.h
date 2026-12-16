@@ -44,6 +44,10 @@ void kill_others();
 
 // iOS's quality of service as host niceness and E-core affinity (--no-qos-nice: off).
 extern bool g_qos_nice;
+// True when host niceness or E-core affinity pinning is enabled (set once in qos_nice_init).
+extern bool g_qos_sched_active;
+// Per-thread cached process bg_clamp state (-1 unknown/needs sync, 0 unclamped, 1 clamped).
+extern constinit thread_local int8_t t_applied_bg_clamp;
 // main: the niceness the process started with and RLIMIT_NICE ceiling.
 void qos_nice_init();
 // The calling thread's niceness/affinity for XNU thread QoS `qos` (1 maintenance .. 6 user
@@ -55,8 +59,19 @@ bool qos_nice_is_background();
 // Re-evaluate scheduling for the calling thread or all live threads in this process.
 void qos_nice_refresh();
 void qos_nice_refresh_process();
-// Fast-path trap check: re-applies scheduling only when process bg_clamp changed cross-process.
-void qos_nice_sync_process_clamp();
+// Slow path for cross-process bg_clamp transitions; prefer qos_nice_sync_process_clamp().
+void qos_nice_sync_process_clamp_slow();
+// Fast-path trap check when caller already verified g_qos_sched_active.
+inline void qos_nice_sync_process_clamp_active(bool bg_clamp) {
+  const int8_t cur = bg_clamp ? 1 : 0;
+  if (__builtin_expect(t_applied_bg_clamp != cur, 0)) qos_nice_sync_process_clamp_slow();
+}
+// Fast-path trap check: skips all work when host QoS scheduling is inactive, and only enters
+// the slow path when process bg_clamp changed cross-process.
+inline void qos_nice_sync_process_clamp(bool bg_clamp) {
+  if (!g_qos_sched_active) return;
+  qos_nice_sync_process_clamp_active(bg_clamp);
+}
 // Record/reset the main thread's port and scheduling state on exec or fork.
 void qos_nice_on_exec(uint32_t thread_port);
 void qos_nice_register_port(uint32_t thread_port);

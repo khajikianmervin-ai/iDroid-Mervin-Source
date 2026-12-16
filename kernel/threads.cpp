@@ -33,11 +33,14 @@ namespace idroid::threads {
 
 Registration g_reg;
 bool g_qos_nice = true;
+bool g_qos_sched_active = false;
+constinit thread_local int8_t t_applied_bg_clamp = -1;
 
 namespace {
 int g_base_nice = 0;         // the process's niceness at its start (inherited by forks)
 int g_min_nice = 0;          // lowest nice allowed by RLIMIT_NICE
 bool g_nice_usable = false;  // qos_nice_init found it may go back to g_base_nice
+bool g_e_pin_usable = false; // g_qos_nice && heterogeneous topology with >= kMinECpusForPin E-cores
 
 // Process-local per-thread scheduling state, keyed by Mach thread port for cross-thread
 // QoS overrides and Mach thread_policy_set/get without changing ThreadHost layout.
@@ -54,19 +57,21 @@ struct ThreadSlot {
   std::atomic<uint8_t> thread_bg{0};
   std::atomic<uint8_t> rt_policy{0};
   qos_policy::ExplicitOverrideTable explicit_overrides;
+  // All-zero defaults keep g_thread_slots[1024] in .bss; reset_slot_fields() populates
+  // non-zero defaults (rt_*, applied_nice = INT_MIN, applied_e_pinned = -1) on allocation.
   uint32_t rt_period = 0;
-  uint32_t rt_computation = 120000;
-  uint32_t rt_constraint = 240000;
-  uint32_t rt_preemptible = 1;
-  uint32_t rt_priority = qos_policy::kDefaultRtPriority;
+  uint32_t rt_computation = 0;
+  uint32_t rt_constraint = 0;
+  uint32_t rt_preemptible = 0;
+  uint32_t rt_priority = 0;
   Lock apply_lock;
-  int applied_nice = INT_MIN;
-  int8_t applied_e_pinned = -1;              // -1 unknown (force first sync), 0 all_mask, 1 e_mask
-  std::atomic<int8_t> applied_bg_clamp{-1};  // -1 unknown, 0 unclamped, 1 clamped
+  int applied_nice = 0;
+  int8_t applied_e_pinned = 0;  // -1 unknown (force first sync), 0 all_mask, 1 e_mask
 };
 
 constexpr int kMaxThreadSlots = 1024;
 ThreadSlot g_thread_slots[kMaxThreadSlots];
+std::atomic<int> g_thread_slots_hi{0};  // high-water mark of allocated slot indices
 Lock g_thread_slots_lock;
 std::atomic<uint64_t> g_exec_epoch{0};
 thread_local ThreadSlot* t_slot = nullptr;
@@ -92,7 +97,6 @@ void reset_slot_fields(ThreadSlot& s, bool after_fork = false) {
   s.rt_priority = qos_policy::kDefaultRtPriority;
   s.applied_nice = INT_MIN;
   s.applied_e_pinned = -1;
-  s.applied_bg_clamp.store(-1, std::memory_order_relaxed);
 }
 
 ThreadSlot* current_self_slot() {
@@ -102,6 +106,7 @@ ThreadSlot* current_self_slot() {
       s->in_use.load(std::memory_order_acquire) == 0) {
     t_slot = nullptr;
     t_slot_gen = 0;
+    t_applied_bg_clamp = -1;
     return nullptr;
   }
   return s;
@@ -128,8 +133,13 @@ ThreadSlot* ensure_self_slot(uint32_t port_hint = 0) {
   if (!port_hint) port_hint = current_thread_port();
   const int32_t tid = static_cast<int32_t>(syscall(SYS_gettid));
   Hold h(g_thread_slots_lock);
-  for (auto& s : g_thread_slots) {
+  for (int i = 0; i < kMaxThreadSlots; ++i) {
+    ThreadSlot& s = g_thread_slots[i];
     if (s.in_use.load(std::memory_order_relaxed) != 0) continue;
+    // Raise the high-water mark before touching s.apply_lock or fields so a concurrent
+    // fork() from another thread never skips resetting this slot in reset_after_fork().
+    if (i + 1 > g_thread_slots_hi.load(std::memory_order_relaxed))
+      g_thread_slots_hi.store(i + 1, std::memory_order_seq_cst);
     Hold ah(s.apply_lock);
     reset_slot_fields(s);
     const uint64_t next_gen = s.gen.fetch_add(1, std::memory_order_acq_rel) + 1;
@@ -139,6 +149,7 @@ ThreadSlot* ensure_self_slot(uint32_t port_hint = 0) {
     s.in_use.store(1, std::memory_order_release);
     t_slot = &s;
     t_slot_gen = next_gen;
+    t_applied_bg_clamp = -1;
     return &s;
   }
   return nullptr;
@@ -150,6 +161,7 @@ void release_self_slot() {
   if (!s) return;
   t_slot = nullptr;
   t_slot_gen = 0;
+  t_applied_bg_clamp = -1;
   Hold h(g_thread_slots_lock);
   Hold ah(s->apply_lock);
   if (s->in_use.load(std::memory_order_relaxed) == 0 ||
@@ -163,7 +175,7 @@ void release_self_slot() {
 
 // Caller holds slot->apply_lock.
 void apply_slot_locked(ThreadSlot* slot) {
-  if (!slot) return;
+  if (!slot || !g_qos_sched_active) return;
   const int32_t tid = slot->host_tid.load(std::memory_order_acquire);
   if (tid <= 0) return;
 
@@ -183,7 +195,7 @@ void apply_slot_locked(ThreadSlot* slot) {
   if (g_nice_usable && d.nice != slot->applied_nice) {
     if (setpriority(PRIO_PROCESS, static_cast<id_t>(tid), d.nice) == 0) slot->applied_nice = d.nice;
   }
-  if (g_qos_nice && qos_policy::can_pin_e(topo)) {
+  if (g_e_pin_usable) {
     const int8_t want_pin = d.pin_e ? 1 : 0;
     const int8_t cur_pin = slot->applied_e_pinned;
     if (want_pin != cur_pin) {
@@ -196,7 +208,7 @@ void apply_slot_locked(ThreadSlot* slot) {
       }
     }
   }
-  slot->applied_bg_clamp.store(proc_bg ? 1 : 0, std::memory_order_release);
+  if (slot == t_slot) t_applied_bg_clamp = proc_bg ? 1 : 0;
 }
 
 void apply_slot(ThreadSlot* slot) {
@@ -219,7 +231,9 @@ bool with_thread_slot(uint32_t kport, Fn&& fn) {
   }
   const uint64_t epoch = g_exec_epoch.load(std::memory_order_acquire);
   Hold h(g_thread_slots_lock);
-  for (auto& s : g_thread_slots) {
+  const int hi = g_thread_slots_hi.load(std::memory_order_acquire);
+  for (int i = 0; i < hi; ++i) {
+    ThreadSlot& s = g_thread_slots[i];
     if (s.in_use.load(std::memory_order_acquire) == 0) continue;
     if (s.exec_epoch.load(std::memory_order_acquire) != epoch) continue;
     if (s.port.load(std::memory_order_acquire) != kport) continue;
@@ -251,20 +265,26 @@ void qos_nice_wq_apply(uint32_t qos, uint32_t port) {
 }  // namespace
 
 void qos_nice_init() {
+  bool nice_ok = false;
   errno = 0;
   const int base = getpriority(PRIO_PROCESS, 0);
-  if (base == -1 && errno) return;
-  // Going back up to the base takes RLIMIT_NICE (Android's init gives every process 40).
-  struct rlimit rl = {};
-  if (getrlimit(RLIMIT_NICE, &rl) != 0) return;
-  const int min_nice = qos_policy::min_nice_from_rlimit(rl.rlim_cur);
-  const bool back = min_nice <= base;
-  g_base_nice = base;
-  g_min_nice = min_nice;
-  g_nice_usable = g_qos_nice && back;
-  if (g_qos_nice && !back)
-    logf("ikernel: QoS niceness off: RLIMIT_NICE %ld would not let a thread back to nice %d",
-         static_cast<long>(rl.rlim_cur), base);
+  if (!(base == -1 && errno)) {
+    // Going back up to the base takes RLIMIT_NICE (Android's init gives every process 40).
+    struct rlimit rl = {};
+    if (getrlimit(RLIMIT_NICE, &rl) == 0) {
+      const int min_nice = qos_policy::min_nice_from_rlimit(rl.rlim_cur);
+      const bool back = min_nice <= base;
+      g_base_nice = base;
+      g_min_nice = min_nice;
+      nice_ok = g_qos_nice && back;
+      if (g_qos_nice && !back)
+        logf("ikernel: QoS niceness off: RLIMIT_NICE %ld would not let a thread back to nice %d",
+             static_cast<long>(rl.rlim_cur), base);
+    }
+  }
+  g_nice_usable = nice_ok;
+  g_e_pin_usable = g_qos_nice && qos_policy::can_pin_e(cpu_topo::info());
+  g_qos_sched_active = g_nice_usable || g_e_pin_usable;
 }
 
 void qos_nice_apply(uint32_t qos) {
@@ -289,27 +309,46 @@ bool qos_nice_is_background() {
   return s && s->thread_bg.load(std::memory_order_acquire) != 0;
 }
 
-void qos_nice_refresh() { apply_slot(ensure_self_slot()); }
+void qos_nice_refresh() {
+  if (!g_qos_sched_active) return;
+  apply_slot(ensure_self_slot());
+}
 
 void qos_nice_refresh_process() {
+  if (!g_qos_sched_active) return;
   ensure_self_slot();
   Hold h(g_thread_slots_lock);
-  for (auto& s : g_thread_slots) {
+  const int hi = g_thread_slots_hi.load(std::memory_order_acquire);
+  for (int i = 0; i < hi; ++i) {
+    ThreadSlot& s = g_thread_slots[i];
     if (s.in_use.load(std::memory_order_acquire) == 0) continue;
     Hold ah(s.apply_lock);
     if (s.in_use.load(std::memory_order_relaxed) != 0) apply_slot_locked(&s);
   }
 }
 
-void qos_nice_sync_process_clamp() {
+void qos_nice_sync_process_clamp_slow() {
+  if (!g_qos_sched_active) return;
   ThreadSlot* s = current_self_slot();
-  if (__builtin_expect(!s, 0)) return;
-  const int8_t cur = proc::bg_clamp_self() ? 1 : 0;
-  if (__builtin_expect(s->applied_bg_clamp.load(std::memory_order_relaxed) == cur, 1)) return;
+  if (!s) {
+    const int8_t cur = proc::bg_clamp_self() ? 1 : 0;
+    if (cur == 0) {
+      t_applied_bg_clamp = 0;
+      return;
+    }
+    s = ensure_self_slot();
+    if (!s) {
+      // Slot table full: cache cur so this thread does not keep entering the slow path.
+      t_applied_bg_clamp = cur;
+      return;
+    }
+  }
   Hold ah(s->apply_lock);
   if (s->gen.load(std::memory_order_relaxed) != t_slot_gen ||
-      s->in_use.load(std::memory_order_relaxed) == 0)
+      s->in_use.load(std::memory_order_relaxed) == 0) {
+    t_applied_bg_clamp = -1;
     return;
+  }
   apply_slot_locked(s);
 }
 
@@ -323,7 +362,9 @@ void qos_nice_on_exec(uint32_t thread_port) {
   ThreadSlot* self_slot = current_self_slot();
   {
     Hold h(g_thread_slots_lock);
-    for (auto& slot : g_thread_slots) {
+    const int hi = g_thread_slots_hi.load(std::memory_order_acquire);
+    for (int i = 0; i < hi; ++i) {
+      ThreadSlot& slot = g_thread_slots[i];
       if (&slot == self_slot) continue;
       if (slot.in_use.load(std::memory_order_relaxed) == 0) continue;
       Hold ah(slot.apply_lock);
@@ -339,6 +380,7 @@ void qos_nice_on_exec(uint32_t thread_port) {
   s->exec_epoch.store(epoch, std::memory_order_release);
   s->host_tid.store(tid, std::memory_order_relaxed);
   s->port.store(thread_port, std::memory_order_release);
+  t_applied_bg_clamp = -1;
   apply_slot_locked(s);
 }
 
@@ -551,7 +593,7 @@ void* host_thread_main(void* arg) {
   if (s.ready) sem_post(s.ready);
   for (int32_t c; hold && (c = __atomic_load_n(&th->suspend_count, __ATOMIC_SEQ_CST)) > 0;)
     futex(&th->suspend_count, FUTEX_WAIT_PRIVATE, c);
-  if (hold) qos_nice_sync_process_clamp();
+  if (hold) qos_nice_sync_process_clamp(proc::bg_clamp_self());
   idroid_enter_guest_regs(&s.regs.x[0]);
 }
 
@@ -883,16 +925,24 @@ void reset_after_fork() {
   t_worker = nullptr;
   t_slot = nullptr;
   t_slot_gen = 0;
+  t_applied_bg_clamp = -1;
   new (&g_thread_slots_lock) Lock();
-  for (auto& s : g_thread_slots) {
+  // Only wipe slots ever touched in the parent to avoid faulting untouched CoW pages.
+  const int hi = g_thread_slots_hi.load(std::memory_order_acquire);
+  const int n = hi < 0 ? 0 : (hi > kMaxThreadSlots ? kMaxThreadSlots : hi);
+  for (int i = 0; i < n; ++i) {
+    auto& s = g_thread_slots[i];
     new (&s.apply_lock) Lock();
     s.gen.fetch_add(1, std::memory_order_relaxed);
     s.in_use.store(0, std::memory_order_relaxed);
     reset_slot_fields(s, /*after_fork=*/true);
   }
-  if (ThreadSlot* s = ensure_self_slot()) {
-    Hold ah(s->apply_lock);
-    apply_slot_locked(s);
+  g_thread_slots_hi.store(0, std::memory_order_relaxed);
+  if (g_qos_sched_active) {
+    if (ThreadSlot* s = ensure_self_slot()) {
+      Hold ah(s->apply_lock);
+      apply_slot_locked(s);
+    }
   }
   new (&g_wq_lock) Lock();
   g_idle = nullptr;

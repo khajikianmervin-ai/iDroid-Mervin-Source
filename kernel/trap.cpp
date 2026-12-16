@@ -177,11 +177,11 @@ static void call(ucontext_t* uc) {
 // begins one nor gets back from it.
 void dispatch(ucontext_t* uc) {
   proc::stay_if_ending();
-  // Pick up cross-process bg_clamp transitions (e.g. runningboardd foreground/background)
-  // on both trap entry and exit; single relaxed atomic compare on the unchanged fast path.
-  threads::qos_nice_sync_process_clamp();
   call(uc);
-  threads::qos_nice_sync_process_clamp();
+  // Pick up cross-process bg_clamp transitions (e.g. runningboardd foreground/background)
+  // before returning to guest code; skipped outright when host QoS scheduling is inactive.
+  if (threads::g_qos_sched_active)
+    threads::qos_nice_sync_process_clamp_active(proc::bg_clamp_self());
   proc::stay_if_ending();
 }
 

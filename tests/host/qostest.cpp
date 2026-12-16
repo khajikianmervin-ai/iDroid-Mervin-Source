@@ -424,6 +424,20 @@ int main() {
     tbl.add(kResB, qos::kQosUtility);
     check(tbl.remove(qos::kQosOverrideResourceWildcard) == 0, "wildcard END decrements all active entries");
 
+    // Inline capacity (4) avoids heap allocation until a 5th distinct resource is active,
+    // and frees the spill array as soon as spilled entries drain.
+    for (uint64_t i = 1; i <= static_cast<uint64_t>(qos::ExplicitOverrideTable::kInlineCapacity); ++i)
+      tbl.add(i, qos::kQosUtility);
+    check(tbl.extra == nullptr && tbl.max_qos() == qos::kQosUtility,
+          "up to kInlineCapacity (4) distinct resources stay inline without allocating");
+    check(tbl.add(5, qos::kQosUserInteractive) == qos::kQosUserInteractive && tbl.extra != nullptr,
+          "5th distinct resource spills to heap array");
+    check(tbl.remove(5) == qos::kQosUtility && tbl.extra == nullptr,
+          "removing spilled entry frees heap array cleanly");
+    for (uint64_t i = 1; i <= static_cast<uint64_t>(qos::ExplicitOverrideTable::kInlineCapacity); ++i)
+      tbl.remove(i);
+    check(tbl.max_qos() == 0 && tbl.extra == nullptr, "draining inline entries returns to 0");
+
     // >16 distinct resources preserve exact resource identity, ignore unmatched END, and
     // recompute the exact remaining maximum on every END.
     for (uint64_t i = 1; i <= 16; ++i) tbl.add(i, qos::kQosUtility);

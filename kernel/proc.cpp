@@ -358,6 +358,7 @@ void init_first(int32_t pid) {
   p.bg_clamp.store(0, std::memory_order_relaxed);
   p.darwin_role.store(0, std::memory_order_relaxed);
   g_self = 0;
+  g_self_bg_clamp = &p.bg_clamp;
 }
 
 int32_t self_pid() { return self().pid; }
@@ -517,7 +518,7 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
     if (__atomic_load_n(&self().suspend_count, __ATOMIC_ACQUIRE) <= 0) break;
     shm::wait(&self().suspend_seq, seq, -1);
   }
-  threads::qos_nice_sync_process_clamp();
+  threads::qos_nice_sync_process_clamp(bg_clamp_self());
 
   ILOG(kLoad, "exec %s: dyld %#llx sp %#llx", resolved, (unsigned long long)dyld.entry,
        (unsigned long long)sp);
@@ -1166,6 +1167,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   // Child (or exec in place).
   if (!setexec) {
     g_self = pslot;
+    g_self_bg_clamp = &g->procs[pslot].bg_clamp;
     {
       shm::Hold h(g->lock);
       g->procs[pslot].host_pid = getpid();
@@ -1327,6 +1329,7 @@ trap::Sys fork() {
     return trap::Sys::ok(static_cast<uint64_t>(pid), 0);
   }
   g_self = pslot;
+  g_self_bg_clamp = &g->procs[pslot].bg_clamp;
   {
     shm::Hold h(g->lock);
     g->procs[pslot].host_pid = getpid();
@@ -2129,7 +2132,7 @@ void update_bg_bit(std::atomic<uint8_t>& mask, uint8_t bit, bool on) {
 }
 }  // namespace
 
-bool bg_clamp_self() { return g && self().bg_clamp.load(std::memory_order_relaxed) != 0; }
+const std::atomic<uint8_t>* g_self_bg_clamp = nullptr;
 
 int bg_clamp_of(int32_t pid) {
   if (!g) return 0;
