@@ -176,7 +176,8 @@ final class UpdateCheck {
         if (version == null || version.isEmpty()) throw new IOException("the latest release is not named");
         Release newer = null;
         if (compare(version, current) > 0) {
-            UpdateFeed.Entry e = kept(c, tag) == null ? null : kept(c, tag).entry;
+            Cached cached = kept(c, tag);
+            UpdateFeed.Entry e = cached == null ? null : cached.entry;
             if (e == null) {  // a new release: what the feed says of it is read once
                 FeedAnswer answer = feed(c, null, current);
                 e = answer == null ? null : answer.feed.of(tag);
