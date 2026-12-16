@@ -59,7 +59,10 @@ static std::mutex g_shm_cv_mtx;
 static std::condition_variable g_shm_cv;
 static std::atomic<uint64_t> g_lock_acquires{0};
 static std::atomic<int> g_locks_held{0};
+static std::atomic<int> g_quiesce_active{0};
 void* alloc(size_t n) { return calloc(1, n); }
+QuiesceGuard::QuiesceGuard() { g_quiesce_active.fetch_add(1, std::memory_order_relaxed); }
+QuiesceGuard::~QuiesceGuard() { g_quiesce_active.fetch_sub(1, std::memory_order_relaxed); }
 void Lock::lock() {
   std::unique_lock<std::mutex> lk(g_shm_cv_mtx);
   g_shm_cv.wait(lk, [&] { return s_.load(std::memory_order_relaxed) == 0; });
@@ -1119,6 +1122,19 @@ int main() {
       }
     }
 
+    auto unblock_fifo = [](const char* fifo_path) {
+      for (int i = 0; i < 2000; ++i) {
+        int wfd = open(fifo_path, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+        if (wfd >= 0) {
+          close(wfd);
+          return true;
+        }
+        if (errno != ENXIO) return false;
+        usleep(1000);
+      }
+      return false;
+    };
+
     // Blocking KV I/O on a FIFO must NOT hold g->lock: pages_for_gpu, lookup, create,
     // KV ops on another stripe, and drop_global must all complete while KV I/O is blocked.
     {
@@ -1148,25 +1164,13 @@ int main() {
           memcpy(&ram_alloc, ram_made.data() + 0x20, 8);
           memcpy(&kv_id, kv_made.data() + 0x18, 4);
 
-          auto unblock_fifo = [](const char* fifo_path) {
-            for (int i = 0; i < 2000; ++i) {
-              int wfd = open(fifo_path, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
-              if (wfd >= 0) {
-                close(wfd);
-                return true;
-              }
-              if (errno != ENXIO) return false;
-              usleep(1000);
-            }
-            return false;
-          };
-
           auto verify_unlocked_during = [&](uint32_t sel, const std::string& arg, const char* label) {
             alarm(30);
             char fifo_path[320];
             snprintf(fifo_path, sizeof fifo_path, "%s/ios-%u-kv", path::g_shm_dir, kv_id);
             unlink(fifo_path);
             if (mkfifo(fifo_path, 0600) != 0) {
+              alarm(0);
               check(false, label);
               return;
             }
@@ -1186,7 +1190,12 @@ int main() {
               return nullptr;
             };
             pthread_t th;
-            pthread_create(&th, nullptr, fn, &ba);
+            if (pthread_create(&th, nullptr, fn, &ba) != 0) {
+              unlink(fifo_path);
+              alarm(0);
+              check(false, label);
+              return;
+            }
 
             // Wait until the worker released g->lock (SurfacePin) and took kv_lock_for(kv_id).
             bool entered_kv = false;
@@ -1200,7 +1209,8 @@ int main() {
             }
             usleep(5000);
 
-            bool ops_ok = entered_kv && !ba.done.load(std::memory_order_acquire);
+            const bool quiesce_held = shm::g_quiesce_active.load(std::memory_order_relaxed) >= 1;
+            bool ops_ok = entered_kv && quiesce_held && !ba.done.load(std::memory_order_acquire);
             if (ops_ok) {
               uint64_t gpu_at = 0, gpu_len = 0;
               if (!iosurface::pages_for_gpu(ram_id, ram_pixels, ram_alloc, &gpu_at, &gpu_len)) ops_ok = false;
@@ -1232,7 +1242,8 @@ int main() {
             const bool unblocked = unblock_fifo(fifo_path);
             pthread_join(th, nullptr);
             alarm(0);
-            check(ops_ok && still_blocked && unblocked && ba.rc == 0, label);
+            const bool quiesce_released = shm::g_quiesce_active.load(std::memory_order_relaxed) == 0;
+            check(ops_ok && still_blocked && unblocked && ba.rc == 0 && quiesce_released, label);
           };
 
           verify_unlocked_during(10, make_key_arg(kv_id, "AnyKey"),
@@ -1269,61 +1280,254 @@ int main() {
       if (made.size() >= 0x1c) {
         uint32_t race_id = 0;
         memcpy(&race_id, made.data() + 0x18, 4);
+        const uint64_t rel[6] = {race_id};
         char fifo_path[320];
         snprintf(fifo_path, sizeof fifo_path, "%s/ios-%u-kv", path::g_shm_dir, race_id);
         unlink(fifo_path);
-        check(mkfifo(fifo_path, 0600) == 0, "create FIFO for drop_global vs KV race");
+        alarm(30);
+        const bool fifo_ok = mkfifo(fifo_path, 0600) == 0;
+        check(fifo_ok, "create FIFO for drop_global vs KV race");
+        if (!fifo_ok) {
+          alarm(0);
+          iosurface::trap(5, rel);
+        } else {
+          const uint64_t base_acq = shm::g_lock_acquires.load(std::memory_order_relaxed);
+          struct RaceArg {
+            std::string arg;
+            std::atomic<bool> done{false};
+            int32_t rc = -1;
+          } ra{make_set_one(race_id, "RaceK", "RaceV")};
+          auto fn = +[](void* vp) -> void* {
+            auto* a = static_cast<RaceArg*>(vp);
+            std::vector<uint64_t> lo;
+            std::vector<uint8_t> rep;
+            a->rc = iosurface::method(9, {}, a->arg, nullptr, lo, rep);
+            a->done.store(true, std::memory_order_release);
+            return nullptr;
+          };
+          pthread_t th;
+          const bool th_ok = pthread_create(&th, nullptr, fn, &ra) == 0;
+          if (!th_ok) {
+            unlink(fifo_path);
+            alarm(0);
+            iosurface::trap(5, rel);
+            check(false, "concurrent trap 5 defers cleanup until in-flight KV write finishes and unlinks ios-<id>-kv");
+          } else {
+            bool entered_kv = false;
+            for (int i = 0; i < 2000; ++i) {
+              if (shm::g_lock_acquires.load(std::memory_order_relaxed) >= base_acq + 2 &&
+                  shm::g_locks_held.load(std::memory_order_relaxed) >= 1) {
+                entered_kv = true;
+                break;
+              }
+              usleep(1000);
+            }
+            usleep(5000);
 
-        const uint64_t base_acq = shm::g_lock_acquires.load(std::memory_order_relaxed);
-        struct RaceArg {
-          std::string arg;
-          std::atomic<bool> done{false};
-          int32_t rc = -1;
-        } ra{make_set_one(race_id, "RaceK", "RaceV")};
-        auto fn = +[](void* vp) -> void* {
-          auto* a = static_cast<RaceArg*>(vp);
-          std::vector<uint64_t> lo;
-          std::vector<uint8_t> rep;
-          a->rc = iosurface::method(9, {}, a->arg, nullptr, lo, rep);
-          a->done.store(true, std::memory_order_release);
-          return nullptr;
-        };
-        pthread_t th;
-        pthread_create(&th, nullptr, fn, &ra);
+            constexpr uint64_t kNotFound = 0xe00002f0u;
+            const bool quiesce_held = shm::g_quiesce_active.load(std::memory_order_relaxed) >= 1;
+            const uint64_t trap_rc = iosurface::trap(5, rel);
+            const uint64_t dup_trap_rc = iosurface::trap(5, rel);
+            const uint64_t trap4_rc = iosurface::trap(4, rel);
+            const bool pinned_alive = access(fifo_path, F_OK) == 0 && !ra.done.load(std::memory_order_acquire);
 
-        bool entered_kv = false;
-        for (int i = 0; i < 2000; ++i) {
-          if (shm::g_lock_acquires.load(std::memory_order_relaxed) >= base_acq + 2 &&
-              shm::g_locks_held.load(std::memory_order_relaxed) >= 1) {
-            entered_kv = true;
-            break;
+            const bool unblocked = unblock_fifo(fifo_path);
+            pthread_join(th, nullptr);
+            alarm(0);
+
+            const bool quiesce_released = shm::g_quiesce_active.load(std::memory_order_relaxed) == 0;
+            const bool gone_after =
+                iosurface::method(4, {race_id}, "", nullptr, out, looked) == static_cast<int32_t>(0xe00002f0);
+            const bool kv_cleaned = access(fifo_path, F_OK) != 0 && errno == ENOENT;
+            check(entered_kv && quiesce_held && quiesce_released && trap_rc == 0 && dup_trap_rc == kNotFound &&
+                      trap4_rc == kNotFound && pinned_alive && unblocked && ra.rc == 0 && gone_after && kv_cleaned,
+                  "concurrent trap 5 defers cleanup until in-flight KV write finishes and unlinks ios-<id>-kv");
           }
-          usleep(1000);
         }
-        usleep(5000);
+      }
+    }
 
-        const uint64_t rel[6] = {race_id};
-        const uint64_t trap_rc = iosurface::trap(5, rel);
-        const bool pinned_alive = access(fifo_path, F_OK) == 0 && !ra.done.load(std::memory_order_acquire);
+    // When a surviving reference (such as a Mach port) retains the surface, detaching the
+    // writer's last local mapping while selector 9 is blocked in KV I/O must still publish
+    // kStAttachSeed and kStAttachSize onto the shared state page for surviving clients.
+    {
+      iosurface::Props p{};
+      p.width = p.height = 16;
+      p.pixel_format = 0x42475241;
+      std::vector<uint64_t> out(1, 0);
+      std::vector<uint8_t> made, looked, rep;
+      check(iosurface::method(0, {}, "", &p, out, made) == 0 && made.size() >= 0x1c,
+            "create surface for surviving-port KV publish race check");
+      if (made.size() >= 0x1c) {
+        uint64_t st0 = 0;
+        uint32_t sid = 0;
+        memcpy(&st0, made.data() + 0x08, 8);
+        memcpy(&sid, made.data() + 0x18, 4);
+        const uint64_t rel[6] = {sid};
+        uint32_t seed_before = 0, size_before = 0;
+        const bool init_ok =
+            iosurface::method(9, {}, make_set_one(sid, "Init", "Old"), nullptr, out, rep) == 0 && rep.size() == 4;
+        if (st0) {
+          memcpy(&seed_before, reinterpret_cast<const uint8_t*>(st0 + 0x20), 4);
+          memcpy(&size_before, reinterpret_cast<const uint8_t*>(st0 + 0x28), 4);
+        }
+        ipc::g_next_port = 11;
+        const bool port_ok = iosurface::method(35, {sid}, "", nullptr, out, looked) == 0 && out[0] == 11;
+        ipc::g_next_port = 0;
+        check(init_ok && seed_before == 3 && size_before > 0 && port_ok,
+              "seed baseline attachment and retain port reference");
 
-        bool unblocked = false;
-        for (int i = 0; i < 2000; ++i) {
-          int wfd = open(fifo_path, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
-          if (wfd >= 0) {
-            close(wfd);
-            unblocked = true;
-            break;
+        if (!port_ok) {
+          iosurface::trap(5, rel);
+        } else {
+          char fifo_path[320];
+          snprintf(fifo_path, sizeof fifo_path, "%s/ios-%u-kv", path::g_shm_dir, sid);
+          unlink(fifo_path);
+          alarm(30);
+          const bool fifo_ok = mkfifo(fifo_path, 0600) == 0;
+          check(fifo_ok, "create FIFO for surviving-port KV publish race");
+          if (!fifo_ok) {
+            alarm(0);
+            iosurface::trap(5, rel);
+            iosurface::port_gone(sid);
+          } else {
+            const uint64_t base_acq = shm::g_lock_acquires.load(std::memory_order_relaxed);
+            struct PublishArg {
+              std::string arg;
+              std::atomic<bool> done{false};
+              int32_t rc = -1;
+              uint32_t seed = 0;
+            } pa{make_set_one(sid, "SurviveK", "SurviveValueLong")};
+            auto fn = +[](void* vp) -> void* {
+              auto* a = static_cast<PublishArg*>(vp);
+              std::vector<uint64_t> lo;
+              std::vector<uint8_t> lrep;
+              a->rc = iosurface::method(9, {}, a->arg, nullptr, lo, lrep);
+              if (lrep.size() == 4) memcpy(&a->seed, lrep.data(), 4);
+              a->done.store(true, std::memory_order_release);
+              return nullptr;
+            };
+            pthread_t th;
+            const bool th_ok = pthread_create(&th, nullptr, fn, &pa) == 0;
+            if (!th_ok) {
+              unlink(fifo_path);
+              alarm(0);
+              iosurface::trap(5, rel);
+              iosurface::port_gone(sid);
+              check(false, "detached writer still publishes kStAttachSeed and kStAttachSize to surviving clients");
+            } else {
+              bool entered_kv = false;
+              for (int i = 0; i < 2000; ++i) {
+                if (shm::g_lock_acquires.load(std::memory_order_relaxed) >= base_acq + 2 &&
+                    shm::g_locks_held.load(std::memory_order_relaxed) >= 1) {
+                  entered_kv = true;
+                  break;
+                }
+                usleep(1000);
+              }
+              usleep(5000);
+
+              constexpr uint64_t kNotFound = 0xe00002f0u;
+              const uint64_t trap_rc = iosurface::trap(5, rel);
+              const uint64_t dup_trap_rc = iosurface::trap(5, rel);
+              const uint64_t trap4_rc = iosurface::trap(4, rel);
+              const bool pinned_alive = access(fifo_path, F_OK) == 0 && !pa.done.load(std::memory_order_acquire);
+
+              const bool unblocked = unblock_fifo(fifo_path);
+              pthread_join(th, nullptr);
+              alarm(0);
+
+              looked.clear();
+              const bool relooked = iosurface::method(4, {sid}, "", nullptr, out, looked) == 0 && looked.size() >= 0x1c;
+              uint64_t st2 = 0;
+              uint32_t seed_after = 0, size_after = 0;
+              if (relooked) {
+                memcpy(&st2, looked.data() + 0x08, 8);
+                if (st2) {
+                  memcpy(&seed_after, reinterpret_cast<const uint8_t*>(st2 + 0x20), 4);
+                  memcpy(&size_after, reinterpret_cast<const uint8_t*>(st2 + 0x28), 4);
+                }
+              }
+              std::vector<uint8_t> all_rep, one_rep;
+              const bool read_all = iosurface::method(10, {}, make_key_arg(sid, ""), nullptr, out, all_rep) == 0 &&
+                                    all_rep.size() > 12;
+              const bool read_one =
+                  iosurface::method(10, {}, make_key_arg(sid, "SurviveK"), nullptr, out, one_rep) == 0 &&
+                  reply_has(one_rep, "SurviveValueLong");
+              uint32_t reply_seed = 0;
+              if (one_rep.size() >= 4) memcpy(&reply_seed, one_rep.data(), 4);
+              check(entered_kv && trap_rc == 0 && dup_trap_rc == kNotFound && trap4_rc == kNotFound && pinned_alive &&
+                        unblocked && pa.rc == 0 && pa.seed == seed_before + 2 && relooked && seed_after == pa.seed &&
+                        read_all && size_after == all_rep.size() - 12 && size_after != size_before && read_one &&
+                        reply_seed == pa.seed,
+                    "detached writer still publishes kStAttachSeed and kStAttachSize to surviving clients");
+
+              // Also verify a KV write/remove with no local mapping at all (only the surviving
+              // port ref) updates kStAttachSeed and kStAttachSize via the state-page fallback.
+              if (relooked) {
+                const bool dropped_local = iosurface::trap(5, rel) == 0;
+                rep.clear();
+                const bool set_nolocal =
+                    iosurface::method(9, {}, make_set_one(sid, "NoLocalK", "NoLocalVal"), nullptr, out, rep) == 0 &&
+                    rep.size() == 4;
+                uint32_t nolocal_seed = 0;
+                if (set_nolocal) memcpy(&nolocal_seed, rep.data(), 4);
+                looked.clear();
+                const bool relooked2 =
+                    iosurface::method(4, {sid}, "", nullptr, out, looked) == 0 && looked.size() >= 0x1c;
+                uint64_t st3 = 0;
+                uint32_t seed3 = 0, size3 = 0;
+                if (relooked2) {
+                  memcpy(&st3, looked.data() + 0x08, 8);
+                  if (st3) {
+                    memcpy(&seed3, reinterpret_cast<const uint8_t*>(st3 + 0x20), 4);
+                    memcpy(&size3, reinterpret_cast<const uint8_t*>(st3 + 0x28), 4);
+                  }
+                }
+                all_rep.clear();
+                one_rep.clear();
+                const bool read_all2 =
+                    iosurface::method(10, {}, make_key_arg(sid, ""), nullptr, out, all_rep) == 0 && all_rep.size() > 12;
+                const bool read_one2 =
+                    iosurface::method(10, {}, make_key_arg(sid, "NoLocalK"), nullptr, out, one_rep) == 0 &&
+                    reply_has(one_rep, "NoLocalVal");
+                check(dropped_local && set_nolocal && nolocal_seed == seed_after + 2 && relooked2 &&
+                          seed3 == nolocal_seed && read_all2 && size3 == all_rep.size() - 12 && read_one2,
+                      "unmapped writer publishes kStAttachSeed and kStAttachSize via state-page fallback");
+                if (relooked2) {
+                  const bool dropped_local2 = iosurface::trap(5, rel) == 0;
+                  rep.clear();
+                  const bool rm_nolocal =
+                      iosurface::method(11, {}, make_key_arg(sid, "NoLocalK"), nullptr, out, rep) == 0 &&
+                      rep.size() == 4;
+                  uint32_t rm_seed = 0;
+                  if (rm_nolocal) memcpy(&rm_seed, rep.data(), 4);
+                  looked.clear();
+                  const bool relooked3 =
+                      iosurface::method(4, {sid}, "", nullptr, out, looked) == 0 && looked.size() >= 0x1c;
+                  uint64_t st4 = 0;
+                  uint32_t seed4 = 0, size4 = 0;
+                  if (relooked3) {
+                    memcpy(&st4, looked.data() + 0x08, 8);
+                    if (st4) {
+                      memcpy(&seed4, reinterpret_cast<const uint8_t*>(st4 + 0x20), 4);
+                      memcpy(&size4, reinterpret_cast<const uint8_t*>(st4 + 0x28), 4);
+                    }
+                    iosurface::trap(5, rel);
+                  }
+                  check(dropped_local2 && rm_nolocal && rm_seed == seed3 + 2 && relooked3 && seed4 == rm_seed &&
+                            size4 == size_after,
+                        "unmapped remove_value updates kStAttachSeed and kStAttachSize via state-page fallback");
+                }
+              }
+              iosurface::port_gone(sid);
+              const bool gone_final =
+                  iosurface::method(4, {sid}, "", nullptr, out, looked) == static_cast<int32_t>(0xe00002f0);
+              const bool kv_gone = access(fifo_path, F_OK) != 0 && errno == ENOENT;
+              check(gone_final && kv_gone, "releasing final surviving port cleans up surface and KV file");
+            }
           }
-          if (errno != ENXIO) break;
-          usleep(1000);
         }
-        pthread_join(th, nullptr);
-
-        const bool gone_after =
-            iosurface::method(4, {race_id}, "", nullptr, out, looked) == static_cast<int32_t>(0xe00002f0);
-        const bool kv_cleaned = access(fifo_path, F_OK) != 0 && errno == ENOENT;
-        check(entered_kv && trap_rc == 0 && pinned_alive && unblocked && ra.rc == 0 && gone_after && kv_cleaned,
-              "concurrent trap 5 defers cleanup until in-flight KV write finishes and unlinks ios-<id>-kv");
       }
     }
     check(rmdir(path::g_shm_dir) == 0, "surface release cleans up ios-<id> and ios-<id>-kv");

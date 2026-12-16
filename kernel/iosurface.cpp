@@ -90,6 +90,7 @@ struct Local {
   uint32_t id;
   uint64_t addr, len;
   int refs;
+  uint32_t busy;  // in-flight KV ops retaining this mapping across a concurrent detach
   bool in_ram;
   uint64_t ram_at;
 };
@@ -446,7 +447,7 @@ bool ram_room(uint64_t len, uint64_t size, uint64_t* at) {
 bool local(uint32_t id, Local* out) {
   std::lock_guard<std::mutex> hold(g_local_lock);
   for (auto& l : g_local)
-    if (l.id == id) { *out = l; return true; }
+    if (l.id == id && l.refs > 0) { *out = l; return true; }
   return false;
 }
 
@@ -523,7 +524,7 @@ bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_r
     return false;
   }
   memobj::bump_maps_gen();
-  g_local.push_back({id, addr, len, 1, in_ram, ram_at});
+  g_local.push_back({id, addr, len, 1, 0, in_ram, ram_at});
   *out = g_local.back();
   return true;
 }
@@ -531,13 +532,36 @@ bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_r
 bool detach(uint32_t id) {
   std::lock_guard<std::mutex> hold(g_local_lock);
   for (size_t i = 0; i < g_local.size(); ++i) {
-    if (g_local[i].id != id) continue;
-    if (--g_local[i].refs > 0) return true;
+    if (g_local[i].id != id || g_local[i].refs <= 0) continue;
+    if (--g_local[i].refs > 0 || g_local[i].busy > 0) return true;
     vm::release(g_local[i].addr, g_local[i].len);
     g_local.erase(g_local.begin() + static_cast<long>(i));
     return true;
   }
   return false;
+}
+
+uint64_t pin_local(uint32_t id) {
+  std::lock_guard<std::mutex> hold(g_local_lock);
+  for (auto& l : g_local) {
+    if (l.id != id) continue;
+    ++l.busy;
+    return l.addr;
+  }
+  return 0;
+}
+
+void unpin_local(uint32_t id) {
+  std::lock_guard<std::mutex> hold(g_local_lock);
+  for (size_t i = 0; i < g_local.size(); ++i) {
+    if (g_local[i].id != id) continue;
+    if (g_local[i].busy > 0) --g_local[i].busy;
+    if (g_local[i].refs <= 0 && g_local[i].busy == 0) {
+      vm::release(g_local[i].addr, g_local[i].len);
+      g_local.erase(g_local.begin() + static_cast<long>(i));
+    }
+    return;
+  }
 }
 
 void drop_global(uint32_t id) {
@@ -622,59 +646,102 @@ void reply(const Props& p, uint32_t id, const Local& l, std::vector<uint8_t>& ou
   }
 }
 
-std::atomic<uint32_t>* word(const Local& l, uint64_t off) {
-  return reinterpret_cast<std::atomic<uint32_t>*>(l.addr + off);
+std::atomic<uint32_t>* word(uint64_t base, uint64_t off) {
+  return reinterpret_cast<std::atomic<uint32_t>*>(base + off);
 }
+
+std::atomic<uint32_t>* word(const Local& l, uint64_t off) { return word(l.addr, off); }
 
 shm::Lock& kv_lock_for(uint32_t id) {
   return g->kv_locks[id & (kKvLockStripes - 1)].lock;
 }
 
-// Pins a live surface's global refcount across KV file I/O so drop_global cannot unlink
-// ios-<id>-kv or recycle the slot while g->lock is released. Never construct or destroy
-// while holding a kv_locks stripe.
-struct SurfacePin {
-  uint32_t id;
-  bool pinned;
-  explicit SurfacePin(uint32_t id_) : id(id_), pinned(false) {
-    shm::Hold h(g->lock);
-    Surface* s = find(id);
-    if (s) {
-      s->refs++;
-      pinned = true;
+// Fallback state-page mapping when a KV op runs on a globally live surface that this
+// process has not mapped locally (or detached just before SurfacePin took g_local_lock).
+void* map_state_page(uint32_t id, bool in_ram, uint64_t ram_at) {
+  int fd = -1;
+  uint64_t off = 0;
+  if (in_ram) {
+    uint64_t ram_size = 0;
+    if (!gpu::surface_ram(&fd, &ram_size) || ram_at > ram_size || kStatePage > ram_size - ram_at) return nullptr;
+    off = ram_at;
+  } else {
+    char f[path::kMax + 64];
+    file_of(id, f, sizeof f);
+    fd = open(f, O_RDWR | O_CLOEXEC);
+    if (fd < 0) return nullptr;
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || st.st_size < static_cast<off_t>(kStatePage)) {
+      close(fd);
+      return nullptr;
     }
   }
+  void* p = mmap(nullptr, kStatePage, PROT_READ | PROT_WRITE, MAP_SHARED, fd, static_cast<off_t>(off));
+  if (!in_ram) close(fd);
+  return p == MAP_FAILED ? nullptr : p;
+}
+
+// Pins a live surface's global refcount and shared state page across KV file I/O so
+// drop_global cannot unlink ios-<id>-kv or recycle the slot, and a concurrent detach
+// cannot unmap the state page before attachment metadata is published. QuiesceGuard
+// stays active until drop_global finishes so an exiting sibling cannot park this thread
+// on unlock and leak s->refs. Never construct or destroy while holding a kv_locks stripe.
+struct SurfacePin {
+  shm::QuiesceGuard quiesce;
+  uint32_t id;
+  bool pinned;
+  bool local_pinned;
+  uint64_t state_addr;
+  void* temp_state;
+
+  explicit SurfacePin(uint32_t id_)
+      : id(id_), pinned(false), local_pinned(false), state_addr(0), temp_state(nullptr) {
+    bool in_ram = false;
+    uint64_t ram_at = 0;
+    {
+      shm::Hold h(g->lock);
+      Surface* s = find(id);
+      if (s) {
+        s->refs++;
+        pinned = true;
+        in_ram = s->in_ram;
+        ram_at = s->ram_at;
+      }
+    }
+    if (!pinned) return;
+    state_addr = pin_local(id);
+    if (state_addr) {
+      local_pinned = true;
+    } else {
+      temp_state = map_state_page(id, in_ram, ram_at);
+      state_addr = reinterpret_cast<uint64_t>(temp_state);
+    }
+  }
+
   ~SurfacePin() {
+    if (local_pinned) unpin_local(id);
+    else if (temp_state) munmap(temp_state, kStatePage);
     if (pinned) drop_global(id);
   }
+
+  uint32_t bump_attach_state(uint32_t size) const {
+    if (!state_addr) return 3;
+    uint32_t cur = word(state_addr, kStAttachSeed)->load();
+    uint32_t seed = (cur | 1u) + 2u;
+    word(state_addr, kStAttachSize)->store(size);
+    word(state_addr, kStAttachSeed)->store(seed);
+    return seed;
+  }
+
+  uint32_t read_attach_seed() const {
+    if (!state_addr) return 3;
+    uint32_t s = word(state_addr, kStAttachSeed)->load();
+    return s ? s : 3;
+  }
+
   SurfacePin(const SurfacePin&) = delete;
   SurfacePin& operator=(const SurfacePin&) = delete;
 };
-
-// State-page attachment metadata updates hold g_local_lock so a concurrent detach cannot
-// unmap the state page underneath the store. Lock order: kv_locks -> g_local_lock.
-uint32_t bump_attach_state(uint32_t id, uint32_t size) {
-  std::lock_guard<std::mutex> hold(g_local_lock);
-  for (const auto& l : g_local) {
-    if (l.id != id) continue;
-    uint32_t cur = word(l, kStAttachSeed)->load();
-    uint32_t seed = (cur | 1u) + 2u;
-    word(l, kStAttachSize)->store(size);
-    word(l, kStAttachSeed)->store(seed);
-    return seed;
-  }
-  return 3;
-}
-
-uint32_t read_attach_seed(uint32_t id) {
-  std::lock_guard<std::mutex> hold(g_local_lock);
-  for (const auto& l : g_local) {
-    if (l.id != id) continue;
-    uint32_t s = word(l, kStAttachSeed)->load();
-    return s ? s : 3;
-  }
-  return 3;
-}
 
 int32_t lookup(uint32_t id, std::vector<uint8_t>& out) {
   Props p;
@@ -891,6 +958,14 @@ void reset() {
 void reset_after_fork() {
   // Held, perhaps, by a thread of the parent's that is not here.
   new (&g_local_lock) std::mutex();
+  for (size_t i = g_local.size(); i > 0; --i) {
+    Local& l = g_local[i - 1];
+    l.busy = 0;
+    if (l.refs <= 0) {
+      vm::release(l.addr, l.len);
+      g_local.erase(g_local.begin() + static_cast<long>(i - 1));
+    }
+  }
   g_fails_logged = 0;
   g_fallbacks_logged = 0;
 }
@@ -1067,7 +1142,7 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
         std::vector<uint8_t> dict_blob;
         oss_build_dict(entries, dict_blob);
         if (!kv_save(id, entries)) return kIOReturnNoMemory;
-        seed = bump_attach_state(id, static_cast<uint32_t>(dict_blob.size()));
+        seed = pin.bump_attach_state(static_cast<uint32_t>(dict_blob.size()));
       }
       struct_out.resize(4);
       memcpy(struct_out.data(), &seed, 4);
@@ -1086,7 +1161,7 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
         SurfacePin pin(id);
         if (!pin.pinned) return kIOReturnNotFound;
         shm::Hold kh(kv_lock_for(id));
-        seed = read_attach_seed(id);
+        seed = pin.read_attach_seed();
         if (kv_load(id, entries) == KvLoadStatus::kError) return kIOReturnNoMemory;
       }
       std::vector<uint8_t> payload;
@@ -1133,7 +1208,7 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
           dict_size = static_cast<uint32_t>(dict_blob.size());
         }
         if (!kv_save(id, entries)) return kIOReturnNoMemory;
-        seed = bump_attach_state(id, dict_size);
+        seed = pin.bump_attach_state(dict_size);
       }
       struct_out.resize(4);
       memcpy(struct_out.data(), &seed, 4);
