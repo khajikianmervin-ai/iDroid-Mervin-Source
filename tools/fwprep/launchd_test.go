@@ -163,7 +163,7 @@ func TestDNSJob(t *testing.T) {
 // and Find My services, v17 bookassetd, v18 the Wallet and Screen Time widgets' data
 // services, and v19 dmd (which ScreenTimeAgent connects to).
 func TestJobRepruneOldRoot(t *testing.T) {
-	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", "p1-2-v16\n", "p1-2-v17\n", "p1-2-v18\n", "p1-2-v19\n", "p1-2-v20\n", "p1-2-v21\n", ""} {
+	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", "p1-2-v16\n", "p1-2-v17\n", "p1-2-v18\n", "p1-2-v19\n", "p1-2-v20\n", "p1-2-v21\n", "p1-2-v22\n", ""} {
 		name := strings.TrimSpace(stamp)
 		if name == "" {
 			name = "unstamped"
@@ -237,6 +237,9 @@ func repruneRoot(t *testing.T, stamp string, fresh bool) {
 	const fairplay = "com.apple.fairplayd.A2"
 	original[jobKey(fairplay)] = map[string]any{
 		"Label": fairplay, "MachServices": map[string]any{"com.apple.fairplayd.versioned": true}}
+	const lskdd = "com.apple.lskdd"
+	original[jobKey(lskdd)] = map[string]any{
+		"Label": lskdd, "MachServices": map[string]any{"com.apple.lskdd.xpc": true}}
 	const poster = "/System/Library/ExtensionKit/Extensions/CollectionsPoster.appex"
 	cache := filepath.Join(xpc, "launchd.plist")
 	firmware := map[string]any{
@@ -296,6 +299,9 @@ func repruneRoot(t *testing.T, stamp string, fresh bool) {
 	if jobs[jobKey(fairplay)] != nil {
 		t.Error("fairplayd.A2 still holds its Mach services")
 	}
+	if jobs[jobKey(lskdd)] != nil {
+		t.Error("lskdd still holds its Mach services")
+	}
 	if _, ok := doc["AppExtensions"].(map[string]any)[poster]; !ok {
 		t.Error("poster extension still pruned")
 	}
@@ -314,6 +320,9 @@ func repruneRoot(t *testing.T, stamp string, fresh bool) {
 	}
 	if disabled[fairplay] != true {
 		t.Error("fairplayd.A2 not in disabled.plist")
+	}
+	if disabled[lskdd] != true {
+		t.Error("lskdd not in disabled.plist")
 	}
 	if !fresh && disabled["com.example.kept"] != true {
 		t.Error("unrelated disabled override was lost")
@@ -834,6 +843,71 @@ func TestBookassetdReenabled(t *testing.T) {
 		if _, present := job[eager]; present {
 			t.Errorf("%s kept eager key %s after prune", label, eager)
 		}
+	}
+}
+
+// lskdd relies on SEP FairPlay and crash-loops without it, so it stays disabled and stripped
+// from launchd.plist so launchd never holds com.apple.lskdd.xpc open.
+func TestLskddDisabled(t *testing.T) {
+	const label = "com.apple.lskdd"
+	found := false
+	for _, l := range launchdDisabledLabels {
+		if l == label {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("%s missing from launchdDisabledLabels", label)
+	}
+
+	root := t.TempDir()
+	xpc := filepath.Join(root, "System/Library/xpc")
+	if err := os.MkdirAll(xpc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const key = "/System/Library/LaunchDaemons/com.apple.lskdd.plist"
+	cache := filepath.Join(xpc, "launchd.plist")
+	if err := writePlist(cache, map[string]any{
+		"LaunchDaemons": map[string]any{
+			key: map[string]any{
+				"Label":        label,
+				"MachServices": map[string]any{"com.apple.lskdd.xpc": true},
+			},
+		},
+		"AppExtensions": map[string]any{},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := pruneLaunchdCache(root); err != nil {
+		t.Fatalf("pruneLaunchdCache: %v", err)
+	}
+	raw, err := os.ReadFile(cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if _, err := plist.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc["LaunchDaemons"].(map[string]any)[key] != nil {
+		t.Errorf("%s was not stripped from launchd.plist", label)
+	}
+
+	db := filepath.Join(root, "private/var/db/com.apple.xpc.launchd")
+	if err := disableDaemons(db, false); err != nil {
+		t.Fatalf("disableDaemons: %v", err)
+	}
+	raw, err = os.ReadFile(filepath.Join(db, "disabled.plist"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var disabled map[string]any
+	if _, err := plist.Unmarshal(raw, &disabled); err != nil {
+		t.Fatal(err)
+	}
+	if disabled[label] != true {
+		t.Errorf("%s not marked disabled in disabled.plist", label)
 	}
 }
 
