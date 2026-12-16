@@ -80,6 +80,7 @@ HOST_TESTS="
   fchmodexttest
   displayrefreshtest
   displaygatetest
+  gpuexittest
 "
 
 have_prebuilt_tests() {
@@ -139,7 +140,7 @@ if [ -x "$CXX" ]; then
   # Compile each shared kernel source once in parallel, then build all host tests in parallel.
   # --gc-sections: each test calls into the kernel's own files and drops what it does not use.
   KFLAGS="--target=aarch64-linux-android33 -std=gnu++20 -O2 -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections -pthread"
-  for k in bsd_aio bsd_fd bsd_fs bsd_lock bsd_net commpage counter cred darwin fileport hostlink \
+  for k in bsd_aio bsd_fd bsd_fs bsd_lock bsd_net commpage counter cred darwin fileport gpu hostlink \
            identity iokit iosurface ipc kevent log memobj mig path proc scaler sem sensors shm signals \
            torch vm wifi; do
     # shellcheck disable=SC2086
@@ -204,6 +205,7 @@ if [ -x "$CXX" ]; then
   link_test fchmodexttest  tests/host/fchmodexttest.cpp "$OBJ/bsd_fs.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/proc.o" "$OBJ/cred.o" "$OBJ/commpage.o"
   link_test displayrefreshtest tests/host/displayrefreshtest.cpp
   link_test displaygatetest tests/host/displaygatetest.cpp
+  link_test gpuexittest    tests/host/gpuexittest.cpp "$OBJ/gpu.o"
   wait_pool
   rm -rf "$OBJ"
 elif [ "$1" = build ] || [ "$TARGET" != local ]; then
@@ -396,6 +398,11 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/displaygatetest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
     tests/host/displaygatetest.cpp -o build/host/displaygatetest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/gpuexittest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/gpuexittest.cpp kernel/gpu.cpp -o build/host/gpuexittest
 fi
 # Exercise the native Linux workqueue and its guest upcall, with no firmware.
 if [ "$TARGET" = local ] && [ ! -x build/host/workqtest ]; then

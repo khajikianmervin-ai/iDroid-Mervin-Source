@@ -674,8 +674,10 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   trap::end_open_exec();
   ILOG(kLoad, "exec %s: fd0 %s", resolved, fcntl(0, F_GETFD) >= 0 ? "open" : "closed");
   bsd_aio::reset();
-  iosurface::reset();
+  // Disconnect the old image's GPU client and cached fds before resetting IOSurface
+  // tracking (matching reset_after_fork ordering).
   gpu::reset();
+  iosurface::reset();
   loader::reset_and_map_shared_cache(loader::shared_cache_dir());
   commpage::install();
   loader::Image exe;
@@ -828,6 +830,9 @@ void on_exit(int status) {
     // (SIGCHLD is posted by the parent's own reaping, once this child is really gone.)
     shm::wake_all(&g->events);
     torch::on_process_exit();
+    // Disconnect from gpu-host before task_destroy() drops IOSurface port refs so
+    // gpu::surface_gone() does not wait on this dying process's own GPU client.
+    gpu::reset_on_exit();
     ipc::task_destroy(self().task, self().pid);
     {
       shm::Hold h(g->lock);
@@ -1481,6 +1486,11 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     trap::reset_sync_after_fork();
     guest_signals_on_fork(current_thread());
     trap::necp_reset(trap::NecpReset::Spawn);
+  } else {
+    // Disconnect the GPU client and close its cached fds (low-range client sockets and
+    // g_region_fd, plus g_ram_fd when RLIMIT_NOFILE <= 2000) before file actions and
+    // CLOEXEC_DEFAULT can close or alias them.
+    gpu::reset();
   }
   // File actions.
   bool keep[1025] = {};

@@ -50,6 +50,8 @@ int32_t open(uint32_t type);
 void close(uint32_t type);
 // Forgets this process's context (exec: the address space is gone).
 void reset();
+// Disconnects this process's GPU client on exit and blocks later re-opens.
+void reset_on_exit();
 // Keep clientless socket ownership stable across the host fork, including calls in flight.
 void before_fork();
 void after_fork(bool child);

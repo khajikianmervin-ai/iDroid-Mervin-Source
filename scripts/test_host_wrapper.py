@@ -64,6 +64,7 @@ EXPECTED_HOST_ORDER = [
     "fchmodexttest",
     "displayrefreshtest",
     "displaygatetest",
+    "gpuexittest",
     "workqtest",
     "locktest",
 ]
