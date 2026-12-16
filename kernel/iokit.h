@@ -16,6 +16,10 @@ void init_input();
 extern uint32_t g_panel_width;
 extern uint32_t g_panel_height;
 extern uint32_t g_panel_ppi;
+// The second built-in panel (an iPhone Duo's inner one, the device tree's dispsec), where the
+// registry has a framebuffer for it: --panel2 WxH, or the identity's panel2 (0: its own).
+extern uint32_t g_panel2_width;
+extern uint32_t g_panel2_height;
 extern int g_touch_rotate;  // degrees (0, 90, 180, 270) applied to touch-as-trackpad deltas
 // --glass-lead US: how long before a frame is on the glass the display's frame info says it was
 // shown, in microseconds, in place of the lead the screen's compositor is measured to take
