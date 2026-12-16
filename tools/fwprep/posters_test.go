@@ -53,3 +53,54 @@ func TestQuarantineBrokenPosters(t *testing.T) {
 		}
 	}
 }
+
+func TestQuarantineKeepsEarlierBackupsAndGoesOn(t *testing.T) {
+	root := t.TempDir()
+	store := filepath.Join(root, "private/var/mobile/Library/Application Support",
+		"PRBPosterExtensionDataStore")
+	config := func(n, uuid string, descriptor bool) string {
+		dir := filepath.Join(store, n, "Extensions", clockPosterID, "configurations", uuid)
+		if err := os.MkdirAll(filepath.Join(dir, "versions/0"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, posterRoleFile), []byte(ambientPosterRole), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if descriptor { // a descriptor identifier that cannot be read: a directory
+			if err := os.MkdirAll(filepath.Join(dir, posterDescIDFile), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return dir
+	}
+
+	// The same UUID in two stores, and once more after a restore: three copies to keep.
+	config("60", "SAME", false)
+	config("61", "SAME", false)
+	if err := quarantineBrokenPosters(root); err != nil {
+		t.Fatal(err)
+	}
+	config("61", "SAME", false)
+	if err := quarantineBrokenPosters(root); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"SAME", "SAME.2", "SAME.3"} {
+		if _, err := os.Stat(filepath.Join(root, brokenPostersDir, name, posterRoleFile)); err != nil {
+			t.Errorf("backup %s missing: %v", name, err)
+		}
+	}
+
+	// One that cannot be read does not keep the next one in the store, and is reported.
+	bad := config("60", "A-UNREADABLE", true)
+	broken := config("61", "B-BROKEN", false)
+	err := quarantineBrokenPosters(root)
+	if err == nil {
+		t.Error("the unreadable configuration was not reported")
+	}
+	if _, statErr := os.Stat(broken); !os.IsNotExist(statErr) {
+		t.Errorf("a configuration after the failing one was left in the store: %v", statErr)
+	}
+	if _, statErr := os.Stat(bad); statErr != nil {
+		t.Errorf("the unreadable configuration was moved: %v", statErr)
+	}
+}

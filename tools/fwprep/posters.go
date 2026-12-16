@@ -3,6 +3,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -37,6 +38,9 @@ func quarantineBrokenPosters(root string) error {
 	if err != nil {
 		return err
 	}
+	// One configuration that cannot be read or moved must not leave the ones after it in the
+	// store, where PosterBoard would meet them at every boot: go on, and report all failures.
+	var failed []error
 	for _, rel := range found {
 		dir := filepath.Join(root, filepath.FromSlash(rel))
 		role, err := os.ReadFile(filepath.Join(dir, posterRoleFile))
@@ -52,13 +56,31 @@ func quarantineBrokenPosters(root string) error {
 			continue
 		}
 		if err != nil && !os.IsNotExist(err) {
-			return err
+			failed = append(failed, err)
+			continue
 		}
-		dst := filepath.Join(root, brokenPostersDir, filepath.Base(dir))
-		if err := moveReplace(dir, dst); err != nil {
-			return err
+		if err := moveAsideBrokenPoster(root, dir); err != nil {
+			failed = append(failed, err)
+			continue
 		}
 		fmt.Println("moved aside StandBy poster without a descriptor identifier:", filepath.Base(dir))
 	}
-	return nil
+	return errors.Join(failed...)
+}
+
+// moveAsideBrokenPoster keeps the configuration under its UUID in brokenPostersDir, or under
+// UUID.2, UUID.3, ... when that name is taken (the same UUID in another store, or a
+// configuration restored and quarantined again): an earlier copy is never replaced.
+func moveAsideBrokenPoster(root, dir string) error {
+	base := filepath.Join(root, brokenPostersDir, filepath.Base(dir))
+	dst := base
+	for n := 2; ; n++ {
+		if _, err := os.Lstat(dst); os.IsNotExist(err) {
+			break
+		} else if err != nil {
+			return err
+		}
+		dst = fmt.Sprintf("%s.%d", base, n)
+	}
+	return moveReplace(dir, dst)
 }
