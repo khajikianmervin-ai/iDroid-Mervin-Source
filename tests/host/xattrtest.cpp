@@ -199,6 +199,21 @@ int main() {
         "creation time through an O_PATH descriptor of an unlinked file");
   if (cfd >= 0) close(cfd);
   if (pfd >= 0) close(pfd);
+
+  // A directory opened with O_SYMLINK is an O_PATH descriptor; read without following
+  // (getattrlist's FSOPT_NOFOLLOW), it is still no link and keeps its creation time.
+  char bdir[512];
+  snprintf(bdir, sizeof bdir, "%s/born", dir);
+  mkdir(bdir, 0755);
+  int dfd = open(bdir, darwin::open_flags_to_linux(darwin::O_SYMLINK_, bdir));
+  sec = nsec = 0;
+  check(dfd >= 0 && fcntl(dfd, F_GETFL) & O_PATH, "O_SYMLINK opens a directory as O_PATH");
+  check(darwin::set_guest_crtime(bdir, -1, 1500000001, 8) == 0 &&
+            darwin::get_guest_crtime(nullptr, dfd, false, &sec, &nsec) && sec == 1500000001 && nsec == 8,
+        "creation time through a directory's O_PATH descriptor, not followed");
+  if (dfd >= 0) close(dfd);
+  rmdir(bdir);
+
   unlink(app);
   unlink(datafile);
   unlink(sealed);

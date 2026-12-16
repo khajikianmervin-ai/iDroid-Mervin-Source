@@ -102,7 +102,8 @@ uint32_t get_guest_flags(const char* host_path, int fd, bool follow = true);
 // date and refuses to move the finished file out without it reading back (inferred from its
 // failures, -3005, which this ends; the buffer it reads was not logged). get reads through
 // fd where one is given (host_path, or else fd's name, decides only whether to look), and
-// returns false where none was recorded (callers fall back to the change time).
+// returns false where none was recorded (callers fall back to the change time). follow
+// applies to host_path; an fd is read as the file it refers to.
 int set_guest_crtime(const char* host_path, int fd, int64_t sec, int64_t nsec, bool follow = true);
 bool get_guest_crtime(const char* host_path, int fd, bool follow, int64_t* sec, int64_t* nsec);
 // True when running a macOS guest whose immutable System trees carry SF_RESTRICTED.

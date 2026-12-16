@@ -121,4 +121,6 @@ beneath, the directory above: r=-1 errno=107
 beneath, from the root: r=-1 errno=107
 the creation time of a file to unlink: r=0 errno=0
 fstat of the unlinked file: creation 1500000000.000000007
+the creation time of a directory: r=0 errno=0
+a directory's O_SYMLINK descriptor, not followed: fgetattrlist 1500000000.000000007 fstat 1500000000.000000007
 end: reached

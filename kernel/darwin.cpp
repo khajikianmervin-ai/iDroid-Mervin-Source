@@ -237,8 +237,10 @@ bool get_guest_crtime(const char* host_path, int fd, bool follow, int64_t* sec, 
   if (fd >= 0) {
     n = fgetxattr(fd, kCrtimeAttr, v, sizeof v);
     // An O_PATH descriptor has no xattrs of its own (EBADF): its /proc/self/fd/N name leads
-    // to the same open file. (A link's, unfollowed, carries no user.* xattr.)
-    if (n < 0 && errno == EBADF && follow) {
+    // to the same open file. The descriptor's own type decides, not follow: O_SYMLINK opens a
+    // directory as O_PATH too, and only a link (which carries no user.* xattr) is skipped.
+    struct ::stat st;
+    if (n < 0 && errno == EBADF && fstat(fd, &st) == 0 && !S_ISLNK(st.st_mode)) {
       char proc[32];
       snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
       n = getxattr(proc, kCrtimeAttr, v, sizeof v);

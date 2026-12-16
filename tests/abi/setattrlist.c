@@ -445,6 +445,26 @@ int main(void) {
   else REC("fstat of the unlinked file", "creation %lld.%09ld", (long long)st.st_birthtimespec.tv_sec, st.st_birthtimespec.tv_nsec);
   close(gone);
 
+  // A directory's creation time read through an O_SYMLINK descriptor without following:
+  // the directory is no link, so its own is read.
+  mkdirat(g_dir, "born", 0755);
+  set_at("the creation time of a directory", "born", ATTR_CMN_CRTIME, &born, sizeof born, 0);
+  int born_fd = openat(g_dir, "born", O_SYMLINK);
+  struct attrlist cal = {0};
+  cal.bitmapcount = ATTR_BIT_MAP_COUNT;
+  cal.commonattr = ATTR_CMN_CRTIME;
+  struct {
+    uint32_t len;
+    struct timespec t;
+  } __attribute__((packed)) cout;
+  if (born_fd < 0 || fgetattrlist(born_fd, &cal, &cout, sizeof cout, FSOPT_NOFOLLOW) != 0 || fstat(born_fd, &st) != 0)
+    REC("a directory's O_SYMLINK descriptor, not followed", "errno=%d", errno);
+  else
+    REC("a directory's O_SYMLINK descriptor, not followed", "fgetattrlist %lld.%09ld fstat %lld.%09ld",
+        (long long)cout.t.tv_sec, cout.t.tv_nsec, (long long)st.st_birthtimespec.tv_sec, st.st_birthtimespec.tv_nsec);
+  if (born_fd >= 0) close(born_fd);
+  unlinkat(g_dir, "born", AT_REMOVEDIR);
+
   close(fd);
   unlinkat(g_dir, "sub/inner", 0);
   unlinkat(g_dir, "sublink", 0);
