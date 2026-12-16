@@ -19,8 +19,10 @@ inline constexpr uint32_t kHostPrivName = 0x303;
 inline constexpr uint32_t kClockName = 0x403;
 
 inline constexpr int kMaxTasks = 512;
-// Per-task cap on live Kind::kNormal receive ports for non-launchd tasks (pid != 1):
-// contains a leaking daemon to a quarter of the global port table instead of killing the system.
+// Per-task allocation threshold on live Kind::kNormal receive ports for non-launchd tasks
+// (pid != 1): enforced on port_allocate and port_construct so a leaking daemon gets
+// KERN_NO_SPACE instead of exhausting the global port table. Incoming MOVE_RECEIVE and
+// PORT_DESTROYED transfers still deliver above this threshold so in-flight rights are not lost.
 inline constexpr uint32_t kMaxTaskRecvPorts = 16384;
 void processor_set_counts(uint32_t& tasks, uint32_t& threads);
 bool port_space_basic_info(int t, uint32_t& table_size, uint32_t& inuse);

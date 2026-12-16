@@ -177,8 +177,8 @@ struct Task {
   bool fileports_pending;       // another task released a fileport we hold
   uint32_t owned;               // ports with owner_task == this task
   uint32_t owned_head;          // head of intrusive doubly-linked list of owned ports
-  uint32_t recv_ports;          // live Kind::kNormal ports with recv_task == this task
-  bool recv_limit_logged;       // per-task receive-port cap warning already logged
+  uint32_t recv_ports;          // live Kind::kNormal ports with recv_task == this task (incoming transfers may exceed kMaxTaskRecvPorts)
+  bool recv_limit_logged;       // per-task receive-port allocation threshold warning already logged
   char comm[17];                // basename of executable for diagnostics (p_comm)
   uint64_t reclaim_addr;        // guest VA of deferred reclamation ring (0 if none)
   uint64_t reclaim_size;        // mapped byte size of deferred reclamation ring
@@ -342,6 +342,9 @@ void set_recv_task(Port& p, int32_t new_task) {
   p.recv_task = new_task;
 }
 
+// Per-task allocation threshold enforced on port_allocate and port_construct.
+// Incoming MOVE_RECEIVE and PORT_DESTROYED transfers bypass this check so copyout
+// does not drop in-flight receive rights.
 bool check_recv_port_limit(int t) {
   if (t < 0 || t >= kMaxTasks) return false;
   Task& tk = g->tasks[t];
@@ -1038,6 +1041,8 @@ uint32_t insert_in(int t, uint32_t id, uint8_t right) {
   if (right == R_SEND) e->send_urefs++;
   else if (right == R_RECEIVE) {
     e->recv = true;
+    // Incoming MOVE_RECEIVE and PORT_DESTROYED transfers preserve delivery even at or
+    // above kMaxTaskRecvPorts; set_recv_task still counts them so local allocations stay blocked.
     set_recv_task(p, t);
     if (p.kind == Kind::kTimer && t == g_task) {
       if (g_ntimers < kTimerList) g_timers[g_ntimers++] = id;
@@ -1050,10 +1055,25 @@ uint32_t insert_in(int t, uint32_t id, uint8_t right) {
 }
 uint32_t insert(uint32_t id, uint8_t right) { return insert_in(g_task, id, right); }
 
-uint32_t insert_notify_prev(NotifyRef prev) {
-  if (!prev) return 0;
-  if (!notify_alive(prev)) return kDead;
-  return insert(prev.port, R_SEND_ONCE);
+// Returns the previous notification send-once right into the caller's namespace without
+// aborting when the name table is full (dead or null previous rights need no slot).
+bool try_insert_notify_prev(NotifyRef prev, uint32_t* out) {
+  if (!prev) {
+    *out = 0;
+    return true;
+  }
+  if (!notify_alive(prev)) {
+    *out = kDead;
+    return true;
+  }
+  uint32_t n = try_alloc_name_in(g_task);
+  if (!n) return false;
+  Entry* e = entry(n);
+  e->port = prev.port;
+  e->port_gen = prev.gen;
+  e->sonce = 1;
+  *out = n;
+  return true;
 }
 
 uint8_t result_type(uint32_t disposition) {
@@ -2814,13 +2834,14 @@ int port_request_notification(uint32_t name, int32_t msgid, uint32_t sync, uint3
     case 70: {  // NO_SENDERS
       if (!e->recv) return fail(17);
       Port& p = g->ports[e->port];
-      NotifyRef prev = p.ns_notify;
+      uint32_t prev_name = 0;
+      if (!try_insert_notify_prev(p.ns_notify, &prev_name)) return fail(3 /*KERN_NO_SPACE*/);
       p.ns_notify = nref;
       if (nref && p.srights == 0 && sync <= p.mscount) {
         p.ns_notify = {};
         notify(nref, 70, p.mscount);
       }
-      if (prev) *previous = insert_notify_prev(prev);
+      *previous = prev_name;
       return 0;
     }
     case 72:  // DEAD_NAME
@@ -2848,9 +2869,10 @@ int port_request_notification(uint32_t name, int32_t msgid, uint32_t sync, uint3
       if (!e->send_urefs && !e->recv && !e->sonce) return fail(17);
       {
         uint32_t idx = index_of(name);
-        NotifyRef prev = e->dn_notify;
+        uint32_t prev_name = 0;
+        if (!try_insert_notify_prev(e->dn_notify, &prev_name)) return fail(3 /*KERN_NO_SPACE*/);
         detach_dn_notify(g_task, idx, *e);
-        if (prev) *previous = insert_notify_prev(prev);
+        *previous = prev_name;
         if (nref) {
           if (msgid == 66 && sync) {
             notify(nref, 66, name);  // fires at once when armed with sync
@@ -2864,9 +2886,10 @@ int port_request_notification(uint32_t name, int32_t msgid, uint32_t sync, uint3
     case 69: {  // PORT_DESTROYED (on a receive right)
       if (!e->recv) return fail(17);
       Port& p = g->ports[e->port];
-      NotifyRef prev = p.pd_notify;
+      uint32_t prev_name = 0;
+      if (!try_insert_notify_prev(p.pd_notify, &prev_name)) return fail(3 /*KERN_NO_SPACE*/);
       p.pd_notify = nref;
-      if (prev) *previous = insert_notify_prev(prev);
+      *previous = prev_name;
       return 0;
     }
     case 74:

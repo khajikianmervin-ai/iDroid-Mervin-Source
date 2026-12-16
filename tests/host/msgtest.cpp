@@ -722,6 +722,145 @@ int main() {
           "cleanup PORT_DESTROYED test ports");
     check(ipc::port_space_basic_info(orig, tsz, inuse) && inuse == base_inuse,
           "PORT_DESTROYED previous tests restore inuse");
+
+    // Full-namespace PORT_DESTROYED (69) cancel and replace must return KERN_NO_SPACE
+    // instead of aborting, keep the existing registration intact, and dispose rejected
+    // incoming send-once rights cleanly.
+    const int32_t pid_full = 404;
+    int task_full = ipc::task_create_for_spawn(pid_full, orig);
+    check(task_full >= 0, "create task for full-namespace notification test");
+    if (task_full >= 0) {
+      ipc::become_task(task_full);
+      uint32_t ft = ipc::port_allocate(1);
+      uint32_t fnp1 = ipc::port_allocate(1);
+      uint32_t fnp2 = ipc::port_allocate(1);
+      uint32_t fnp3 = ipc::port_allocate(1);
+      prev = 0x1234u;
+      check(ipc::port_request_notification(ft, 69 /*PORT_DESTROYED*/, 0, fnp1, 21 /*MAKE_SEND_ONCE*/,
+                                           &prev) == 0 &&
+                prev == 0,
+            "full-namespace test arms initial PORT_DESTROYED on fnp1");
+      check(ipc::port_insert_right(fnp2, fnp2, 21 /*MAKE_SEND_ONCE*/) == 0,
+            "insert send-once right on fnp2 for MOVE_SEND_ONCE replace test");
+
+      // Exhaust the task's name table with dead names (no global Port table pressure).
+      uint32_t saved_dead[2] = {};
+      int saved_count = 0;
+      int dkr = 0;
+      while (true) {
+        dkr = -1;
+        uint32_t dn = ipc::port_allocate(4 /*DEAD_NAME*/, &dkr);
+        if (!dn) break;
+        if (saved_count < 2) saved_dead[saved_count++] = dn;
+      }
+      uint32_t full_inuse = 0;
+      check(dkr == 3 /*KERN_NO_SPACE*/ && saved_count == 2 &&
+                ipc::port_space_basic_info(task_full, tsz, full_inuse),
+            "dead-name fill exhausts task namespace with KERN_NO_SPACE");
+
+      // Cancel (notify == 0) while full fails with KERN_NO_SPACE and keeps fnp1 armed.
+      prev = 0x1234u;
+      check(ipc::port_request_notification(ft, 69, 0, 0, 18 /*MOVE_SEND_ONCE*/, &prev) ==
+                    3 /*KERN_NO_SPACE*/ &&
+                prev == 0,
+            "full-namespace PORT_DESTROYED cancel returns KERN_NO_SPACE without aborting");
+      check(ipc::receive_into(fnp1, 2, reinterpret_cast<uint64_t>(nbuf), sizeof nbuf, &nsz) ==
+                    ipc::MACH_RCV_TIMED_OUT &&
+                ipc::port_space_basic_info(task_full, tsz, inuse) && inuse == full_inuse,
+            "failed full-namespace PORT_DESTROYED cancel keeps fnp1 quiet and inuse intact");
+
+      // Replace (notify == fnp2, MAKE_SEND_ONCE) while full returns KERN_NO_SPACE and
+      // disposes the rejected incoming send-once right via MACH_NOTIFY_SEND_ONCE.
+      prev = 0x5678u;
+      check(ipc::port_request_notification(ft, 69, 0, fnp2, 21 /*MAKE_SEND_ONCE*/, &prev) ==
+                    3 /*KERN_NO_SPACE*/ &&
+                prev == 0,
+            "full-namespace PORT_DESTROYED replace (MAKE_SEND_ONCE) returns KERN_NO_SPACE");
+      check(ipc::receive_into(fnp2, 2, reinterpret_cast<uint64_t>(nbuf), sizeof nbuf, &nsz) == 0 &&
+                nsz >= 24 && (memcpy(&nid, nbuf + 20, 4), nid == 71 /*MACH_NOTIFY_SEND_ONCE*/),
+            "failed MAKE_SEND_ONCE PORT_DESTROYED replace disposes incoming right via SEND_ONCE");
+      check(ipc::receive_into(fnp2, 2, reinterpret_cast<uint64_t>(nbuf), sizeof nbuf, &nsz) ==
+                    ipc::MACH_RCV_TIMED_OUT &&
+                ipc::receive_into(fnp1, 2, reinterpret_cast<uint64_t>(nbuf), sizeof nbuf, &nsz) ==
+                    ipc::MACH_RCV_TIMED_OUT &&
+                ipc::port_space_basic_info(task_full, tsz, inuse) && inuse == full_inuse,
+            "failed MAKE_SEND_ONCE PORT_DESTROYED replace preserves fnp1 and leaks nothing");
+
+      // Replace (notify == fnp2, MOVE_SEND_ONCE on shared recv+sonce name) while full
+      // consumes and disposes the moved send-once right without leaking it.
+      prev = 0x9abcu;
+      uint32_t so_refs = 99;
+      check(ipc::port_request_notification(ft, 69, 0, fnp2, 18 /*MOVE_SEND_ONCE*/, &prev) ==
+                    3 /*KERN_NO_SPACE*/ &&
+                prev == 0,
+            "full-namespace PORT_DESTROYED replace (MOVE_SEND_ONCE) returns KERN_NO_SPACE");
+      check(ipc::port_get_refs(task_full, fnp2, 2 /*SEND_ONCE*/, &so_refs) == 0 && so_refs == 0,
+            "failed MOVE_SEND_ONCE PORT_DESTROYED replace consumed incoming send-once uref");
+      check(ipc::receive_into(fnp2, 2, reinterpret_cast<uint64_t>(nbuf), sizeof nbuf, &nsz) == 0 &&
+                nsz >= 24 && (memcpy(&nid, nbuf + 20, 4), nid == 71 /*MACH_NOTIFY_SEND_ONCE*/),
+            "failed MOVE_SEND_ONCE PORT_DESTROYED replace disposes incoming right via SEND_ONCE");
+      check(ipc::receive_into(fnp1, 2, reinterpret_cast<uint64_t>(nbuf), sizeof nbuf, &nsz) ==
+                ipc::MACH_RCV_TIMED_OUT,
+            "failed MOVE_SEND_ONCE PORT_DESTROYED replace preserves fnp1");
+
+      // Free space and destroy ft: the preserved fnp1 registration must still rescue ft.
+      check(ipc::port_deallocate(saved_dead[0]) == 0, "free one dead name in full task");
+      check(ipc::port_destruct(ft, 0, 0) == 0, "destroy ft with preserved PORT_DESTROYED");
+      uint8_t rbuf[96] = {};
+      uint32_t rsz = 0, rid = 0, rescued = 0;
+      check(ipc::receive_into(fnp1, 2, reinterpret_cast<uint64_t>(rbuf), sizeof rbuf, &rsz) == 0 &&
+                rsz >= 40 && (memcpy(&rid, rbuf + 20, 4), rid == 69 /*PORT_DESTROYED*/) &&
+                (memcpy(&rescued, rbuf + 28, 4), rescued != 0) &&
+                ipc::port_type(rescued, &type) == 0 && type == ipc::TYPE_RECEIVE,
+            "preserved PORT_DESTROYED still rescues ft to fnp1 after freeing space");
+      check(ipc::receive_into(fnp2, 2, reinterpret_cast<uint64_t>(nbuf), sizeof nbuf, &nsz) ==
+                ipc::MACH_RCV_TIMED_OUT,
+            "rejected fnp2 receives no stray PORT_DESTROYED rescue");
+
+      // Dead or null previous rights need no namespace slot, even when completely full.
+      prev = 0;
+      check(ipc::port_request_notification(rescued, 69, 0, fnp3, 21 /*MAKE_SEND_ONCE*/, &prev) == 0 &&
+                prev == 0,
+            "arm PORT_DESTROYED with fnp3 before dead-previous full-namespace check");
+      check(ipc::port_destruct(fnp3, 0, 0) == 0, "destroy fnp3 while armed");
+      while (ipc::port_allocate(4 /*DEAD_NAME*/, &dkr) != 0) {}
+      check(dkr == 3 /*KERN_NO_SPACE*/, "refill task namespace to capacity");
+      prev = 0;
+      check(ipc::port_request_notification(rescued, 69, 0, 0, 18, &prev) == 0 && prev == ~0u,
+            "full-namespace PORT_DESTROYED cancel with dead previous succeeds with MACH_PORT_DEAD");
+      prev = 0x5678u;
+      check(ipc::port_request_notification(rescued, 69, 0, 0, 18, &prev) == 0 && prev == 0,
+            "full-namespace PORT_DESTROYED cancel when unarmed succeeds with MACH_PORT_NULL");
+
+      // NO_SENDERS (70) and DEAD_NAME (72) share the same non-fatal previous-right path.
+      prev = 0;
+      check(ipc::port_request_notification(rescued, 70 /*NO_SENDERS*/, 1, fnp1, 21, &prev) == 0 &&
+                prev == 0,
+            "full-namespace initial NO_SENDERS arm succeeds without needing a slot");
+      prev = 0x1111u;
+      check(ipc::port_request_notification(rescued, 70 /*NO_SENDERS*/, 1, 0, 18, &prev) ==
+                    3 /*KERN_NO_SPACE*/ &&
+                prev == 0,
+            "full-namespace NO_SENDERS cancel returns KERN_NO_SPACE without aborting");
+      prev = 0;
+      check(ipc::port_request_notification(rescued, 72 /*DEAD_NAME*/, 0, fnp1, 21, &prev) == 0 &&
+                prev == 0,
+            "full-namespace initial DEAD_NAME arm succeeds without needing a slot");
+      prev = 0x2222u;
+      check(ipc::port_request_notification(rescued, 72 /*DEAD_NAME*/, 0, 0, 18, &prev) ==
+                    3 /*KERN_NO_SPACE*/ &&
+                prev == 0,
+            "full-namespace DEAD_NAME cancel returns KERN_NO_SPACE without aborting");
+      check(ipc::receive_into(fnp1, 2, reinterpret_cast<uint64_t>(nbuf), sizeof nbuf, &nsz) ==
+                ipc::MACH_RCV_TIMED_OUT,
+            "failed full-namespace NO_SENDERS/DEAD_NAME cancels keep fnp1 quiet");
+
+      ipc::become_task(orig);
+      ipc::task_destroy(task_full, pid_full);
+      check(ipc::pid_of_task(task_full) == -1 &&
+                ipc::port_space_basic_info(orig, tsz, inuse) && inuse == base_inuse,
+            "full-namespace notification task cleanup restores orig inuse");
+    }
   }
 
   // Per-task Kind::kNormal receive-port containment (kMaxTaskRecvPorts): non-pid-1 tasks hit
@@ -933,7 +1072,6 @@ int main() {
       check(ipc::port_destruct(a_ports[6], 0, 0) == 0,
             "task_a destroys port with PORT_DESTROYED rescue");
       refill_exact(a_ports[6], false, "PORT_DESTROYED rescue decremented task_a recv_ports by 1");
-      check(ipc::port_deallocate(a_to_b) == 0, "task_a drops b_bridge send right");
 
       // Verify task_b receives the rescued port and BOTH moved_b + rescued_b count toward task_b's cap.
       ipc::become_task(task_b);
@@ -953,14 +1091,86 @@ int main() {
       uint32_t b_over = ipc::port_allocate(1, &kr);
       check(fill_b_ok && b_over == 0 && kr == 3 /*KERN_NO_SPACE*/,
             "transferred and rescued receive rights count accurately toward receiver's cap");
-      check(ipc::port_destruct(rescued_b, 0, 0) == 0, "task_b destroys rescued port");
+
+      // 10a. Incoming MOVE_RECEIVE into task_b already at kMaxTaskRecvPorts still delivers
+      //      (recv_ports becomes kMaxTaskRecvPorts + 1), local allocations stay blocked, and
+      //      destroying two receive rights restores allocation headroom with zero drift.
+      ipc::become_task(task_a);
+      check(send_port_desc(a_to_b, a_ports[7], 16 /*MOVE_RECEIVE*/, 0x7004),
+            "task_a sends MOVE_RECEIVE to task_b already at kMaxTaskRecvPorts");
+      refill_exact(a_ports[7], false, "over-cap MOVE_RECEIVE decremented task_a recv_ports by 1");
+      check(ipc::port_deallocate(a_to_b) == 0, "task_a drops b_bridge send right");
+
+      ipc::become_task(task_b);
+      uint32_t moved_over_b = 0;
+      check(recv_port_desc(b_bridge, &got_id, &moved_over_b) && got_id == 0x7004 &&
+                ipc::port_type(moved_over_b, &type) == 0 && type == ipc::TYPE_RECEIVE,
+            "task_b at kMaxTaskRecvPorts preserves incoming MOVE_RECEIVE delivery");
       kr = -1;
-      uint32_t b_after = ipc::port_allocate(1, &kr);
+      int kr_c = -1;
+      check(ipc::port_allocate(1, &kr) == 0 && kr == 3 /*KERN_NO_SPACE*/ &&
+                ipc::port_construct(0, 0, &kr_c) == 0 && kr_c == 3 /*KERN_NO_SPACE*/,
+            "local allocations remain blocked at kMaxTaskRecvPorts + 1 after MOVE_RECEIVE");
+      check(ipc::port_destruct(moved_over_b, 0, 0) == 0,
+            "task_b destroys first receive right from kMaxTaskRecvPorts + 1");
+      kr = -1;
+      check(ipc::port_allocate(1, &kr) == 0 && kr == 3 /*KERN_NO_SPACE*/,
+            "destroying one port from kMaxTaskRecvPorts + 1 returns to exact threshold");
+      check(ipc::port_destruct(rescued_b, 0, 0) == 0,
+            "task_b destroys second receive right to restore allocation headroom");
+      kr = -1;
+      uint32_t b_after1 = ipc::port_allocate(1, &kr);
       int kr2 = -1;
       uint32_t b_over2 = ipc::port_allocate(1, &kr2);
-      check(b_after != 0 && kr == 0 && b_over2 == 0 && kr2 == 3 /*KERN_NO_SPACE*/,
-            "destroying rescued port frees exactly 1 slot in receiver");
-      check(ipc::port_destruct(moved_b, 0, 0) == 0 && ipc::port_destruct(b_after, 0, 0) == 0 &&
+      check(b_after1 != 0 && kr == 0 && b_over2 == 0 && kr2 == 3 /*KERN_NO_SPACE*/,
+            "destroying two receive rights after over-cap MOVE_RECEIVE restores 1 slot with zero drift");
+
+      // 10b. Incoming PORT_DESTROYED rescue into task_b already at kMaxTaskRecvPorts also
+      //      preserves delivery and exact recv_ports accounting.
+      ipc::become_task(task_a);
+      check(ipc::special_port_set(task_b, 4, a_ports[8]) == 0, "publish a_ports[8] to task_b");
+      ipc::become_task(task_b);
+      uint32_t b_to_a8 = 0;
+      check(ipc::special_port_get(task_b, 4, &b_to_a8) == 0 && b_to_a8 != 0 &&
+                ipc::special_port_set(task_b, 4, 0) == 0,
+            "task_b retrieves send right to a_ports[8]");
+      check(send_port_desc(b_to_a8, b_pd, 21 /*MAKE_SEND_ONCE*/, 0x7005),
+            "task_b sends MAKE_SEND_ONCE of b_pd to task_a for over-cap rescue");
+      check(ipc::port_deallocate(b_to_a8) == 0, "task_b drops send right to a_ports[8]");
+      ipc::become_task(task_a);
+      uint32_t a_pd_so2 = 0, prev_pd2 = 0;
+      check(recv_port_desc(a_ports[8], &got_id, &a_pd_so2) && got_id == 0x7005,
+            "task_a receives send-once right to b_pd for over-cap rescue");
+      check(ipc::port_request_notification(a_ports[8], 69 /*PORT_DESTROYED*/, 0, a_pd_so2,
+                                           18 /*MOVE_SEND_ONCE*/, &prev_pd2) == 0 &&
+                prev_pd2 == 0,
+            "task_a arms PORT_DESTROYED targeting capped task_b");
+      check(ipc::port_destruct(a_ports[8], 0, 0) == 0,
+            "task_a destroys port triggering PORT_DESTROYED rescue into capped task_b");
+      refill_exact(a_ports[8], false, "over-cap PORT_DESTROYED rescue decremented task_a recv_ports by 1");
+
+      ipc::become_task(task_b);
+      uint32_t rescued_over_b = 0;
+      check(recv_port_desc(b_pd, &got_id, &rescued_over_b) && got_id == 69 &&
+                ipc::port_type(rescued_over_b, &type) == 0 && type == ipc::TYPE_RECEIVE,
+            "task_b at kMaxTaskRecvPorts preserves incoming PORT_DESTROYED rescue");
+      kr = -1;
+      check(ipc::port_allocate(1, &kr) == 0 && kr == 3 /*KERN_NO_SPACE*/,
+            "local port_allocate remains blocked at kMaxTaskRecvPorts + 1 after PORT_DESTROYED rescue");
+      check(ipc::port_destruct(rescued_over_b, 0, 0) == 0,
+            "task_b destroys over-cap rescued port");
+      kr = -1;
+      check(ipc::port_allocate(1, &kr) == 0 && kr == 3 /*KERN_NO_SPACE*/,
+            "destroying over-cap rescued port returns task_b to exact threshold");
+      check(ipc::port_destruct(moved_b, 0, 0) == 0,
+            "task_b destroys second port after over-cap rescue");
+      kr = -1;
+      uint32_t b_after2 = ipc::port_allocate(1, &kr);
+      kr2 = -1;
+      uint32_t b_over3 = ipc::port_allocate(1, &kr2);
+      check(b_after2 != 0 && kr == 0 && b_over3 == 0 && kr2 == 3 /*KERN_NO_SPACE*/,
+            "destroying two ports after over-cap PORT_DESTROYED rescue restores 1 slot with zero drift");
+      check(ipc::port_destruct(b_after1, 0, 0) == 0 && ipc::port_destruct(b_after2, 0, 0) == 0 &&
                 ipc::port_destruct(b_bridge, 0, 0) == 0 && ipc::port_destruct(b_pd, 0, 0) == 0,
             "cleanup task_b named ports");
 
