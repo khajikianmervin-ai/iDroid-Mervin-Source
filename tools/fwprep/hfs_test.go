@@ -176,8 +176,8 @@ func TestHFSNeedCountsLinks(t *testing.T) {
 	}
 }
 
-// An APFS file's every name counts its contents: extract's linkOrCopy copies the file where
-// Android refuses the hard link.
+// An APFS file's every name counts its contents on the host (extract's linkOrCopy copies the
+// file where Android refuses the hard link), but only once in the volume's own space.
 func TestAPFSNeedCountsLinks(t *testing.T) {
 	reg := func(name string, id uint64) apfs.Entry {
 		return apfs.Entry{Name: name, ID: id, Type: uint16(types.DT_REG)}
@@ -189,9 +189,10 @@ func TestAPFSNeedCountsLinks(t *testing.T) {
 		},
 		files: map[uint64]*apfs.File{20: {Size: 1 << 20}, 21: {Size: 100}},
 	}
-	want := int64(5*4096 + 3*(1<<20) + 4096)
-	if got, err := apfsNeed(v, 2); err != nil || got != want {
-		t.Errorf("need %d, %v; want %d", got, err, want)
+	// On the host: every name a copy. In the volume (its free space, for the guest): once.
+	wantNeed, wantUsed := int64(5*4096+3*(1<<20)+4096), int64(5*4096+(1<<20)+4096)
+	if need, used, err := apfsNeed(v, 2); err != nil || need != wantNeed || used != wantUsed {
+		t.Errorf("need %d, used %d, %v; want %d, %d", need, used, err, wantNeed, wantUsed)
 	}
 }
 

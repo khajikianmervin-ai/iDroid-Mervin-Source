@@ -6,10 +6,13 @@
 //   ATTR_VOL_MOUNTEDDEVICE give no malformed UTF-8 for a long non-ASCII name;
 // - an eject moves the volume's files into a hidden folder of /Volumes before deleting them,
 //   and a boot removes such a folder that an eject cut short (the guest powered off during
-//   the deletion), as it does an attach's staging folder and the volumes still attached.
+//   the deletion), as it does an attach's staging folder and the volumes still attached;
+// - an eject takes its volume out of the list of attached volumes when it moves the files,
+//   not after deleting them: an attach that reuses the mount point meanwhile stays listed.
 //   scripts/test-host.sh
 #include <dirent.h>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -20,6 +23,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 
 #include "../../kernel/diskimage.h"
 #include "../../kernel/path.h"
@@ -156,6 +160,69 @@ static int count_prefixed(const std::string& dir, const char* prefix) {
   return n;
 }
 
+static std::string read_file(const std::string& p) {
+  std::string all;
+  if (FILE* f = fopen(p.c_str(), "r")) {
+    char buf[512];
+    for (size_t n; (n = fread(buf, 1, sizeof buf, f)) > 0;) all.append(buf, n);
+    fclose(f);
+  }
+  return all;
+}
+
+// While an eject deletes a large volume, another attach takes its mount point and lists it
+// (as attach does: under the list's lock). The eject must not take that record out.
+static void test_reuse_during_eject(const std::string& top) {
+  std::string root = top + "/root", volumes = root + "/Volumes", vol = volumes + "/Big";
+  std::string list = top + "/attached-volumes";
+  for (int attempt = 0; attempt < 5; ++attempt) {
+    mkdir(vol.c_str(), 0755);
+    int files = 4000 << attempt;
+    for (int d = 0; d < files / 200; ++d) {
+      std::string sub = vol + "/d" + std::to_string(d);
+      mkdir(sub.c_str(), 0755);
+      for (int f = 0; f < 200; ++f) put_file(sub + "/f" + std::to_string(f), 0);
+    }
+    if (trap::add_volume("/Volumes/Big", "idroid-dmg:Big", "Big", 0x1, "/Users/u/Big.dmg", 1, 3, 1 << 20, 0) < 0)
+      fatal("add_volume Big");
+    FILE* l = fopen(list.c_str(), "w");
+    if (!l) fatal("%s: %s", list.c_str(), strerror(errno));
+    fprintf(l, "%s\n", vol.c_str());
+    fclose(l);
+
+    int detached = -1;
+    std::thread eject([&] { detached = diskimage::detach("/Volumes/Big", true); });
+    // The mount point free while the eject's folder is still being deleted: the window.
+    bool in_window = false;
+    while (!(in_window = !exists(vol) && count_prefixed(volumes, ".idroid-detach-") > 0)) {
+      if (!exists(vol) && count_prefixed(volumes, ".idroid-detach-") == 0) break;  // missed it
+    }
+    if (in_window) {
+      // The replacement attach: its folder at the mount point, listed under the lock.
+      int fd = open(list.c_str(), O_RDWR | O_CREAT, 0600);
+      flock(fd, LOCK_EX);
+      mkdir(vol.c_str(), 0755);
+      std::string line = vol + "\n";
+      lseek(fd, 0, SEEK_END);
+      if (write(fd, line.data(), line.size()) < 0) {}
+      close(fd);
+    }
+    eject.join();
+    check(detached == 0, "the large volume is ejected");
+    if (!in_window) {
+      printf("the eject was too quick to see (%d files): again with more\n", files);
+      continue;
+    }
+    check(read_file(list).find(vol + "\n") != std::string::npos,
+          "an attach at the mount point during an eject's deletion stays listed");
+    check(exists(vol), "the replacement's folder is kept");
+    check(count_prefixed(volumes, ".idroid-detach-") == 0, "the eject's folder is gone");
+    rmdir(vol.c_str());
+    return;
+  }
+  check(false, "an eject's deletion was seen in progress");
+}
+
 static void test_eject_and_boot(const std::string& top) {
   std::string root = top + "/root", volumes = root + "/Volumes";
   mkdir(root.c_str(), 0755);
@@ -206,6 +273,7 @@ int main() {
   snprintf(top, sizeof top, "%s/diskimagetest-XXXXXX", dir);
   if (!mkdtemp(top)) fatal("mkdtemp %s: %s", top, strerror(errno));
   test_eject_and_boot(top);
+  test_reuse_during_eject(top);
   std::string rm = std::string("rm -rf '") + top + "'";
   if (system(rm.c_str()) != 0) {}
 

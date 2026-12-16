@@ -49,17 +49,29 @@ constexpr char kDetachPrefix[] = ".idroid-detach-";
 
 void list_file(char* out, size_t cap) { snprintf(out, cap, "%s/../attached-volumes", path::root()); }
 
-// The list of attached volumes' host paths, one a line, for the next boot to remove: adds
-// `host` or, with remove, takes it out.
-void note_volume(const char* host, bool remove) {
-  char lf[path::kMax];
-  list_file(lf, sizeof lf);
-  int fd = open(lf, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+// The list of attached volumes' host paths, one a line, for the next boot to remove. Held
+// (flock: every process's attaches and ejects) while a volume's folder comes to or leaves its
+// mount point and the list is changed to match, so that an eject never takes out the record
+// of a volume attached at the same place meanwhile. -1: there is no list to keep.
+// On the heap: this runs on the signal stack.
+int lock_list() {
+  std::string lf(path::kMax, '\0');
+  list_file(lf.data(), lf.size());
+  int fd = open(lf.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+  if (fd >= 0) flock(fd, LOCK_EX);
+  return fd;
+}
+
+void unlock_list(int fd) {
+  if (fd >= 0) close(fd);
+}
+
+// Adds `host` to the list held, or with remove takes it out.
+void update_list(int fd, const char* host, bool remove) {
   if (fd < 0) return;
-  flock(fd, LOCK_EX);
-  std::string all, out;
-  char buf[4096];
-  for (ssize_t n; (n = read(fd, buf, sizeof buf)) > 0;) all.append(buf, static_cast<size_t>(n));
+  std::string all, out, buf(4096, '\0');
+  for (ssize_t n; (n = pread(fd, buf.data(), buf.size(), static_cast<off_t>(all.size()))) > 0;)
+    all.append(buf.data(), static_cast<size_t>(n));
   size_t pos = 0;
   while (pos < all.size()) {
     size_t nl = all.find('\n', pos);
@@ -70,7 +82,6 @@ void note_volume(const char* host, bool remove) {
   }
   if (!remove) out.append(host).push_back('\n');
   if (ftruncate(fd, 0) == 0 && pwrite(fd, out.data(), out.size(), 0) < 0) {}
-  close(fd);
 }
 
 int remove_one(const char* p, const struct stat*, int type, struct FTW*) {
@@ -351,8 +362,11 @@ bool volumes_child(const char* guest) {
     if (c == '/') c = ':';
 
   // Where: the mount point asked for (made, or an empty folder), or /Volumes/NAME, NAME 1, ...
+  // Listed before it is there (a boot removes it if this is cut short), all under the list's
+  // lock until the mount table has it (lock_list).
   char target_guest[path::kMax], target_host[path::kMax];
   bool placed = false;
+  int list = lock_list();
   for (int i = 0; i < 100 && !placed; ++i) {
     if (mount_point) {
       if (i) break;
@@ -368,12 +382,18 @@ bool volumes_child(const char* guest) {
     if (!volumes_child(canonical)) break;
     if (trap::is_volume(canonical)) continue;
     rmdir(target_host);  // an empty folder: a mount point's
+    struct stat there;
+    if (lstat(target_host, &there) == 0) continue;  // something else (an eject still leaving)
+    update_list(list, target_host, false);
     if (rename(staging, target_host) == 0) {
       snprintf(target_guest, sizeof target_guest, "%s", canonical);
       placed = true;
+    } else {
+      update_list(list, target_host, true);
     }
   }
   if (!placed) {
+    unlock_list(list);
     remove_tree(staging);
     snprintf(error, error_cap, "%s: mount point not available (disk images attach in /Volumes)",
              mount_point ? mount_point : name.c_str());
@@ -388,12 +408,21 @@ bool volumes_child(const char* guest) {
   // them crossed out), and Finder takes no volume whose getattrlist says HFS+.
   if (trap::add_volume(target_guest, from.c_str(), name.c_str(), kVolumeFlags | (browse ? 0 : kDontBrowse),
                        img_guest, st.st_dev, st.st_ino, size, free) < 0) {
-    remove_tree(target_host);
+    // Out of the mount point under the lock, as an eject: then deleted.
+    if (rename(target_host, staging) == 0) {
+      update_list(list, target_host, true);
+      unlock_list(list);
+      remove_tree(staging);
+    } else {
+      remove_tree(target_host);
+      update_list(list, target_host, true);
+      unlock_list(list);
+    }
     snprintf(error, error_cap, "%s", strlen(target_guest) >= kMountPointMax ? "the volume's name is too long"
                                                                              : "too many disk images attached");
     return d::EBUSY_;
   }
-  note_volume(target_host, false);
+  unlock_list(list);
   logf("ikernel: disk image %s attached at %s", img_guest, target_guest);
   snprintf(on, on_cap, "%s", target_guest);
   return 0;
@@ -418,9 +447,18 @@ bool volumes_child(const char* guest) {
     snprintf(slash + 1, sizeof gone - static_cast<size_t>(slash + 1 - gone), "%s%d-%u", kDetachPrefix,
              static_cast<int>(getpid()), detaches.fetch_add(1, std::memory_order_relaxed));
   }
-  if (strcmp(gone, host) != 0 && rename(host, gone) == 0) remove_tree(gone);
-  else remove_tree(host);
-  note_volume(host, true);
+  // The move and the list's record go together under the list's lock: an attach that takes
+  // the mount point once it is free lists it again after this has taken it out.
+  int list = lock_list();
+  if (strcmp(gone, host) != 0 && rename(host, gone) == 0) {
+    update_list(list, host, true);
+    unlock_list(list);
+    remove_tree(gone);
+  } else {
+    remove_tree(host);  // in place: no attach takes the mount point until it is gone
+    update_list(list, host, true);
+    unlock_list(list);
+  }
   logf("ikernel: disk image volume %s detached", on);
   return 0;
 }

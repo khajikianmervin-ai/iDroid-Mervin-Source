@@ -75,11 +75,11 @@ func dmgCmd(args []string) error {
 		return fmt.Errorf("%s: no HFS+ or APFS volume: %w", args[0], err)
 	}
 	img := &image{path: args[0], source: part, size: n}
-	used, err := apfsUsed(img)
+	need, used, err := apfsUsed(img)
 	if err != nil {
 		return err
 	}
-	if err := checkSpace(dest, used); err != nil {
+	if err := checkSpace(dest, need); err != nil {
 		return err
 	}
 	if err := extract(img, "", dest, extractOptions{meta: true}, nil); err != nil {
@@ -145,24 +145,26 @@ func openDiskImage(path string) (io.ReaderAt, int64, func(), error) {
 	return f, size, func() { f.Close() }, nil
 }
 
-// apfsUsed is what an APFS volume's files take when unpacked (as hfsUnpack.need counts).
-func apfsUsed(img *image) (int64, error) {
+// apfsUsed gives what an APFS volume's files take when unpacked (need, as hfsUnpack.need
+// counts) and about what they take in the volume itself (used: each file's contents once,
+// however many names it has), for the free space the guest is told of.
+func apfsUsed(img *image) (need, used int64, err error) {
 	r, err := img.reader()
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	top, err := r.Lookup("")
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	return apfsNeed(r, top.ID)
 }
 
-// apfsNeed counts the folder `top` of a volume as apfsUsed does: each entry, and each
-// regular file's contents for every name it has. A file's further names are hard links,
-// which extract makes with linkOrCopy: where Android refuses the link, each is a copy.
-func apfsNeed(r volumeReader, top uint64) (int64, error) {
-	var total int64
+// apfsNeed counts the folder `top` of a volume as apfsUsed does: each entry, and each regular
+// file's contents, in need for every name it has (a file's further names are hard links,
+// which extract makes with linkOrCopy: where Android refuses the link, each is a copy), in
+// used once.
+func apfsNeed(r volumeReader, top uint64) (need, used int64, err error) {
 	sizes := map[uint64]int64{} // each file opened once, however many names it has
 	var walk func(id uint64, depth int) error
 	walk = func(id uint64, depth int) error {
@@ -174,7 +176,8 @@ func apfsNeed(r volumeReader, top uint64) (int64, error) {
 			return err
 		}
 		for _, e := range entries {
-			total += 4096
+			need += 4096
+			used += 4096
 			switch e.Type {
 			case uint16(types.DT_DIR):
 				if err := walk(e.ID, depth+1); err != nil {
@@ -187,14 +190,15 @@ func apfsNeed(r volumeReader, top uint64) (int64, error) {
 						size = (f.Size + 4095) &^ 4095
 					}
 					sizes[e.ID] = size
+					used += size
 				}
-				total += size
+				need += size
 			}
 		}
 		return nil
 	}
-	err := walk(top, 0)
-	return total, err
+	err = walk(top, 0)
+	return need, used, err
 }
 
 // The HFS+ partition types: the Apple Partition Map's names, the GPT's GUID (as stored), the
