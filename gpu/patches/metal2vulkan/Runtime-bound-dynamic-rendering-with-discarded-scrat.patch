@@ -105,7 +105,7 @@ index d86a73b500dc9861902ca86f71f56b6d8269ed9f..27d18b0ff71a59a5f32f2d4bc60c8ebd
      }
  
 diff --git a/crates/metal2vulkan-runtime/src/tests/memoryless.rs b/crates/metal2vulkan-runtime/src/tests/memoryless.rs
-index 8115633141767831ca74bfedea31d425a4e442b7..dbd190abeb55696f9f33a3c4fc998b96b4063fc9 100644
+index 061b212c7e04034ec5864e81313a5f09803fcb00..82ac424f280cfe2a8d8c06150dbe6c0fd9cba3f5 100644
 --- a/crates/metal2vulkan-runtime/src/tests/memoryless.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/memoryless.rs
 @@ -128,6 +128,34 @@ mod on_device {
