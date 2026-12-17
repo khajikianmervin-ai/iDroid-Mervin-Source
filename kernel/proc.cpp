@@ -135,6 +135,8 @@ struct Proc {
   bool task_gone;                 // its task (port space) has been destroyed
   bool sandboxed;                 // a sandbox profile was applied to it (inherited); see set_sandboxed
   bool tweak_injected;            // managed opt-in injector applied by ikernel
+  uint8_t tweak_daemon;           // 1 + its entry in Table::tweak_daemons, where it was applied as to a
+                                  // daemon a tweak names (by the name it was started under)
   std::atomic<uint8_t> bg_clamp;     // kBg* mask; nonzero clamps threads to nice +6
   std::atomic<uint8_t> darwin_role;  // PRIO_DARWIN_ROLE_* (0 = DEFAULT)
   std::atomic<uint32_t> apptype;     // POSIX_SPAWN_PROC_TYPE_* (0 = none, bsd/sys/spawn_internal.h)
@@ -150,6 +152,10 @@ struct Proc {
   uint64_t tcp_rx_bytes, tcp_tx_bytes, tcp_rx_packets, tcp_tx_packets;
   uint64_t udp_rx_bytes, udp_tx_bytes, udp_rx_packets, udp_tx_packets;
 };
+
+constexpr int kMaxTweakDaemons = 64;
+// A daemon that crashed this often with tweaks starts without them until the next boot.
+constexpr uint32_t kTweakDaemonCrashes = 3;
 
 constexpr int kMaxNiceThreads = 8192;
 
@@ -184,6 +190,13 @@ struct Table {
   std::atomic<int64_t> sb_last_exec_ns;    // steady_clock ns of last SpringBoard exec
   bool sb_culprit_exact;                   // true if sb_culprit came directly from a crash backtrace
   char sb_culprit[256];                    // culprit tweak .dylib name(s) recorded before safe mode
+  // The daemons tweaks ask to be loaded into (load_tweak_daemons), each with the times it
+  // crashed with them in this boot.
+  uint32_t tweak_daemon_count;
+  struct TweakDaemon {
+    char name[48];  // the executable's name, as a tweak's filter gives it
+    std::atomic<uint32_t> crashes;
+  } tweak_daemons[kMaxTweakDaemons];
   Proc procs[kMaxProcs];  // a slot stays taken until the process is reaped
   NiceTable nice_table;
 };
@@ -375,6 +388,44 @@ void* shared_slot(const char* name, size_t size) {
       return g->slots[i];
     }
   return nullptr;
+}
+
+// The daemons tweaks are loaded into, besides SpringBoard and the apps: those a tweak's
+// filter names by executable. fwprep lists them before the boot (tools/fwprep/pkgjobs.go),
+// one name a line; a tweak installed later reaches a daemon at the next boot.
+void load_tweak_daemons() {
+  if (!g || !g_tweaks_enabled) return;
+  char hp[path::kMax];
+  if (path::resolve("/System/Library/Caches/idroid/tweak-daemons", true, hp) != 0) return;
+  int fd = open(hp, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return;
+  char buf[kMaxTweakDaemons * 48];
+  ssize_t n = read(fd, buf, sizeof buf - 1);
+  close(fd);
+  if (n <= 0) return;
+  buf[n] = 0;
+  for (char* line = buf; line && *line && g->tweak_daemon_count < kMaxTweakDaemons;) {
+    char* nl = strchr(line, '\n');
+    if (nl) *nl = 0;
+    // Never launchd, which every process hangs on, nor iDroid's own daemons.
+    if (*line && !strchr(line, '/') && strlen(line) < sizeof g->tweak_daemons[0].name &&
+        strcmp(line, "launchd") != 0 && strncmp(line, "idroid-", 7) != 0) {
+      snprintf(g->tweak_daemons[g->tweak_daemon_count++].name, sizeof g->tweak_daemons[0].name, "%s", line);
+      logf("ikernel: tweaks may be loaded into %s", line);
+    }
+    line = nl ? nl + 1 : nullptr;
+  }
+}
+
+// The entry, counted from 1, of the daemon a program is started as, if tweaks ask for it
+// (0: they do not).
+uint8_t tweak_daemon(const char* gpath) {
+  if (!g || !g->tweak_daemon_count) return 0;
+  const char* base = strrchr(gpath, '/');
+  base = base ? base + 1 : gpath;
+  for (uint32_t i = 0; i < g->tweak_daemon_count; ++i)
+    if (strcmp(g->tweak_daemons[i].name, base) == 0) return static_cast<uint8_t>(i + 1);
+  return 0;
 }
 
 void init_first(int32_t pid) {
@@ -569,11 +620,12 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   char resolved[path::kMax];
   record_exec_image(path_buf, resolved, sizeof resolved);
   snprintf(g_exe_path, 1024, "%s", resolved);
-  // Opt-in rootless ElleKit / TweakInject injection into SpringBoard and UIKit apps.
-  // Disabled by default. Both --sileo and --tweaks must be enabled; a guest process
+  // Opt-in rootless ElleKit / TweakInject injection into SpringBoard, UIKit apps and the
+  // daemons tweaks name (load_tweak_daemons). Disabled by default. Both --sileo and --tweaks must be enabled; a guest process
   // setting DYLD_INSERT_LIBRARIES itself does not activate managed injection.
   {
     self().tweak_injected = false;
+    self().tweak_daemon = 0;
     bool safe_mode_env = false;
     int insert_idx = -1;
     for (int i = 0; i < nenv; ++i) {
@@ -653,7 +705,11 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
       }
     }
 
-    if (tweaks_opt_in && !safe_mode_env && !safe_mode_active && is_tweak_target(path_buf) &&
+    // A daemon a tweak's filter names, unless it has kept crashing with tweaks in this boot.
+    const uint8_t daemon = tweaks_opt_in && self().pid != 1 ? tweak_daemon(path_buf) : 0;
+    const bool daemon_target =
+        daemon && g->tweak_daemons[daemon - 1].crashes.load(std::memory_order_acquire) < kTweakDaemonCrashes;
+    if (tweaks_opt_in && !safe_mode_env && !safe_mode_active && (is_tweak_target(path_buf) || daemon_target) &&
         !host_exists("/var/mobile/.eksafemode") &&
         !host_exists("/var/jb/var/mobile/.eksafemode") &&
         !host_exists("/var/jb/usr/lib/ellekit/.safemode")) {
@@ -692,7 +748,11 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
             }
           }
         }
-        if (injected) self().tweak_injected = true;
+        if (injected) {
+          self().tweak_injected = true;
+          // Its crashes count for the name it was found under, which a link's target does not have.
+          if (daemon_target) self().tweak_daemon = daemon;
+        }
       }
     }
   }
@@ -829,6 +889,18 @@ void on_exit(int status) {
   if (g) {
     if (self().pid == 1 || log_on(Log::kLoad))
       logf("ikernel: pid %d (%s) exits, status %#x", self().pid, self().path, status);
+    if (Table::TweakDaemon* daemon =
+            self().tweak_injected && self().tweak_daemon ? &g->tweak_daemons[self().tweak_daemon - 1] : nullptr) {
+      // launchd starts a crashed daemon again; one that crashes with tweaks every time
+      // would keep whatever waits for it waiting.
+      int sig = status & 0x7f;
+      if (sig == 4 || sig == 5 || sig == 6 || sig == 10 || sig == 11) {
+        uint32_t n = daemon->crashes.fetch_add(1, std::memory_order_acq_rel) + 1;
+        if (n <= kTweakDaemonCrashes)
+          logf("ikernel: %s crashed on signal %d with tweaks (%u/%u)%s", daemon->name, sig, n, kTweakDaemonCrashes,
+               n == kTweakDaemonCrashes ? "; it starts without them until the next boot" : "");
+      }
+    }
     if (self().tweak_injected &&
         strcmp(self().path, "/System/Library/CoreServices/SpringBoard.app/SpringBoard") == 0) {
       int sig = status & 0x7f;

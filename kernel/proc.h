@@ -251,6 +251,9 @@ void set_sandboxed();
 bool sandboxed(int32_t pid);
 // Whether the managed opt-in ElleKit tweak injector was applied to this process by ikernel.
 bool tweak_injected(int32_t pid);
+// Once, in the first process and after init_first: reads the daemons tweaks ask to be loaded
+// into (with --tweaks; /System/Library/Caches/idroid/tweak-daemons, which fwprep writes).
+void load_tweak_daemons();
 // The sandbox data container path of a process (empty if uncontainerized).
 void set_container(int32_t pid, const char* path);
 bool container_of_pid(int32_t pid, char* out, size_t cap);

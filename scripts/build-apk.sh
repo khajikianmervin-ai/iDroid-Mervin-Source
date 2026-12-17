@@ -199,14 +199,6 @@ if [ -d build/guest-installer/share ]; then
   cp -R build/guest-installer/share/Payload "$O/assets/share/"
   (cd "$O" && zip -q -r base.apk assets/share)
 fi
-# Opt-in rootless Procursus bootstrap (dpkg, apt, CLI tools) and Sileo (scripts/build-sileo.sh).
-if [ -f build/guest-sileo/jb.tar.gz ]; then
-  mkdir -p "$O/assets/sileo"
-  cp build/guest-sileo/jb.tar.gz "$O/assets/sileo/jb.tar.gz"
-  (cd "$O" && zip -q -0 base.apk assets/sileo/jb.tar.gz)
-else
-  echo "build-apk.sh: no build/guest-sileo/jb.tar.gz: Sileo and dpkg bootstrap unavailable"
-fi
 # The app's own license, for the settings' license page.
 mkdir -p "$O/assets" && cp LICENSE "$O/assets/LICENSE"
 (cd "$O" && zip -q base.apk assets/LICENSE)

@@ -295,13 +295,19 @@ the colour it draws into (`[[color(n)]]`), checked pixel by pixel against what M
 leaves. Its arguments shape the pass after the one Core Animation composites in:
 
 ```sh
-# metalfetch [WIDTH HEIGHT [FORMAT [CELLS [ROUNDS [HEAP [THREE [SURFACE [SHORT [OVERLAP [PLAIN [MIXED [NOSEED [BLEND [READ0 [TILES [DRAWS]]]]]]]]]]]]]]]]
+# metalfetch [WIDTH HEIGHT [FORMAT [CELLS [ROUNDS [HEAP [THREE [SURFACE [SHORT [OVERLAP [PLAIN [MIXED [NOSEED [BLEND [READ0 [TILES [DRAWS [ROUNDED [SMALL]]]]]]]]]]]]]]]]]]
 scripts/test-gpu.sh /usr/local/bin/metalfetch 512 512 115 4 2                                  # the plain shape
 scripts/test-gpu.sh /usr/local/bin/metalfetch 1170 2532 80 10 2 0 1 1                          # three attachments, over a surface
 scripts/test-gpu.sh /usr/local/bin/metalfetch 256 256 80 4 4 0 1 1 0 0 1 0 1                   # NOSEED: unloaded scratch reads
 scripts/test-gpu.sh /usr/local/bin/metalfetch 256 256 80 4 3 0 1 1 0 0 1 0 1 0 1 4             # READ0 + TILES: overlapping primitives
 scripts/test-gpu.sh /usr/local/bin/metalfetch 1168 2528 80 1 2 0 1 1 0 0 1 0 1 0 1 0 30        # DRAWS: long pass over colour 0
+scripts/test-gpu.sh /usr/local/bin/metalfetch 1168 2528 80 1 8 0 1 1 0 0 0 0 1 0 1 0 1 0 1   # SMALL: load colour 0 under a tight scissor
 ```
+
+`SMALL` draws into 1/8 of each cell on both axes. With `READ0` and `NOSEED`, the first
+round clears the stored output and subsequent rounds load it, with no full-frame seed draw.
+Check every pixel, including those outside the scissor. For GPU timings compare the
+`Load+Store` rounds with `HOST_FLAGS='-v --env M2V_TRACE_PASSES=1'`.
 
 `THREE` gives the pass three colour attachments as Core Animation's have (the stored one,
 then `RGBA16Float` and `R32Float` neither loaded nor stored), `SURFACE` renders into an
@@ -478,16 +484,19 @@ the copy-form reference from about 73,662 differing pixels to zero.
   one colour attachment. This avoids the Adreno FlexRender direct-mode and GMEM mismatch
   that also affects `VK_KHR_dynamic_rendering_local_read`.
 
-An uninterrupted colour pass with a stored or resolved output can omit the final
-write-back of cleared `Memoryless` colours whose Metal store is `DontCare` or
-`MultisampleResolve` (keeping the resolve attachment's store). In the render pass object
-path, the first drawing subpass can record into a secondary command buffer. This lets
-the primary choose compatible stores after the draws. A barrier or copy that interrupts
-rendering forces the original stores before the next load. The initial zero clear,
-subpass ordering and load-to-read dependency stay in place. Late stores, queries, depth
-or stencil, additional planes, stand-in or copy-out resolves,
-`StoreAndMultisampleResolve` and layered rendering keep their stores. The dynamic
-rendering path is unchanged.
+An uninterrupted pass with a stored or resolved output can omit the final
+write-back of cleared or `DontCare`-loaded `Memoryless` colour, depth, and
+stencil attachments whose Metal store is `DontCare` or `MultisampleResolve`
+(keeping the resolve attachment's store). On both the render pass object path
+and dynamic rendering (`VK_EXT_attachment_feedback_loop_layout`), the first
+drawing subpass records into a secondary command buffer (inheriting the render
+pass or `VkCommandBufferInheritanceRenderingInfo`). This lets the primary choose
+compatible store ops (`VK_ATTACHMENT_STORE_OP_DONT_CARE` on uninterrupted end,
+or `VK_ATTACHMENT_STORE_OP_STORE` on interruption) after the draws. A barrier,
+feedback layout move, or copy that interrupts rendering flushes with the
+original stores before the next load. The initial zero clear, subpass ordering
+and load-to-read dependency stay in place. Late colour, depth, or stencil store action changes, queries, additional planes, stand-in or copy-out resolves,
+`StoreAndMultisampleResolve` and layered rendering keep their stores. Pass traces mark omitted stores as `~<colour_hex>` with an optional `:d` / `:s` / `:ds` suffix for discarded depth/stencil.
 
 For ARM Mali drivers that report `VK_EXT_robustness2::nullDescriptor` (tested on
 Mali-G715 `v1.r54p3` / Pixel 9a and Mali-G2 Ultra NX `v1.r56p0` / MT6995),
