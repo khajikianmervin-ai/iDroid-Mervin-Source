@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Astrasy <astrasy@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 19:57:21 -0300
+Subject: [PATCH] bundle: expose setAlphaTestReferenceValue: for cameracaptured
+
+---
+ guest/bundle/src/RgfxCommandObjects.mm  | 4 ++++
+ guest/bundle/tests/protocol_members.txt | 2 +-
+ 2 files changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
+index 0c4d7b17662cea34ef756c080a9acb4edf1decfd..add53aedce0cb714c15b566c0fac90b67d58bf34 100644
+--- a/guest/bundle/src/RgfxCommandObjects.mm
++++ b/guest/bundle/src/RgfxCommandObjects.mm
+@@ -4536,6 +4536,10 @@ RGFX_LOG_UNRECOGNIZED
+ 	else
+ 		RGFX_UNSUPPORTED("disabling the viewport transform");
+ }
++- (void)setAlphaTestReferenceValue:(float)referenceValue
++{
++	_enc->renderSetAlphaTestReferenceValue(referenceValue);
++}
+ 
+ - (void)setViewport:(MTLViewport)viewport
+ {
+diff --git a/guest/bundle/tests/protocol_members.txt b/guest/bundle/tests/protocol_members.txt
+index 69123c8e77281035c07d91cce0a932535be59e27..845618c6c5168a31653293e19e2265206848b4ad 100644
+--- a/guest/bundle/tests/protocol_members.txt
++++ b/guest/bundle/tests/protocol_members.txt
+@@ -1777,7 +1777,7 @@ endEncodingAndRetrieveProgramAddressTable implemented
+ insertSplit metal raises an unrecognized selector, as Metal's base encoder does: it sends itself doesNotRecognizeSelector: (unmeasured, %enc-base)
+ isMemorylessRender metal NO, as Metal's IOAccel render encoder, MTLIOAccelRenderCommandEncoder, answers (unmeasured: macOS 27.0.1's Metal on the M3 Max)
+ resetTileCondition absent %spi-neither
+-setAlphaTestReferenceValue: absent %spi-neither
++setAlphaTestReferenceValue: implemented
+ setClipPlane:p2:p3:p4:atIndex: absent %spi-neither
+ setColorResolveTexture:slice:depthPlane:level:atIndex: absent %spi-neither
+ setColorResolveTexture:slice:depthPlane:level:yInvert:atIndex: absent %spi-neither
