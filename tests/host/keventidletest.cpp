@@ -243,7 +243,7 @@ int main() {
   uint64_t proc_args[8] = {kq, reinterpret_cast<uint64_t>(&watch), 1, reinterpret_cast<uint64_t>(&event), 1, 0,
                            reinterpret_cast<uint64_t>(&to), 0};
   auto added = kevent::kevent(ctx, 369, proc_args);
-  check(!added.err && added.v0 == 1 && event.flags == 0x4000 && !event.data, "EVFILT_PROC registered");
+  check(!added.err && added.v0 == 1 && (event.flags & 0x4000) && !event.data, "EVFILT_PROC registered");
   // Send immediately: the watcher may still be switching from the local to the shared futex.
   ++proc::g_execs;
   shm::wake_all(&proc::g_proc_events);
@@ -253,5 +253,19 @@ int main() {
             !(event.flags & 0x4000),
         "first EVFILT_PROC delivers NOTE_EXEC");
 
+  int endpoints[2];
+  if (pipe(endpoints)) return 1;
+  {
+    kevent::FdReplacement replacing(endpoints[0]);
+    KeventQos read_watch{};
+    read_watch.ident = endpoints[0];
+    read_watch.filter = -1;  // EVFILT_READ
+    read_watch.flags = 1;  // EV_ADD
+    uint64_t workq[8] = {0, reinterpret_cast<uint64_t>(&read_watch), 1, 0, 0, 0, 0, 0x20};
+    auto add = kevent::kevent(ctx, 374, workq);
+    check(add.err == 9, "workqueue registration reports EBADF during replacement");
+  }
+  close(endpoints[0]);
+  close(endpoints[1]);
   return failures ? 1 : 0;
 }

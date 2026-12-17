@@ -29,6 +29,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <map>
@@ -60,6 +61,7 @@ class DisplayOut {
   ANativeWindow* window() const { return window_; }
   uint32_t width() const { return width_; }
   uint32_t height() const { return height_; }
+  int64_t display_period_ns() const { return display_period_ns_.load(std::memory_order_relaxed); }
 
   // Whether the app shows what is presented now.
   bool showing() const { return gate_.showing(); }
@@ -406,6 +408,13 @@ class DisplayOut {
           showing_ = showing;
           hidden_by_app_ = DisplayGate::is_hidden_showing(compatible, showing, p.d, kDisplayShowingHidden);
           sync_gate_locked();
+        } else if (p.magic == kDisplayRefresh) {
+          int64_t period_ns = 0;
+          if (display_parse_refresh_packet(&p, &period_ns) &&
+              display_period_ns_.exchange(period_ns, std::memory_order_relaxed) != period_ns) {
+            say_("the display: live refresh %.1f Hz (%lld ns)", 1e9 / static_cast<double>(period_ns),
+                 static_cast<long long>(period_ns));
+          }
         }
         if (fence >= 0) close(fence);
       }
@@ -420,6 +429,7 @@ class DisplayOut {
         showing_ = false;
         hidden_by_app_ = false;
         release_fences_ = false;
+        display_period_ns_.store(0, std::memory_order_relaxed);
         sent_.clear();
         drop = take_fallback_buffers_locked(nullptr);
         // Keep unresolved images acquired while this producer still owns the queue.
@@ -458,6 +468,7 @@ class DisplayOut {
   bool panvk_ = false;
   ANativeWindow* window_ = nullptr;  // initial window, for graphics device creation only
   DisplayGate gate_;
+  std::atomic<int64_t> display_period_ns_{0};  // live physical panel period from kDisplayRefresh (0: unset)
 
   std::mutex lock_;  // all below
   AImageReader* reader_ = nullptr;
