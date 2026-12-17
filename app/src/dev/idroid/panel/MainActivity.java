@@ -779,6 +779,7 @@ public final class MainActivity extends Activity {
         // 画中画和窗口焦点回调的顺序因系统而异，缩小时立即停止采集。
         if (mic != null) mic.focus(!small && resumed && hasWindowFocus());
         if (panel == null) return;
+        panel.applyRateNow();
         if (quickActions != null) quickActions.setActive(resumed && !small);
         // The panel and audio stay connected until onStop. Release capture while minimized.
         if (small) {

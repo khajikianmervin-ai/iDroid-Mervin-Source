@@ -57,7 +57,7 @@ final class PanelLink {
         /** A frame: width * height RGBA pixels, valid until return. True if the bitmap path used it. */
         boolean onFrame(int width, int height, ByteBuffer pixels);
         /** Power and maximum refresh rate from the same display notification. */
-        void onPower(PanelLink source, boolean on, int hz);
+        void onPower(PanelLink source, boolean on, int hz, boolean fixedRefresh);
         void onBrightness(PanelLink source, int percent);
         void onConnection(PanelLink source, boolean connected);
         default void onCursorImage(int width, int height, ByteBuffer pixels) {}
@@ -333,7 +333,7 @@ final class PanelLink {
                         if (a != power || b != rate) {
                             power = a;
                             rate = b;
-                            listener.onPower(this, a != 0, b);
+                            listener.onPower(this, a != 0, b, (c & 1) != 0);
                         }
                         int level = c > 0 && c <= 65537 ? ((c - 1) * 100 + 32768) / 65536 : -1;
                         if (level != percent) {

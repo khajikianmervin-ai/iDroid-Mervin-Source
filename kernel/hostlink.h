@@ -105,6 +105,7 @@ extern int g_port;        // --panel-port; 0: no socket
 extern const char* g_panel_socket;  // --panel-socket: the panel's Unix socket, or nullptr
 extern const char* g_audio_socket;  // --audio-socket: the speaker's Unix socket, or nullptr
 extern int g_refresh_hz;  // --refresh: the panel's refresh rate
+extern bool g_fixed_refresh;  // --fixed-refresh: request a fixed mode in the Android window
 
 // The motion sensors, by their number in 'IDSR' and 'IDSN'.
 enum Sensor : int { kAccelerometer = 1, kGyro = 2, kMagnetometer = 3, kDeviceMotion = 4, kOrientation = 5 };

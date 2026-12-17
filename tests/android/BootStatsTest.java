@@ -70,7 +70,8 @@ public class BootStatsTest {
             throw new AssertionError("GPU after package flag");
         if (!BootStats.requestsGpu(java.util.Arrays.asList("ikernel", "--sileo", "--tweaks", "--gpu", "@host")))
             throw new AssertionError("GPU after tweak flag");
-        for (String flag : new String[]{"--no-qos-nice", "--pacga-trap", "--avc-decoder", "--hevc-decoder"}) {
+        for (String flag : new String[]{
+                "--no-qos-nice", "--pacga-trap", "--avc-decoder", "--hevc-decoder", "--fixed-refresh"}) {
             if (BootStats.optionWidth(flag) != 1) throw new AssertionError("expected width 1 for " + flag);
             if (!BootStats.requestsGpu(java.util.Arrays.asList("ikernel", flag, "--gpu", "@host")))
                 throw new AssertionError("GPU host after " + flag);

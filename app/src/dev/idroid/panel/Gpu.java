@@ -148,7 +148,8 @@ final class Gpu {
      * Starts the host and returns ikernel's options for a boot that draws with it; none
      * where there is no host to start. See attempts() for driver and compositor selection.
      */
-    static List<String> start(Context c, File home, PhoneDisplay display, boolean enableCamera) {
+    static List<String> start(Context c, File home, PhoneDisplay display, boolean enableCamera,
+                              RefreshMode refresh) {
         if (!supportsHost()) return Collections.emptyList();
         String libs = c.getApplicationInfo().nativeLibraryDir;
         File host = new File(libs, HOST);
@@ -210,7 +211,7 @@ final class Gpu {
                     }
                     if (a.probe == Probe.SERVICES)
                         return serviceOptions(home, true, device == Device.PHONE && enableCamera);
-                    List<String> o = options(c, home, a.small, enableCamera);
+                    List<String> o = options(c, home, a.small, enableCamera, refresh, a.probe == Probe.APPS);
                     if (a.probe == Probe.APPS) Collections.addAll(o, "--gpu-not", "backboardd");
                     return o;
                 }
@@ -591,7 +592,8 @@ final class Gpu {
     }
 
     /** What scripts/boot-gpu.sh gives ikernel, and why, is said there. */
-    private static List<String> options(Context c, File home, boolean small, boolean enableCamera) {
+    private static List<String> options(Context c, File home, boolean small, boolean enableCamera,
+                                        RefreshMode refresh, boolean cpuScanout) {
         List<String> o = serviceOptions(home, false, enableCamera);
         if (Device.current(c) != Device.MAC) {
             Collections.addAll(o, "--system-env", "CA_DISABLE_PRECOMPILED_PIPELINES=1",
@@ -615,20 +617,21 @@ final class Gpu {
         // Settings' refresh rate lowers that rate, for this boot, the same way: the guest then
         // paces its frames at the limit and PanelView asks the panel for its reported rate.
         // Keep 60 Hz on small-floor GPUs (e.g. 2-core Mali-G57) so high-refresh panels do not saturate them.
-        float allowed = allowedRate(c, small);
-        int limit = RefreshMode.current(c).hz;
+        int ceiling = refresh == RefreshMode.FIXED ? (cpuScanout ? 60 : 120) : 0;
+        float allowed = allowedRate(c, small, ceiling);
+        int limit = refresh.hz;
         if (limit > 0 && allowed > limit) allowed = limit;
         if (allowed >= 10) Collections.addAll(o, "--refresh", String.valueOf(Math.round(allowed)));
         return o;
     }
 
     /**
-     * The refresh rate Settings gives iOS from the next boot: as fast as the screen allows, or
-     * lowered to 60 or 30 Hz (steadier motion and less battery; the least work for a slow
-     * processor). The one source of the guest's --refresh, with allowedRate.
+     * The refresh rate and window policy selected for the next boot. Fixed mode picks a
+     * supported rate up to 120 Hz, or up to 60 Hz with CPU scanout.
      */
     enum RefreshMode {
         AUTO(R.string.settings_refresh_auto, R.string.settings_refresh_auto_detail, 0),
+        FIXED(R.string.settings_refresh_fixed, R.string.settings_refresh_fixed_detail, 0),
         HZ60(R.string.settings_refresh_60, R.string.settings_refresh_60_detail, 60),
         HZ30(R.string.settings_refresh_30, R.string.settings_refresh_30_detail, 30);
 
@@ -650,7 +653,10 @@ final class Gpu {
             android.content.SharedPreferences prefs = c.getSharedPreferences("panel", Context.MODE_PRIVATE);
             String saved = prefs.getString(PREF, null);
             if (saved == null) return prefs.getBoolean(LEGACY_CAP_60, false) ? HZ60 : AUTO;
-            try { return valueOf(saved); }
+            try {
+                RefreshMode mode = valueOf(saved);
+                return mode == FIXED && !Device.current(c).ios() ? AUTO : mode;
+            }
             catch (IllegalArgumentException e) { return AUTO; }
         }
 
@@ -663,8 +669,9 @@ final class Gpu {
      * ikernel's --refresh for a boot that draws on the CPU, where options() is not used: the
      * limit where it is under what the screen allows, otherwise 0, nothing to pass.
      */
-    static int limitedRate(Context c) {
-        int limit = RefreshMode.current(c).hz;
+    static int limitedRate(Context c, RefreshMode refresh) {
+        if (refresh == RefreshMode.FIXED) return Math.round(allowedRate(c, false, 60));
+        int limit = refresh.hz;
         return limit > 0 && allowedRate(c, false) > limit ? limit : 0;
     }
 
@@ -676,6 +683,10 @@ final class Gpu {
      * capped at 60 Hz). 0 with no display.
      */
     static float allowedRate(Context c, boolean saver) {
+        return allowedRate(c, saver, 0);
+    }
+
+    private static float allowedRate(Context c, boolean saver, int ceiling) {
         Display d = Device.current(c) == Device.MAC ? MacExternalDisplay.pickDisplay(c) : null;
         boolean external = d != null;
         if (d == null) {
@@ -688,6 +699,7 @@ final class Gpu {
         float active = now.getRefreshRate();
         if (external) return saver ? Math.min(active, 60f) : active;
         float peak = Settings.System.getFloat(c.getContentResolver(), "peak_refresh_rate", 0);
+        if (ceiling > 0) peak = peak == 0 ? ceiling : Math.min(peak, ceiling);
         if (saver) peak = Math.min(peak == 0 ? 60 : peak, 60);
         float allowed = 0;
         // No known cap (no setting): keep the fastest mode at this resolution, as

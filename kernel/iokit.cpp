@@ -916,7 +916,13 @@ void sync_display_timing() {
   for (auto& n : g_nodes) {
     if (n.cls != "IOMobileFramebufferShim") continue;
     Value* timings = find_mut(n.props, "TimingElements");
-    if (!timings || timings->t != Value::kArray || timings->arr.empty()) continue;
+    const bool has_timings = timings && timings->t == Value::kArray && !timings->arr.empty();
+    // iOS's synthesized framebuffer can have no TimingElements property.
+    if (hz && (has_timings || hostlink::g_fixed_refresh))
+      set_prop(n.props, "IOMFBDisplayRefresh", make_num(hz, 32));
+    if (!has_timings) continue;
+    // set_prop may grow n.props and invalidate the prior pointer.
+    timings = find_mut(n.props, "TimingElements");
     Value& elem = timings->arr[0];
     if (g_panel_width && g_panel_height) {
       if (Value* ha = find_mut(elem, "HorizontalAttributes")) {
@@ -947,7 +953,6 @@ void sync_display_timing() {
         set_prop(*va, "SyncRate", make_num(rate16, 32));
         set_prop(*va, "PreciseSyncRate", make_num(rate16, 32));
       }
-      set_prop(n.props, "IOMFBDisplayRefresh", make_num(hz, 32));
     }
     if (identity::mac()) {
       Value layers;

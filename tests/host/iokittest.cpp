@@ -158,6 +158,7 @@ static struct {
 
 namespace hostlink {
 int g_refresh_hz = 60;
+bool g_fixed_refresh = false;
 static InputSink deliver_input;
 void start() {}
 void set_input_sink(InputSink sink) { deliver_input = sink; }
@@ -1184,6 +1185,8 @@ int main() {
   }
 
   shm::init();
+  hostlink::g_refresh_hz = 120;
+  hostlink::g_fixed_refresh = true;
   iokit::init();
   iokit::init_panel_power();
   path::set_root(root);
@@ -1634,6 +1637,9 @@ int main() {
     while (!ool.empty() && ool.back() == 0) ool.pop_back();
     return ool;
   };
+
+  checkStr("fixed refresh on a framebuffer without TimingElements",
+           propXml(4, "IOMFBDisplayRefresh"), "<integer size=\"32\">0x78</integer>");
 
   std::vector<uint32_t> ports;
   std::string matchPed;

@@ -48,6 +48,7 @@ int g_port = kDefaultPort;
 const char* g_panel_socket = nullptr;
 const char* g_audio_socket = nullptr;
 int g_refresh_hz = 60;
+bool g_fixed_refresh = false;
 
 void ensure_brightness_watch();
 
@@ -378,6 +379,7 @@ void* serve_client(void* arg) {
       hdr[0] = kPowerMagic;
       hdr[1] = g_power;
       hdr[2] = static_cast<uint32_t>(g_refresh_hz);
+      hdr[3] = g_fixed_refresh;
       hdr[3] = sent_brightness = g_brightness;
     } else if (sensor) {
       sent_sensor_us[sensor] = g_sensor_us[sensor];

@@ -811,10 +811,15 @@ public final class SettingsActivity extends Activity {
     }
 
     private void chooseRefreshMode(Gpu.RefreshMode current) {
-        Gpu.RefreshMode[] modes = Gpu.RefreshMode.values();
+        Gpu.RefreshMode[] modes = Device.current(this).ios() ? Gpu.RefreshMode.values()
+                : new Gpu.RefreshMode[] {Gpu.RefreshMode.AUTO, Gpu.RefreshMode.HZ60, Gpu.RefreshMode.HZ30};
         String[] labels = new String[modes.length];
-        for (int i = 0; i < modes.length; i++) labels[i] = getString(modes[i].label);
-        ui.choose(getString(R.string.settings_refresh), labels, current.ordinal(), which -> {
+        int selected = 0;
+        for (int i = 0; i < modes.length; i++) {
+            labels[i] = getString(modes[i].label);
+            if (modes[i] == current) selected = i;
+        }
+        ui.choose(getString(R.string.settings_refresh), labels, selected, which -> {
             modes[which].save(this);
             render();
         });

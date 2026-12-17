@@ -198,7 +198,9 @@ final class Kernel {
             cmd.add("--touch-rotate");
             cmd.add("0");
         }
-        java.util.List<String> gpu = safe ? java.util.Collections.emptyList() : Gpu.start(c, home, display, camera);
+        Gpu.RefreshMode refresh = Gpu.RefreshMode.current(c);
+        java.util.List<String> gpu = safe ? java.util.Collections.emptyList()
+                : Gpu.start(c, home, display, camera, refresh);
         boolean cpuDisplay = gpu.isEmpty() || gpu.contains("--gpu-only");
         if (cpuDisplay && !safe && program.isEmpty() && !Gpu.cpuAllowed(c, home)
                 && !BootStats.requestsGpu(withProgram(extra))) {
@@ -214,7 +216,7 @@ final class Kernel {
         if (cpuDisplay) {
             // Drawn on the CPU there are no GPU options, --refresh included: Settings' refresh
             // rate is passed here, so that it holds for either way of drawing.
-            int limited = Gpu.limitedRate(c);
+            int limited = Gpu.limitedRate(c, refresh);
             if (limited > 0) {
                 cmd.add("--refresh");
                 cmd.add(String.valueOf(limited));
@@ -238,6 +240,8 @@ final class Kernel {
         }
         int beforeExtra = cmd.size();
         cmd.addAll(extra);
+        if (refresh == Gpu.RefreshMode.FIXED)
+            cmd.add("--fixed-refresh");
         boolean requestsGpu = BootStats.requestsGpu(cmd);
         if (device.ios()) Locales.apply(c, new File(home, "root"));  // Android's languages, region, clock format
         if (program.isEmpty()) cmd.add("/sbin/launchd"); else cmd.addAll(program);
