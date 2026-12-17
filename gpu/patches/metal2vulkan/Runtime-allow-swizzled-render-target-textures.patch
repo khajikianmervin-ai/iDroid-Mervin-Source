@@ -10,35 +10,33 @@ ATTACHMENT_FEEDBACK_LOOP_EXT intersected with made_usage, record post-AFBC
 info.usage in Image::made_usage, and pass swapchain.image_usage into
 Made::views for drawables.
 
-Keep Plan::sampled intact in Texture::view when made_usage omits SAMPLED so
-render-target-only linear views build their ShadowView, keep second elements
-and ShadowView swizzled for [[texture(n)]] reads, and allocate a lazy
-unswizzled view in an optional 4,096-slot FETCH_ELEMENTS tail when the
-device's descriptor limits have room beyond the base 196,608 floor and
-optional 262,144 second-plane layout (leaving the floor unchanged and
-refusing only non-in-place [[color(n)]] fetches of swizzled targets when no
-fetch slots are available).
+Keep Plan::sampled in Texture::view when made_usage omits SAMPLED so
+render-target-only linear views build ShadowView, keep second elements and
+ShadowView swizzled for [[texture(n)]] reads, and allocate an unswizzled
+view in an optional 4,096-slot FETCH_ELEMENTS tail when
+!formats::swizzle_reads_unchanged and limits fit (reusing second_resource_id
+for equivalent swizzles and refusing non-equivalent fetches without slots).
 
 Upstream-Status: Pending
 Signed-off-by: eepytofu <100450669+eepytofu@users.noreply.github.com>
 ---
- crates/metal2vulkan-runtime/src/arrays.rs     |  82 +++-
- crates/metal2vulkan-runtime/src/device.rs     |   6 +-
+ crates/metal2vulkan-runtime/src/arrays.rs     |  76 +++-
+ crates/metal2vulkan-runtime/src/device.rs     |  15 +-
  crates/metal2vulkan-runtime/src/error.rs      |  11 +-
- crates/metal2vulkan-runtime/src/floor.rs      |  39 +-
- crates/metal2vulkan-runtime/src/reaper.rs     |   8 +
+ crates/metal2vulkan-runtime/src/floor.rs      |  32 +-
+ crates/metal2vulkan-runtime/src/reaper.rs     |   7 +
  .../src/render_encoder.rs                     |  10 +-
  .../metal2vulkan-runtime/src/tests/arrays.rs  |   2 +-
- .../metal2vulkan-runtime/src/tests/floor.rs   |  61 +++
- .../metal2vulkan-runtime/src/tests/labels.rs  |   3 +
- .../src/tests/sampled_view.rs                 | 399 +++++++++++++++++-
+ .../metal2vulkan-runtime/src/tests/floor.rs   |  56 +++
+ .../metal2vulkan-runtime/src/tests/labels.rs  |   5 +
+ .../src/tests/sampled_view.rs                 | 412 +++++++++++++++++-
  .../src/tests/two_plane_targets.rs            |   6 +-
- crates/metal2vulkan-runtime/src/texture.rs    | 226 ++++++++--
+ crates/metal2vulkan-runtime/src/texture.rs    | 223 ++++++++--
  docs/REFUSALS.md                              |   2 +-
- 13 files changed, 782 insertions(+), 73 deletions(-)
+ 13 files changed, 783 insertions(+), 74 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/arrays.rs b/crates/metal2vulkan-runtime/src/arrays.rs
-index 35bf66e914fe5fde00a22e2b600d3854b6d4c436..2aec2dc365a6cf21707a718a25841619caba3d40 100644
+index 35bf66e914fe5fde00a22e2b600d3854b6d4c436..db3da5885cd27fc53488d82bd621ae92fe698a30 100644
 --- a/crates/metal2vulkan-runtime/src/arrays.rs
 +++ b/crates/metal2vulkan-runtime/src/arrays.rs
 @@ -256,6 +256,8 @@ pub(crate) struct Grants {
@@ -46,7 +44,7 @@ index 35bf66e914fe5fde00a22e2b600d3854b6d4c436..2aec2dc365a6cf21707a718a25841619
      /// the lowest last.
      runs: Vec<u32>,
 +    /// Free fetch-tail elements past `2 * TEXTURES` for unswizzled attachment fetches.
-+    fetches: Vec<u32>,
++    pub(crate) fetches: Vec<u32>,
  }
  
  impl Grants {
@@ -83,12 +81,11 @@ index 35bf66e914fe5fde00a22e2b600d3854b6d4c436..2aec2dc365a6cf21707a718a25841619
          if arrays.is_err() {
              // SAFETY: nothing else holds what was made.
              unsafe { made.destroy(device, counters) };
-@@ -1521,6 +1525,40 @@ impl Arrays {
+@@ -1521,6 +1525,37 @@ impl Arrays {
          counters.fall(Gauge::LevelElements);
      }
  
-+    /// Places an unswizzled fetch view in the fetch tail, or `None` if none remain.
-+    /// `# Safety`: `s.0` is non-null, live and of `dev`, in `s.1` while work reads it.
++    /// Places an unswizzled fetch view in the fetch tail (`# Safety`: `s.0` live of `dev` in `s.1`).
 +    pub(crate) unsafe fn place_fetched(&self, dev: &ash::Device, s: Sampled) -> Option<u32> {
 +        let mut grants = lock(&self.grants);
 +        let el = grants.fetches.pop()?;
@@ -103,15 +100,13 @@ index 35bf66e914fe5fde00a22e2b600d3854b6d4c436..2aec2dc365a6cf21707a718a25841619
 +        grants.fetches.push(el);
 +    }
 +
-+    unsafe fn write_fetched(&self, dev: &ash::Device, el: u32, (v, l): Sampled) {
-+        let (v, l) = if v == vk::ImageView::null() {
-+            (
++    unsafe fn write_fetched(&self, dev: &ash::Device, el: u32, (mut v, mut l): Sampled) {
++        if v == vk::ImageView::null() {
++            (v, l) = (
 +                self.null_sampled(),
 +                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-+            )
-+        } else {
-+            (v, l)
-+        };
++            );
++        }
 +        let i = [vk::DescriptorImageInfo::default()
 +            .image_view(v)
 +            .image_layout(l)];
@@ -124,7 +119,7 @@ index 35bf66e914fe5fde00a22e2b600d3854b6d4c436..2aec2dc365a6cf21707a718a25841619
      /// Writes `views` at the storage-texture array's elements from `first`, in the general layout,
      /// a null descriptor where a view is null.
      ///
-@@ -1672,7 +1710,7 @@ impl Made {
+@@ -1672,7 +1707,7 @@ impl Made {
          &mut self,
          device: &ash::Device,
          counters: &Counters,
@@ -133,7 +128,7 @@ index 35bf66e914fe5fde00a22e2b600d3854b6d4c436..2aec2dc365a6cf21707a718a25841619
          null_fallback: Option<(&vk::PhysicalDeviceMemoryProperties, u32)>,
      ) -> Result<Arrays, Error> {
          let bindings = buffer_bindings(buffers);
-@@ -1684,16 +1722,25 @@ impl Made {
+@@ -1684,16 +1719,21 @@ impl Made {
              .map_err(Error::vulkan("vkCreateDescriptorSetLayout"))?;
          self.first = Some(first);
          // SAFETY: the device is live, with the update-after-bind features of each binding's type
@@ -155,18 +150,14 @@ index 35bf66e914fe5fde00a22e2b600d3854b6d4c436..2aec2dc365a6cf21707a718a25841619
              })
 -        }?;
 +        };
-+        let layout = match make_layout(fetch_elements) {
-+            Ok(layout) => layout,
-+            Err(Error::BelowFloor(_)) if fetch_elements > 0 => {
-+                fetch_elements = 0;
-+                make_layout(0)?
-+            }
-+            Err(error) => return Err(error),
-+        };
++        let layout = make_layout(fetch_elements).or_else(|e| match (e, fetch_elements > 0) {
++            (Error::BelowFloor(_), true) => (fetch_elements = 0, make_layout(0)).1,
++            (e, _) => Err(e),
++        })?;
          self.layout = Some(layout);
          // Set 2's layout where the device's limits hold the array and the device answers the
          // layout supported; none otherwise, and the runtime makes no texture with a second plane.
-@@ -1743,7 +1790,7 @@ impl Made {
+@@ -1743,7 +1783,7 @@ impl Made {
          let mut sizes = vec![
              vk::DescriptorPoolSize {
                  ty: vk::DescriptorType::SAMPLED_IMAGE,
@@ -175,19 +166,20 @@ index 35bf66e914fe5fde00a22e2b600d3854b6d4c436..2aec2dc365a6cf21707a718a25841619
              },
              vk::DescriptorPoolSize {
                  ty: vk::DescriptorType::STORAGE_IMAGE,
-@@ -1808,7 +1855,10 @@ impl Made {
+@@ -1808,7 +1848,11 @@ impl Made {
              self.fallback = Some(unsafe { NullFallback::new(device, memory, queue_family) }?);
          }
          // SAFETY: the set is the device's and no command buffer uses it yet.
 -        unsafe { fill(device, set, plain, compare, self.fallback) };
 +        unsafe { fill(device, set, plain, compare, self.fallback, fetch_elements) };
 +        let mut grants = Grants::new();
-+        let end = SAMPLED_ELEMENTS + fetch_elements;
-+        grants.fetches = (SAMPLED_ELEMENTS..end).rev().collect();
++        grants.fetches = (SAMPLED_ELEMENTS..SAMPLED_ELEMENTS + fetch_elements)
++            .rev()
++            .collect();
          Ok(Arrays {
              occupancy: self.fallback.map(|_| Mutex::new(Occupancy::new())),
              first,
-@@ -1822,7 +1872,8 @@ impl Made {
+@@ -1822,7 +1866,8 @@ impl Made {
              compare,
              fallback: self.fallback,
              writes: AtomicU64::new(0),
@@ -197,7 +189,7 @@ index 35bf66e914fe5fde00a22e2b600d3854b6d4c436..2aec2dc365a6cf21707a718a25841619
              samplers: Mutex::new(
                  vec![[plain, compare, plain]; SAMPLER_ELEMENTS as usize].into_boxed_slice(),
              ),
-@@ -2090,6 +2141,7 @@ unsafe fn fill(
+@@ -2090,6 +2135,7 @@ unsafe fn fill(
      plain: vk::Sampler,
      compare: vk::Sampler,
      fallback: Option<NullFallback>,
@@ -205,7 +197,7 @@ index 35bf66e914fe5fde00a22e2b600d3854b6d4c436..2aec2dc365a6cf21707a718a25841619
  ) {
      let null_sampled = fallback.map_or(vk::ImageView::null(), |f| f.sampled_view);
      let null_storage = fallback.map_or(vk::ImageView::null(), |f| f.storage_view);
-@@ -2098,7 +2150,7 @@ unsafe fn fill(
+@@ -2098,7 +2144,7 @@ unsafe fn fill(
          vk::DescriptorImageInfo::default()
              .image_view(null_sampled)
              .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
@@ -215,10 +207,33 @@ index 35bf66e914fe5fde00a22e2b600d3854b6d4c436..2aec2dc365a6cf21707a718a25841619
      let storage = vec![
          vk::DescriptorImageInfo::default()
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 5bf1cf7286b3b551cc3f3fcaa951b8eed3485a30..b1e3ae1b0c0dd00d34a278c7d071ae94e36e05c5 100644
+index 5bf1cf7286b3b551cc3f3fcaa951b8eed3485a30..c731b83149e8a53100a4c69294d81dc1730b979a 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
-@@ -1065,6 +1065,7 @@ impl Device {
+@@ -779,6 +779,8 @@ pub struct DeviceOptions {
+     /// device is the same.
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+     pub(crate) queue_families: Option<fn(&mut [vk::QueueFamilyProperties])>,
++    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++    pub(crate) no_fetch_elements: bool,
+ }
+ 
+ /// Takes a lock. A panic while another thread held it leaves what it guards usable (a queue, the
+@@ -828,7 +830,12 @@ impl Device {
+         let capabilities = physical.check().map_err(Error::BelowFloor)?;
+         // The view of a device that lists none of `options.without` (`DeviceOptions::without`).
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+-        let capabilities = (physical.check_without(options.without)).map_err(Error::BelowFloor)?;
++        let mut capabilities =
++            (physical.check_without(options.without)).map_err(Error::BelowFloor)?;
++        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++        if options.no_fetch_elements {
++            capabilities.fetch_elements = 0;
++        }
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         let capabilities = match options.memory {
+             Some(view) => {
+@@ -1065,6 +1072,7 @@ impl Device {
              (true, true) => 2 * KERNEL_BUFFER_BINDINGS,
          };
          let planes = profile.second_planes();
@@ -226,7 +241,7 @@ index 5bf1cf7286b3b551cc3f3fcaa951b8eed3485a30..b1e3ae1b0c0dd00d34a278c7d071ae94
          // A device without the attachment feedback loop reads a colour attachment at the
          // fragment's own pixel through its input attachment, set 3 (`crate::render_pass`).
          let inputs = !capabilities.feedback_loop;
-@@ -2204,9 +2205,8 @@ unsafe fn objects(
+@@ -2204,9 +2212,8 @@ unsafe fn objects(
          // SAFETY: the device is live, with the floor's features.
          let null_fallback = (capabilities.features.robustness2.null_descriptor != vk::TRUE)
              .then_some((&capabilities.memory, capabilities.queue_family));
@@ -268,21 +283,20 @@ index 77ac52f336d75efd604a4f66ad131509a297e9c3..b2727535ff7c63c90cbfe487a9d1ed03
                  f,
                  "a {pixel_format:?} texture breaks Metal's rule of the format: {rule:?}"
 diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
-index 6a7c9a59a2e7fa8a748ab1932883a1e6a30a2a45..71fe7b9987f552db6942c916bfa2edadb592742f 100644
+index 6a7c9a59a2e7fa8a748ab1932883a1e6a30a2a45..f802c103a43cf17fe2f25a9f08e86f37a1e26d37 100644
 --- a/crates/metal2vulkan-runtime/src/floor.rs
 +++ b/crates/metal2vulkan-runtime/src/floor.rs
-@@ -418,6 +418,10 @@ pub(crate) const LEVEL_ELEMENTS: u32 = 65_536;
+@@ -418,6 +418,9 @@ pub(crate) const LEVEL_ELEMENTS: u32 = 65_536;
  /// 32,768 texels a side, past any texture Metal makes (16,384, 15 levels); so 4,096 runs.
  pub(crate) const LEVEL_RUN: u32 = 16;
  
-+/// Optional tail elements past `2 * TEXTURES` in set 1's sampled-texture array for lazy
-+/// unswizzled `[[color(n)]]` fetches of swizzled targets (`crate::arrays`).
++/// Optional tail elements past `2 * TEXTURES` in set 1 for unswizzled `[[color(n)]]` fetches.
 +pub(crate) const FETCH_ELEMENTS: u32 = 4096;
 +
  /// The indices of each sampler array a resource ID reaches: 0, nil, and the consumer's grants, 1
  /// to 3,999. 4000 is Vulkan's minimum `maxSamplerAllocationCount`, so every device can hold a
  /// sampler at every index.
-@@ -1574,6 +1578,8 @@ pub struct Capabilities {
+@@ -1574,6 +1577,8 @@ pub struct Capabilities {
      /// kernel the runtime lowers reads each such argument through a uniform buffer of set 0, and
      /// through its storage buffer elsewhere.
      pub constant_views: bool,
@@ -291,7 +305,7 @@ index 6a7c9a59a2e7fa8a748ab1932883a1e6a30a2a45..71fe7b9987f552db6942c916bfa2edad
  }
  
  impl std::fmt::Debug for Capabilities {
-@@ -2114,6 +2120,10 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+@@ -2114,6 +2119,10 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
              *(feature.field)(&mut features) = vk::TRUE;
          }
      }
@@ -302,7 +316,7 @@ index 6a7c9a59a2e7fa8a748ab1932883a1e6a30a2a45..71fe7b9987f552db6942c916bfa2edad
      Ok(Capabilities {
          float16: features.vulkan12.shader_float16 == vk::TRUE,
          storage_read_without_format: features.core.shader_storage_image_read_without_format
-@@ -2180,7 +2190,9 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+@@ -2180,7 +2189,9 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
          queue_family,
          memory: device.memory,
          indirect_commands,
@@ -313,7 +327,7 @@ index 6a7c9a59a2e7fa8a748ab1932883a1e6a30a2a45..71fe7b9987f552db6942c916bfa2edad
      })
  }
  
-@@ -2346,6 +2358,31 @@ fn kernel_buffers_fit(device: &Queried, bindings: u32) -> bool {
+@@ -2346,6 +2357,25 @@ fn kernel_buffers_fit(device: &Queried, bindings: u32) -> bool {
          >= SAMPLED_IMAGES + storage + occupancy_descriptors(device) + bindings
  }
  
@@ -327,17 +341,11 @@ index 6a7c9a59a2e7fa8a748ab1932883a1e6a30a2a45..71fe7b9987f552db6942c916bfa2edad
 +        && d.max_update_after_bind_descriptors_in_all_pools >= arrays + SAMPLER_DESCRIPTORS
 +}
 +
-+/// Optional fetch-tail elements ([`FETCH_ELEMENTS`] or `0`) when all four limits have headroom
-+/// beyond the base floor, optional set 2 (`second_planes`), and set 0's kernel buffers.
++/// Optional [`FETCH_ELEMENTS`] tail when all four limits fit past the floor, set 2, and set 0.
 +fn fetch_elements(device: &Queried, f: &Features, second_planes: bool, consts: bool) -> u32 {
 +    let sampled = SAMPLED_IMAGES + u32::from(second_planes) * TEXTURES + FETCH_ELEMENTS;
-+    let bufs = if f.pipeline_robustness.pipeline_robustness == vk::TRUE
-+        && f.robustness2.null_descriptor == vk::TRUE
-+    {
-+        KERNEL_BUFFER_BINDINGS * (1 + u32::from(consts))
-+    } else {
-+        0
-+    };
++    let rob = f.pipeline_robustness.pipeline_robustness & f.robustness2.null_descriptor;
++    let bufs = u32::from(rob == vk::TRUE) * KERNEL_BUFFER_BINDINGS * (1 + u32::from(consts));
 +    let extra = device.limits.max_color_attachments.max(bufs);
 +    u32::from(sampled_budget_fits(device, sampled, extra)) * FETCH_ELEMENTS
 +}
@@ -346,7 +354,7 @@ index 6a7c9a59a2e7fa8a748ab1932883a1e6a30a2a45..71fe7b9987f552db6942c916bfa2edad
  /// uses.
  pub(crate) fn limits(device: &Queried) -> [(&'static str, u32, u32); 17] {
 diff --git a/crates/metal2vulkan-runtime/src/reaper.rs b/crates/metal2vulkan-runtime/src/reaper.rs
-index 6e187673a50c73c319645e84a8ad28519cfe7fd5..c30697b2402c81824ee983125ada922bf474cc81 100644
+index 6e187673a50c73c319645e84a8ad28519cfe7fd5..4825d7ed19a8daad7af74113893d0444ef03352c 100644
 --- a/crates/metal2vulkan-runtime/src/reaper.rs
 +++ b/crates/metal2vulkan-runtime/src/reaper.rs
 @@ -103,6 +103,8 @@ pub(crate) enum Free {
@@ -358,12 +366,11 @@ index 6e187673a50c73c319645e84a8ad28519cfe7fd5..c30697b2402c81824ee983125ada922b
      /// A dropped texture's resolve image (`crate::texture`'s `Resolved`), its attachment view
      /// and its memory of `bytes`, freed as a texture's are; the resolve images gauges fall with
      /// it.
-@@ -338,6 +340,12 @@ pub(crate) fn free(core: &Core, object: Free) {
+@@ -338,6 +340,11 @@ pub(crate) fn free(core: &Core, object: Free) {
                  }
              }
          }
-+        // SAFETY: command buffers fetching through `el` held its texture until retirement; the
-+        // fetch element is vacated before its view is destroyed.
++        // SAFETY: retired work no longer reads `el`; vacate its slot before destroying `view`.
 +        Free::Fetched(el, view) => unsafe {
 +            core.arrays.vacate_fetched(device, el);
 +            device.destroy_image_view(view, None);
@@ -420,10 +427,10 @@ index cce20e8049a9182f783ce430f666bc28b33f57ae..8ced5de193c19c72eb11bd4b5a062ec8
                  core.instance
                      .vk()
 diff --git a/crates/metal2vulkan-runtime/src/tests/floor.rs b/crates/metal2vulkan-runtime/src/tests/floor.rs
-index c808ad78e1a586b9376396e8e894668983f03603..884316d14be82bafeb1526c9b2ddcad57ec546f2 100644
+index c808ad78e1a586b9376396e8e894668983f03603..1d051d896e932e05c15d5b1de2631551f8b19a82 100644
 --- a/crates/metal2vulkan-runtime/src/tests/floor.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
-@@ -3281,3 +3281,64 @@ fn a_mali_g715_shaped_device_is_above_the_floor() {
+@@ -3281,3 +3281,59 @@ fn a_mali_g715_shaped_device_is_above_the_floor() {
      );
      assert_eq!(capabilities.features.robustness2.null_descriptor, vk::TRUE);
  }
@@ -458,10 +465,8 @@ index c808ad78e1a586b9376396e8e894668983f03603..884316d14be82bafeb1526c9b2ddcad5
 +    ];
 +    for (tp, sampled) in [(false, 3 * TEXTURES), (true, 4 * TEXTURES)] {
 +        let fetched = sampled + FETCH_ELEMENTS;
-+        assert_eq!(
-+            check(&with_limits(fetched, colors, 1)),
-+            (tp, FETCH_ELEMENTS)
-+        );
++        let fit = with_limits(fetched, colors, 1);
++        assert_eq!(check(&fit), (tp, FETCH_ELEMENTS));
 +        for drop_one in drop_each {
 +            let mut tight = with_limits(fetched, colors, 1);
 +            drop_one(&mut tight.vulkan12);
@@ -471,39 +476,38 @@ index c808ad78e1a586b9376396e8e894668983f03603..884316d14be82bafeb1526c9b2ddcad5
 +
 +    let bufs = 2 * KERNEL_BUFFER_BINDINGS;
 +    let mut native = with_limits(3 * TEXTURES + FETCH_ELEMENTS, bufs, 0);
-+    for ext in [
-+        ash::ext::robustness2::NAME,
-+        ash::ext::pipeline_robustness::NAME,
-+    ] {
-+        native.extensions.push(ext.to_owned());
-+    }
++    use ash::ext::{pipeline_robustness as pr, robustness2 as r2};
++    native
++        .extensions
++        .extend([r2::NAME, pr::NAME].map(ToOwned::to_owned));
 +    native.features.robustness2.null_descriptor = vk::TRUE;
 +    native.features.pipeline_robustness.pipeline_robustness = vk::TRUE;
-+    let cap = decide(&native).expect("fits floor");
-+    assert_eq!(
-+        (cap.constant_views, cap.fetch_elements),
-+        (true, FETCH_ELEMENTS)
-+    );
++    let check_c = |d: &Queried| {
++        let c = decide(d).expect("fits floor");
++        (c.constant_views, c.fetch_elements)
++    };
++    assert_eq!(check_c(&native), (true, FETCH_ELEMENTS));
 +    native.vulkan12.max_per_stage_update_after_bind_resources -= 1;
-+    let cap = decide(&native).expect("fits floor");
-+    assert_eq!((cap.constant_views, cap.fetch_elements), (true, 0));
++    assert_eq!(check_c(&native), (true, 0));
 +}
 diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
-index 0dbbbad9d4ed21100d159848355ed1a5c21b2fa7..030b6121c4bee23985cf904ba5a4744cc5f662c9 100644
+index 0dbbbad9d4ed21100d159848355ed1a5c21b2fa7..66047db89a0aa6c91cf34a89f5a13a3075d1548a 100644
 --- a/crates/metal2vulkan-runtime/src/tests/labels.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
-@@ -1026,6 +1026,9 @@ labels! {
+@@ -1026,6 +1026,11 @@ labels! {
      SurfaceTogether = "surface_together",
      SurfaceViews = "surface_views",
      SwizzledKernels = "swizzled_kernels",
 +    SwizzledRenderTarget = "swizzled_render_target",
 +    SwizzledRenderTargetFetch = "swizzled_render_target_fetch",
++    SwizzledRenderTargetNoFetchSlots = "swizzled_render_target_no_fetch_slots",
 +    SwizzledRenderTargetShadowFetch = "swizzled_render_target_shadow_fetch",
++    SwizzledRenderTargetShadowNoFetchSlots = "swizzled_render_target_shadow_no_fetch_slots",
      SynchronizeOverManaged = "synchronize_over_managed",
      TakeSplit = "take_split",
      TextureAccesses = "texture_accesses",
 diff --git a/crates/metal2vulkan-runtime/src/tests/sampled_view.rs b/crates/metal2vulkan-runtime/src/tests/sampled_view.rs
-index aae5e725d673d320ca653df20c90b1506e8d21b2..4b6e28d459ad8d1cfb3172813ee58e1c560be17b 100644
+index aae5e725d673d320ca653df20c90b1506e8d21b2..a5e006575f88a574412cbf0b10a64c160712d3bd 100644
 --- a/crates/metal2vulkan-runtime/src/tests/sampled_view.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/sampled_view.rs
 @@ -15,9 +15,10 @@
@@ -519,7 +523,7 @@ index aae5e725d673d320ca653df20c90b1506e8d21b2..4b6e28d459ad8d1cfb3172813ee58e1c
  };
  use metal2vulkan::device::{Device, DeviceDescription, DeviceProfile};
  
-@@ -109,3 +110,397 @@ fn a_compressed_texture_with_render_target_usage_keeps_its_sampled_view() {
+@@ -109,3 +110,410 @@ fn a_compressed_texture_with_render_target_usage_keeps_its_sampled_view() {
          assert!(plan.attachment_word.is_none());
      }
  }
@@ -538,8 +542,12 @@ index aae5e725d673d320ca653df20c90b1506e8d21b2..4b6e28d459ad8d1cfb3172813ee58e1c
 +    use TextureSwizzle::{One, Red};
 +    use TextureUsage as U;
 +    let sw = swz([Red, Red, Red, One]);
-+    let (r, w) = (U::SHADER_READ, U::SHADER_WRITE);
-+    let (rt, b) = (U::RENDER_TARGET, U::BLOCK_WRITES_ONLY);
++    let (r, w, rt, b) = (
++        U::SHADER_READ,
++        U::SHADER_WRITE,
++        U::RENDER_TARGET,
++        U::BLOCK_WRITES_ONLY,
++    );
 +    let mk = |ty, pf, h, u| {
 +        let mut d = TextureDescriptor::new(ty, pf, 64, h);
 +        (d.usage, d.swizzle) = (u, sw);
@@ -547,16 +555,13 @@ index aae5e725d673d320ca653df20c90b1506e8d21b2..4b6e28d459ad8d1cfb3172813ee58e1c
 +    };
 +    let r8 = |u| own_checks(&mk(TextureType::Type2D, PixelFormat::R8Unorm, 64, u)).map(|x| x.1);
 +    let denied = |x| matches!(x, Err(Error::Refused(Refusal::TextureSwizzleWithWrites)));
-+    for u in [r | rt, rt] {
-+        assert_eq!(r8(u).unwrap(), u);
-+    }
-+    for u in [w, r | w, r | rt | w, r | rt | b, U::empty()] {
-+        assert!(denied(r8(u)));
-+    }
-+    for u in [rt, w] {
-+        let tb = mk(TextureType::TextureBuffer, PixelFormat::R32Uint, 1, u);
-+        assert!(denied(texel_shape(&tb)));
-+    }
++    assert_eq!([r | rt, rt].map(|u| r8(u).unwrap()), [r | rt, rt]);
++    assert!([w, r | w, r | rt | w, r | rt | b, U::empty()]
++        .map(r8)
++        .into_iter()
++        .all(denied));
++    let tb = |u| texel_shape(&mk(TextureType::TextureBuffer, PixelFormat::R32Uint, 1, u));
++    assert!([rt, w].map(tb).into_iter().all(denied));
 +}
 +
 +#[test]
@@ -566,27 +571,18 @@ index aae5e725d673d320ca653df20c90b1506e8d21b2..4b6e28d459ad8d1cfb3172813ee58e1c
 +    let (i0, i1) = (M::default(), cm([C::R, C::G, C::B, C::A]));
 +    let sw = cm([C::R, C::R, C::R, C::ONE]);
 +    let bad = U::COLOR_ATTACHMENT | U::DEPTH_STENCIL_ATTACHMENT | U::INPUT_ATTACHMENT | U::STORAGE;
-+    let (ca, s, xf) = (
-+        U::COLOR_ATTACHMENT,
-+        U::SAMPLED,
-+        U::TRANSFER_SRC | U::TRANSFER_DST,
-+    );
++    let (ca, s) = (U::COLOR_ATTACHMENT, U::SAMPLED);
++    let xf = U::TRANSFER_SRC | U::TRANSFER_DST;
 +    let (ro, ns, nl, af) = (xf | s, xf | ca, xf | s | ca, xf | s | U::STORAGE);
 +    let (rt, sc) = (nl | U::INPUT_ATTACHMENT, s | ca);
 +    let lp = s | U::ATTACHMENT_FEEDBACK_LOOP_EXT;
 +    let fb = rt | U::ATTACHMENT_FEEDBACK_LOOP_EXT | U::STORAGE;
-+    let chk = |m, o, c, w: Option<U>| {
-+        assert_eq!(sampled_view_usage(m, o, c).map(U::as_raw), w.map(U::as_raw));
-+    };
-+    for (m, c) in [(rt, i0), (rt, i1), (ro, sw), (af, i0)] {
-+        chk(m, None, c, None);
-+    }
-+    for (m, c) in [(rt, sw), (af, sw)] {
-+        chk(m, None, c, Some(s));
-+    }
-+    for (m, o, c) in [(fb, sc, sw), (nl, lp, sw), (nl, lp | ca, sw), (nl, lp, i0)] {
-+        chk(m, Some(o), c, Some(s));
-+    }
++    let raw = |u: Option<U>| u.map(U::as_raw);
++    let chk = |m, o, c, w| assert_eq!(raw(sampled_view_usage(m, o, c)), raw(w));
++    let _ = [(rt, i0), (rt, i1), (ro, sw), (af, i0)].map(|(m, c)| chk(m, None, c, None));
++    let _ = [(rt, sw), (af, sw)].map(|(m, c)| chk(m, None, c, Some(s)));
++    let s1 = [(fb, sc, sw), (nl, lp, sw), (nl, lp | ca, sw), (nl, lp, i0)];
++    let _ = s1.map(|(m, o, c)| chk(m, Some(o), c, Some(s)));
 +    chk(fb, None, sw, Some(lp));
 +    chk(fb, Some(sc), i0, Some(sc));
 +    for m in [nl, ns, af, fb] {
@@ -630,8 +626,11 @@ index aae5e725d673d320ca653df20c90b1506e8d21b2..4b6e28d459ad8d1cfb3172813ee58e1c
 +    }
 +    let r8 = mk(R8, rw, swz([R, Z, Z, One]));
 +    let rs = r8.sampled.unwrap().0;
-+    assert!(r8.swizzled_sampled() && same_components(r8.natural, Default::default()));
++    assert!(!r8.swizzled_sampled() && !mk(R8, rw, swz([R, G, B, One])).swizzled_sampled());
++    assert!(same_components(r8.natural, Default::default()));
 +    assert!([rs.r, rs.g, rs.b, rs.a] == [C::R, C::ZERO, C::ZERO, C::ONE]);
++    assert!(mk(R8, rw, swz([R, R, R, One])).swizzled_sampled());
++    assert!(mk(RGBA, rw, swz([R, Z, Z, One])).swizzled_sampled());
 +    let a8 = mk(A8, rw, swz([A, A, A, One]));
 +    assert!(a8.swizzled_sampled());
 +    let sfb = U::SAMPLED | U::ATTACHMENT_FEEDBACK_LOOP_EXT;
@@ -651,11 +650,11 @@ index aae5e725d673d320ca653df20c90b1506e8d21b2..4b6e28d459ad8d1cfb3172813ee58e1c
 +    use crate::texture::TextureObject;
 +    use crate::{
 +        Buffer, ClearColor, ColorAttachmentDescriptor, CommandQueue as Q, Device, DeviceOptions,
-+        Error, FunctionDescriptor, IndexClass, Library, LoadAction, MemoryClass, PixelFormat as Pf,
-+        PrimitiveType, Refusal, RenderCommandEncoder as Enc, RenderPassDescriptor,
-+        RenderPipelineDescriptor, RenderPipelineState as Pipe, ScissorRect, StageSource,
-+        StorageMode, Texture, TextureDescriptor, TextureSwizzle, TextureSwizzleChannels as Swz,
-+        TextureType, TextureUsage as Usg,
++        DrawKind, Error, FunctionDescriptor, Gap, IndexClass, Library, LoadAction, MemoryClass,
++        PixelFormat as Pf, PrimitiveType, Refusal, RenderCommandEncoder as Enc,
++        RenderPassDescriptor as Rp, RenderPipelineDescriptor, RenderPipelineState as Pipe,
++        ScissorRect, StageSource, StorageMode, Texture, TextureDescriptor, TextureSwizzle,
++        TextureSwizzleChannels as Swz, TextureType, TextureUsage as Usg,
 +    };
 +    use metal2vulkan_devtools::{llvm_assemble_text, AssembleError};
 +    use std::cell::Cell;
@@ -674,10 +673,8 @@ index aae5e725d673d320ca653df20c90b1506e8d21b2..4b6e28d459ad8d1cfb3172813ee58e1c
 +            let p = d.new_render_pipeline_state(&descriptor(lib, "sampled_fragment", RGBA), c);
 +            let mut b = Buffers::new(d);
 +            let tri = vertices(d, &mut b);
-+            let full = (
-+                b.of(d, &floats(&[-1.0, -1.0, 3.0, -1.0, -1.0, 3.0])),
-+                b.of(d, &floats(&[0.0; 12])),
-+            );
++            let f0 = b.of(d, &floats(&[-1.0, -1.0, 3.0, -1.0, -1.0, 3.0]));
++            let full = (f0, b.of(d, &floats(&[0.0; 12])));
 +            let (q, s) = (d.new_command_queue(4).expect(n), p.expect(n));
 +            Env(n, d, q, b, tri, full, s, Cell::new(4096))
 +        }
@@ -712,23 +709,15 @@ index aae5e725d673d320ca653df20c90b1506e8d21b2..4b6e28d459ad8d1cfb3172813ee58e1c
 +            (d.usage, d.storage_mode) = (Usg::RENDER_TARGET, StorageMode::Shared);
 +            match buf.new_texture_in_place(&d, self.id(), 0, p) {
 +                Ok(t) => Some((buf, p, t)),
-+                Err(Error::Refused(Refusal::TextureNotInPlace { .. })) => {
-+                    eprintln!("SKIPPED {}: linear in-place texture refused", self.0);
-+                    None
-+                }
-+                Err(e) => panic!("{}: unexpected new_texture_in_place error: {e:?}", self.0),
++                Err(Error::Refused(Refusal::TextureNotInPlace { .. })) => None,
++                Err(e) => panic!("{}: {e:?}", self.0),
 +            }
 +        }
 +        fn view(&self, t: &Texture, pf: Pf, sw: Swz) -> Texture {
 +            let ty = TextureType::Type2D;
 +            self.ok(t.new_texture_view_with_swizzle(pf, ty, 0..1, 0..1, sw, self.id()))
 +        }
-+        fn encode(
-+            &self,
-+            rp: &RenderPassDescriptor,
-+            pb: Option<(&Pipe, &Vb)>,
-+            f: impl FnOnce(&mut Enc),
-+        ) {
++        fn encode(&self, rp: &Rp, pb: Option<(&Pipe, &Vb)>, f: impl FnOnce(&mut Enc)) {
 +            let cb = self.2.command_buffer().expect("cb");
 +            let mut e = self.ok(cb.render_command_encoder(rp));
 +            if let Some((p, vb)) = pb {
@@ -749,20 +738,16 @@ index aae5e725d673d320ca653df20c90b1506e8d21b2..4b6e28d459ad8d1cfb3172813ee58e1c
 +            read(&out, 4)
 +        }
 +        fn draw(&self, p: &Pipe, slot: usize, target: &Texture, t0: Option<&Texture>, lp: bool) {
-+            let b = self.1.counters().metrics();
-+            let mut rp = RenderPassDescriptor::default();
++            let (b, mut rp) = (self.1.counters().metrics(), Rp::default());
 +            let n = if t0.is_some() { 1 } else { 2 };
 +            let mut a = pass(target, None).color_attachments[0].clone();
 +            a.load_action = [LoadAction::Clear, LoadAction::Load][n & 1];
 +            a.clear_color = ClearColor::new(0.2353, 0.3922, 0.7059, 0.7843);
 +            rp.color_attachments[slot] = a;
 +            self.encode(&rp, Some((p, &self.5)), |e| {
-+                if let Some(t) = t0 {
-+                    self.ok(e.set_fragment_texture(Some(t), 0));
-+                }
-+                for _ in 0..n {
-+                    self.ok(e.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
-+                }
++                t0.map(|t| self.ok(e.set_fragment_texture(Some(t), 0)));
++                (0..n)
++                    .for_each(|_| self.ok(e.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)));
 +            });
 +            let m = self.1.counters().metrics();
 +            assert_eq!(m.attachment_in_place_reads - b.attachment_in_place_reads, 0);
@@ -785,10 +770,7 @@ index aae5e725d673d320ca653df20c90b1506e8d21b2..4b6e28d459ad8d1cfb3172813ee58e1c
 +        );
 +        match llvm_assemble_text(air) {
 +            Ok(bc) => Some((v, Library::from_air(&bc).expect("fetch_add"))),
-+            Err(AssembleError::Missing(w)) => {
-+                eprintln!("SKIPPED: {w}");
-+                None
-+            }
++            Err(AssembleError::Missing(w)) => (eprintln!("SKIPPED: {w}"), None).1,
 +            Err(e) => panic!("fetch_add: {e:?}"),
 +        }
 +    }
@@ -857,19 +839,43 @@ index aae5e725d673d320ca653df20c90b1506e8d21b2..4b6e28d459ad8d1cfb3172813ee58e1c
 +        let r8f = state(name, dev, &fdesc(v, f, R8));
 +        let frag = ["first_texel_fragment", "own_pixel_fragment"][usize::from(lp)];
 +        let tex_read = state(name, dev, &descriptor(v, frag, RGBA));
-+        let px = (SIDE * SIDE) as usize;
++        let (px, nf) = (
++            (SIDE * SIDE) as usize,
++            dev.core().arrays.fetch_elements == 0,
++        );
 +        let (w4, w1) = (&[188u8, 164, 180, 200][..], &[188u8][..]);
 +        let rw = Usg::SHADER_READ | Usg::RENDER_TARGET;
-+        for (pf, ch, av, raw, spx) in [
-+            (RGBA, [B, G, R, One], false, w4, [180, 164, 188, 255]),
-+            (RGBA, [G, B, R, One], true, w4, [164, 180, 188, 255]),
-+            (R8, [R, R, R, One], false, w1, [188, 188, 188, 255]),
-+            (R8, [R, Z, Z, One], true, w1, [188, 0, 0, 255]),
++        let fetches = || crate::device::lock(&dev.core().arrays.grants).fetches.len();
++        for (pf, ch, av, eq, raw, spx) in [
++            (RGBA, [B, G, R, One], false, false, w4, [180, 164, 188, 255]),
++            (RGBA, [G, B, R, One], true, false, w4, [164, 180, 188, 255]),
++            (R8, [R, R, R, One], false, false, w1, [188, 188, 188, 255]),
++            (R8, [R, Z, Z, One], false, true, w1, [188, 0, 0, 255]),
++            (R8, [R, Z, Z, One], true, true, w1, [188, 0, 0, 255]),
 +        ] {
 +            let sw = swz(ch);
 +            let bk = e.tex(pf, rw, if av { DEF } else { sw }, None);
 +            let tg = if av { e.view(&bk, pf, sw) } else { bk.clone() };
-+            e.draw(if pf == RGBA { &rf } else { &r8f }, 4, &tg, None, lp);
++            let pipe = if pf == RGBA { &rf } else { &r8f };
++            if nf && !eq {
++                let (mut rp, mut r) = (Rp::default(), Ok(()));
++                rp.color_attachments[4] = pass(&tg, None).color_attachments[0].clone();
++                e.encode(&rp, Some((pipe, &e.5)), |enc| {
++                    r = enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0);
++                });
++                let Err(Error::Unsupported(Gap::Draw { kind })) = r else {
++                    panic!("{r:?}")
++                };
++                assert_eq!(
++                    (kind, tg.fetched_element()),
++                    (DrawKind::FetchedAttachment, 0)
++                );
++                continue;
++            }
++            let f0 = fetches();
++            e.draw(pipe, 4, &tg, None, lp);
++            assert_eq!(f0 - fetches(), usize::from(!eq));
++            assert_eq!(tg.fetched_element() == tg.second_resource_id().index, eq);
 +            near(&read(&bk, raw.len()), &raw.repeat(px));
 +            near(&e.sample(&tg), &spx.repeat(px));
 +            if pf == RGBA {
@@ -877,44 +883,55 @@ index aae5e725d673d320ca653df20c90b1506e8d21b2..4b6e28d459ad8d1cfb3172813ee58e1c
 +                near(&read(&bk, 4), &spx.repeat(px));
 +            }
 +        }
-+        if !lp {
-+            if let Some((buf, p, ni)) = e.no_input() {
-+                assert!(ni.copied_over().is_none() && !ni.takes_input() && ni.attachment_reads());
-+                let iv = e.view(&ni, RGBA, DEF);
-+                assert!(iv.attachment_reads());
-+                e.draw(&rf, 4, &iv, None, false);
-+                let (ptr, w) = (buf.contents().expect("Shared").as_ptr(), SIDE as usize);
-+                for y in 0..w {
-+                    let row = unsafe { std::slice::from_raw_parts(ptr.add(y * p as usize), w * 4) };
-+                    near(row, &w4.repeat(w));
-+                }
++        if let Some((buf, p, ni)) = (!lp).then(|| e.no_input()).flatten() {
++            assert!(ni.copied_over().is_none() && !ni.takes_input() && ni.attachment_reads());
++            let iv = e.view(&ni, RGBA, DEF);
++            assert!(iv.attachment_reads());
++            e.draw(&rf, 4, &iv, None, false);
++            let (ptr, w) = (buf.contents().expect("Shared").as_ptr(), SIDE as usize);
++            for y in 0..w {
++                let row = unsafe { std::slice::from_raw_parts(ptr.add(y * p as usize), w * 4) };
++                near(row, &w4.repeat(w));
 +            }
 +        }
 +    }
 +
-+    fn run_fetch(lbl: Label, without: &'static [&'static std::ffi::CStr], looped: bool) {
++    fn run_fetch(lbl: Label, without: &'static [&'static std::ffi::CStr], lp: bool, nf: bool) {
 +        let Some((v, f)) = fetch_libs() else { return };
 +        let opts = || DeviceOptions {
 +            without,
++            no_fetch_elements: nf,
 +            ..Default::default()
 +        };
 +        each_device_with(lbl, opts, |n, _, d| {
-+            assert!(!(looped && d.core().tile_image_color_read));
-+            assert!(looped || !d.core().feedback_loop);
-+            check_swizzled_color_fetch(&v, &f, n, &d, looped && d.core().feedback_loop);
++            assert!(!(lp && d.core().tile_image_color_read) && (lp || !d.core().feedback_loop));
++            assert!(!nf || d.core().arrays.fetch_elements == 0);
++            check_swizzled_color_fetch(&v, &f, n, &d, lp && d.core().feedback_loop);
 +        });
 +    }
 +
 +    #[test]
 +    fn swizzled_render_target_and_view_fetch_unswizzled_attachment() {
 +        let lbl = Label::SwizzledRenderTargetFetch;
-+        run_fetch(lbl, TILE_IMAGE_EXTENSIONS, true);
++        run_fetch(lbl, TILE_IMAGE_EXTENSIONS, true, false);
 +    }
 +
 +    #[test]
 +    fn swizzled_and_linear_render_targets_and_views_fetch_through_shadow() {
 +        let lbl = Label::SwizzledRenderTargetShadowFetch;
-+        run_fetch(lbl, ATTACHMENT_READ_EXTENSIONS, false);
++        run_fetch(lbl, ATTACHMENT_READ_EXTENSIONS, false, false);
++    }
++
++    #[test]
++    fn swizzled_render_target_without_fetch_slots_preserves_equivalent_fetch() {
++        let lbl = Label::SwizzledRenderTargetNoFetchSlots;
++        run_fetch(lbl, TILE_IMAGE_EXTENSIONS, true, true);
++    }
++
++    #[test]
++    fn swizzled_render_target_without_fetch_slots_preserves_equivalent_shadow_fetch() {
++        let lbl = Label::SwizzledRenderTargetShadowNoFetchSlots;
++        run_fetch(lbl, ATTACHMENT_READ_EXTENSIONS, false, true);
 +    }
 +}
 diff --git a/crates/metal2vulkan-runtime/src/tests/two_plane_targets.rs b/crates/metal2vulkan-runtime/src/tests/two_plane_targets.rs
@@ -945,7 +962,7 @@ index 740199c44615c96627b96c54ac0f49c6eb033948..ff78ea5604cece5faf538acc73413677
          });
      }
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..8027c678f9fec53d996e00e6db2e2fbe81c1129f 100644
+index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..f350c9c95c0dcf954d8ba0e68be9c88494799f5b 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
 @@ -439,6 +439,7 @@ struct ShadowView {
@@ -956,7 +973,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..8027c678f9fec53d996e00e6db2e2fbe
  }
  
  impl ShadowView {
-@@ -453,15 +454,75 @@ impl ShadowView {
+@@ -453,15 +454,76 @@ impl ShadowView {
          range: impl FnOnce(vk::ImageAspectFlags) -> vk::ImageSubresourceRange,
      ) -> Option<ShadowView> {
          let (components, aspect) = plan.sampled?;
@@ -978,8 +995,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..8027c678f9fec53d996e00e6db2e2fbe
      }
  }
  
-+/// Lazy unswizzled sampled view and [`FETCH_ELEMENTS`](crate::floor::FETCH_ELEMENTS) slot for
-+/// non-in-place `[[color(n)]]` fetches of a swizzled render target.
++/// Lazy unswizzled view and [`FETCH_ELEMENTS`](crate::floor::FETCH_ELEMENTS) slot for swizzled `[[color(n)]]` fetches.
 +struct UnswizzledFetch {
 +    natural: vk::ComponentMapping,
 +    element: std::sync::atomic::AtomicU32,
@@ -997,18 +1013,20 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..8027c678f9fec53d996e00e6db2e2fbe
 +        if core.arrays.fetch_elements == 0 {
 +            return Ok(None);
 +        }
-+        let looped = vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
-+        let (vk_img, usage, layout) = if img.looped() {
-+            (img.image, img.made_usage, looped)
-+        } else {
-+            let Some((s, su)) = img.shadow()? else {
-+                return Ok(None);
-+            };
-+            (s, su, core.home(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL))
++        let home = core.home(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
++        let target = match img.looped() {
++            true => Some((
++                img.image,
++                img.made_usage,
++                vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT,
++            )),
++            false => img.shadow()?.map(|(s, su)| (s, su, home)),
 +        };
-+        if !usage.contains(vk::ImageUsageFlags::SAMPLED) {
++        let Some((vk_img, usage, layout)) =
++            target.filter(|(_, u, _)| u.contains(vk::ImageUsageFlags::SAMPLED))
++        else {
 +            return Ok(None);
-+        }
++        };
 +        let mut placed = lock(&self.placed);
 +        if let Some((el, _)) = *placed {
 +            return Ok(Some(el));
@@ -1033,7 +1051,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..8027c678f9fec53d996e00e6db2e2fbe
  /// An image view of one level and layers of a texture's image, for render passes: its texture's
  /// list holds it ([`AttachmentViews`]), and so does each command buffer not yet retired whose pass
  /// rendered into it, from that pass's begin (`crate::kept::ByKind::attachment_views`). A hold is
-@@ -1368,20 +1429,21 @@ impl Image {
+@@ -1368,20 +1430,21 @@ impl Image {
      /// shadow.
      ///
      /// Err: [`Error::Vulkan`] where the image cannot be made or bound; [`Error::Quiesced`].
@@ -1059,7 +1077,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..8027c678f9fec53d996e00e6db2e2fbe
          core.counters.rise(Gauge::Shadows);
          core.counters.rise_by(Gauge::ShadowBytes, bytes);
          let made = Arc::new(Image {
-@@ -1400,7 +1462,7 @@ impl Image {
+@@ -1400,7 +1463,7 @@ impl Image {
              format: plan.image_format(),
              usage: plan.usage,
              view_formats: plan.view_formats.clone(),
@@ -1068,7 +1086,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..8027c678f9fec53d996e00e6db2e2fbe
              cube: plan.cube,
              stand_ins: None,
              first: vk::ImageLayout::UNDEFINED,
-@@ -1415,7 +1477,7 @@ impl Image {
+@@ -1415,7 +1478,7 @@ impl Image {
          });
          core.work.home(core, &made)?;
          *shadow = Some(made);
@@ -1077,7 +1095,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..8027c678f9fec53d996e00e6db2e2fbe
      }
  }
  
-@@ -1562,6 +1624,12 @@ impl Drop for TextureInner {
+@@ -1562,6 +1625,12 @@ impl Drop for TextureInner {
          if let Some(view) = shadow {
              core.pool.release(core, Free::ShadowView(view));
          }
@@ -1090,7 +1108,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..8027c678f9fec53d996e00e6db2e2fbe
          // Its run's elements go null before its views go.
          let levels = (self.levels.get_mut())
              .unwrap_or_else(std::sync::PoisonError::into_inner)
-@@ -2090,7 +2158,10 @@ impl Device {
+@@ -2090,7 +2159,10 @@ impl Device {
              return Err(Error::Refused(Refusal::DrawableDescriptor));
          }
          let core = self.core();
@@ -1102,7 +1120,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..8027c678f9fec53d996e00e6db2e2fbe
          if plan.format != swapchain.image_format {
              return Err(Error::Refused(Refusal::DrawableFormat {
                  pixel_format: d.pixel_format,
-@@ -2111,8 +2182,8 @@ impl Device {
+@@ -2111,8 +2183,8 @@ impl Device {
          // checked against the format (`VUID-VkSwapchainCreateInfoKHR-imageFormat-01778`).
          let mut made = Made::default();
          // SAFETY: the image is the device's and bound (the caller's contract), of the plan's
@@ -1113,7 +1131,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..8027c678f9fec53d996e00e6db2e2fbe
          if views.is_err() {
              // SAFETY: nothing else holds the views; `made` holds no image.
              unsafe { made.destroy(core) };
-@@ -2470,7 +2541,8 @@ impl Device {
+@@ -2470,7 +2542,8 @@ impl Device {
              // SAFETY: as above.
              made = unsafe { make(core, &d, &shape, &plan, Bind::Pooled) };
          }
@@ -1123,7 +1141,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..8027c678f9fec53d996e00e6db2e2fbe
          // The import's range the image's memory is: its bytes from its place.
          let imported = acquired.map(|(buffer, offset)| Imported {
              buffer,
-@@ -2592,10 +2664,7 @@ impl Device {
+@@ -2592,10 +2665,7 @@ impl Device {
                  (false, _) => plan.image_usage(),
              },
              view_formats: plan.view_formats.clone(),
@@ -1135,42 +1153,45 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..8027c678f9fec53d996e00e6db2e2fbe
              cube: plan.cube,
              stand_ins: None,
              first,
-@@ -2854,6 +2923,7 @@ pub(crate) struct Plan {
+@@ -2854,6 +2924,8 @@ pub(crate) struct Plan {
      /// ([`Plan::reads_attachments`]); `plan` drops it from a colour render target whose draws
      /// read no attachment through it.
      sampled: Option<(vk::ComponentMapping, vk::ImageAspectFlags)>,
 +    natural: vk::ComponentMapping,
++    swizzled: bool,
      /// Whether shaders read the texture: its sampled view is its sampled-texture element. A
      /// colour render target not read has the view for its second element alone, and its element
      /// stays the null one, which a slot that binds it reads as Metal's nil texture.
-@@ -3014,6 +3084,10 @@ impl Plan {
+@@ -3014,6 +3086,10 @@ impl Plan {
              && self.aspects == vk::ImageAspectFlags::COLOR
      }
  
 +    fn swizzled_sampled(&self) -> bool {
-+        (self.sampled).is_some_and(|(c, _)| !same_components(c, self.natural))
++        self.sampled.is_some() && self.swizzled
 +    }
 +
      /// Whether the device makes the shadow of an image of the plan over `shape`: its image format
      /// query of an optimal image of the plan's format, flags and view formats, with the shadow's
      /// usage.
-@@ -3091,6 +3165,7 @@ impl Plan {
+@@ -3091,6 +3167,8 @@ impl Plan {
              format,
              usage,
              sampled: sampled.then_some((components, vk::ImageAspectFlags::COLOR)),
 +            natural: components,
++            swizzled: false,
              read: self.read,
              storage: false,
              alias: None,
-@@ -3234,6 +3309,7 @@ impl Plan {
+@@ -3234,6 +3312,8 @@ impl Plan {
              usage,
              samples,
              sampled,
 +            natural: _,
++            swizzled: _,
              read,
              storage,
              alias,
-@@ -3996,13 +4072,11 @@ fn usage_taken(d: &TextureDescriptor) -> TextureUsage {
+@@ -3996,13 +4076,11 @@ fn usage_taken(d: &TextureDescriptor) -> TextureUsage {
      }
  }
  
@@ -1187,11 +1208,12 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..8027c678f9fec53d996e00e6db2e2fbe
          return Err(Error::Refused(Refusal::TextureSwizzleWithWrites));
      }
      Ok((shape, usage))
-@@ -4742,13 +4816,13 @@ fn form(
+@@ -4742,13 +4820,14 @@ fn form(
          vk::ImageAspectFlags::COLOR
      };
      let unit = copy_unit(pf, format, metal_aspects, block.size, d.sample_count);
 +    let natural: vk::ComponentMapping = mapping.components.into();
++    let swizzled = !formats::swizzle_reads_unchanged(pf, d.swizzle);
      // A colour render target has a sampled view where shaders read it or a draw may read it as an
      // attachment of its own pass; `plan` gives an image the sampled usage for the second.
      let color_target = image_usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT);
@@ -1203,15 +1225,16 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..8027c678f9fec53d996e00e6db2e2fbe
              view_aspect,
          )),
          false => None,
-@@ -4758,6 +4832,7 @@ fn form(
+@@ -4758,6 +4837,8 @@ fn form(
          usage: image_usage,
          samples,
          sampled,
 +        natural,
++        swizzled,
          read,
          storage,
          alias: None,
-@@ -4856,6 +4931,43 @@ fn storage_view_type(view_type: vk::ImageViewType) -> vk::ImageViewType {
+@@ -4856,6 +4937,38 @@ fn storage_view_type(view_type: vk::ImageViewType) -> vk::ImageViewType {
      }
  }
  
@@ -1224,10 +1247,8 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..8027c678f9fec53d996e00e6db2e2fbe
 +        && n(a.a, C::A) == n(b.a, C::A)
 +}
 +
-+/// `VkImageViewUsageCreateInfo` override for a sampled view of an image with `made_usage`:
-+/// intersects `own` with `made_usage` and narrows non-identity `components` over attachment or
-+/// storage usage to `SAMPLED | ATTACHMENT_FEEDBACK_LOOP_EXT` (returns `None` without `SAMPLED`,
-+/// which callers also gate sampled view creation on).
++/// `VkImageViewUsageCreateInfo` override for a sampled view: intersects `own` with `made_usage`
++/// and narrows non-identity `components` over attachment/storage usage to `SAMPLED` + feedback.
 +fn sampled_view_usage(
 +    made_usage: vk::ImageUsageFlags,
 +    own: Option<vk::ImageUsageFlags>,
@@ -1237,11 +1258,8 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..8027c678f9fec53d996e00e6db2e2fbe
 +    if !made_usage.contains(U::SAMPLED) {
 +        return None;
 +    }
-+    let bad = U::COLOR_ATTACHMENT
-+        | U::DEPTH_STENCIL_ATTACHMENT
-+        | U::TRANSIENT_ATTACHMENT
-+        | U::INPUT_ATTACHMENT
-+        | U::STORAGE;
++    let bad = U::COLOR_ATTACHMENT | U::DEPTH_STENCIL_ATTACHMENT | U::TRANSIENT_ATTACHMENT;
++    let bad = bad | U::INPUT_ATTACHMENT | U::STORAGE;
 +    let own = own.map(|own| own & made_usage);
 +    let eff = own.unwrap_or(made_usage);
 +    let samp = eff & (U::SAMPLED | U::ATTACHMENT_FEEDBACK_LOOP_EXT);
@@ -1255,7 +1273,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..8027c678f9fec53d996e00e6db2e2fbe
  /// An image view of `range` of `image`, of `view_type` and `format`, with `components`, and with
  /// `usage` where its format is another than the image's (`VkImageViewUsageCreateInfo`: the image's
  /// usage that the format's features hold), else the image's. Timed in
-@@ -4914,12 +5026,12 @@ fn whole(aspects: vk::ImageAspectFlags) -> vk::ImageSubresourceRange {
+@@ -4914,12 +5027,12 @@ fn whole(aspects: vk::ImageAspectFlags) -> vk::ImageSubresourceRange {
      }
  }
  
@@ -1270,7 +1288,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..8027c678f9fec53d996e00e6db2e2fbe
      Option<vk::ImageView>,
      Option<vk::ImageView>,
  );
-@@ -5028,7 +5140,7 @@ fn second_plane(
+@@ -5028,7 +5141,7 @@ fn second_plane(
      size_within(shape.extent, shape.layers, &properties)?;
      // SAFETY: the device is live, and its image format query makes the plan's image over the
      // shape.
@@ -1279,7 +1297,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..8027c678f9fec53d996e00e6db2e2fbe
          unsafe { make(core, d, shape, plan, bind) }.map_err(|unmade| unmade.error(d))?;
      core.counters.rise(Gauge::Textures);
      let plane = Arc::new(Image {
-@@ -5047,7 +5159,7 @@ fn second_plane(
+@@ -5047,7 +5160,7 @@ fn second_plane(
          format,
          usage: plan.usage,
          view_formats: Vec::new(),
@@ -1288,7 +1306,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..8027c678f9fec53d996e00e6db2e2fbe
          cube: false,
          stand_ins: None,
          first: vk::ImageLayout::UNDEFINED,
-@@ -6064,7 +6176,7 @@ impl Made {
+@@ -6064,7 +6177,7 @@ impl Made {
          // SAFETY: the image is bound, of the plan's format, and has `info`'s usage.
          let usage = info.usage;
          let (sampled, storage) = unsafe { self.views(core, image, shape, plan, usage) }?;
@@ -1297,7 +1315,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..8027c678f9fec53d996e00e6db2e2fbe
      }
  
      /// Makes `image`'s views of `plan`: its sampled view, where it has one and the image's
-@@ -6094,9 +6206,12 @@ impl Made {
+@@ -6094,9 +6207,12 @@ impl Made {
              Ok::<_, Error>(view)
          };
          let sampled = match plan.sampled {
@@ -1313,7 +1331,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..8027c678f9fec53d996e00e6db2e2fbe
              _ => None,
          };
          // A texture written through its storage alias has no storage view here: its alias's views
-@@ -6970,8 +7085,8 @@ impl Texture {
+@@ -6970,8 +7086,8 @@ impl Texture {
      /// view's descriptor holds `swizzle` as given, which is what Metal's `swizzle` answers of the
      /// view, and its resource ID the `TextureWord` of the combined one; a view made without a
      /// swizzle ([`Texture::new_texture_view`]) holds this texture's, and reads as it does. Metal
@@ -1324,7 +1342,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..8027c678f9fec53d996e00e6db2e2fbe
      ///
      /// Apple defines the swizzle for sampling and reading. The view's sampled element (`sample`,
      /// and `read` of an `access::read` texture) takes the combined swizzle. Its storage element
-@@ -7316,14 +7431,18 @@ impl Texture {
+@@ -7316,14 +7432,18 @@ impl Texture {
              base_array_layer: base[1],
              layer_count: shape.layers,
          };
@@ -1345,7 +1363,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..8027c678f9fec53d996e00e6db2e2fbe
              // SAFETY: the image is bound, lists the view's format, has the view's usage, and holds
              // the range: the texture's levels and layers hold the view's.
              unsafe {
-@@ -7340,7 +7459,9 @@ impl Texture {
+@@ -7340,7 +7460,9 @@ impl Texture {
          };
          let sampled_role =
              vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT;
@@ -1356,7 +1374,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..8027c678f9fec53d996e00e6db2e2fbe
          let storage = plan.storage.then_some((
              vk::ComponentMapping::default(),
              vk::ImageAspectFlags::COLOR,
-@@ -7355,6 +7476,7 @@ impl Texture {
+@@ -7355,6 +7477,7 @@ impl Texture {
              .filter(|_| own_plane && plan.read);
          let plane = planes.zip(plan.second_of(&d).and_then(|second| second.sampled));
          let plane_view = |(plane, (components, aspect)): (&Arc<Image>, _)| {
@@ -1364,7 +1382,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..8027c678f9fec53d996e00e6db2e2fbe
              // SAFETY: the plane is bound, of its format, with the sampled usage where shaders read
              // the texture, and holds the texture's levels and layers, the view's among them.
              let view = unsafe {
-@@ -7365,7 +7487,7 @@ impl Texture {
+@@ -7365,7 +7488,7 @@ impl Texture {
                      plane.format,
                      components,
                      range(aspect),
@@ -1373,7 +1391,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..8027c678f9fec53d996e00e6db2e2fbe
                  )
              };
              view.map(|view| (view, plane.home))
-@@ -8066,6 +8188,26 @@ pub(crate) trait TextureObject {
+@@ -8066,6 +8189,22 @@ pub(crate) trait TextureObject {
          }
      }
  
@@ -1386,11 +1404,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..8027c678f9fec53d996e00e6db2e2fbe
 +
 +    fn ensure_fetched_element(&self) -> Result<Option<u32>, Error> {
 +        let obj = self.object();
-+        if let Some((at, f)) = obj
-+            .shadow
-+            .as_ref()
-+            .and_then(|s| Some((s, s.fetch.as_ref()?)))
-+        {
++        if let Some((at, Some(f))) = obj.shadow.as_ref().map(|s| (s, &s.fetch)) {
 +            return f.ensure(at, obj);
 +        }
 +        let s = self.second_resource_id().index;
@@ -1400,7 +1414,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..8027c678f9fec53d996e00e6db2e2fbe
      /// Its image's shadow, and its own view of it at its second element, each made where it has
      /// none yet (`crate::shadow`): what a draw reads an attachment through on a device without
      /// the attachment feedback loop. The element is written where the texture still owns its
-@@ -8076,12 +8218,13 @@ pub(crate) trait TextureObject {
+@@ -8076,12 +8215,13 @@ pub(crate) trait TextureObject {
          let (Some(at), Some(index)) = (&self.object().shadow, self.object().index) else {
              return Ok(None);
          };
@@ -1415,7 +1429,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..8027c678f9fec53d996e00e6db2e2fbe
              // SAFETY: the shadow is bound, of the image's format, levels and layers, which hold
              // the sampled view's range, and of the sampled usage.
              let made = unsafe {
-@@ -8092,7 +8235,7 @@ pub(crate) trait TextureObject {
+@@ -8092,7 +8232,7 @@ pub(crate) trait TextureObject {
                      self.object().format,
                      at.components,
                      at.range,
@@ -1424,7 +1438,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..8027c678f9fec53d996e00e6db2e2fbe
                  )
              }?;
              *view = Some(made);
-@@ -8319,7 +8462,7 @@ pub(crate) trait TextureObject {
+@@ -8319,7 +8459,7 @@ pub(crate) trait TextureObject {
              None => {
                  // SAFETY: the device is live, and the texture's plan checked the image's usage
                  // against its image format query for the shape (`Plan::resolves`).
@@ -1433,7 +1447,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..8027c678f9fec53d996e00e6db2e2fbe
                      unsafe { make(core, d, shape, plan, Bind::Pooled) }
                          .map_err(|unmade| unmade.error(d))?;
                  core.counters.rise(Gauge::ResolveImages);
-@@ -8417,7 +8560,7 @@ pub(crate) trait TextureObject {
+@@ -8417,7 +8557,7 @@ pub(crate) trait TextureObject {
              }));
          }
          // SAFETY: the device is live, and the plan was checked against its image format query.
@@ -1442,7 +1456,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..8027c678f9fec53d996e00e6db2e2fbe
              .map_err(|unmade| unmade.error(&d))?;
          core.counters.rise(Gauge::PlaneStandIns);
          core.counters.rise_by(Gauge::PlaneStandInBytes, bytes);
-@@ -9865,6 +10008,7 @@ impl Buffer {
+@@ -9865,6 +10005,7 @@ impl Buffer {
          let mapped = (plan.second_of(d).and_then(|second| second.sampled)).filter(|_| read);
          let element = match (mapped, image.sampled) {
              (Some((components, aspect)), Some(_)) => {
@@ -1450,7 +1464,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..8027c678f9fec53d996e00e6db2e2fbe
                  // SAFETY: the alpha plane's image is bound, of its format, of one level and
                  // layer, with the sampled usage.
                  let view = unsafe {
-@@ -9875,7 +10019,7 @@ impl Buffer {
+@@ -9875,7 +10016,7 @@ impl Buffer {
                          image.format,
                          components,
                          whole(aspect),
