@@ -375,10 +375,12 @@
     <string name="running_title">iOS sedang berjalan</string>
     <string name="running_text">Tetap berjalan di latar belakang agar notifikasi dan timer-nya terus aktif.</string>
     <string name="settings_sileo">Sileo dan bootstrap rootless</string>
-    <string name="settings_sileo_detail">Instal alat CLI Procursus, dpkg/apt, dan Sileo di /var/jb</string>
+    <string name="settings_sileo_detail">Unduh dan instal alat CLI Procursus, dpkg/apt, dan Sileo di /var/jb</string>
     <string name="settings_sileo_confirm">Aktifkan Sileo?</string>
     <string name="settings_sileo_enable">Aktifkan</string>
-    <string name="settings_sileo_warning">Hanya untuk keperluan edukasi. Sileo nonaktif secara bawaan. Boot pertama setelah diaktifkan akan menginstal Sileo dan Procursus. Mengaktifkannya kembali akan memakai lingkungan yang sudah ada tanpa memulihkan paket yang telah dihapus. Hanya instal paket yang Anda percayai. Paket dapat menjalankan skrip dan mengubah file sistem tamu.\n\nInjeksi tweak memerlukan opsi terpisah yang diaktifkan secara manual dan injektor yang terinstal. Paket dan ikon yang sudah terinstal tetap ada saat Sileo dinonaktifkan.</string>
+    <string name="settings_sileo_warning">Hanya untuk keperluan edukasi. Sileo nonaktif secara bawaan. Sileo dan bootstrap Procursus bukan bagian dari iDroid: jika diaktifkan, keduanya akan diunduh (sekitar 23 MB) dari proyek masing-masing (github.com/Sileo dan apt.procurs.us) dengan lisensinya sendiri, lalu diinstal saat dimulai berikutnya. Mengaktifkannya kembali akan memakai lingkungan yang sudah ada tanpa memulihkan paket yang telah dihapus. Hanya instal paket yang Anda percayai. Paket dapat menjalankan skrip dan mengubah file sistem tamu.\n\nInjeksi tweak memerlukan opsi terpisah yang diaktifkan secara manual dan injektor yang terinstal. Paket dan ikon yang sudah terinstal tetap ada saat Sileo dinonaktifkan.</string>
+    <string name="settings_sileo_downloading">Mengunduh Sileo dan bootstrap Procursus… %1$d%%</string>
+    <string name="settings_sileo_download_failed">Tidak dapat mengunduh Sileo dan bootstrap Procursus. Sileo tetap nonaktif.\n\n%1$s</string>
     <string name="settings_tweaks">Aktifkan injeksi tweak</string>
     <string name="settings_tweaks_detail">Muat tweak yang terinstal ke SpringBoard dan aplikasi sistem tamu saat dimulai berikutnya</string>
     <string name="settings_tweaks_confirm">Aktifkan injeksi tweak?</string>
