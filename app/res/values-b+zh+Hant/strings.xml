@@ -302,10 +302,12 @@
     <string name="running_title">iOS 正在執行</string>
     <string name="running_text">在後臺保持執行，以便通知和計時器繼續工作。</string>
     <string name="settings_sileo">Sileo 與 rootless 環境</string>
-    <string name="settings_sileo_detail">在 /var/jb 下安裝 Procursus 命令列工具、dpkg/apt 與 Sileo</string>
+    <string name="settings_sileo_detail">下載並在 /var/jb 下安裝 Procursus 命令列工具、dpkg/apt 與 Sileo</string>
     <string name="settings_sileo_confirm">啟用 Sileo？</string>
     <string name="settings_sileo_enable">啟用</string>
-    <string name="settings_sileo_warning">僅供學習。Sileo 預設關閉。首次啟用後，下次啟動會安裝 Sileo 和 Procursus。再次啟用會沿用現有環境，不會還原已移除的套件。套件可執行指令稿並修改虛擬裝置中的檔案，請只安裝可信的套件。\n\n外掛注入須另行開啟開關並安裝注入器。關閉 Sileo 後，已安裝的套件和圖示仍會保留。</string>
+    <string name="settings_sileo_warning">僅供學習。Sileo 預設關閉。Sileo 和 Procursus 引導環境不屬於 iDroid：啟用時會從各自專案（github.com/Sileo 與 apt.procurs.us）下載（約 23 MB），它們依各自的授權條款提供，並在下次啟動時安裝。再次啟用會沿用現有環境，不會還原已移除的套件。套件可執行指令稿並修改虛擬裝置中的檔案，請只安裝可信的套件。\n\n外掛注入須另行開啟開關並安裝注入器。關閉 Sileo 後，已安裝的套件和圖示仍會保留。</string>
+    <string name="settings_sileo_downloading">正在下載 Sileo 和 Procursus 引導環境… %1$d%%</string>
+    <string name="settings_sileo_download_failed">無法下載 Sileo 和 Procursus 引導環境，Sileo 維持關閉。\n\n%1$s</string>
     <string name="settings_tweaks">啟用外掛注入</string>
     <string name="settings_tweaks_detail">下次啟動時將已安裝的外掛載入 SpringBoard 和客體應用程式</string>
     <string name="settings_tweaks_confirm">啟用外掛注入？</string>

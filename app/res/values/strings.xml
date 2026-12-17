@@ -374,10 +374,12 @@
     <string name="running_title">iOS is running</string>
     <string name="running_text">Kept running in the background, so its notifications and timers go on.</string>
     <string name="settings_sileo">Sileo and rootless bootstrap</string>
-    <string name="settings_sileo_detail">Install Procursus CLI tools, dpkg/apt, and Sileo under /var/jb</string>
+    <string name="settings_sileo_detail">Download and install Procursus CLI tools, dpkg/apt, and Sileo under /var/jb</string>
     <string name="settings_sileo_confirm">Enable Sileo?</string>
     <string name="settings_sileo_enable">Enable</string>
-    <string name="settings_sileo_warning">For educational use only. Sileo is off by default. The first enabled boot installs Sileo and Procursus. Re-enabling uses the existing environment without restoring removed packages. Only install trusted packages. They can run scripts and modify guest files.\n\nTweak injection requires its separate opt-in switch and an installed injector. Turning Sileo off keeps installed packages and icons.</string>
+    <string name="settings_sileo_warning">For educational use only. Sileo is off by default. Sileo and the Procursus bootstrap are not part of iDroid: enabling downloads them (about 23 MB) from their projects (github.com/Sileo and apt.procurs.us), under their own licenses, and the next boot installs them. Re-enabling uses the existing environment without restoring removed packages. Only install trusted packages. They can run scripts and modify guest files.\n\nTweak injection requires its separate opt-in switch and an installed injector. Turning Sileo off keeps installed packages and icons.</string>
+    <string name="settings_sileo_downloading">Downloading Sileo and the Procursus bootstrap… %1$d%%</string>
+    <string name="settings_sileo_download_failed">Could not download Sileo and the Procursus bootstrap. Sileo stays off.\n\n%1$s</string>
     <string name="settings_tweaks">Enable tweak injection</string>
     <string name="settings_tweaks_detail">Load installed tweaks into SpringBoard and guest apps on next boot</string>
     <string name="settings_tweaks_confirm">Enable tweak injection?</string>

@@ -997,13 +997,21 @@ int apply(int kq, const Kev& c) {
     if (i < 0) return d::ENOENT_;
     // A knote being produced by another thread is deleted once that event is out.
     if (g_knotes[i].busy) {
+      const uint64_t cookie = g_knotes[i].hook_cookie;
       ++g_busy_waiters;
       while (i >= 0 && g_knotes[i].busy) {
         uint32_t seq = g_busy_seq.load(std::memory_order_acquire);
         temp_unlock();
         futex_call(&g_busy_seq, FUTEX_WAIT_PRIVATE, static_cast<int>(seq));
         g_lock.lock();
-        i = find(kq, c.ident, c.filter, c.udata, udata_specific);
+        if (c.filter == EVFILT_MACHPORT) {
+          // A new watch for this port may now be first, or reuse the one-shot slot.
+          const Knote& k = g_knotes[i];
+          if (!k.used || k.dying || k.hook_cookie != cookie ||
+              (udata_specific && k.kev.udata != c.udata)) i = -1;
+        } else {
+          i = find(kq, c.ident, c.filter, c.udata, udata_specific);
+        }
       }
       --g_busy_waiters;
     }

@@ -489,7 +489,7 @@ final class Kernel {
         for (int i = 0; i + 1 < extra.size(); ) {
             String option = extra.get(i++);
             if (!option.startsWith("-")) break;
-            if ("--no-qos-nice".equals(option)) continue;
+            if (BootStats.optionWidth(option) == 1) continue;
             String value = extra.get(i++);
             if ("--panel-socket".equals(option)) socket = value;
         }
@@ -843,8 +843,8 @@ final class Kernel {
                 String v = extra.get(++i);
                 if (v.length() > 63) v = v.substring(0, 63);  // kernel/iokit.cpp g_serial_override[64]
                 effective = v.isEmpty() ? defaultSerial : v;
-            } else if (!"--no-qos-nice".equals(arg) && i + 1 < extra.size()) {
-                i++;  // every other ikernel option takes one value
+            } else if (BootStats.optionWidth(arg) != 1 && i + 1 < extra.size()) {
+                i++;  // skip this option's value
             }
         }
         return effective;

@@ -223,7 +223,10 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   `net.idroid.location` only to a program signed with `dev.idroid.location.read`:
   `idroid-location` (`guest/location`), which hands it to `locationd` as its simulated
   location (CoreLocation's `CLSimulationManager`) and switches Location Services on once per
-  root. Apps then ask `locationd`, which answers as the user allowed each of them.
+  root. While a GPS accessory is connected, `idroid-location` stops its simulation so
+  `locationd` can use the receiver. It resumes from the latest Android fix two seconds after
+  the last receiver disconnects, allowing a short reconnect. Apps still ask `locationd`,
+  which answers as the user allowed each of them.
 - **Audio (`AudioLink.java`).** Plays speaker audio from the audio link through an Android
   `AudioTrack` while the app is on screen. iOS controls its own volume with the volume keys,
   and Android's media volume scales on top.

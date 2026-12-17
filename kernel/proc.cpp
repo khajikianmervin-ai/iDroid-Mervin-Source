@@ -73,10 +73,12 @@ pid_t fork_guest() {
   gpu::before_fork();
   iosurface::before_fork();
   vm::before_fork();
+  trap::open_before_fork();
   probes_before_fork();
   pid_t child = ::fork();
   const int saved_errno = errno;
   probes_after_fork();
+  trap::open_after_fork(child == 0);
   vm::after_fork();
   if (child == 0) {
     shm::reset_after_fork();
@@ -331,7 +333,7 @@ int linux_signal_to_darwin(int sig) {
 }
 
 namespace {
-const char* const kSlotNames[8] = {"personas", "audit"};
+const char* const kSlotNames[8] = {"personas", "audit", "loopback"};
 }
 
 void* shared_slot(const char* name, size_t size) {
@@ -350,6 +352,7 @@ void init_first(int32_t pid) {
   g->mem_level = 80;  // until the first pressure look, as this level always answered
   shared_slot("personas", 32 * 1024);
   shared_slot("audit", 16 * 1024);
+  shared_slot("loopback", sizeof(shm::Lock));
   Proc& p = g->procs[0];
   p.used = true;
   p.pid = pid;
@@ -668,6 +671,7 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
     ipc::set_task_comm(ipc::current_task(), base ? base + 1 : resolved);
   }
 
+  trap::end_open_exec();
   ILOG(kLoad, "exec %s: fd0 %s", resolved, fcntl(0, F_GETFD) >= 0 ? "open" : "closed");
   bsd_aio::reset();
   iosurface::reset();
@@ -1269,8 +1273,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   }
   bool setexec = flags & 0x40;
   const bool want_setpgroup = (flags & 0x02) && !(flags & 0x400);
+  if (want_setpgroup && spawn_pgroup < 0) return trap::Sys::fail(d::EINVAL_);
+  if (setexec && !trap::begin_open_exec()) return trap::Sys::fail(d::EBUSY_);
   if (want_setpgroup) {
-    if (spawn_pgroup < 0) return trap::Sys::fail(d::EINVAL_);
     if (setexec) {
       // XNU ends the process when SETEXEC cannot set the group (tests/abi/spawn_group.c).
       // Check before changing credentials, ports or files, and never enter the new image.
@@ -1511,7 +1516,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
           if (path::resolve(gpth, !(oflag & (d::O_NOFOLLOW_ | d::O_SYMLINK_)), hp) == 0) {
             int lflags = d::open_flags_to_linux(oflag, hp);
             if (path::has_nofollow_prefix(gpth)) lflags |= O_NOFOLLOW;
-            int nfd = open(hp, lflags, mode);
+            int nfd = trap::spawn_open(hp, lflags, mode);
             if (nfd >= 0 && nfd != fd) {
               if (trap::replace_guest_slot(nfd, fd, 0) >= 0) {
                 if (setexec) kevent::fd_gone(fd);
@@ -1655,6 +1660,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   const char* gpath = reinterpret_cast<const char*>(a[0]);
   if (int e = path::resolve(gpath, true, hpath, canonical)) return trap::Sys::fail(e);
   if (access(hpath, X_OK) != 0) return trap::Sys::fail(d::err(errno));
+  if (!trap::begin_open_exec()) return trap::Sys::fail(d::EBUSY_);
   char** argv = copy_strings(a[1]);
   const char* added[18];
   const int nadded = guest_env(canonical, added);
@@ -1950,6 +1956,36 @@ bool coalition_of_pid(int32_t pid, uint64_t (&ids)[2]) {
   ids[0] = p->coalition_id[0] ? p->coalition_id[0] : 1;
   ids[1] = p->coalition_id[1] ? p->coalition_id[1] : 2;
   return true;
+}
+
+// The type a coalition id carries here: kCoalitionResource or kCoalitionJetsam, -1 when no live
+// process is in it.
+int coalition_type_of(uint64_t cid) {
+  if (!cid) return -1;
+  shm::Hold h(g->lock);
+  int type = -1;
+  for (const auto& p : g->procs) {
+    if (!p.used || p.exited || p.host_pid <= 0) continue;
+    if (p.coalition_id[0] && p.coalition_id[0] == cid) type = kCoalitionResource;
+    if (p.coalition_id[1] && p.coalition_id[1] == cid) return kCoalitionJetsam;
+  }
+  return type;
+}
+
+// coalition_policy_set(cid, flavor, value): set a jetsam coalition's Darwin-background policy,
+// which XNU applies to its tasks. Nothing here throttles tasks by coalition, so the policy is
+// only recorded as asked; the answer is the errno a system without the feature gives: ESRCH where
+// no process is in the coalition, ENOTSUP where it is a resource coalition, and EINVAL where the
+// flavor or the value is not one of the two the call knows.
+int coalition_policy_set(uint64_t cid, uint32_t flavor, uint32_t value) {
+  int type = coalition_type_of(cid);
+  if (type < 0) return ESRCH;
+  if (type != kCoalitionJetsam) return ENOTSUP;
+  if (flavor != kCoalitionPolicySuppress) return EINVAL;
+  if (value > kCoalitionPolicySuppressDarwinBg) return EINVAL;
+  ILOG(kLoad, "coalition policy %u for coalition %llu from pid %d", value,
+       static_cast<unsigned long long>(cid), self().pid);
+  return 0;
 }
 
 int list_coalitions(int type, bool own_only, uint32_t euid, CoalitionEntry* out, int max_out) {
@@ -2349,24 +2385,20 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
     shm::Hold h(g->lock);
     Proc* p = by_pid(gpid);
     if (!p) return trap::Sys::fail(d::ESRCH_);
+    if (sig == 0) return trap::Sys::ok();
+    // A fork/spawn reservation has a guest PID before it has a host PID.
+    // Passing zero to Linux kill would signal the caller's entire process group.
     hpid = p->host_pid;
-  }
-  if (sig == 0) return trap::Sys::ok();
-  // Posted whether or not it reaches a handler: a masked or ignored signal still fires the
-  // EVFILT_SIGNAL watch (XNU posts the note from psignal_internal).
-  post_signal(gpid, dsig);
-  if (sig == SIGCONT) {
-    // Also releases a child held by POSIX_SPAWN_START_SUSPENDED.
-    Proc* p;
-    {
-      shm::Hold h(g->lock);
-      p = by_pid(gpid);
-    }
-    if (p && p->suspend_count > 0) {
+    if (hpid <= 0) return trap::Sys::fail(d::ESRCH_);
+    if (sig == SIGCONT && p->suspend_count > 0) {
+      // Also releases a child held by POSIX_SPAWN_START_SUSPENDED.
       __atomic_store_n(&p->suspend_count, 0, __ATOMIC_RELEASE);
       shm::wake_all(&p->suspend_seq);
     }
   }
+  // Posted whether or not it reaches a handler: a masked or ignored signal still fires the
+  // EVFILT_SIGNAL watch (XNU posts the note from psignal_internal).
+  post_signal(gpid, dsig);
   if (gpid == self().pid && sig != SIGKILL && sig != SIGSTOP && sig != SIGCONT &&
       !guest_signal_is_caught(static_cast<int>(a[1]))) {
     ILOG(kMissing, "kill(self, %d): guest signal has no handler", static_cast<int>(a[1]));

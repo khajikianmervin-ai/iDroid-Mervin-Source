@@ -381,11 +381,14 @@ public final class SettingsActivity extends Activity {
                 FirmwareConnectionChooser.label(this, FirmwareConnectionChooser.get(this)),
                 R.string.settings_download_connections_help,
                 v -> FirmwareConnectionChooser.show(this, ui, this::render));
-        if (Device.current(this) == Device.PHONE && SileoBootstrap.available(
-                new java.io.File(getApplicationInfo().sourceDir), new java.io.File(Kernel.home(this), "root"))) {
+        if (Device.current(this) == Device.PHONE) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
             String key = SileoBootstrap.ENABLED + Device.current(this).model;
-            boolean sileoOn = prefs.getBoolean(key, false);
+            java.io.File home = Kernel.home(this);
+            // Neither is in the APK: the setting is on once they are installed or downloaded.
+            boolean sileoThere = SileoBootstrap.isInstalled(new java.io.File(home, "root"))
+                    || SileoDownload.ready(SileoDownload.dir(home));
+            boolean sileoOn = sileoThere && prefs.getBoolean(key, false);
             String tweaksKey = SileoBootstrap.TWEAKS_ENABLED + Device.current(this).model;
             boolean tweaksOn = sileoOn && prefs.getBoolean(tweaksKey, false);
             LinearLayout jbGroup = group(null);
@@ -403,8 +406,12 @@ public final class SettingsActivity extends Activity {
                                 .setMessage(R.string.settings_sileo_warning)
                                 .setNegativeButton(android.R.string.cancel, null)
                                 .setPositiveButton(R.string.settings_sileo_enable, (dialog, which) -> {
-                                    prefs.edit().putBoolean(key, true).apply();
-                                    render();
+                                    if (sileoThere) {
+                                        prefs.edit().putBoolean(key, true).apply();
+                                        render();
+                                    } else {
+                                        downloadSileo(home, prefs, key);
+                                    }
                                 }).show();
                     });
             if (sileoOn) {
@@ -433,6 +440,50 @@ public final class SettingsActivity extends Activity {
         if (installed)
             row(group(null), getString(R.string.settings_delete_system), getString(R.string.settings_delete_system_detail),
                     v -> deleteSystem());
+    }
+
+    /** Fetches the bootstrap and Sileo from their projects; the setting goes on when both are there. */
+    private void downloadSileo(java.io.File home, android.content.SharedPreferences prefs, String key) {
+        java.util.concurrent.atomic.AtomicBoolean cancelled = new java.util.concurrent.atomic.AtomicBoolean();
+        android.app.AlertDialog progress = Dialogs.builder(this)
+                .setTitle(R.string.settings_sileo)
+                .setMessage(getString(R.string.settings_sileo_downloading, 0))
+                .setCancelable(false)
+                .setNegativeButton(android.R.string.cancel, (dialog, which) -> cancelled.set(true))
+                .show();
+        java.io.File fwprep = new java.io.File(getApplicationInfo().nativeLibraryDir, "libfwprep.so");
+        String agent = "iDroid/" + UpdateCheck.currentVersion(this);
+        new Thread(() -> {
+            String error = null;
+            try {
+                int[] shown = {0};
+                SileoDownload.fetch(SileoDownload.items(fwprep), SileoDownload.dir(home),
+                        SileoDownload.https(agent), (done, total) -> {
+                            int percent = (int) (done * 100 / total);
+                            if (percent == shown[0]) return;
+                            shown[0] = percent;
+                            runOnUiThread(() -> progress.setMessage(
+                                    getString(R.string.settings_sileo_downloading, percent)));
+                        }, cancelled);
+            } catch (java.io.IOException e) {
+                error = e.getMessage() != null ? e.getMessage() : e.toString();
+            }
+            String failure = error;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                progress.dismiss();
+                if (failure == null) {
+                    prefs.edit().putBoolean(key, true).apply();
+                    render();
+                } else if (!cancelled.get()) {
+                    Dialogs.builder(this)
+                            .setTitle(R.string.settings_sileo)
+                            .setMessage(getString(R.string.settings_sileo_download_failed, failure))
+                            .setPositiveButton(android.R.string.ok, null)
+                            .show();
+                }
+            });
+        }, "sileo-download").start();
     }
 
     private void display() {

@@ -54,11 +54,16 @@ final class GuestFiles {
         timeZone(root, device);
         registry(c, root);
         if (enableCamera) camera(c, root);
+        File downloads = SileoDownload.dir(root.getParentFile());
         try {
-            SileoBootstrap.installOrRefresh(
-                    new File(c.getApplicationInfo().sourceDir), root, enableSileo, GuestFiles::setGuestMode);
+            File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
+            SileoBootstrap.installOrRefresh(enableSileo ? SileoDownload.archive(fwprep, downloads) : null,
+                    root, enableSileo, GuestFiles::setGuestMode);
+            if (SileoBootstrap.isInstalled(root)) SileoDownload.clear(downloads);
         } catch (IOException e) {
             Log.w(TAG, "cannot prepare rootless bootstrap", e);
+            // Not to be tried again at every boot: Settings shows it off and downloads again.
+            if (!SileoBootstrap.isInstalled(root)) SileoDownload.reject(downloads);
         }
     }
 

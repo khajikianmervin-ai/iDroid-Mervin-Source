@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <climits>
 #include <cstdio>
 #include <cstring>
@@ -53,6 +54,17 @@ bool net_route_fd(int fd);
 bool net_lo_reconnect(int fd);
 bool net_ctl_fd(int fd);
 Sys net_ctl_write(int fd, const void* buf, size_t len);
+
+// NetworkLink writes Inet6Address.getHostAddress(), whose zone can be a
+// decimal host interface index or an interface name.
+uint32_t dns_scope_id(const char* zone) {
+  const char* end = zone + strlen(zone);
+  unsigned index = 0;
+  auto [ptr, ec] = std::from_chars(zone, end, index);
+  if (ptr != end) return if_nametoindex(zone);
+  return ec == std::errc{} && index <= INT_MAX ? index : 0;
+}
+
 namespace {
 using namespace idroid::gen;
 namespace d = idroid::darwin;
@@ -1520,6 +1532,12 @@ bool inet_udp(int fd) {
   return getsockopt(fd, SOL_SOCKET, SO_TYPE, &v, &n) == 0 && v == SOCK_DGRAM;
 }
 
+// A stale probe describes the name only until the next bind. Keep the probe
+// and unlink together with respect to binders and other closers across fork.
+shm::Lock& lo_lock() {
+  return *static_cast<shm::Lock*>(proc::shared_slot("loopback", sizeof(shm::Lock)));
+}
+
 // A name left by a socket that is gone: nothing answers a connect to it.
 bool lo_stale(const sockaddr_un& un, socklen_t len) {
   int probe = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
@@ -1559,6 +1577,7 @@ int lo_convert(int fd, uint32_t port) {
       p = 49152 + r % 16384;
     }
     if (!lo_name(p, &un, &len, dir)) { error = errno; break; }
+    shm::Hold hold(lo_lock());
     if (bind(s, reinterpret_cast<sockaddr*>(&un), len) == 0) { bound = p; break; }
     if ((error = errno) != EADDRINUSE) break;
     if (lo_stale(un, len) && unlink(un.sun_path) == 0 && bind(s, reinterpret_cast<sockaddr*>(&un), len) == 0) {
@@ -1897,6 +1916,7 @@ int control_to_host(uint64_t addr, uint32_t len, std::vector<uint8_t>& out) {
       for (uint32_t i = 0; i < count; ++i) {
         int fd;
         memcpy(&fd, cdata + 4 * i, 4);
+        if (is_open_receiver(fd)) return d::EBADF_;
         if (torch::is_writable_fd(fd)) return d::EPERM_;
         fds.push_back(fd);
       }
@@ -1994,6 +2014,10 @@ int control_to_host(uint64_t addr, uint32_t len, std::vector<uint8_t>& out) {
 uint32_t control_to_guest(int fd, msghdr& msg, uint8_t* dst, uint32_t room, bool* truncated) {
   uint32_t at = 0;
   const uint8_t rmask = get_recv_cmsg_mask(fd);
+  // Collect IPv4 fields before emitting them in XNU ip_savecontrol order,
+  // independently of Linux's control-message order.
+  uint8_t pkt[12] = {}, sdl[20] = {}, v4m = 0;
+  int ttl = -1, tos = -1;
   auto emit_cmsg = [&](int32_t level, int32_t type, const void* payload, uint32_t plen) {
     uint32_t clen = kDarwinCmsgHeader + plen;
     if (room < at + clen) {
@@ -2028,18 +2052,14 @@ uint32_t control_to_guest(int fd, msghdr& msg, uint8_t* dst, uint32_t room, bool
       at = std::min(room, darwin_cmsg_align(clen) + at);
     } else if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == kLinuxIpPktInfo &&
                c->cmsg_len >= CMSG_LEN(12)) {
-      uint8_t pkt[12];
       memcpy(pkt, CMSG_DATA(c), 12);
       uint32_t ifidx = 0;
       memcpy(&ifidx, pkt, 4);
       uint32_t gif = ifidx != 0 ? host_ifindex_to_guest(ifidx) : kInterfaceIndex;
       if (ifidx != 0) memcpy(pkt, &gif, 4);
-      uint8_t v4m = rmask & (kRecvIpPktInfo | kRecvIpDstAddr | kRecvIpIf);
+      v4m = rmask & (kRecvIpPktInfo | kRecvIpDstAddr | kRecvIpIf);
       if (!v4m) v4m = kRecvIpPktInfo;
-      if (v4m & kRecvIpPktInfo) emit_cmsg(IPPROTO_IP, kDarwinIpPktInfo, pkt, 12);
-      if (v4m & kRecvIpDstAddr) emit_cmsg(IPPROTO_IP, kDarwinIpRecvDstAddr, pkt + 8, 4);
       if (v4m & kRecvIpIf) {
-        uint8_t sdl[20] = {};
         sdl[0] = 20;
         sdl[1] = 18;  // AF_LINK (XNU bsd/net/if_dl.h)
         uint16_t sdl_idx = static_cast<uint16_t>(gif);
@@ -2053,7 +2073,6 @@ uint32_t control_to_guest(int fd, msghdr& msg, uint8_t* dst, uint32_t room, bool
         sdl[5] = nlen;
         sdl[6] = 0;
         memcpy(sdl + 8, nm, nlen);
-        emit_cmsg(IPPROTO_IP, kDarwinIpRecvIf, sdl, 20);
       }
     } else if (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == kLinuxIpv6PktInfo &&
                c->cmsg_len >= CMSG_LEN(20)) {
@@ -2074,12 +2093,10 @@ uint32_t control_to_guest(int fd, msghdr& msg, uint8_t* dst, uint32_t room, bool
       // XNU ip_savecontrol emits IP_RECVTTL (24) with a 1-byte u_char TTL payload.
       int ttl_val = 0;
       memcpy(&ttl_val, CMSG_DATA(c), sizeof ttl_val);
-      uint8_t ttl_u8 = static_cast<uint8_t>(ttl_val);
-      emit_cmsg(IPPROTO_IP, kDarwinIpRecvTtl, &ttl_u8, 1);
+      ttl = static_cast<uint8_t>(ttl_val);
     } else if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_TOS &&
                c->cmsg_len >= CMSG_LEN(1)) {
-      uint8_t tos_u8 = *reinterpret_cast<const uint8_t*>(CMSG_DATA(c));
-      emit_cmsg(IPPROTO_IP, kDarwinIpRecvTos, &tos_u8, 1);
+      tos = *reinterpret_cast<const uint8_t*>(CMSG_DATA(c));
     } else if (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == kLinuxIpv6HopLimit &&
                c->cmsg_len >= CMSG_LEN(sizeof(int))) {
       uint8_t v6h = rmask & (kRecvIpv6HopLimit | kRecvIpv62292Hop);
@@ -2090,6 +2107,32 @@ uint32_t control_to_guest(int fd, msghdr& msg, uint8_t* dst, uint32_t room, bool
                c->cmsg_len >= CMSG_LEN(sizeof(int))) {
       emit_cmsg(IPPROTO_IPV6, kDarwinIpv6Tclass, CMSG_DATA(c), 4);
     }
+  }
+  // XNU copyout_control copies a byte prefix of each aligned record. Exhausting
+  // the buffer at a record boundary stops before the next record; only a cut
+  // within a record sets MSG_CTRUNC. SCM_RIGHTS above still needs whole fd slots.
+  auto emit_ipv4 = [&](int32_t type, const void* payload, uint32_t plen) {
+    if (at == room) return;
+    const uint32_t header[] = {kDarwinCmsgHeader + plen, IPPROTO_IP, static_cast<uint32_t>(type)};
+    uint8_t record[32] = {};  // Largest IPv4 payload here is the 20-byte sockaddr_dl.
+    memcpy(record, header, sizeof header);
+    memcpy(record + sizeof header, payload, plen);
+    uint32_t space = darwin_cmsg_align(header[0]);
+    uint32_t n = std::min(room - at, space);
+    memcpy(dst + at, record, n);
+    at += n;
+    if (n < space) *truncated = true;
+  };
+  if (v4m & kRecvIpDstAddr) emit_ipv4(kDarwinIpRecvDstAddr, pkt + 8, 4);
+  if (v4m & kRecvIpIf) emit_ipv4(kDarwinIpRecvIf, sdl, sizeof sdl);
+  if (ttl >= 0) {
+    uint8_t value = static_cast<uint8_t>(ttl);
+    emit_ipv4(kDarwinIpRecvTtl, &value, 1);
+  }
+  if (v4m & kRecvIpPktInfo) emit_ipv4(kDarwinIpPktInfo, pkt, sizeof pkt);
+  if (tos >= 0) {
+    uint8_t value = static_cast<uint8_t>(tos);
+    emit_ipv4(kDarwinIpRecvTos, &value, 1);
   }
   if (msg.msg_flags & MSG_CTRUNC) *truncated = true;
   return at;
@@ -3648,7 +3691,7 @@ void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t 
     uint32_t scope = 0;
     if (char* pct = strchr(ip, '%')) {
       *pct = 0;
-      scope = if_nametoindex(pct + 1);
+      scope = dns_scope_id(pct + 1);
       if (!scope) return;
     }
     in6_addr v6{};
@@ -4012,7 +4055,9 @@ void net_lo_closed(int port) {
   LoDir dir;
   sockaddr_un un{};
   socklen_t len = 0;
-  if (port >= 0 && lo_name(static_cast<uint32_t>(port), &un, &len, dir) && lo_stale(un, len)) unlink(un.sun_path);
+  if (port < 0 || !lo_name(static_cast<uint32_t>(port), &un, &len, dir)) return;
+  shm::Hold hold(lo_lock());
+  if (lo_stale(un, len)) unlink(un.sun_path);
 }
 
 // Active host IPv4 DNS servers published by NetworkLink (up to 4 network-byte-order uint32_t

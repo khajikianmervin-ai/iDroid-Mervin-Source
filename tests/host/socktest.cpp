@@ -17,6 +17,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -34,6 +35,7 @@
 #include "../../kernel/identity.h"
 #include "../../kernel/path.h"
 #include "../../kernel/proc.h"
+#include "../../kernel/shm.h"
 #include "../../kernel/trap.h"
 #include "../../kernel/vm.h"
 
@@ -61,7 +63,7 @@ void logf(const char* fmt, ...) {
 }
 namespace path {
 const char* root() { return test_root.c_str(); }
-const char* shm_dir() { return "/unused"; }
+const char* shm_dir() { return test_root == "/" ? "/unused" : test_root.c_str(); }
 size_t root_len() { return 1; }
 int resolve(const char* guest, bool, char* host_out, char*, const char*, bool) {
   snprintf(host_out, kMax, "%s", guest);
@@ -101,6 +103,12 @@ namespace identity {
 bool ios() { return false; }
 }  // namespace identity
 namespace proc {
+void* shared_slot(const char* name, size_t size) {
+  // The first listener binds before fork, as the kernel creates its shared slots before fork.
+  static void* slot = mmap(nullptr, sizeof(shm::Lock), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  if (slot == MAP_FAILED || strcmp(name, "loopback") || size != sizeof(shm::Lock)) abort();
+  return slot;
+}
 Cred& cred() {
   static Cred c{};
   return c;
@@ -125,11 +133,16 @@ int snapshot_net(NetSnapshot* out, int max_out) {
 }  // namespace idroid
 
 namespace idroid::trap {
+static int pending_receiver = -1;
+bool is_open_receiver(int fd) { return fd >= 0 && fd == pending_receiver; }
 bool net_call(int n, const uint64_t* a, Sys* out);
 Sys dns4(const uint64_t* a);
 Sys resolve4(const uint64_t* a);
 bool query_dnsproxyd_stream(int fd, const char* name, size_t name_len, uint8_t* stage,
                             size_t stage_cap, size_t* out_len);
+int net_lo_closing(int fd);
+void net_lo_closed(int port);
+uint32_t dns_scope_id(const char* zone);
 uint32_t net_ipv4_source() { return route_addr; }
 bool copy_in(void* dst, uint64_t src, size_t n) {
   if (!vm::range_in_guest(src, n)) return false;
@@ -200,6 +213,100 @@ static void darwin_in(size_t off, uint16_t port, uint32_t addr) {
 static bool readable(int fd, int ms = 0) {
   pollfd p{fd, POLLIN, 0};
   return poll(&p, 1, ms) == 1 && (p.revents & POLLIN);
+}
+
+// Stop the old owner between the stale probe and unlink. Give the replacement
+// a chance to bind, but release the old owner if the replacement waits for it.
+static int closing_gate = -1;
+extern "C" int __real_unlink(const char*);
+extern "C" int __wrap_unlink(const char* path) {
+  if (closing_gate >= 0) {
+    if (write(closing_gate, "x", 1) != 1) _exit(2);
+    readable(closing_gate, 250);
+  }
+  return __real_unlink(path);
+}
+
+static void loopback_handoff() {
+  const char* tmp = getenv("TMPDIR");
+  if (!tmp || !*tmp) tmp = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
+  char dir[4096];
+  snprintf(dir, sizeof dir, "%s/idroid-loopback-XXXXXX", tmp);
+  if (!mkdtemp(dir)) { check("loopback temporary directory", false); return; }
+  sockaddr_un name{};
+  name.sun_family = AF_UNIX;
+  int len = snprintf(name.sun_path, sizeof name.sun_path, "%s/probe", dir);
+  if (len < 0 || static_cast<size_t>(len) >= sizeof name.sun_path) {
+    check("private UDP probe path fits", false);
+    rmdir(dir);
+    return;
+  }
+  int probe = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  int bound = probe >= 0 ? bind(probe, reinterpret_cast<sockaddr*>(&name), sizeof name) : -1;
+  int error = errno;
+  if (probe >= 0) close(probe);
+  if (bound < 0) {
+    if (probe >= 0 && (error == EACCES || error == EPERM))
+      printf("private UDP handoff: skipped (host denies pathname socket binds)\n");
+    else
+      check("private UDP pathname socket probe", false);
+    rmdir(dir);
+    return;
+  }
+  unlink(name.sun_path);
+  test_root = dir;
+  darwin_in(kAddr, htons(53), htonl(INADDR_LOOPBACK));
+  auto claim = [](int fd) { return call(B_bind, {uint64_t(fd), G(kAddr), 16}).err; };
+  auto retire = [](int fd) {
+    int port = trap::net_lo_closing(fd);
+    close(fd);
+    trap::net_lo_closed(port);
+  };
+  int old = socket(AF_INET, SOCK_DGRAM, 0), next = socket(AF_INET, SOCK_DGRAM, 0);
+  check("private UDP listener", claim(old) == 0);
+  int alias = dup(old);
+  retire(old);
+  check("duplicate keeps port busy", alias >= 0 && claim(next) == darwin::err(EADDRINUSE));
+  int port = trap::net_lo_closing(alias);
+  close(alias);
+  int gate[2];
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, gate)) abort();
+  pid_t child = fork();
+  if (child < 0) abort();
+  if (!child) {
+    close(gate[0]);
+    closing_gate = gate[1];
+    trap::net_lo_closed(port);
+    _exit(0);
+  }
+  close(gate[1]);
+  check("old UDP owner about to unlink", readable(gate[0], 3000));
+  check("private UDP retry binds", claim(next) == 0);
+  close(gate[0]);
+  int status;
+  check("old UDP owner finished", waitpid(child, &status, 0) == child && status == 0);
+  trap::net_lo_closed(port);  // duplicate cleanup after replacement
+  int client = socket(AF_INET, SOCK_DGRAM, 0);
+  auto delivered = [&](char query) {
+    gmem[kData] = query;
+    auto sent = call(B_sendto, {uint64_t(client), G(kData), 1, 0, G(kAddr), 16});
+    char byte;
+    return !sent.err && sent.v0 == 1 && recv(next, &byte, 1, MSG_DONTWAIT) == 1 && byte == query;
+  };
+  check("private UDP retry receives after old cleanup", delivered('Q'));
+  retire(next);
+
+  // Process death leaves a name but no socket. Reuse the client across restart.
+  child = fork();
+  if (child < 0) abort();
+  if (!child) _exit(claim(socket(AF_INET, SOCK_DGRAM, 0)) == 0 ? 0 : 1);
+  check("UDP listener exited without cleanup", waitpid(child, &status, 0) == child && status == 0);
+  next = socket(AF_INET, SOCK_DGRAM, 0);
+  check("private UDP receives after restart", claim(next) == 0 && delivered('R'));
+  retire(client);
+  retire(next);
+  check("private UDP names removed", rmdir(dir) == 0);
+  test_root = "/";
 }
 
 // Publish the same rename as Android's NetworkLink. Stand in for epoll_main
@@ -347,11 +454,160 @@ static void pending_error() {
   close(server);
 }
 
+// Interface layouts and relative IPv4 order: XNU ip_savecontrol and
+// copyout_control, apple-oss-distributions/xnu ac9718fb. Short buffers contain a
+// byte prefix, including partial headers and zero padding. Exact record
+// boundaries stop the copy before a later record, without MSG_CTRUNC.
+static void ipv4_control_prefix() {
+  int fd = static_cast<int>(call(B_socket, {2, SOCK_DGRAM, 0}).v0);
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  socklen_t size = sizeof addr;
+  bool ready = fd >= 0 && bind(fd, reinterpret_cast<sockaddr*>(&addr), size) == 0 &&
+               getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &size) == 0;
+  int ttl = 37, tos = 0x2a;
+  ready = ready && setsockopt(fd, IPPROTO_IP, IP_TTL, &ttl, sizeof ttl) == 0 &&
+          setsockopt(fd, IPPROTO_IP, IP_TOS, &tos, sizeof tos) == 0;
+  auto enable = [&](int opt, int value) {
+    *P<int32_t>(kData) = value;
+    return call(B_setsockopt, {static_cast<uint64_t>(fd), IPPROTO_IP,
+                              static_cast<uint64_t>(opt), G(kData), 4}).err == 0;
+  };
+  for (int opt : {7, 20, 24, 26, 27}) ready = enable(opt, 1) && ready;
+  check("IPv4 prefix receive options", ready);
+  if (!ready) { if (fd >= 0) close(fd); return; }
+
+  struct Header {
+    uint64_t name;
+    uint32_t name_len, pad0;
+    iovec* iov;
+    int32_t count, pad1;
+    uint64_t control;
+    uint32_t control_len, flags;
+  };
+  static_assert(sizeof(Header) == 48);
+  const uint32_t dest[] = {16, IPPROTO_IP, 7, addr.sin_addr.s_addr};
+  const uint32_t iface[] = {32, IPPROTO_IP, 20, 0x00011214, 0x00000318, 0x00306f6c, 0, 0};
+  const uint32_t hop[] = {13, IPPROTO_IP, 24, 37};
+  // Preserve the existing packet-info payload and interface mapping in this PR.
+  const uint32_t pkt[] = {24, IPPROTO_IP, 26, 1, addr.sin_addr.s_addr, addr.sin_addr.s_addr};
+  const uint32_t mark[] = {13, IPPROTO_IP, 27, 0x2a};
+  auto sweep = [&](bool packet, bool traffic) {
+    uint8_t expected[104];
+    uint32_t total = 0;
+    auto add = [&](const auto& record) {
+      memcpy(expected + total, record, sizeof record);
+      total += sizeof record;
+    };
+    add(dest); add(iface); add(hop);
+    if (packet) add(pkt);
+    if (traffic) add(mark);
+    bool ok = true;
+    int bad = 0;
+    for (uint32_t room = 1; room <= total + 1; ++room) {
+      auto& msg = *P<Header>(kAddr);
+      *P<iovec>(kPeer) = {gmem + kLen, 1};
+      msg = {0, 0, 0, P<iovec>(kPeer), 1, 0, G(kData), room, 0};
+      memset(gmem + kData, 0xa5, sizeof expected + 2);
+      if (sendto(fd, "p", 1, 0, reinterpret_cast<sockaddr*>(&addr), size) != 1) return false;
+      if (!readable(fd, 1000)) return false;
+      auto result = call(B_recvmsg, {static_cast<uint64_t>(fd), G(kAddr), 0x80});
+      bool cut = false;
+      for (uint32_t at = 0; at < total;) {
+        uint32_t len;
+        memcpy(&len, expected + at, 4);
+        uint32_t space = (len + 3u) & ~3u;
+        if (room > at && room < at + space) cut = true;
+        at += space;
+      }
+      bool same = result.err == 0 && result.v0 == 1 && gmem[kLen] == 'p' &&
+                  msg.control_len == std::min(room, total) && msg.flags == (cut ? 0x20u : 0u) &&
+                  !memcmp(gmem + kData, expected, msg.control_len) && gmem[kData + room] == 0xa5;
+      if (!same && bad++ < 3)
+        printf("IPv4 prefix room=%u packet=%d tos=%d: len=%u flags=%x\n",
+               room, packet, traffic, msg.control_len, msg.flags);
+      ok = same && ok;
+    }
+    return ok;
+  };
+  check("IPv4 ordered control prefix at every capacity", sweep(true, true));
+  check("IPv4 ordered prefix without IP_PKTINFO", enable(26, 0) && sweep(false, true));
+  check("IPv4 ordered prefix with IP_RECVTOS off", enable(27, 0) && sweep(false, false));
+  trap::net_fd_closed(fd);
+  close(fd);
+}
+
+static void rights_control_truncation() {
+  int pair[2], pipefd[2];
+  if (socketpair(AF_UNIX, SOCK_DGRAM, 0, pair) != 0) { check("rights socket pair", false); return; }
+  if (pipe(pipefd) != 0) { close(pair[0]); close(pair[1]); check("rights pipe", false); return; }
+  bool ok = true;
+  for (uint32_t room : {1u, 11u, 12u, 15u, 16u, 17u, 19u, 20u, 23u, 24u}) {
+    int vacant[3];
+    for (int& fd : vacant) fd = dup(pipefd[0]);
+    for (int fd : vacant) close(fd);
+    alignas(cmsghdr) uint8_t control[CMSG_SPACE(3 * sizeof(int))] = {};
+    auto* c = reinterpret_cast<cmsghdr*>(control);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(3 * sizeof(int));
+    const int sent[] = {pipefd[0], pipefd[0], pipefd[0]};
+    memcpy(CMSG_DATA(c), sent, sizeof sent);
+    char byte = 'r';
+    iovec data = {&byte, 1};
+    msghdr host{};
+    host.msg_iov = &data;
+    host.msg_iovlen = 1;
+    host.msg_control = control;
+    host.msg_controllen = sizeof control;
+    if (sendmsg(pair[0], &host, 0) != 1) { ok = false; break; }
+    struct Header { uint64_t name; uint32_t len, pad; iovec* iov; int32_t count, pad1;
+                    uint64_t control; uint32_t control_len, flags; };
+    *P<iovec>(kPeer) = {gmem + kLen, 1};
+    auto& msg = *P<Header>(kAddr);
+    msg = {0, 0, 0, P<iovec>(kPeer), 1, 0, G(kData), room, 0};
+    memset(gmem + kData, 0xa5, 25);
+    auto r = call(B_recvmsg, {static_cast<uint64_t>(pair[1]), G(kAddr), 0x80});
+    uint32_t fit = room >= 12 ? std::min(3u, (room - 12) / 4) : 0;
+    ok = r.err == 0 && r.v0 == 1 && msg.control_len == (fit ? 12 + fit * 4 : 0) &&
+         msg.flags == (fit < 3 ? 0x20u : 0u) && gmem[kData + room] == 0xa5 && ok;
+    if (fit && msg.control_len >= 12 + fit * 4) {
+      auto* h = P<uint32_t>(kData);
+      ok = h[0] == 12 + fit * 4 && h[1] == 0xffff && h[2] == SCM_RIGHTS && ok;
+      for (uint32_t i = 0; i < fit; ++i) {
+        int received = static_cast<int>(h[3 + i]);
+        struct stat actual{}, expected{};
+        ok = fstat(received, &actual) == 0 && fstat(pipefd[0], &expected) == 0 &&
+             actual.st_dev == expected.st_dev && actual.st_ino == expected.st_ino && ok;
+        trap::net_fd_closed(received);
+        close(received);
+      }
+    }
+    int available[3];
+    for (int i = 0; i < 3; ++i) {
+      available[i] = dup(pipefd[0]);
+      ok = vacant[i] >= 0 && available[i] == vacant[i] && ok;
+    }
+    for (int fd : available) close(fd);  // All received descriptor slots are free again.
+  }
+  check("SCM_RIGHTS truncation keeps whole descriptors and closes omitted ones", ok);
+  close(pipefd[0]); close(pipefd[1]); close(pair[0]); close(pair[1]);
+}
+
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
   if (!guest_map()) return 1;
+  loopback_handoff();
+  check("numeric IPv6 DNS scope", trap::dns_scope_id("7") == 7 && trap::dns_scope_id("012") == 12);
+  unsigned lo = if_nametoindex("lo");
+  check("named IPv6 DNS scope", lo && trap::dns_scope_id("lo") == lo);
+  check("invalid IPv6 DNS scope", !trap::dns_scope_id("") && !trap::dns_scope_id("0") &&
+        !trap::dns_scope_id("2147483648") && !trap::dns_scope_id("4294967297"));
   necp_monitor();
   pending_error();
+  ipv4_control_prefix();
+  rights_control_truncation();
 
   // A listener on the loopback and one connection to it.
   trap::Sys r = call(B_socket, {2, SOCK_STREAM, 0});
@@ -827,6 +1083,10 @@ int main() {
       sm->count = 1;
       sm->control = G(4200);
       sm->control_len = sizeof sc;
+      idroid::trap::pending_receiver = ru;
+      auto denied = call(B_sendmsg, {static_cast<uint64_t>(sp[0]), G(4300), 0});
+      check("SCM_RIGHTS rejects a pending open receiver", denied.err == 9 && !readable(sp[1], 0));
+      idroid::trap::pending_receiver = -1;
       auto rs = call(B_sendmsg, {static_cast<uint64_t>(sp[0]), G(4300), 0});
       if (rs.err == 0 && readable(sp[1], 1000)) {
         gmem[4400] = 0;

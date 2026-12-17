@@ -264,10 +264,12 @@
     <string name="settings_turnip_ubwc">UBWC вкл.</string>
     <string name="settings_turnip_sysmem">Резервный режим (Sysmem)</string>
     <string name="settings_sileo">Sileo и rootless-окружение</string>
-    <string name="settings_sileo_detail">Установить инструменты Procursus CLI, dpkg/apt и Sileo в /var/jb</string>
+    <string name="settings_sileo_detail">Скачать и установить инструменты Procursus CLI, dpkg/apt и Sileo в /var/jb</string>
     <string name="settings_sileo_confirm">Включить Sileo?</string>
     <string name="settings_sileo_enable">Включить</string>
-    <string name="settings_sileo_warning">Только для образовательных целей. Sileo выключен по умолчанию. Первая загрузка с ним установит Sileo и Procursus. Повторное включение использует существующее окружение без восстановления удалённых пакетов. Устанавливайте только доверенные пакеты. Они могут запускать скрипты и изменять файлы гостевой системы.\n\nВнедрение твиков требует отдельного переключателя и установленного инжектора. Выключение Sileo сохраняет установленные пакеты и значки.</string>
+    <string name="settings_sileo_warning">Только для образовательных целей. Sileo выключен по умолчанию. Sileo и bootstrap Procursus не входят в iDroid: при включении они скачиваются (около 23 МБ) с серверов своих проектов (github.com/Sileo и apt.procurs.us) на условиях их собственных лицензий и устанавливаются при следующей загрузке. Повторное включение использует существующее окружение без восстановления удалённых пакетов. Устанавливайте только доверенные пакеты. Они могут запускать скрипты и изменять файлы гостевой системы.\n\nВнедрение твиков требует отдельного переключателя и установленного инжектора. Выключение Sileo сохраняет установленные пакеты и значки.</string>
+    <string name="settings_sileo_downloading">Загрузка Sileo и bootstrap Procursus… %1$d%%</string>
+    <string name="settings_sileo_download_failed">Не удалось скачать Sileo и bootstrap Procursus. Sileo остаётся выключенным.\n\n%1$s</string>
     <string name="settings_tweaks">Включить внедрение твиков</string>
     <string name="settings_tweaks_detail">Загружать установленные твики в SpringBoard и гостевые приложения при следующей загрузке</string>
     <string name="settings_tweaks_confirm">Включить внедрение твиков?</string>

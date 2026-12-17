@@ -199,7 +199,7 @@ int main() {
   ch.flags = 0x49;  // EV_ADD | EV_DISABLE | EV_RECEIPT
   ch.data = 5;      // 5 ms
   auto added_timer = kevent::kevent(ctx, 369, args);
-  check(!added_timer.err && added_timer.v0 == 1 && out.flags == 0x4000 && !out.data, "disabled timer added");
+  check(!added_timer.err && added_timer.v0 == 1 && out.flags == (ch.flags | 0x4000) && !out.data, "disabled timer added");
   sleep_ms(100);
   const uint64_t parked = total_other_thread_vcs();
   sleep_ms(200);
@@ -213,7 +213,7 @@ int main() {
   args[2] = 1;
   ch.flags = 0x42;  // EV_DELETE | EV_RECEIPT
   auto deleted_timer = kevent::kevent(ctx, 369, args);
-  check(!deleted_timer.err && deleted_timer.v0 == 1 && out.flags == 0x4000 && !out.data, "timer deleted");
+  check(!deleted_timer.err && deleted_timer.v0 == 1 && out.flags == (ch.flags | 0x4000) && !out.data, "timer deleted");
 
   // 3. Verify normal workloop dispatch arms the watchdog and disarms once the workloop drains.
   KeventQos wl{};
