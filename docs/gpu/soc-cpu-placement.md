@@ -21,12 +21,19 @@ A frame crosses the host in stages, each on a thread that wakes for it:
 | `gpu-service` | the host's own service thread (the accelerator's interrupt work) |
 | `display-link` | the display relay's |
 | `rvg-control`, `rvg-refresh`, `rvg-ring0-*`, `rvg-queue`, `rvg-lane`, `rvg-helper`, `rvg-surfaces-*` | the vGPU workers, including numbered queues and lanes |
+| `ImageReader-*` | the `AImageReader` display output listener thread |
+| `mali-event-hand` | the Arm Mali CSF driver event handler thread (truncated from `mali-event-handler`) |
 | `gpu-client-*` | the host threads serving guest requests |
 
 The host matches specific thread names because the background shader compile pool shares
-the window thread's prefix. It scans for frame threads during startup and on successful
-`QueueCreate` calls. The service and client threads also place themselves directly
-when they start, even during the cooldown.
+the window thread's prefix, and `mali-event-hand` must be matched by name because
+`libGLES_mali.so` spawns it internally during `vkCreateDevice` with no Vulkan API exposing
+driver TIDs, alongside background threads like `mali-utility-wo` and `mali-mem-purge` that
+must stay unboosted. In capped ADPF hint sessions, `ImageReader-*` and `mali-event-hand` sit
+in the vGPU tier below `reims-vgpu.wind` and the four core frame threads (`m2v-submit`,
+`m2v-complete`, `gpu-service`, `display-link`) so early TIDs cannot evict them. The host
+scans for frame threads during startup and on successful `QueueCreate` calls. The service
+and client threads also place themselves directly when they start, even during the cooldown.
 
 Ring and lane workers can retire after idle time and be replaced while the same queue
 stays open. The present thread signals a nonblocking eventfd and the listener scans

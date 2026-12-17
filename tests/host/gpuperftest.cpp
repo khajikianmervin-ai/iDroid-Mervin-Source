@@ -542,12 +542,17 @@ void test_frame_thread_names() {
         "the host's service thread and the display relay's");
   for (const char* comm : {"rvg-control", "rvg-refresh", "rvg-ring0-0", "rvg-surfaces-0",
                            "rvg-lane-0", "rvg-queue-0", "rvg-lane", "rvg-queue\n",
-                           "rvg-helper", "rvg-helper\n"}) {
+                           "rvg-helper", "rvg-helper\n", "ImageReader-117", "mali-event-hand"}) {
     check(FrameHint::classify_comm(comm) == FrameHint::ThreadKind::kVgpu, comm);
     check(GpuPerf::is_frame_thread(comm), comm);
   }
-  for (const char* comm : {"rvg-compile-0", "rvg-views-age", "rvg-shape-age", "rvg-queuer", "rvg-helpers"}) {
+  for (const char* comm : {"rvg-compile-0", "rvg-views-age", "rvg-shape-age", "rvg-event-waits",
+                           "rvg-queuer", "rvg-helpers"}) {
     check(FrameHint::classify_comm(comm) == FrameHint::ThreadKind::kLibrary, comm);
+    check(!GpuPerf::is_frame_thread(comm), comm);
+  }
+  for (const char* comm : {"mali-utility-wo", "mali-mem-purge", "mali-cmar-backe", "ImageReader"}) {
+    check(FrameHint::classify_comm(comm) == FrameHint::ThreadKind::kHost, comm);
     check(!GpuPerf::is_frame_thread(comm), comm);
   }
   check(GpuPerf::is_frame_thread("gpu-client-0"), "guest requests are placed");
