@@ -140,3 +140,42 @@ func TestSyncPackageJobsNoCache(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A boot that is to have no package daemon (a safe boot) has none even when another step
+// of the preparation fails: here a staged system app that is broken.
+func TestJobRemovesPackageJobsDespiteOtherFailures(t *testing.T) {
+	root := t.TempDir()
+	xpc := filepath.Join(root, "System/Library/xpc")
+	for _, d := range []string{xpc, filepath.Join(root, "private/var/staged_system_apps/Broken.app")} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cache := filepath.Join(xpc, "launchd.plist")
+	const lsdKey = "/System/Library/LaunchDaemons/com.apple.lsd.plist"
+	if err := writePlist(cache, map[string]any{"LaunchDaemons": map[string]any{
+		lsdKey: map[string]any{"Label": "com.apple.lsd", "Program": "/usr/libexec/lsd"},
+		packageJobKey + "org.example.daemon.plist": map[string]any{
+			"Label": "org.example.daemon", "Program": "/var/jb/usr/libexec/exampled", "RunAtLoad": true},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := jobCmd([]string{"-root", root}); err == nil {
+		t.Fatal("the broken staged app went unreported")
+	}
+	raw, err := os.ReadFile(cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if _, err := plist.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	lds := doc["LaunchDaemons"].(map[string]any)
+	if _, there := lds[packageJobKey+"org.example.daemon.plist"]; there {
+		t.Error("the package's daemon is still registered")
+	}
+	if _, there := lds[lsdKey]; !there {
+		t.Error("the system's job is gone")
+	}
+}

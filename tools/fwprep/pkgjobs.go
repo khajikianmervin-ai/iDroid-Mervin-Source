@@ -14,6 +14,7 @@ package main
 // a line saying why in the app's fwprep-job.log.
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -115,6 +116,11 @@ func syncPackageJobs(root string, enable bool) error {
 	}
 	if err != nil {
 		return fmt.Errorf("read launchd.plist: %w", err)
+	}
+	// Before every boot, and on most systems there is nothing to take out: the cache's keys
+	// are stored as they are written, so one without this text has no package job.
+	if !enable && !bytes.Contains(raw, []byte(packageJobKey)) {
+		return nil
 	}
 	var doc map[string]any
 	if _, err := plist.Unmarshal(raw, &doc); err != nil {

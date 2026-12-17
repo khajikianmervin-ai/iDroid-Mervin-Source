@@ -784,13 +784,22 @@ func jobCmd(args []string) error {
 	// with iDroid's jobs in it and stamped only once written (pruneLaunchdCache does nothing
 	// where the stamp is this version): a step that fails leaves the next run to finish it.
 	// A broken staged bundle must not strand the independent launchd migration.
+	// Packages' daemons go first where this boot is to have none (the setting off, a safe
+	// boot), whatever fails after this: a boot meant to be without them must not start the
+	// ones an earlier boot registered.
+	var packagesErr error
+	if !*packages {
+		if packagesErr = syncPackageJobs(*root, false); packagesErr != nil {
+			packagesErr = fmt.Errorf("the packages' launch daemons are still registered: %w", packagesErr)
+		}
+	}
 	stageErr := stageSystemApps(*root)
 	jobErr := disableDaemons(filepath.Join(*root, "private/var/db/com.apple.xpc.launchd"), isWatch(*root))
 	if jobErr == nil {
 		jobErr = pruneLaunchdCache(*root)
 	}
-	if stageErr != nil || jobErr != nil {
-		return errors.Join(stageErr, jobErr)
+	if stageErr != nil || jobErr != nil || packagesErr != nil {
+		return errors.Join(packagesErr, stageErr, jobErr)
 	}
 	if err := refreshCachePatches(*root); err != nil {
 		return err
@@ -809,7 +818,11 @@ func jobCmd(args []string) error {
 		return err
 	}
 	// After the cache is whole: a package's job must not keep the system's from being made.
+	// (Taking them out was done first, and again here costs a look at the cache.)
 	if err := syncPackageJobs(*root, *packages && !isWatch(*root)); err != nil {
+		if !*packages {
+			return fmt.Errorf("the packages' launch daemons are still registered: %w", err)
+		}
 		fmt.Fprintf(os.Stderr, "fwprep: cannot register the packages' launch daemons: %v\n", err)
 	}
 	if err := saveCPUOverlay(filepath.Join(*root, "private/preboot/Cryptexes/OS", iosCacheDir)); err != nil {
