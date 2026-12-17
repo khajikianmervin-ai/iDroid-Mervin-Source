@@ -13,9 +13,11 @@ still running by its slot, whose key is read once the compile is done), so a gue
 a library once it has its reply loses no recording.
 
 One writer thread owns the directory: it counts what it writes and prunes whenever the directory
-passes 128 MiB, down to 96 MiB, removing blobs no entry names (but for those made in the last ten
-minutes, whose create may still be compiling), then the least recently used entries. What a prune
-removes leaves the recording's indexes, so it is written again the next time it is seen.
+passes 128 MiB, down to 96 MiB, removing blobs no entry names (but for the youngest 16 MiB of
+those made in the last ten minutes, whose create may still be compiling), then the least
+recently used entries. Each file a prune removes leaves the recording's index under the same
+lock, and a create's first sighting in a run carries its bytes, so the writer writes again an
+entry removed on its way, and a library's bytes are sent again at its next make.
 
 A `force` file there makes a thread of the host's make every kept create again, one at a time,
 at nice 10, only while the compile pool has nothing queued or running, through the host's own
@@ -37,8 +39,8 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  .../reims-vgpu/src/graphics/decode/library.rs |  46 ++
  crates/reims-vgpu/src/graphics/decode/mod.rs  |  17 +-
  .../src/graphics/decode/pipeline_key.rs       |  52 +-
- crates/reims-vgpu/src/graphics/precompile.rs  | 631 ++++++++++++++++++
- 7 files changed, 962 insertions(+), 11 deletions(-)
+ crates/reims-vgpu/src/graphics/precompile.rs  | 706 ++++++++++++++++++
+ 7 files changed, 1037 insertions(+), 11 deletions(-)
  create mode 100644 crates/reims-vgpu/src/graphics/precompile.rs
 
 diff --git a/crates/reims-vgpu-vulkan/src/os.rs b/crates/reims-vgpu-vulkan/src/os.rs
@@ -581,10 +583,10 @@ index 5b3e1ea419a71d8550f4765b09b707ce4af25498..f3837193e7be4e0ad72bcf005e7ed80f
              ids.push(offset_of!(RgfxRenderPipelineCreate, vertex_library_obj_id));
 diff --git a/crates/reims-vgpu/src/graphics/precompile.rs b/crates/reims-vgpu/src/graphics/precompile.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..e5c9383beb0ee6800a8ae3e65b0f983ce80ad8de
+index 0000000000000000000000000000000000000000..6df4b8cf2a0c3cf2fd04f3df8022f90a4d53b58d
 --- /dev/null
 +++ b/crates/reims-vgpu/src/graphics/precompile.rs
-@@ -0,0 +1,631 @@
+@@ -0,0 +1,706 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
 +
 +//! Pipelines compiled ahead of their first use. With `REIMS_VGPU_PRECOMPILE` naming a directory,
@@ -600,8 +602,10 @@ index 0000000000000000000000000000000000000000..e5c9383beb0ee6800a8ae3e65b0f983c
 +//!
 +//! One writer thread owns the directory's contents: it writes what the host keeps, counts the
 +//! bytes, and prunes ([`prune`]) at its start, whenever a write takes the directory past
-+//! [`CAP_BYTES`], and when the replay asks. What a prune removes it takes out of the indexes the
-+//! recording consults, so a library or create removed is written again the next time it is seen.
++//! [`CAP_BYTES`], and when the replay asks. Each file a prune removes leaves the index the
++//! recording consults under the same lock, so a library or create removed is sent again the next
++//! time it is seen; and every first sighting of a create in a run carries its bytes, so the writer
++//! makes again an entry removed while it was on its way.
 +
 +use std::collections::{HashMap, HashSet};
 +use std::fs;
@@ -626,10 +630,12 @@ index 0000000000000000000000000000000000000000..e5c9383beb0ee6800a8ae3e65b0f983c
 +const LIMITS: Limits = Limits {
 +    cap: CAP_BYTES,
 +    keep: KEEP_BYTES,
++    in_flight: 16 << 20,
 +};
 +const UNUSED_BLOB_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
-+/// How long a blob no entry names yet is left alone under pressure: its library was made for a
-+/// create whose compile, and so whose entry, may still be on its way.
++/// How long a blob no entry names yet may be left alone under pressure: its library was made for
++/// a create whose compile, and so whose entry, may still be on its way. At most
++/// [`Limits::in_flight`] bytes of them are.
 +const IN_FLIGHT: Duration = Duration::from_secs(10 * 60);
 +
 +pub(crate) type Hash = [u8; 32];
@@ -639,6 +645,9 @@ index 0000000000000000000000000000000000000000..e5c9383beb0ee6800a8ae3e65b0f983c
 +struct Limits {
 +    cap: u64,
 +    keep: u64,
++    /// How many bytes of the youngest blobs no entry names a prune under pressure leaves
++    /// ([`IN_FLIGHT`]); well under `keep`, so a prune always gets down to it.
++    in_flight: u64,
 +}
 +
 +pub(crate) struct Entry {
@@ -655,8 +664,12 @@ index 0000000000000000000000000000000000000000..e5c9383beb0ee6800a8ae3e65b0f983c
 +
 +enum Write {
 +    Blob(LibraryKey, Vec<u8>),
-+    Entry(Hash, Vec<u8>),
-+    Touch(Hash),
++    /// A create's first sighting this run: refreshed where its entry is on disk, else written.
++    Entry {
++        hash: Hash,
++        bytes: Vec<u8>,
++        keys: Vec<LibraryKey>,
++    },
 +    Prune,
 +}
 +
@@ -668,26 +681,28 @@ index 0000000000000000000000000000000000000000..e5c9383beb0ee6800a8ae3e65b0f983c
 +    writes: Sender<Write>,
 +}
 +
-+/// What the recording consults to write each create and library once: the entries on disk, the
-+/// entries seen this run, and the libraries whose bytes are kept (or queued to be).
++/// What the recording consults to send each create and library once: the creates seen this run,
++/// and the libraries whose bytes are kept (or queued to be).
 +#[derive(Default)]
 +struct Index {
-+    known: HashSet<Hash>,
 +    seen: HashSet<Hash>,
 +    blobs: HashSet<LibraryKey>,
 +}
 +
-+impl Index {
-+    /// Forgets what a prune removed.
-+    fn forget(&mut self, pruned: &Pruned) {
-+        for hash in &pruned.entries {
-+            self.known.remove(hash);
-+            self.seen.remove(hash);
-+        }
-+        for key in &pruned.blobs {
-+            self.blobs.remove(key);
-+        }
-+    }
++/// Removes entry `hash` from the disk and the index together, so a sighting is never taken as
++/// kept once its file is going.
++fn remove_entry(dir: &Path, index: &Mutex<Index>, hash: &Hash) {
++    let mut index = lock(index);
++    index.seen.remove(hash);
++    let _ = fs::remove_file(entry_path(dir, hash));
++}
++
++/// Removes blob `key` from the disk and the index together: the next make of its library sends
++/// its bytes again.
++fn remove_blob(dir: &Path, index: &Mutex<Index>, key: &LibraryKey) {
++    let mut index = lock(index);
++    index.blobs.remove(key);
++    let _ = fs::remove_file(dir.join("blobs").join(hex(key)));
 +}
 +
 +fn lock(index: &Mutex<Index>) -> std::sync::MutexGuard<'_, Index> {
@@ -729,7 +744,6 @@ index 0000000000000000000000000000000000000000..e5c9383beb0ee6800a8ae3e65b0f983c
 +        log::warn!(target: "reims_vgpu::graphics", "precompile: entry {} ended the host, quarantined", hex(&hash));
 +    }
 +    let index = Arc::new(Mutex::new(Index {
-+        known: names(&dir.join("entries")),
 +        seen: HashSet::new(),
 +        blobs: names(&dir.join("blobs")),
 +    }));
@@ -756,11 +770,7 @@ index 0000000000000000000000000000000000000000..e5c9383beb0ee6800a8ae3e65b0f983c
 +    queue: std::sync::mpsc::Receiver<Write>,
 +    limits: Limits,
 +) {
-+    let prune_here = |index: &Mutex<Index>| {
-+        let pruned = prune(dir, limits);
-+        lock(index).forget(&pruned);
-+        pruned.total
-+    };
++    let prune_here = |index: &Mutex<Index>| prune(dir, limits, index);
 +    let mut total = prune_here(index);
 +    for write in queue {
 +        match write {
@@ -773,24 +783,24 @@ index 0000000000000000000000000000000000000000..e5c9383beb0ee6800a8ae3e65b0f983c
 +                    lock(index).blobs.remove(&key);
 +                }
 +            }
-+            Write::Entry(hash, bytes) => {
-+                if write_whole(&entry_path(dir, &hash), &bytes).is_ok() {
-+                    total += bytes.len() as u64;
-+                    lock(index).known.insert(hash);
-+                } else {
-+                    lock(index).seen.remove(&hash);
-+                }
-+            }
-+            Write::Touch(hash) => {
++            Write::Entry { hash, bytes, keys } => {
++                let path = entry_path(dir, &hash);
 +                let touched = fs::File::options()
 +                    .append(true)
-+                    .open(entry_path(dir, &hash))
++                    .open(&path)
 +                    .and_then(|f| f.set_modified(SystemTime::now()));
++                // Not on disk (new, or removed since it was seen): written, where every library
++                // it names has its bytes kept; else it is sent again at its next sighting.
++                let blobs_kept = || {
++                    keys.iter()
++                        .all(|k| dir.join("blobs").join(hex(k)).is_file())
++                };
 +                if touched.is_err() {
-+                    // Gone from the disk: written again the next time it is seen.
-+                    let mut index = lock(index);
-+                    index.known.remove(&hash);
-+                    index.seen.remove(&hash);
++                    if blobs_kept() && write_whole(&path, &bytes).is_ok() {
++                        total += bytes.len() as u64;
++                    } else {
++                        lock(index).seen.remove(&hash);
++                    }
 +                }
 +            }
 +            Write::Prune => total = prune_here(index),
@@ -825,19 +835,13 @@ index 0000000000000000000000000000000000000000..e5c9383beb0ee6800a8ae3e65b0f983c
 +    if store.quarantined.contains(&hash) {
 +        return;
 +    }
-+    {
-+        let mut index = lock(&store.index);
-+        if !index.seen.insert(hash) {
-+            return;
-+        }
-+        if index.known.contains(&hash) {
-+            let _ = store.writes.send(Write::Touch(hash));
-+            return;
-+        }
++    if !lock(&store.index).seen.insert(hash) {
++        return;
 +    }
 +    let ms = store.started.elapsed().as_millis() as u64;
 +    bytes.extend_from_slice(&ms.to_le_bytes());
-+    let _ = store.writes.send(Write::Entry(hash, bytes));
++    let keys = libraries.iter().map(|(_, key)| *key).collect();
++    let _ = store.writes.send(Write::Entry { hash, bytes, keys });
 +}
 +
 +/// Every entry kept, the first seen first.
@@ -898,10 +902,7 @@ index 0000000000000000000000000000000000000000..e5c9383beb0ee6800a8ae3e65b0f983c
 +
 +pub(crate) fn remove(hash: &Hash) {
 +    if let Some(store) = store() {
-+        let _ = fs::remove_file(entry_path(&store.dir, hash));
-+        let mut index = lock(&store.index);
-+        index.known.remove(hash);
-+        index.seen.remove(hash);
++        remove_entry(&store.dir, &store.index, hash);
 +    }
 +}
 +
@@ -930,28 +931,20 @@ index 0000000000000000000000000000000000000000..e5c9383beb0ee6800a8ae3e65b0f983c
 +    }
 +}
 +
-+/// What a prune removed, and what the directory holds after it.
-+#[derive(Default)]
-+struct Pruned {
-+    entries: Vec<Hash>,
-+    blobs: Vec<LibraryKey>,
-+    total: u64,
-+}
-+
 +/// Removes blobs no entry names that were not used for a week. Then, while the directory holds
 +/// more than `limits.cap` ([`CAP_BYTES`]), down to `limits.keep` ([`KEEP_BYTES`]): the other
-+/// blobs no entry names, the oldest first, but for those younger than [`IN_FLIGHT`]; then the
-+/// least recently used entries with the blobs only they named.
-+fn prune(dir: &Path, limits: Limits) -> Pruned {
-+    let mut pruned = Pruned::default();
++/// blobs no entry names, the oldest first, but for the youngest of those younger than
++/// [`IN_FLIGHT`] up to `limits.in_flight` bytes; then the least recently used entries with the
++/// blobs only they named. Each removal leaves `index` with its file ([`remove_entry`],
++/// [`remove_blob`]). What the directory holds after it.
++fn prune(dir: &Path, limits: Limits, index: &Mutex<Index>) -> u64 {
 +    let mut entries: Vec<(Hash, u64, SystemTime, Vec<LibraryKey>)> = names(&dir.join("entries"))
 +        .into_iter()
 +        .filter_map(|h| {
 +            let path = entry_path(dir, &h);
 +            let meta = fs::metadata(&path).ok()?;
 +            let Some(entry) = fs::read(&path).ok().and_then(|b| parse(h, &b)) else {
-+                let _ = fs::remove_file(&path);
-+                pruned.entries.push(h);
++                remove_entry(dir, index, &h);
 +                return None;
 +            };
 +            let keys = entry.libraries.iter().map(|(_, k)| *k).collect();
@@ -986,29 +979,35 @@ index 0000000000000000000000000000000000000000..e5c9383beb0ee6800a8ae3e65b0f983c
 +        if uses.contains_key(key) {
 +            total += size;
 +        } else if old {
-+            let _ = fs::remove_file(dir.join("blobs").join(hex(key)));
-+            pruned.blobs.push(*key);
++            remove_blob(dir, index, key);
 +        } else {
 +            total += size;
-+            if now
-+                .duration_since(*modified)
-+                .is_ok_and(|age| age > IN_FLIGHT)
-+            {
-+                unused.push((*modified, *key, *size));
-+            }
++            unused.push((*modified, *key, *size));
 +        }
 +    }
 +    if total <= limits.cap {
-+        pruned.total = total;
-+        return pruned;
++        return total;
 +    }
-+    unused.sort();
-+    for (_, key, size) in unused {
++    // The youngest first: those still in flight are left, up to their budget, and the rest go
++    // the oldest first.
++    unused.sort_by(|a, b| b.cmp(a));
++    let mut left_in_flight = 0;
++    let mut evictable: Vec<(LibraryKey, u64)> = Vec::new();
++    for (modified, key, size) in unused {
++        let young = now
++            .duration_since(modified)
++            .map_or(true, |age| age <= IN_FLIGHT);
++        if young && left_in_flight + size <= limits.in_flight {
++            left_in_flight += size;
++        } else {
++            evictable.push((key, size));
++        }
++    }
++    for (key, size) in evictable.into_iter().rev() {
 +        if total <= limits.keep {
 +            break;
 +        }
-+        let _ = fs::remove_file(dir.join("blobs").join(hex(&key)));
-+        pruned.blobs.push(key);
++        remove_blob(dir, index, &key);
 +        total -= size;
 +    }
 +    entries.sort_by_key(|e| e.2);
@@ -1016,8 +1015,7 @@ index 0000000000000000000000000000000000000000..e5c9383beb0ee6800a8ae3e65b0f983c
 +        if total <= limits.keep {
 +            break;
 +        }
-+        let _ = fs::remove_file(entry_path(dir, &hash));
-+        pruned.entries.push(hash);
++        remove_entry(dir, index, &hash);
 +        total -= size;
 +        for key in keys.into_iter().collect::<HashSet<_>>() {
 +            let left = uses.get_mut(&key).map(|n| {
@@ -1026,15 +1024,13 @@ index 0000000000000000000000000000000000000000..e5c9383beb0ee6800a8ae3e65b0f983c
 +            });
 +            if left == Some(0) {
 +                if let Some((size, _)) = blob_sizes.get(&key) {
-+                    let _ = fs::remove_file(dir.join("blobs").join(hex(&key)));
-+                    pruned.blobs.push(key);
++                    remove_blob(dir, index, &key);
 +                    total -= size;
 +                }
 +            }
 +        }
 +    }
-+    pruned.total = total;
-+    pruned
++    total
 +}
 +
 +fn entry_path(dir: &Path, hash: &Hash) -> PathBuf {
@@ -1130,78 +1126,159 @@ index 0000000000000000000000000000000000000000..e5c9383beb0ee6800a8ae3e65b0f983c
 +            .sum()
 +    }
 +
++    fn aged(path: &Path, by: Duration) {
++        let at = SystemTime::now() - by;
++        (fs::File::options().append(true).open(path).unwrap())
++            .set_modified(at)
++            .unwrap();
++    }
++
++    /// A writer over `dir` with `limits`: its index, its queue, and the thread to join.
++    fn writer(
++        dir: &Path,
++        limits: Limits,
++    ) -> (
++        Arc<Mutex<Index>>,
++        Sender<Write>,
++        std::thread::JoinHandle<()>,
++    ) {
++        let index = Arc::new(Mutex::new(Index::default()));
++        let (writes, queue) = channel();
++        let (at, writer_index) = (dir.to_path_buf(), Arc::clone(&index));
++        let thread = std::thread::spawn(move || write_all(&at, &writer_index, queue, limits));
++        (index, writes, thread)
++    }
++
 +    #[test]
 +    fn a_long_recording_stays_under_the_cap_and_its_index_follows_the_disk() {
 +        let dir = scratch("sustained");
 +        let limits = Limits {
 +            cap: 16 << 10,
 +            keep: 12 << 10,
++            in_flight: 1 << 10,
 +        };
-+        let index = Arc::new(Mutex::new(Index::default()));
-+        let (writes, queue) = channel();
-+        let (at, writer_index) = (dir.clone(), Arc::clone(&index));
-+        let writer = std::thread::spawn(move || write_all(&at, &writer_index, queue, limits));
++        let (index, writes, thread) = writer(&dir, limits);
 +        for n in 0u32..200 {
 +            let key: LibraryKey = Sha256::digest(n.to_le_bytes()).into();
 +            lock(&index).blobs.insert(key);
 +            writes.send(Write::Blob(key, vec![n as u8; 300])).unwrap();
 +            let (hash, bytes) = entry_bytes(&[n as u8; 100], &[(24, key)]);
 +            lock(&index).seen.insert(hash);
-+            writes.send(Write::Entry(hash, bytes)).unwrap();
++            let keys = vec![key];
++            writes.send(Write::Entry { hash, bytes, keys }).unwrap();
 +        }
 +        drop(writes);
-+        writer.join().unwrap();
++        thread.join().unwrap();
 +        assert!(held(&dir) <= limits.cap, "{} bytes held", held(&dir));
 +        let index = lock(&index);
-+        assert_eq!(index.known, names(&dir.join("entries")));
 +        assert_eq!(index.blobs, names(&dir.join("blobs")));
-+        assert!(index.known.iter().all(|h| index.seen.contains(h)));
++        assert!(
++            names(&dir.join("entries"))
++                .iter()
++                .all(|h| index.seen.contains(h))
++        );
 +        drop(index);
 +        let _ = fs::remove_dir_all(&dir);
 +    }
 +
 +    #[test]
-+    fn blobs_no_entry_names_give_way_to_the_cap_however_young() {
++    fn blobs_no_entry_names_give_way_to_the_cap_but_one_in_flight() {
 +        let dir = scratch("unused");
-+        let an_hour_ago = SystemTime::now() - Duration::from_secs(3600);
 +        for n in 0u8..10 {
 +            let path = dir.join("blobs").join(hex(&[n; 32]));
 +            fs::write(&path, [n; 1000]).unwrap();
-+            fs::File::options()
-+                .append(true)
-+                .open(&path)
-+                .unwrap()
-+                .set_modified(an_hour_ago)
-+                .unwrap();
++            aged(&path, Duration::from_secs(3600));
 +        }
 +        // One just made, whose create is still being compiled, stays.
 +        fs::write(dir.join("blobs").join(hex(&[0xff; 32])), [0; 500]).unwrap();
-+        let pruned = prune(
-+            &dir,
-+            Limits {
-+                cap: 4000,
-+                keep: 3000,
-+            },
-+        );
-+        assert!(held(&dir) <= 3000);
-+        assert_eq!(pruned.total, held(&dir));
-+        assert_eq!(pruned.blobs.len(), 8);
++        let index = Mutex::new(Index::default());
++        lock(&index).blobs = names(&dir.join("blobs"));
++        let limits = Limits {
++            cap: 4000,
++            keep: 3000,
++            in_flight: 1000,
++        };
++        let total = prune(&dir, limits, &index);
++        assert!(held(&dir) <= limits.keep);
++        assert_eq!(total, held(&dir));
 +        assert!(dir.join("blobs").join(hex(&[0xff; 32])).exists());
++        assert_eq!(lock(&index).blobs, names(&dir.join("blobs")));
 +        let _ = fs::remove_dir_all(&dir);
 +    }
 +
 +    #[test]
-+    fn a_pruned_create_or_library_is_kept_again() {
-+        let mut index = Index::default();
-+        index.known.insert([1; 32]);
-+        index.seen.insert([1; 32]);
-+        index.blobs.insert([2; 32]);
-+        index.forget(&Pruned {
-+            entries: vec![[1; 32]],
-+            blobs: vec![[2; 32]],
-+            total: 0,
-+        });
-+        assert!(index.known.is_empty() && index.seen.is_empty() && index.blobs.is_empty());
++    fn fresh_blobs_no_entry_names_cannot_hold_the_directory_past_the_cap() {
++        let dir = scratch("fresh");
++        for n in 0u8..20 {
++            fs::write(dir.join("blobs").join(hex(&[n; 32])), [n; 1000]).unwrap();
++        }
++        // A kept create and its library, used an hour ago: older than every fresh blob.
++        let (key, (hash, bytes)) = ([0xee; 32], entry_bytes(&[1; 100], &[(24, [0xee; 32])]));
++        fs::write(dir.join("blobs").join(hex(&key)), [0; 200]).unwrap();
++        fs::write(entry_path(&dir, &hash), &bytes).unwrap();
++        aged(&entry_path(&dir, &hash), Duration::from_secs(3600));
++        let index = Mutex::new(Index::default());
++        let limits = Limits {
++            cap: 4000,
++            keep: 3000,
++            in_flight: 1000,
++        };
++        let total = prune(&dir, limits, &index);
++        assert!(held(&dir) <= limits.keep, "{} bytes held", held(&dir));
++        assert_eq!(total, held(&dir));
++        // The fresh blobs went before the create that is used.
++        assert!(entry_path(&dir, &hash).exists());
++        assert!(dir.join("blobs").join(hex(&key)).exists());
++        let _ = fs::remove_dir_all(&dir);
++    }
++
++    #[test]
++    fn a_create_removed_on_its_way_is_written_again() {
++        let dir = scratch("again");
++        let key: LibraryKey = [3; 32];
++        fs::write(dir.join("blobs").join(hex(&key)), [0; 64]).unwrap();
++        let big = Limits {
++            cap: 1 << 20,
++            keep: 1 << 19,
++            in_flight: 1 << 16,
++        };
++        let (index, writes, thread) = writer(&dir, big);
++        let (hash, bytes) = entry_bytes(&[2; 40], &[(24, key)]);
++        let (lost, lost_bytes) = entry_bytes(&[4; 40], &[(24, [9; 32])]);
++        {
++            let mut index = lock(&index);
++            index.seen.insert(hash);
++            index.seen.insert(lost);
++        }
++        // Seen, then removed by a prune before the writer got to it: the entry still carries
++        // its bytes, so the writer makes it.
++        remove_entry(&dir, &index, &hash);
++        let keys = vec![key];
++        let again = Write::Entry {
++            hash,
++            bytes: bytes.clone(),
++            keys: keys.clone(),
++        };
++        writes.send(again).unwrap();
++        // One whose library has no bytes kept is not written, and is sent again at its next
++        // sighting.
++        let lost_keys = vec![[9; 32]];
++        writes
++            .send(Write::Entry {
++                hash: lost,
++                bytes: lost_bytes,
++                keys: lost_keys,
++            })
++            .unwrap();
++        drop(writes);
++        thread.join().unwrap();
++        assert_eq!(fs::read(entry_path(&dir, &hash)).unwrap(), bytes);
++        assert!(!entry_path(&dir, &lost).exists());
++        assert!(!lock(&index).seen.contains(&lost));
++        remove_blob(&dir, &index, &key);
++        assert!(!lock(&index).blobs.contains(&key));
++        assert!(!dir.join("blobs").join(hex(&key)).exists());
++        let _ = fs::remove_dir_all(&dir);
 +    }
 +
 +    #[test]

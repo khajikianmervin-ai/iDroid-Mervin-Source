@@ -75,11 +75,17 @@ lock and a hash, and nothing waits for a disk write.
 **Bounds.** The writer thread counts the bytes it writes, and prunes at its start, after each
 replay, and whenever a write takes the directory past 128 MiB. A prune removes blobs that no
 entry names and that are older than a week. If entries and blobs together still pass 128 MiB, it
-goes down to 96 MiB: first the other blobs no entry names, oldest first, but for those made in
-the last ten minutes (their create may still be compiling); then the least recently used entries
-(by mtime, refreshed the first time a run makes the create again), taking blobs that only they
-used with them. What a prune removes is taken out of the recording's in-memory indexes too, so a
-library or create seen again in the same run is written again.
+goes down to 96 MiB: first the other blobs no entry names, oldest first. Of those made in the
+last ten minutes (their create may still be compiling), the youngest are left, up to 16 MiB; the
+rest go like any other. Then the least recently used entries go (by mtime, refreshed the first
+time a run makes the create again), taking blobs that only they used with them. So unreferenced
+blobs can never hold the directory past the cap, and they go before any entry does.
+
+Each removal takes the file and its place in the recording's in-memory index together, under the
+index's lock, so a library made again after its blob went sends its bytes again. The first time
+a run sees a create, it sends the whole entry: the writer refreshes the file where it is on disk
+and writes it again where a prune removed it meanwhile. An entry whose library has no bytes kept
+is not written, and is sent again the next time it is seen.
 
 ## When replay runs
 
