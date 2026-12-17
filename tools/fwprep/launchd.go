@@ -798,6 +798,13 @@ func jobCmd(args []string) error {
 	if err := syncTweakDaemons(*root, *packages && !isWatch(*root)); err != nil {
 		fmt.Fprintf(os.Stderr, "fwprep: cannot list the daemons tweaks ask for: %v\n", err)
 	}
+	// The packages' IOKit services too, before what may fail: a boot without packages has none.
+	if err := syncPackageServices(*root, *packages && !isWatch(*root)); err != nil {
+		fmt.Fprintf(os.Stderr, "fwprep: cannot list the packages' IOKit services: %v\n", err)
+		if !*packages {
+			packagesErr = errors.Join(packagesErr, fmt.Errorf("the packages' IOKit services are still listed: %w", err))
+		}
+	}
 	stageErr := stageSystemApps(*root)
 	jobErr := disableDaemons(filepath.Join(*root, "private/var/db/com.apple.xpc.launchd"), isWatch(*root))
 	if jobErr == nil {
