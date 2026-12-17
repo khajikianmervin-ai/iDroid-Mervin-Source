@@ -187,6 +187,8 @@
 
     <!-- 设置（SettingsActivity），长按 App 图标进入。 -->
     <string name="settings_title">设置</string>
+<string name="settings_search_hint">搜索设置项</string>
+<string name="settings_search_empty">没有匹配的设置项</string>
     <string name="settings_version">版本 %1$s</string>
     <string name="settings_update">检查更新</string>
     <string name="settings_beta">接收测试版</string>
@@ -199,6 +201,11 @@
     <string name="settings_language_guest">客体系统语言</string>
     <string name="settings_language_guest_system">跟随 Android</string>
     <string name="settings_language_guest_note">客体系统将在下次启动时使用此语言。</string>
+    <string name="settings_appearance">外观</string>
+    <string name="settings_theme">主题模式</string>
+    <string name="theme_system">跟随系统</string>
+    <string name="theme_light">浅色</string>
+    <string name="theme_dark">深色</string>
     <string name="settings_device">设备</string>
     <string name="settings_cat_display">显示与图形</string>
     <string name="settings_cat_controls">导航与输入</string>

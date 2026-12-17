@@ -54,6 +54,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -220,6 +221,7 @@ bool g_verbose = false;
 bool g_trace_frames = false;  // --trace-frames: display stages on CLOCK_MONOTONIC
 bool g_trace = false;  // --trace: a line for each command buffer the GPU completed, with what it holds
 bool g_trace_draws = false;  // --trace-draws: --trace, with each render pass's fragment functions
+bool g_trace_pipelines = false;  // Correlate device-loss records even when a command buffer never completes.
 bool g_batch = true;  // --no-batch: the bundle's messages one a call, as before SubmitBatch
 bool g_frame_hint = true;  // --no-frame-hint: no performance hint session (frame_hint.hpp)
 
@@ -384,6 +386,16 @@ struct Client {
 
 class Host {
  public:
+  // The listener handles the scan so reading /proc never holds up a present.
+  int placement_fd() const { return placement_fd_; }
+  void refresh_placement() {
+    uint64_t requests;
+    if (read(placement_fd_, &requests, sizeof requests) == sizeof requests) apply_placement();
+  }
+  void apply_placement() {
+    perf_.apply_placement(g_frame_hint && placement_fd_ >= 0 ? &frame_hint_ : nullptr);
+  }
+
   bool start(DisplayOut* display, uint64_t surface_ram_bytes) {
     display_out_ = display;
     RvgMemoryRange ram_range = {};
@@ -447,7 +459,10 @@ class Host {
     features_ = (static_cast<uint64_t>(read_reg(RGFX_REG_FEATURES_HI)) << 32) |
                 read_reg(RGFX_REG_FEATURES_LO);
     features_ext_ = read_reg(RGFX_REG_FEATURES_EXT);
-    write_reg(RGFX_REG_STATUS, RGFX_STATUS_RESET);
+    // A freshly created device already starts in RGFX_STATUS_RESET; avoid a redundant
+    // reset cycle (and its empty rt-diag dump) during boot.
+    if (read_reg(RGFX_REG_STATUS) != RGFX_STATUS_RESET)
+      write_reg(RGFX_REG_STATUS, RGFX_STATUS_RESET);
     // Surfaces in place need both of the device: its use of their pages, and a cache of its own.
     surfaces_in_place_ = ram_size_ != 0 && (features_ & RGFX_FEATURE_SURFACE_PAGES) &&
                          (features_ & RGFX_FEATURE_SURFACE_CACHE);
@@ -496,7 +511,7 @@ class Host {
     say("surfaces: %s (surface RAM %llu MiB, linear textures' rows aligned to %u bytes)",
         surfaces_in_place_ ? "in place, cached" : "copied", (unsigned long long)(ram_size_ >> 20),
         info.version == RGFX_DEVICE_INFO_VERSION ? info.min_linear_alignment_bgra8 : 0);
-    perf_.apply_placement();
+    apply_placement();
     return true;
   }
 
@@ -976,7 +991,7 @@ class Host {
   void service_loop() {
     pthread_setname_np(pthread_self(), "gpu-service");
     perf_.place_thread(static_cast<int32_t>(syscall(SYS_gettid)), "gpu-service");
-    perf_.apply_placement();
+    apply_placement();
     const uint64_t data = RGFX_CONTROL_RING_DATA_SIZE;
     uint64_t serviced = 0;
     for (;;) {
@@ -1895,7 +1910,7 @@ class Host {
             queues_changed_.notify_all();
           }
         } else {
-          perf_.apply_placement();
+          apply_placement();
         }
         out[0] = status;
         if (flagged) out[1] = granted;
@@ -2020,7 +2035,7 @@ class Host {
                  type == RGFX_CMD_PAGES_BUFFER_ADDRESS ||
                  (type == RGFX_CMD_LIBRARY_FROM_REGION && last_library_chunk(struct_in, size)))
           reply_type = RGFX_EVT_COMPLETE;
-        if (g_trace) note_texture(struct_in, size);
+        if (g_trace || (g_trace_pipelines && pipeline)) note_texture(struct_in, size);
         if (g_verbose) {
           // For the client's `calls:` line: which messages still come one a call.
           std::lock_guard<std::mutex> hold(lock_);
@@ -2510,15 +2525,24 @@ class Host {
       RgfxComputePipelineCreate m;
       memcpy(&m, message, sizeof m);
       if (m.name_offset > size || m.name_len > size - m.name_offset) return;
+      if (g_trace_pipelines)
+        say("pipeline 0x%llx compute %.*s", (unsigned long long)obj_id, (int)m.name_len, message + m.name_offset);
+      if (!g_trace) return;
       std::lock_guard<std::mutex> hold(trace_lock_);
       if (names_.size() > 20000) names_.clear();
       names_[obj_id] = std::string(reinterpret_cast<const char*>(message) + m.name_offset, m.name_len);
       return;
     } else if (h.type == RGFX_CMD_RENDER_PIPELINE_CREATE && size >= sizeof(RgfxRenderPipelineCreate)) {
-      // A render pipeline's fragment function, for --trace-draws.
       RgfxRenderPipelineCreate m;
       memcpy(&m, message, sizeof m);
       if (m.fragment_name_offset > size || m.fragment_name_len > size - m.fragment_name_offset) return;
+      if (g_trace_pipelines) {
+        if (m.vertex_name_offset > size || m.vertex_name_len > size - m.vertex_name_offset) return;
+        say("pipeline 0x%llx vertex %.*s fragment %.*s", (unsigned long long)obj_id,
+            (int)m.vertex_name_len, message + m.vertex_name_offset,
+            (int)m.fragment_name_len, message + m.fragment_name_offset);
+      }
+      if (!g_trace) return;
       std::lock_guard<std::mutex> hold(trace_lock_);
       if (names_.size() > 20000) names_.clear();
       names_[obj_id] = std::string(reinterpret_cast<const char*>(message) + m.fragment_name_offset, m.fragment_name_len);
@@ -3057,6 +3081,7 @@ class Host {
     }
     hold.lock();
     b.making = false;
+    surfaces_by_offset_.emplace(offset, &b);
     b.holds[c.id] = 1;
     RgfxBlockGrant share = {};
     share.header.type = RGFX_CMD_BLOCK_SHARE;
@@ -3076,11 +3101,9 @@ class Host {
   // The kext's selector 8: the client lets go of one ask of the block at `offset`.
   int32_t surface_let_go(Client& c, uint64_t offset) {
     std::unique_lock<std::mutex> hold(surface_lock_);
-    auto it = std::find_if(surfaces_.begin(), surfaces_.end(), [&](const auto& e) {
-      return e.second.offset == offset && !e.second.making && !e.second.releasing;
-    });
-    if (it == surfaces_.end()) return kIOReturnBadArgument;
-    SurfaceBlock& b = it->second;
+    auto it = surfaces_by_offset_.find(offset);
+    if (it == surfaces_by_offset_.end() || it->second->releasing) return kIOReturnBadArgument;
+    SurfaceBlock& b = *it->second;
     auto mine = b.holds.find(c.id);
     if (mine == b.holds.end()) return kIOReturnBadArgument;
     if (--mine->second == 0) surface_drop(c, b, hold);
@@ -3133,6 +3156,7 @@ class Host {
     if (status == RGFX_STATUS_OK) {
       {
         std::lock_guard<std::mutex> hold(surface_lock_);
+        surfaces_by_offset_.erase(offset);
         surfaces_.erase(surface);
       }
       surface_changed_.notify_all();
@@ -3513,22 +3537,20 @@ class Host {
       say("the display: no copy of surface %u's present after %d ms (%llu so far)", surface, kPresentDrawnMs,
           (unsigned long long)presents_not_drawn_.load());
     hold.unlock();
-    if (since_ns && period_ns && g_frame_hint) {
-      struct timespec ts;
-      clock_gettime(CLOCK_MONOTONIC, &ts);
-      const uint64_t now = static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
-      if (now > since_ns)
-        frame_hint_.report(static_cast<int64_t>(now - since_ns), static_cast<int64_t>(period_ns),
-                           drawn);
-      // Pick up lazily spawned frame/vGPU threads (rvg-lane-*, rvg-ring0-*), repair affinity
-      // drift after cpuset resets, and complete any deferred scan once the 500 ms cooldown elapses.
-      static std::atomic<uint64_t> last_placement_ns{0};
-      uint64_t prev = last_placement_ns.load(std::memory_order_relaxed);
-      if (perf_.scan_due(now) ||
-          (now - prev >= 2000000000ull &&
-           last_placement_ns.compare_exchange_strong(prev, now, std::memory_order_relaxed)))
-        perf_.apply_placement();
+    // Placement also needs the measured work when performance hints are disabled.
+    const uint64_t now = since_ns ? record_now_ns() : 0;
+    const int64_t actual_ns = now > since_ns ? static_cast<int64_t>(now - since_ns) : 0;
+    if (perf_.refresh_due(actual_ns)) {
+      if (placement_fd_ < 0) {
+        apply_placement();
+      } else {
+        const uint64_t request = 1;
+        // Best effort. A full eventfd already has a request pending.
+        (void)write(placement_fd_, &request, sizeof request);
+      }
     }
+    if (actual_ns && period_ns && g_frame_hint)
+      frame_hint_.report(actual_ns, static_cast<int64_t>(period_ns), drawn, placement_fd_ >= 0);
     return kIOReturnSuccess;
   }
 
@@ -3716,6 +3738,9 @@ class Host {
   std::condition_variable surface_changed_;
   size_t surface_retire_waiters_ = 0;  // under surface_lock_
   std::map<uint32_t, SurfaceBlock> surfaces_;  // by IOSurfaceID
+  // Selector 8 only knows the offset. Map nodes stay put from successful creation
+  // through any refused releases, until the device accepts the release.
+  std::unordered_map<uint64_t, SurfaceBlock*> surfaces_by_offset_;
   uint64_t surface_serials_ = 0;
   uint64_t surface_locks_ = 0, surface_downloads_ = 0;
   uint32_t surfaces_refused_ = 0, surface_downloads_refused_ = 0, surface_waits_out_ = 0;
@@ -3741,6 +3766,7 @@ class Host {
   std::mutex size_cache_lock_;
   std::unordered_map<SizeDescKey, RgfxSizeAndAlign, SizeDescHash> size_cache_cur_, size_cache_prev_;
   GpuPerf perf_{say};
+  const int placement_fd_ = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
   PeerWatcher peers_;
 };
 
@@ -3862,6 +3888,8 @@ int main(int argc, char** argv) {
       g_trace_draws = g_trace = g_verbose = true;
     } else if (!strcmp(argv[arg], "--trace-frames")) {
       g_trace_frames = true;
+    } else if (!strcmp(argv[arg], "--trace-pipelines")) {
+      g_trace_pipelines = true;
     } else if (!strcmp(argv[arg], "--env") && arg + 1 < argc) {
       // NAME=VALUE, set before the library is loaded: its own switches, for a boot's own run.
       char* pair = strdup(argv[++arg]);
@@ -3888,12 +3916,13 @@ int main(int argc, char** argv) {
   if (argc - arg != 1) {
     fprintf(stderr,
             "usage: gpu-host [-v] [--trace|--trace-draws] [--display RELAY [--mode WxH]] [--surface-ram MiB] [--no-batch]\n"
-            "                [--trace-frames] [--no-frame-hint] [--driver DIR] [--adapt] SOCKET\n"
+            "                [--trace-frames] [--trace-pipelines] [--no-frame-hint] [--driver DIR] [--adapt] SOCKET\n"
             "  SOCKET           \"@name\" is a socket in the abstract namespace\n"
             "  --surface-ram N  the IOSurfaces' memory, which the GPU uses in place: N MiB (1024; 0: none,\n"
             "                   every surface is copied)\n"
             "  --trace          -v, and a line for each command buffer the GPU completed: when it ran, how\n"
             "                   long, its encoders, each render pass's first colour, load, store and draws\n"
+            "  --trace-pipelines  log pipeline object IDs and shader names at creation for device-loss reports\n"
             "  --trace-draws    --trace, and in each render pass the fragment function of every pipeline\n"
             "                   it sets, with the draws made with it, its scissors and its fragment\n"
             "                   textures; every texture with the low bits of its object\n"
@@ -3925,7 +3954,7 @@ int main(int argc, char** argv) {
     addr.sun_path[0] = 0;
   else
     unlink(path);
-  int listener = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+  int listener = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
   if (listener < 0 || bind(listener, reinterpret_cast<sockaddr*>(&addr), addr_len) != 0 ||
       listen(listener, 64) != 0) {
     say("cannot listen on %s: %s", path, strerror(errno));
@@ -3953,10 +3982,20 @@ int main(int argc, char** argv) {
       }
   }).detach();
   say("listening on %s", path);
+  // A missing eventfd leaves the original startup and QueueCreate scans in place.
+  pollfd wake[] = {{listener, POLLIN, 0}, {host.placement_fd(), POLLIN, 0}};
   for (;;) {
+    if (poll(wake, 2, -1) < 0) {
+      if (errno == EINTR) continue;
+      say("poll: %s", strerror(errno));
+      return 1;
+    }
+    if (wake[1].revents & POLLIN) host.refresh_placement();
+    if (wake[1].revents & (POLLERR | POLLHUP | POLLNVAL)) wake[1].fd = -1;
+    if (!wake[0].revents) continue;
     int fd = accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
     if (fd < 0) {
-      if (errno == EINTR) continue;
+      if (errno == EINTR || errno == EAGAIN) continue;
       say("accept: %s", strerror(errno));
       return 1;
     }

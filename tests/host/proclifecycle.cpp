@@ -77,9 +77,14 @@ extern "C" pid_t __wrap_waitpid(pid_t pid, int* status, int options) {
 // WNOHANG, no WNOWAIT: the stray path) with a chosen errno.
 std::atomic<int> g_waitid_fail_left{0};
 int g_waitid_fail_errno = 0;
+thread_local int all_probes, pid_probes;
 idroid::proc::Proc* publish_error;
 extern "C" int __real_waitid(idtype_t, id_t, siginfo_t*, int);
 extern "C" int __wrap_waitid(idtype_t type, id_t id, siginfo_t* si, int options) {
+  if (options & WNOWAIT) {
+    if (type == P_ALL) ++all_probes;
+    if (type == P_PID) ++pid_probes;
+  }
   if (type == P_PID && (options & WNOHANG) && !(options & WNOWAIT) && g_waitid_fail_left > 0) {
     g_waitid_fail_left--;
     errno = g_waitid_fail_errno;
@@ -191,6 +196,22 @@ void host_ended(const Child& c) {
 void refs(int32_t expected) {
   ipc::IpcHold h;
   check(ipc::g->ports[retained_port].srights == expected, "another task's send rights preserved");
+}
+
+void idle_children() {
+  Child a = child(false, false), b = child(false, false);
+  all_probes = pid_probes = 0;
+  check(p::poll_children() && all_probes == 1 && pid_probes == 0, "single idle group probe");
+  for (const Child& c : {a, b}) {
+    byte(c.go, true); close(c.go);
+    host_ended(c);
+    p::poll_children();
+    check(ipc::pid_of_task(c.task) == -1, "observer collected task");
+    int status;
+    check(!wait_guest(c.pid, 0, &status).err && status == (17 << 8), "probe preserved guest status");
+  }
+  refs(baseline_refs);
+  puts("ok idle group probe and guest-owned status");
 }
 
 void pending_waits() {
@@ -500,7 +521,11 @@ void exit_with_fileport() {
 }
 
 // Run in a separate arena so the initial process really can exit first.
-void initial_exit(bool kill_parent) {
+enum class Interrupted { Neither, Parent, Child };
+
+void initial_exit(Interrupted interrupted) {
+  const bool kill_parent = interrupted == Interrupted::Parent;
+  const bool kill_child = interrupted == Interrupted::Child;
   pid_t initial = ::fork();
   check(initial >= 0, "standalone fork");
   if (!initial) {
@@ -521,6 +546,22 @@ void initial_exit(bool kill_parent) {
       if (!host) {
         p::g_self = grand.slot; ipc::become_task(grand.task);
         alarm(8);
+        if (kill_child) {
+          p::ExitWatch* owned = nullptr;
+          uint32_t execs, forks;
+          int32_t status;
+          bool exited;
+          check(p::event_state(sibling.pid, &execs, &forks, &exited, &status, &owned),
+                "grandchild owns an exit watch");
+          // Interrupt on_exit after publishing readiness but before quiescing readers.
+          {
+            shm::Hold lock(p::g->lock);
+            p::self().exit_reported = true;
+            p::self().exit_ready = true;
+          }
+          raise(SIGKILL);
+          _exit(88);
+        }
         if (kill_parent) {
           while (getppid() == original) usleep(1000);
           // Keep a process watcher alive across collection and our exit.
@@ -549,6 +590,11 @@ void initial_exit(bool kill_parent) {
       { shm::Hold lock(p::g->lock); p::g->procs[grand.slot].host_pid = host; }
       if (kill_parent) raise(SIGKILL);
       host_ended(grand);
+      if (kill_child) {
+        p::poll_children();
+        shm::Hold lock(p::g->lock);
+        check(p::g->procs[grand.slot].exited, "observer confirmed interrupted exit");
+      }
       // Do not consume the grandchild's guest wait status before exiting.
       exit_with_fileport();
     }
@@ -596,10 +642,15 @@ void initial_exit(bool kill_parent) {
             "sibling status and dead name after initial exit");
       p::unwatch_exit(watch);
       check(!p::event_state(grand.pid, &execs, &forks, &exited, &final_status, &grand_watch) &&
-            final_status == (23 << 8) && !ipc::port_type(grand_port, &type) &&
+            final_status == (kill_child ? 9 : (23 << 8)) && !ipc::port_type(grand_port, &type) &&
             (type & ipc::TYPE_DEAD_NAME) && ipc::pid_of_task(grand.task) == -1,
             "grandchild status and dead name after surviving parent exit");
       p::unwatch_exit(grand_watch);
+      if (kill_child) {
+        shm::Hold lock(p::g->lock);
+        for (auto* w = p::g->watches; w; w = w->next)
+          check(w->owner != grand.pid, "interrupted grandchild released its watches");
+      }
       uint32_t right = ipc::port_allocate(1);
       check(right && !ipc::port_insert_right(right, right, 20) &&
             !ipc::special_port_set(c.task, 4, right) && !ipc::registered_set(c.task, 0, right),
@@ -637,13 +688,15 @@ void initial_exit(bool kill_parent) {
   for (int i = 0; i < 3; ++i) {
     check(waitpid(-1, &st, 0) > 0, "surviving sibling exited");
     if (kill_parent && WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL) { watched = true; continue; }
+    if (kill_child && WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL) { descendant = true; continue; }
     check(WIFEXITED(st), "unexpected sibling signal");
     descendant |= WEXITSTATUS(st) == 23;
     watched |= WEXITSTATUS(st) == 31;
     watcher |= WEXITSTATUS(st) == 0;
   }
   check(watched && watcher && descendant, "survivor observed sibling and grandchild exit");
-  puts("ok standalone initial process exits before task port watcher");
+  puts(kill_child ? "ok host kill during detached exit releases slot and watches" :
+                    "ok standalone initial process exits before task port watcher");
 }
 
 void* start_observer(void*) {
@@ -1193,13 +1246,16 @@ int main(int argc, char** argv) {
   baseline_refs = ipc::g->ports[retained_port].srights;
   const char* group = argc > 1 ? argv[1] : "all";
   if (!strcmp(group, "all") || !strcmp(group, "pending")) {
+    idle_children();
     pending_waits();
     pending_autoreap();
     blocking_wait(-1); blocking_wait(1);
     puts("ok blocking wildcard and specific waits across publication");
   }
   if (!strcmp(group, "all") || !strcmp(group, "exit")) {
-    initial_exit(false); initial_exit(true);
+    initial_exit(Interrupted::Neither);
+    initial_exit(Interrupted::Parent);
+    initial_exit(Interrupted::Child);
     guest_abort();
     silent_termination();
     for (int i = 0; i < 8; ++i) killed_after_exit_report();

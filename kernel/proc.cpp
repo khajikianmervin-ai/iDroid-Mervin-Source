@@ -40,6 +40,7 @@
 #include "kevent.h"
 #include "loader.h"
 #include "log.h"
+#include "maps_reader.h"
 #include "path.h"
 #include "shm.h"
 #include "signals.h"
@@ -82,12 +83,16 @@ pid_t fork_guest() {
   gpu::before_fork();
   iosurface::before_fork();
   vm::before_fork();
+  trap::codesign_before_fork();
   trap::open_before_fork();
+  kevent::before_fork();
   probes_before_fork();
   pid_t child = ::fork();
   const int saved_errno = errno;
   probes_after_fork();
+  kevent::after_fork(child == 0);
   trap::open_after_fork(child == 0);
+  trap::codesign_after_fork(child == 0);
   vm::after_fork();
   if (child == 0) {
     shm::reset_after_fork();
@@ -1483,7 +1488,7 @@ static bool poll_children(bool* exiting = nullptr) {
   struct Stray { int idx; int32_t host; };
   Stray strays[kStrays];
   int n = 0, nretired = 0, nstrays = 0;
-  bool running = false;
+  bool running = false, has_adopted = false;
   // One thread of pid 1 at a time collects strays, so a record is freed only by the thread
   // that collected its child.
   static std::atomic<bool> collecting{false};
@@ -1555,6 +1560,7 @@ static bool poll_children(bool* exiting = nullptr) {
         continue;
       }
       if (exiting && p.exit_reported) *exiting = true;
+      has_adopted |= p.auto_collect;
       kids[n++] = {k, p.host_pid, p.pid, p.auto_collect && !g->subreaper && g_self == 0};
     }
   }
@@ -1584,6 +1590,16 @@ static bool poll_children(bool* exiting = nullptr) {
   }
   if (collect) collecting.store(false, std::memory_order_release);
   if (freed) shm::wake_all(&g->events);  // a rejected child may be waiting for a free record
+  // Probe once for a group of live children without consuming any status.
+  // Adoption and cleanup above must still run. Adopted children can require
+  // an exact ECHILD check even when no new exit is observable.
+  if (n > 1 && !has_adopted) {
+    siginfo_t any{};
+    if (waitid(P_ALL, 0, &any, WEXITED | WNOHANG | WNOWAIT) == 0 && !any.si_pid) {
+      running = true;
+      n = 0;
+    }
+  }
   for (int i = 0; i < n; ++i) {
     siginfo_t si{};
     // First observe death without consuming any status owned by guest wait4.
@@ -1609,6 +1625,8 @@ static bool poll_children(bool* exiting = nullptr) {
       shm::Hold h(g->lock);
       Proc& p = g->procs[kids[i].slot];
       if (!p.used || p.spawn_pending || p.pid != kids[i].pid || p.host_pid != kids[i].host) continue;
+      // A host kill can interrupt on_exit between exit_ready and quiescing readers.
+      p.readers_stopped = true;
       if (!p.exited) {
         // It ended without saying so: by a signal of the host's (the guest's own faults and
         // exits are reported by the process itself).
@@ -2431,23 +2449,29 @@ int filter_pids(int type, uint32_t arg, int32_t (&out)[kMaxProcs]) {
 // metrics reflect guest allocations rather than ikernel's PROT_NONE reservation.
 uint64_t guest_vsize(int host_pid) {
   if (host_pid <= 0) return 0;
-  char path[64], line[512];
-  snprintf(path, sizeof path, "/proc/%d/maps", host_pid);
-  FILE* f = fopen(path, "re");
-  if (!f) return 0;
+  char path[64];
+  path::format_proc_pid(path, sizeof path, host_pid, "/maps");
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return 0;
   const uint64_t ghi = vm::guest_hi();
   uint64_t total = 0;
-  while (fgets(line, sizeof line, f)) {
-    unsigned long long lo = 0, hi = 0;
-    char perm[8] = {};
-    if (sscanf(line, "%llx-%llx %7s", &lo, &hi, perm) != 3) continue;
-    if (perm[0] == '-' && perm[1] == '-' && perm[2] == '-') continue;
-    if (hi <= vm::kGuestLo || lo >= ghi) continue;
-    uint64_t a = lo < vm::kGuestLo ? vm::kGuestLo : lo;
-    uint64_t b = hi > ghi ? ghi : hi;
-    if (b > a) total += b - a;
+  memobj::MapsReader reader(0, vm::kGuestLo, ghi);
+  char chunk[4096];
+  bool done = false;
+  while (!done) {
+    ssize_t got = read(fd, chunk, sizeof chunk);
+    if (got < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    if (got == 0) break;
+    done = reader.take_all(chunk, static_cast<size_t>(got),
+                           [&](uint64_t lo, uint64_t hi, uint64_t, int, bool) {
+                             uint64_t b = hi > ghi ? ghi : hi;
+                             if (b > lo) total += b - lo;
+                           });
   }
-  fclose(f);
+  close(fd);
   return total;
 }
 
@@ -2457,7 +2481,7 @@ uint64_t guest_vsize(int host_pid) {
 bool memory(int host_pid, Memory& out, bool want_vsize) {
   if (host_pid <= 0) return false;
   char path[64], line[256];
-  snprintf(path, sizeof path, "/proc/%d/status", host_pid);
+  path::format_proc_pid(path, sizeof path, host_pid, "/status");
   FILE* f = fopen(path, "re");
   if (!f) return false;
   out = {};
@@ -2504,7 +2528,7 @@ DiskIO disk_io(int host_pid) {
   DiskIO io{};
   if (host_pid <= 0) return io;
   char path[64], line[128];
-  snprintf(path, sizeof path, "/proc/%d/io", host_pid);
+  path::format_proc_pid(path, sizeof path, host_pid, "/io");
   FILE* f = fopen(path, "re");
   if (!f) return io;
   while (fgets(line, sizeof line, f)) {
@@ -2841,6 +2865,7 @@ trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread)
               p.status = linux_signal_to_darwin(info.si_status) & 0x7f;
             else if (!p.exit_reported)
               p.status = (info.si_status & 0xff) << 8;
+            p.readers_stopped = true;
             p.exited = true;
           }
         }
@@ -2868,6 +2893,7 @@ trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread)
         else
           st = wait_status_to_darwin(st);
         if (WIFEXITED(st) || WIFSIGNALED(st)) {
+          p.readers_stopped = true;
           p.exited = true;
           p.status = st;
           posted = !p.sigchld_posted;
@@ -2944,7 +2970,7 @@ trap::Sys wait4(trap::Ctx& c, const uint64_t* a) {
 static void wake_after_kill(int32_t gpid, pid_t hpid) {
   for (int i = 0; i < 50; ++i) {
     char path[40], buf[128];
-    snprintf(path, sizeof path, "/proc/%d/stat", hpid);
+    path::format_proc_pid(path, sizeof path, hpid, "/stat");
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) break;
     ssize_t n = read(fd, buf, sizeof buf - 1);

@@ -182,6 +182,8 @@
 
     <!-- The settings (SettingsActivity), from a long press on the app's icon. -->
     <string name="settings_title">設定</string>
+<string name="settings_search_hint">設定を検索</string>
+<string name="settings_search_empty">一致する設定がありません</string>
     <string name="settings_version">バージョン %1$s</string>
     <string name="settings_update">アップデートを確認</string>
     <string name="settings_beta">ベータ版を受け取る</string>
@@ -194,7 +196,18 @@
     <string name="settings_language_guest">ゲストシステムの言語</string>
     <string name="settings_language_guest_system">Android に従う</string>
     <string name="settings_language_guest_note">ゲストシステムは次回の起動時にこの言語を使用します。</string>
+    <string name="settings_appearance">外観</string>
+    <string name="settings_theme">テーマ</string>
+    <string name="theme_system">システムに従う</string>
+    <string name="theme_light">ライト</string>
+    <string name="theme_dark">ダーク</string>
     <string name="settings_device">デバイス</string>
+    <string name="settings_cat_display">画面表示とグラフィックス</string>
+    <string name="settings_cat_controls">ナビゲーションと入力</string>
+    <string name="settings_cat_apps">アプリとファイル</string>
+    <string name="settings_cat_hardware">ハードウェアと権限</string>
+    <string name="settings_cat_support">フィードバックと診断</string>
+    <string name="settings_cat_about">アプリ情報とアップデート</string>
     <string name="settings_device_current">現在実行中</string>
     <string name="settings_device_switch">%1$s に切り替えますか？</string>
     <string name="settings_device_switch_detail">%1$s は電源オフになりますが、内部のデータは保持されます。ファームウェア未導入のデバイスは先にダウンロードを行います。</string>

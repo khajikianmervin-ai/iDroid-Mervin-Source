@@ -289,6 +289,90 @@ void test_placement_scan() {
         "a tid that left and came back is placed again");
 }
 
+void test_late_frame_workers() {
+  using namespace std::chrono;
+  Fake fake;
+  g = &fake;
+  fake.now += seconds(1);
+  fake.policies = sm8735();
+  fake.allowed = {0, 1, 2, 3, 4, 5, 6, 7};
+  fake.threads = {{101, "m2v-submit"}};
+  GpuPerf perf(seam_say, test_seams());
+  perf.apply_placement();
+  fake.threads.push_back({102, "rvg-ring0-1"});
+  fake.threads.push_back({103, "rvg-lane-0x1000"});
+  fake.threads.push_back({104, "rvg-compile-1"});
+
+  int requests = 0;
+  for (int i = 0; i < 30; ++i) {
+    fake.now += milliseconds(100);
+    if (perf.refresh_due(3000000)) ++requests;
+  }
+  check(requests == 0, "cheap 10 Hz pictures leave placement asleep");
+  fake.now += milliseconds(100);
+  check(!perf.refresh_due(50000000), "half the interval still counts as a sparse update");
+  fake.now += milliseconds(100);
+  check(!perf.refresh_due(0), "a slow picture with no measured work does not request a scan");
+  fake.now += milliseconds(100);
+  check(!perf.refresh_due(1000000000), "a stalled guest does not request a scan");
+  fake.now += milliseconds(16);
+  check(perf.refresh_due(0), "fast pictures request a scan even without swap timing");
+  check(fake.scans == 1, "the present thread does not scan");
+  perf.apply_placement();
+  check(fake.scans == 2 && fake.nices.size() == 3 && fake.pins.size() == 3 &&
+            fake.nices[1] == std::make_pair(102, -8) && fake.nices[2] == std::make_pair(103, -8),
+        "late ring and lane workers get render priority, the compiler keeps its own");
+
+  fake.threads[1] = {105, "rvg-ring0-0"};
+  requests = 0;
+  for (int i = 0; i < 60; ++i) {
+    fake.now += milliseconds(8);
+    if (perf.refresh_due(4000000)) ++requests;
+  }
+  check(requests == 0, "a burst of draws coalesces into one request");
+  fake.now += milliseconds(20);
+  check(perf.refresh_due(4000000), "a sustained animation checks again after half a second");
+  perf.apply_placement();
+  check(fake.nices.size() == 4 && fake.nices.back().first == 105,
+        "the replacement worker is placed once");
+}
+
+void test_slow_frame_workers() {
+  using namespace std::chrono;
+  Fake fake;
+  g = &fake;
+  fake.now += seconds(1);
+  fake.policies = sm8735();
+  fake.allowed = {0, 1, 2, 3, 4, 5, 6, 7};
+  fake.threads = {{101, "rvg-lane-0"}};
+  GpuPerf perf(seam_say, test_seams());
+  perf.apply_placement();
+  check(!perf.refresh_due(60000000), "a single expensive picture does not start a scan");
+  // Replace a worker without a QueueCreate. Even the fastest frame here takes over 50 ms.
+  for (int fps : {10, 15}) {
+    fake.threads[0].tid++;
+    const auto start = fake.now;
+    int requests = 0;
+    for (int i = 1; i <= 2 * fps; ++i) {
+      fake.now = start + nanoseconds(1000000000LL * i / fps);
+      if (perf.refresh_due(60000000)) {
+        ++requests;
+        check(i == 2 * fps, "slow rendering waits two seconds between scans");
+      }
+    }
+    check(requests == 1, "a sustained slow animation requests a background scan");
+    if (requests) perf.apply_placement();
+    check(!fake.nices.empty() && !fake.pins.empty() &&
+              fake.nices.back() == std::make_pair(fake.threads[0].tid, -8) &&
+              fake.pins.back().first == fake.threads[0].tid,
+          "the listener places the replacement lane during slow rendering");
+  }
+  fake.now += milliseconds(450);
+  check(!perf.refresh_due(3000000), "a sparse update does not wake the listener");
+  fake.now += milliseconds(50);
+  check(perf.refresh_due(3000000), "fast rendering resumes the 500 ms scan cadence immediately");
+}
+
 // A startup scan can run before the service thread has its name, so the scan skips it. Its own
 // placement after the rename must still happen inside the scan's 500 ms wait and be recorded so
 // the next full scan does not place it again.
@@ -585,8 +669,10 @@ void test_deferred_scan_after_throttle() {
   check(fake.scans == 1 && perf.has_pending_scan(),
         "pending scan stays set until 500 ms cooldown elapses");
 
+  check(!perf.refresh_due(0), "an idle present before the deadline leaves the scan pending");
   // Next eligible trigger completes the deferred scan and places the new thread.
-  fake.now += std::chrono::milliseconds(1);
+  fake.now += std::chrono::milliseconds(100);
+  check(perf.refresh_due(0), "even a sparse present picks up a deferred scan after cooldown");
   perf.apply_placement();
   check(fake.scans == 2 && !perf.has_pending_scan(),
         "deferred scan completes after 500 ms and clears pending flag");
@@ -606,6 +692,8 @@ int main() {
   test_log_once();
   test_boost_tid();
   test_placement_scan();
+  test_late_frame_workers();
+  test_slow_frame_workers();
   test_service_thread_placement_after_rename();
   test_refusal_log();
   test_refusal_budgets();

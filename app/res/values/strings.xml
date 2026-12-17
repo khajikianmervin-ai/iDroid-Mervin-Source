@@ -189,6 +189,8 @@
 
     <!-- The settings (SettingsActivity), from a long press on the app's icon. -->
     <string name="settings_title">Settings</string>
+<string name="settings_search_hint">Search settings</string>
+<string name="settings_search_empty">No matching settings</string>
     <string name="settings_version">Version %1$s</string>
     <string name="settings_update">Check for updates</string>
     <string name="settings_beta">Beta builds</string>
@@ -201,6 +203,11 @@
     <string name="settings_language_guest">Guest system language</string>
     <string name="settings_language_guest_system">Follow Android</string>
     <string name="settings_language_guest_note">The guest system uses this language at the next boot.</string>
+    <string name="settings_appearance">Appearance</string>
+    <string name="settings_theme">Theme</string>
+    <string name="theme_system">Follow system</string>
+    <string name="theme_light">Light</string>
+    <string name="theme_dark">Dark</string>
     <string name="settings_device">Device</string>
     <string name="settings_cat_display">Display and graphics</string>
     <string name="settings_cat_controls">Navigation and input</string>

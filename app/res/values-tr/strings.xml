@@ -360,4 +360,6 @@
     <string name="running_channel">Sistem çalışıyor</string>
     <string name="running_title">iOS çalışıyor</string>
     <string name="running_text">Arka planda çalışmaya devam eder; böylece bildirimleri ve zamanlayıcıları sürer.</string>
+    <string name="settings_sileo_downloading">Sileo ve Procursus temel paketleri indiriliyor… %%%1$d</string>
+    <string name="settings_sileo_download_failed">Sileo ve Procursus temel paketleri indirilemedi. Sileo kapalı kalacak.\n\n%1$s</string>
 </resources>
