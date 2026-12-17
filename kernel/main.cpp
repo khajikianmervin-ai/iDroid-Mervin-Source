@@ -16,6 +16,7 @@
 
 #include "avc.h"
 #include "battery.h"
+#include "bluetooth.h"
 #include "cpu_topo.h"
 #include "darwin.h"
 #include "fileport.h"
@@ -54,7 +55,7 @@ void usage() {
           "usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
           "[--phone-display WxH@SCALE] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--serial SERIAL] [--sileo] [--tweaks] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
           "[--scratch DIR] [--pacga-trap] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] "
-          "[--avc-decoder] [--hevc-decoder] "
+          "[--bluetooth-socket PATH] [--avc-decoder] [--hevc-decoder] "
           "/guest/program [args...]\n");
   exit(2);
 }
@@ -163,6 +164,7 @@ int main(int argc, char** argv) {
     }
     else if (!strcmp(argv[i], "--torch-socket") && i + 1 < argc) torch_socket = argv[++i];
     else if (!strcmp(argv[i], "--wifi-socket") && i + 1 < argc) wifi_socket = argv[++i];
+    else if (!strcmp(argv[i], "--bluetooth-socket") && i + 1 < argc) bluetooth::socket_path = argv[++i];
     else if (!strcmp(argv[i], "--serial") && i + 1 < argc) iokit::set_serial(argv[++i]);
     else if (!strcmp(argv[i], "--refresh") && i + 1 < argc) {
       // The panel's refresh rate. The framebuffer here reports no timing, so Core Animation
@@ -208,6 +210,15 @@ int main(int argc, char** argv) {
   threads::qos_nice_init();
   if (scratch) path::set_shm_parent(scratch);
   path::set_root(root);
+  if (bluetooth::socket_path) {
+    // Keep the idle VM fallback for other roots or a developer's own transport.
+    const auto& model = identity::get();
+    if (!bluetooth::supported(model.machine, model.os_build, bluetooth::socket_path))
+      bluetooth::socket_path = nullptr;
+    for (int j = 0; j < proc::g_nguest_env; ++j)
+      if (!strncmp(proc::g_guest_env[j], "BT_HCI_TRANSPORT=", sizeof("BT_HCI_TRANSPORT=") - 1))
+        bluetooth::socket_path = nullptr;
+  }
   if (display) {
     if (!identity::configure_display(display)) usage();
     // 和 --panel 共用显示时序更新，避免缩放后仍上报固件的原始尺寸。

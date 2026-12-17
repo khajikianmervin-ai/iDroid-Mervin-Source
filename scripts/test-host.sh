@@ -15,6 +15,7 @@ sh tests/host/triagelogtest.sh
 # original execution order, and locktest stays last at run time because callers
 # check its final "done" line (and local mode execs it).
 PREBUILT_TESTS="
+  bluetoothtest
   credtest
   gpuperftest
   iokittest
@@ -45,6 +46,7 @@ HOST_TESTS="
   xattrtest
   pkgspawntest
   bundletest
+  bluetoothtest
   torchtest
   wifitest
   fileporttest
@@ -165,6 +167,7 @@ if [ -x "$CXX" ]; then
   link_test semtest        tests/host/semtest.cpp "$OBJ/sem.o" "$OBJ/shm.o"
   link_test pathtest       tests/host/pathtest.cpp "$OBJ/path.o" "$OBJ/darwin.o"
   link_test credtest       tests/host/credtest.cpp "$OBJ/cred.o"
+  link_test bluetoothtest  tests/host/bluetoothtest.cpp kernel/bluetooth.cpp
   link_test proccredtest   -Wl,--wrap=_ZN6idroid4cred7set_idsERNS0_3IdsENS0_5WhichEjjb \
                           -Wl,--wrap=_ZN6idroid3shm4Lock4lockEv \
                           tests/host/proccredtest.cpp "$OBJ/proc.o" "$OBJ/cred.o" "$OBJ/shm.o" "$OBJ/counter.o"
