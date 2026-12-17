@@ -93,6 +93,36 @@ class TranslationTest(unittest.TestCase):
         self.write("values-es/battery.xml", '<string name="battery"> </string>')
         self.check(error="battery")
 
+    def write_plurals(self, folder, *forms):
+        items = "".join(f'<item quantity="{q}">{text}</item>' for q, text in forms)
+        self.write(f"{folder}/files.xml", f'<plurals name="files">{items}</plurals>')
+
+    def test_plural_quantities_are_locale_specific(self):
+        self.write_plurals("values", ("one", "One file"), ("other", "%1$d files from %2$s"))
+        self.write_plurals("values-ja", ("other", "%2$s: %1$d"))
+        self.write_plurals("values-ru", ("few", "%2$s: %1$d"), ("other", "%1$d %2$s"),
+                           ("one", "Один файл"))
+        self.check()
+        self.assertIn("files.xml: files", self.check("--require-complete", "values-es",
+                                                    error="missing resources"))
+
+    def test_plural_arguments_by_quantity(self):
+        self.write_plurals("values", ("one", "One file"), ("other", "%d files"))
+        for quantity, text in (("one", "%d"), ("other", "%s"), ("few", "%2$d"),
+                               ("other", "%1$q")):
+            with self.subTest(quantity=quantity, text=text):
+                forms = [] if quantity == "other" else [("other", "%d")]
+                self.write_plurals("values-ru", *forms, (quantity, text))
+                self.check(error="files")
+
+    def test_invalid_plural_structure(self):
+        for forms, message in [([("one", "One")], "missing plural quantity: other"),
+                               ([("other", "x"), ("other", "y")], "duplicate plural quantity"),
+                               ([("three", "x"), ("other", "y")], "invalid plural quantity")]:
+            with self.subTest(forms=forms):
+                self.write_plurals("values", *forms)
+                self.check(error=message)
+
     def test_wrong_array_length_or_item(self):
         for items in ("<item>%s</item>", "<item>%1$d</item><item>%s</item>"):
             with self.subTest(items=items):

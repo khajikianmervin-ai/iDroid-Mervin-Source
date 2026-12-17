@@ -39,6 +39,23 @@ def arguments(node):
     return sorted((i or 1, kind) for i, kind in args)
 
 
+def plural_arguments(node):
+    forms = {}
+    for item in node.findall('item'):
+        quantity = item.get('quantity')
+        if quantity not in ('zero', 'one', 'two', 'few', 'many', 'other'):
+            raise ValueError(f'invalid plural quantity: {quantity!r}')
+        if quantity in forms:
+            raise ValueError(f'duplicate plural quantity: {quantity}')
+        try:
+            forms[quantity] = arguments(item)
+        except ValueError as e:
+            raise ValueError(f'{quantity}: {e}') from e
+    if 'other' not in forms:
+        raise ValueError('missing plural quantity: other')
+    return forms
+
+
 def read(folder):
     entries = {}
     for path in sorted(folder.glob('*.xml')):
@@ -47,7 +64,7 @@ def read(folder):
         except ET.ParseError as e:
             raise ValueError(f'{path}: {e}') from e
         for node in root:
-            if node.tag not in ('string', 'string-array'):
+            if node.tag not in ('string', 'string-array', 'plurals'):
                 continue
             name = node.get('name')
             if not name:
@@ -55,10 +72,13 @@ def read(folder):
             key = (node.tag, name)
             if key in entries:
                 raise ValueError(f'{path}: duplicate {name} (also in {entries[key][0]})')
-            # An array is indexed by code: check each item's arguments at its own index.
-            items = [node] if node.tag == 'string' else node.findall('item')
             try:
-                signature = [arguments(item) for item in items]
+                if node.tag == 'plurals':
+                    signature = plural_arguments(node)
+                else:
+                    # An array is indexed by code: check each item's arguments at its own index.
+                    items = [node] if node.tag == 'string' else node.findall('item')
+                    signature = [arguments(item) for item in items]
             except ValueError as e:
                 raise ValueError(f'{path}: {name}: {e}') from e
             entries[key] = (path, signature, node.get('translatable') != 'false')
@@ -84,6 +104,13 @@ def check(res, missing, required):
                 errors.append(f'{path}: {name}: no default resource')
             elif key not in keys:
                 errors.append(f'{path}: {name}: marked translatable="false" in values')
+            elif key[0] == 'plurals':
+                # Languages can use different quantities; compare extra forms to the fallback.
+                default_forms = defaults[key][1]
+                for quantity, args in signature.items():
+                    expected = default_forms.get(quantity, default_forms['other'])
+                    if args != expected:
+                        errors.append(f'{path}: {name}[{quantity}]: expected {expected}, got {args}')
             elif signature != defaults[key][1]:
                 errors.append(f'{path}: {name}: expected {defaults[key][1]}, got {signature}')
         absent = keys - translated.keys()
