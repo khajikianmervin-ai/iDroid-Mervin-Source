@@ -8,6 +8,7 @@
 
 #include <atomic>
 
+#include "cred.h"
 #include "trap.h"
 
 namespace idroid::proc {
@@ -24,6 +25,18 @@ void* shared_slot(const char* name, size_t size);
 // process's counters. False if there is no such process.
 std::atomic<uint32_t>* events_word();
 bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, int32_t* status);
+
+// EVFILT_SIGNAL: a signal posted to guest process `pid`, counted per signal number so a
+// watching kevent gets it whether the signal is masked, ignored or handled. Only counted
+// while that process has a signal watch. All of them take the process table lock, so none may
+// be called while it is held: post after releasing it.
+void post_signal(int32_t pid, int dsig);
+uint32_t signal_posts(int32_t pid, int dsig);
+// Whether this process has an EVFILT_SIGNAL watch (a posted signal then wakes its watcher).
+void set_signal_watched(bool on);
+// Sets the watch and returns its post count for `dsig` in one lock hold, so a post cannot
+// slip between the two steps of registering a watch.
+uint32_t watch_signal(int32_t dsig);
 
 // Resolves `guest_path` to its canonical guest path (falling back to `guest_path` if resolution
 // fails), opens and holds the executable for csops, and stores path, comm, and image under the
@@ -183,6 +196,8 @@ struct Cred {
 // The calling thread's: the process's, unless the thread has assumed another identity
 // (settid, pthread_setugid_np), which then is what it acts as.
 Cred& cred();
+// Decide and commit under the process lock; result is the selected credential after commit.
+bool set_ids(bool gid, idroid::cred::Which which, uint32_t a, uint32_t b, Cred* result);
 inline constexpr uint32_t kAuthIdNone = UINT32_MAX - 100;  // Darwin KAUTH_UID_NONE / KAUTH_GID_NONE
 // settid: the calling thread takes uid/gid as its identity, or goes back to the
 // process's when uid is kAuthIdNone. Returns 0 or a Darwin errno.
@@ -213,6 +228,8 @@ uint32_t persona_of_pid(int32_t pid);
 int32_t asid();
 void set_asid(int32_t id);
 int32_t asid_of_pid(int32_t pid);
+// A process member or a live session port (including a right in transit).
+bool audit_session_in_use(int32_t asid);
 // Whether a sandbox profile has been applied to a process (at spawn, or by itself).
 void set_sandboxed();
 bool sandboxed(int32_t pid);

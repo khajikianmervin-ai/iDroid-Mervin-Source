@@ -391,6 +391,27 @@ struct PlaneCopy {
   }
 };
 
+// Between two 420v surfaces or two 420f surfaces the colour matrix is the identity.
+// Each plane reads only its counterpart, with the same sampling and rounding as copy_rows.
+template <int plane>
+void copy_yuv8_rows(void* ctx, int first, int last) {
+  const PlaneCopy& c = *static_cast<const PlaneCopy*>(ctx);
+  const Plane& src = c.s->pl[plane];
+  const Plane& dst = c.d->pl[plane];
+  const Walk& w = c.walk[plane];
+  constexpr int n = plane + 1;  // one luma code or a Cb, Cr pair
+  static constexpr int at[2] = {0, 1};
+  for (int row = first; row < last; ++row) {
+    uint8_t* line = dst.p + uint64_t(c.y0 + row) * dst.stride;
+    int64_t px = w.x0 + w.dyx * row, py = w.y0 + w.dyy * row;
+    for (int x = c.x0; x < c.x1; ++x, px += w.dxx, py += w.dxy) {
+      uint32_t in[n];
+      sample(src, int32_t(px), int32_t(py), at, n, false, in);
+      for (int i = 0; i < n; ++i) line[n * x + i] = code8(in[i]);
+    }
+  }
+}
+
 void copy_rows(void* ctx, int first, int last) {
   const PlaneCopy& c = *static_cast<const PlaneCopy*>(ctx);
   const Image& s = *c.s;
@@ -504,7 +525,10 @@ void copy(const iosurface::Props& sp, const uint8_t* sbase, Rect from, const ios
       c.walk[spl] = {fixed(sx), fixed(sy), fixed(ex * ax * rx), fixed(ex * ay * ry), fixed(ey * bx * rx),
                      fixed(ey * by * ry)};
     }
-    Pool::run(y1 - c.y0, copy_rows, &c);
+    Pool::Fn rows = copy_rows;
+    if (s.f.kind == Kind::kYuv8 && sp.pixel_format == dp.pixel_format)
+      rows = dpl ? copy_yuv8_rows<1> : copy_yuv8_rows<0>;
+    Pool::run(y1 - c.y0, rows, &c);
   }
 }
 

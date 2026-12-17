@@ -42,9 +42,10 @@ namespace idroid {
 char g_exe_path[1024] = {};
 
 static int g_thread_spawns = 0;
-int create_host_thread(pthread_t*, const pthread_attr_t*, void* (*)(void*), void*) {
+int create_host_thread(pthread_t* thread, const pthread_attr_t* attr, void* (*)(void*), void*) {
   ++g_thread_spawns;
-  return 0;
+  // Give the caller a thread it can detach, but leave swaps queued for inspection.
+  return pthread_create(thread, attr, [](void*) -> void* { return nullptr; }, nullptr);
 }
 
 namespace vm {
@@ -159,6 +160,8 @@ static uint8_t g_fake_cursor_bgra[128 * 128 * 4];
 static uint8_t g_fake_desktop_bgra[64 * 64 * 4];
 
 namespace iosurface {
+static int desktop_refs = 0;
+static bool fail_next_desktop_hold = false;
 bool hold(uint32_t id, Props* out, void** base) {
   if (!out || !base) return false;
   if (id == 9) {
@@ -175,6 +178,8 @@ bool hold(uint32_t id, Props* out, void** base) {
     return true;
   }
   if (id == 7) {
+    if (std::exchange(fail_next_desktop_hold, false)) return false;
+    ++desktop_refs;
     *out = Props{};
     out->width = 64;
     out->height = 64;
@@ -189,7 +194,7 @@ bool hold(uint32_t id, Props* out, void** base) {
   }
   return false;
 }
-void unhold(uint32_t) {}
+void unhold(uint32_t id) { if (id == 7) --desktop_refs; }
 void cpu_reads(uint32_t) {}
 void cpu_writes(uint32_t) {}
 static int g_surface_create_calls = 0;
@@ -794,8 +799,12 @@ int main() {
   auto sendSwap = [&](const uint32_t ids[5], const int32_t dst[4], uint32_t mask) {
     std::string inband(0x2d0, '\0');
     memcpy(&inband[0x98], ids, 20);
-    memcpy(&inband[0x11c], dst, 16);
-    memcpy(&inband[0x14c], &mask, 4);
+    if (dst) {
+      memcpy(&inband[0x11c], dst, 16);
+      memcpy(&inband[0x14c], &mask, 4);
+    } else {
+      inband.resize(0xac);  // short state: surface IDs only, no rectangles or mask
+    }
     std::string req;
     put32(req, 5);  // SwapEnd
     put32(req, 0);  // 0 input scalars
@@ -848,6 +857,22 @@ int main() {
   expect("SwapEnd cursor hide", sendSwap(h_ids, zero_dst, 2), 0);
   expect("cursor hide did not re-present desktop", g_changed_calls, 2);
   expect("cursor hidden", g_cursor_rec.visible ? 1 : 0, 0);
+  // Isolate the undrained queue. Each eventless desktop swap needs one reference
+  // while it waits, even if its state is short or only another layer was pinned.
+  pid_t child = fork();
+  if (child == 0) {
+    gpu::available = true;
+    const int start = iosurface::desktop_refs;
+    if (sendSwap(d_ids, zero_dst, 1) || iosurface::desktop_refs != start + 1) _exit(1);
+    if (sendSwap(d_ids, nullptr, 0) || iosurface::desktop_refs != start + 2) _exit(2);
+    const uint32_t other_layer[5] = {6, 7, 0, 9, 0};
+    iosurface::fail_next_desktop_hold = true;
+    if (sendSwap(other_layer, zero_dst, 1) || iosurface::desktop_refs != start + 3) _exit(3);
+    _exit(0);
+  }
+  int status = 0;
+  expect("eventless SwapEnd pins the queued surface once",
+         child > 0 && waitpid(child, &status, 0) == child && status == 0, 1);
   g_test_mac = false;
 
   // IOPlatformExpertDevice matching & serial number exposure (libMobileGestalt / AboutSettings).

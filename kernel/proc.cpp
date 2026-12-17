@@ -131,6 +131,9 @@ struct Proc {
   bool sandboxed;                 // a sandbox profile was applied to it (inherited); see set_sandboxed
   bool tweak_injected;            // managed opt-in injector applied by ikernel
   uint32_t child_exited;          // nonzero when a child exited (for lock-free SIGCHLD autoreap)
+  bool sigchld_posted;            // SIGCHLD for this child has been posted (once per child)
+  uint32_t sig_posted[32];        // EVFILT_SIGNAL: signals posted to it, by number
+  bool sig_watched;               // it has an EVFILT_SIGNAL watch (posts then wake it)
   char container[512];            // sandbox data container path, if containerized
   char pending_container[512];    // issued to this pid, not inherited on fork or spawn
   char cwd[512];                  // process-wide virtual guest working directory (inherited)
@@ -368,6 +371,44 @@ void init_first(int32_t pid) {
 }
 
 int32_t self_pid() { return self().pid; }
+
+void post_signal(int32_t pid, int dsig) {
+  if (!g || dsig < 1 || dsig >= 32) return;
+  bool posted = false;
+  {
+    shm::Hold h(g->lock);
+    Proc* p = by_pid(pid);
+    if (p && p->sig_watched) {
+      p->sig_posted[dsig]++;
+      posted = true;
+    }
+  }
+  if (posted) shm::wake_all(&g->events);  // its watcher consumes the count under the kevent lock
+}
+
+uint32_t signal_posts(int32_t pid, int dsig) {
+  if (!g || dsig < 1 || dsig >= 32) return 0;
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  return p ? p->sig_posted[dsig] : 0;
+}
+
+void set_signal_watched(bool on) {
+  if (!g) return;
+  shm::Hold h(g->lock);
+  self().sig_watched = on;
+}
+
+// Sets this process's signal watch and returns its count of `dsig` posts so far, under one
+// lock: reading the count and setting the watch apart would drop a post that lands between
+// them, before the watch exists.
+uint32_t watch_signal(int32_t dsig) {
+  if (!g || dsig < 1 || dsig >= 32) return 0;
+  shm::Hold h(g->lock);
+  self().sig_watched = true;
+  return self().sig_posted[dsig];
+}
+
 Transfers& transfers() { return g->transfers; }
 
 std::atomic<uint32_t>* events_word() { return g ? &g->events : nullptr; }
@@ -778,9 +819,11 @@ void on_exit(int status) {
       shm::Hold h(g->lock);
       self().status = status;
       self().exited = true;  // its task slot may be reused; the entry waits for the reaper
-      if (Proc* parent = by_pid(self().ppid))
+      if (Proc* parent = by_pid(self().ppid)) {
         __atomic_store_n(&parent->child_exited, 1, __ATOMIC_RELEASE);
+      }
     }
+    // (SIGCHLD is posted by the parent's own reaping, once this child is really gone.)
     shm::wake_all(&g->events);
     torch::on_process_exit();
     ipc::task_destroy(self().task, self().pid);
@@ -1060,9 +1103,9 @@ void shed_under_pressure() {
 
 // A process that is killed (SIGKILL from another guest, from Android, a crash inside the
 // kernel) never gets to say so. Its parent finds out here: called from time to time in
-// every process that has children, it marks those that have died exited (EVFILT_PROC
-// then tells the guest, which reaps them) and ends their tasks. Returns whether this
-// process has children that run.
+// every process that has children, it marks those that have died exited (EVFILT_PROC then
+// tells the guest, which reaps them), ends their tasks and posts SIGCHLD for each of them.
+// Returns whether this process has children that run.
 bool poll_children() {
   struct Child { int slot; pid_t host; int32_t pid; };
   static thread_local Child kids[kMaxProcs];
@@ -1071,7 +1114,9 @@ bool poll_children() {
     shm::Hold h(g->lock);
     for (int k = 0; k < kMaxProcs; ++k) {
       Proc& p = g->procs[k];
-      if (!p.used || p.exited || p.ppid != self().pid || p.host_pid <= 0) continue;
+      // A child that already said it ended is waited for here too: its SIGCHLD is posted once
+      // it is really gone, as XNU does when it becomes waitable.
+      if (!p.used || p.ppid != self().pid || p.host_pid <= 0) continue;
       kids[n++] = {k, p.host_pid, p.pid};
     }
   }
@@ -1084,20 +1129,33 @@ bool poll_children() {
       continue;
     }
     int task = -1;
+    bool posted = false;
     {
       shm::Hold h(g->lock);
       Proc& p = g->procs[kids[i].slot];
-      if (!p.used || p.exited || p.pid != kids[i].pid || p.host_pid != kids[i].host) continue;
-      // It ended without saying so: by a signal of the host's (the guest's own faults and
-      // exits are reported by the process itself).
-      logf("ikernel: pid %d (%s, host %d) ended without notice: %s %d", p.pid, p.path, kids[i].host,
-           si.si_code == CLD_EXITED ? "exit status" : "host signal", si.si_status);
-      p.status = si.si_code == CLD_EXITED ? (si.si_status & 0xff) << 8 : linux_signal_to_darwin(si.si_status) & 0x7f;
-      p.exited = true;
-      task = take_task(p);
+      if (!p.used || p.pid != kids[i].pid || p.host_pid != kids[i].host) continue;
+      if (!p.exited) {
+        // It ended without saying so: by a signal of the host's (the guest's own faults and
+        // exits are reported by the process itself).
+        logf("ikernel: pid %d (%s, host %d) ended without notice: %s %d", p.pid, p.path, kids[i].host,
+             si.si_code == CLD_EXITED ? "exit status" : "host signal", si.si_status);
+        p.status = si.si_code == CLD_EXITED ? (si.si_status & 0xff) << 8 : linux_signal_to_darwin(si.si_status) & 0x7f;
+        p.exited = true;
+        task = take_task(p);
+      }
+      // SIGCHLD once for this child, whichever place learns of it first.
+      if (!p.sigchld_posted) {
+        p.sigchld_posted = true;
+        posted = true;
+      }
     }
+    // A zombie the guest has not reaped yet stays here, and WNOWAIT keeps reporting it on every
+    // pass; only the pass that learns of it releases, posts and wakes, so the watcher does not
+    // spin on it until the guest reaps it with wait4.
+    if (task < 0 && !posted) continue;
     if (task >= 0) ipc::task_destroy(task, kids[i].pid);
     torch::release_process(static_cast<int32_t>(kids[i].host));
+    if (posted) post_signal(self_pid(), 20 /*SIGCHLD*/);
     shm::wake_all(&g->events);
   }
   if (self().pid == 1) shed_under_pressure();
@@ -1332,10 +1390,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       if (type == 0) ipc::special_port_set(slot, which, port);          // PSPA_SPECIAL
       else if (type == 2) {                                             // PSPA_AU_SESSION
         uint64_t asid = 0;
-        if (ipc::kobject_of(port, &asid) == mig::Kobj::kAuditSession && asid) {
-          shm::Hold h(g->lock);
+        shm::Hold h(g->lock);
+        if (ipc::kobject_of(port, &asid) == mig::Kobj::kAuditSession && asid)
           g->procs[pslot].asid = static_cast<int32_t>(asid);
-        }
       } else if (type == 4) ipc::registered_set(slot, which, port);     // PSPA_REGISTERED_PORTS
       else ILOG(kMissing, "posix_spawn port action type %d", type);
     }
@@ -1355,14 +1412,21 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     return finish(trap::Sys::fail(d::err(e)));
   }
   if (host > 0) {
+    bool published = false;
     {
       shm::Hold h(g->lock);
       Proc& p = g->procs[pslot];
       if (p.used && p.pid == pid) {
         p.host_pid = host;
+        published = true;
         kevent::watch_processes();
       }
     }
+    // The watcher may already be asleep having seen no child (its host pid was still zero at
+    // its last poll, and the wake above ran before this one). Wake it now that the pid is
+    // published, so it polls this child and keeps timed polling while it runs, instead of
+    // blocking until an unrelated process event.
+    if (published) shm::wake_all(&g->events);
     if (want_setpgroup) {
       trap::Sys pr = proc::setpgid(pid, spawn_pgroup);
       if (pr.err) {
@@ -1533,12 +1597,17 @@ trap::Sys fork() {
     return trap::Sys::fail(d::err(e));
   }
   if (host > 0) {
-    shm::Hold h(g->lock);
-    Proc& p = g->procs[pslot];
-    if (p.used && p.pid == pid) {
-      p.host_pid = host;
-      kevent::watch_processes();
+    bool published = false;
+    {
+      shm::Hold h(g->lock);
+      Proc& p = g->procs[pslot];
+      if (p.used && p.pid == pid) {
+        p.host_pid = host;
+        published = true;
+        kevent::watch_processes();
+      }
     }
+    if (published) shm::wake_all(&g->events);  // as in posix_spawn: wake the watcher for this child
     ILOG(kTrap, "  fork -> pid %d (host %d, task %d)", pid, host, slot);
     return trap::Sys::ok(static_cast<uint64_t>(pid), 0);
   }
@@ -1601,9 +1670,26 @@ static bool assumed() { return t_assumed_by && t_assumed_by == self().pid; }
 
 Cred& cred() { return assumed() ? t_cred : self().cred; }
 
+bool set_ids(bool gid, idroid::cred::Which which, uint32_t a, uint32_t b, Cred* result) {
+  // Serialize the decision and commit with other setters and fork's credential snapshot.
+  shm::Hold h(g->lock);
+  Cred& cr = cred();
+  uint32_t& real = gid ? cr.rgid : cr.ruid;
+  uint32_t& eff = gid ? cr.egid : cr.euid;
+  uint32_t& saved = gid ? cr.svgid : cr.svuid;
+  idroid::cred::Ids ids{real, eff, saved};
+  if (!idroid::cred::set_ids(ids, which, a, b, cr.euid == 0)) return false;
+  if (real != ids.real) real = ids.real;
+  if (eff != ids.eff) eff = ids.eff;
+  if (saved != ids.saved) saved = ids.saved;
+  *result = cr;
+  return true;
+}
+
 bool assumed_identity() { return assumed(); }
 
 int assume_identity(uint32_t uid, uint32_t gid) {
+  shm::Hold h(g->lock);
   if (self().cred.euid != 0) return d::EPERM_;
   if (uid == kAuthIdNone) {
     if (!assumed()) return d::EPERM_;
@@ -1682,19 +1768,28 @@ uint32_t persona_of_pid(int32_t pid) {
 }
 
 int32_t asid() {
-  int32_t v = self().asid;
+  int32_t v = __atomic_load_n(&self().asid, __ATOMIC_RELAXED);
   return v ? v : 100000;
 }
 
 void set_asid(int32_t id) {
   shm::Hold h(g->lock);
-  self().asid = id ? id : 100000;
+  __atomic_store_n(&self().asid, id ? id : 100000, __ATOMIC_RELAXED);
 }
 
 int32_t asid_of_pid(int32_t pid) {
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
   return (p && p->asid) ? p->asid : 100000;
+}
+
+bool audit_session_in_use(int32_t asid) {
+  // Same process -> IPC order as spawn. A port handed to a child must
+  // never disappear between the port lookup and publication in the child.
+  shm::Hold h(g->lock);
+  for (const auto& p : g->procs)
+    if (p.used && p.asid == asid) return true;
+  return ipc::audit_session_has_port(asid);
 }
 
 bool cred_of_pid(int32_t pid, Cred* out) {
@@ -2077,6 +2172,7 @@ void reap_auto_reaped_children() {
     if (r <= 0) break;
     int32_t out_pid = 0;
     int reap_task = -1;
+    bool posted = false;
     {
       shm::Hold h(g->lock);
       Proc* p = by_host_pid(r);
@@ -2086,10 +2182,16 @@ void reap_auto_reaped_children() {
           p->exited = true;
           p->used = false;
           reap_task = take_task(*p);
+          // SIGCHLD once for this child, whichever place learns of it first.
+          if (!p->sigchld_posted) {
+            p->sigchld_posted = true;
+            posted = true;
+          }
         }
       }
     }
     if (reap_task >= 0) ipc::task_destroy(reap_task, out_pid);
+    if (posted) post_signal(self_pid(), 20 /*SIGCHLD*/);
     if (WIFEXITED(st) || WIFSIGNALED(st)) torch::release_process(static_cast<int32_t>(r));
   }
 }
@@ -2119,6 +2221,7 @@ trap::Sys wait4(trap::Ctx& c, const uint64_t* a) {
     if (r == 0) return trap::Sys::ok(0);
     int32_t out_pid = 0;
     int reap_task = -1;
+    bool posted = false;
     {
       shm::Hold h(g->lock);
       Proc* p = by_host_pid(r);
@@ -2128,9 +2231,14 @@ trap::Sys wait4(trap::Ctx& c, const uint64_t* a) {
           p->exited = true;
           p->used = false;
           reap_task = take_task(*p);
+          if (!p->sigchld_posted) {
+            p->sigchld_posted = true;
+            posted = true;
+          }
         }
       }
     }
+    if (posted) post_signal(self_pid(), 20 /*SIGCHLD*/);
     if (reap_task >= 0) ipc::task_destroy(reap_task, out_pid);  // when the child could not (killed)
     if (WIFEXITED(st) || WIFSIGNALED(st)) torch::release_process(static_cast<int32_t>(r));
     if (autoreap && (WIFEXITED(st) || WIFSIGNALED(st))) continue;
@@ -2177,7 +2285,8 @@ int terminate_process(int32_t gpid) {
 // kill(pid, signum, posix)
 trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
   int32_t gpid = static_cast<int32_t>(a[0]);
-  int sig = darwin_signal_to_linux(static_cast<int>(a[1]));
+  int dsig = static_cast<int>(a[1]);
+  int sig = darwin_signal_to_linux(dsig);
   if (gpid == -1) {
     ILOG(kMissing, "kill to all processes (-1)");
     return trap::Sys::ok();
@@ -2187,7 +2296,8 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
     // Deliver individually to live guest host_pids in the group so host processes are never hit.
     int32_t target_gpgid = (gpid == 0) ? self().pgid : -gpid;
     pid_t targets[kMaxProcs];
-    int ntargets = 0;
+    int32_t gpids[kMaxProcs];
+    int ntargets = 0, nposts = 0;
     {
       shm::Hold h(g->lock);
       for (auto& p : g->procs) {
@@ -2196,12 +2306,20 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
           __atomic_store_n(&p.suspend_count, 0, __ATOMIC_RELEASE);
           shm::wake_all(&p.suspend_seq);
         }
+        // Posted to every live target of the group, as XNU does (a signal a process ignores
+        // still posts its note), whether or not it is delivered below.
+        gpids[nposts++] = p.pid;
         if (p.pid == self().pid && sig != 0 && sig != SIGKILL && sig != SIGSTOP && sig != SIGCONT &&
-            !guest_signal_is_caught(static_cast<int>(a[1])))
+            !guest_signal_is_caught(dsig))
           continue;
-        targets[ntargets++] = p.host_pid;
+        targets[ntargets] = p.host_pid;
+        ++ntargets;
       }
     }
+    // Post first, so a group that holds only this process still fires its note even when the
+    // signal is not delivered to it below (XNU posts an ignored signal's note). A zero signal
+    // only probes, so it posts nothing and still answers ESRCH for a group that holds nobody.
+    if (sig != 0) for (int i = 0; i < nposts; ++i) post_signal(gpids[i], dsig);
     if (ntargets == 0) return trap::Sys::fail(d::ESRCH_);
     if (sig == 0) return trap::Sys::ok();
     int sent = 0;
@@ -2221,6 +2339,9 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
     hpid = p->host_pid;
   }
   if (sig == 0) return trap::Sys::ok();
+  // Posted whether or not it reaches a handler: a masked or ignored signal still fires the
+  // EVFILT_SIGNAL watch (XNU posts the note from psignal_internal).
+  post_signal(gpid, dsig);
   if (sig == SIGCONT) {
     // Also releases a child held by POSIX_SPAWN_START_SUSPENDED.
     Proc* p;

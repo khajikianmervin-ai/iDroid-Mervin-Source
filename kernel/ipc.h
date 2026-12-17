@@ -84,6 +84,8 @@ uint64_t eventlink_wait(uint32_t name, uint64_t* count, bool signal, int64_t tim
 // A new kernel-object port (thread, semaphore, ...) with a send right in the task's
 // space; returns its name.
 uint32_t kobject_port(mig::Kobj kind, uint64_t data);
+// Includes rights queued in messages, not just names in a task's space.
+bool audit_session_has_port(int32_t asid);
 // A send right to the one port of the registry entry `node` (kernel/iokit.cpp's index); returns
 // its name, which a task that has one already keeps.
 uint32_t io_object_port(uint32_t node);

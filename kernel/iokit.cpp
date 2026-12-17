@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -559,6 +560,12 @@ void add_virtual_services() {
     v.s = s;
     return v;
   };
+  auto flag = [](bool b) {
+    Value v;
+    v.t = Value::kBool;
+    v.b = b;
+    return v;
+  };
   Node n;
   n.name = n.cls = "RgfxAccelerator";
   n.chain = {"RgfxAccelerator", "IOGPU", gpu::kServiceClass, "IOGraphicsAccelerator2",
@@ -567,7 +574,10 @@ void add_virtual_services() {
                   {"IOProviderClass", str("IOResources")},
                   {"IOMatchCategory", str(gpu::kServiceClass)},
                   {"MetalPluginName", str("reims-graphics")},
-                  {"MetalPluginClassName", str("RgfxMetalDevice")}};
+                  {"MetalPluginClassName", str("RgfxMetalDevice")},
+                  {"IOGLESBundleName", str("AppleMetalGLRenderer")},
+                  {"IOGLESMetalBundleName", str("AppleMetalGLRenderer")},
+                  {"IOGLESDefaultUseMetal", flag(true)}};
   publish(std::move(n));
 }
 
@@ -1499,7 +1509,7 @@ struct Swap {
   std::vector<SwapEvent> waits, signals;
   uint64_t queued_ns = 0;  // when SwapEnd gave it, CLOCK_MONOTONIC: the host times the frame from it
   bool blank = false;      // no swap: the panel is turned off, and shows no surface
-  bool held = false;       // temporary IOSurface ref held across queue wait for eventless swaps
+  bool held = false;       // extra queue reference if no layer holds the eventless swap's surface
 };
 // How long a swap waits for its picture before it is shown as it is.
 constexpr uint32_t kSwapWaitMs = 1000;
@@ -1861,7 +1871,11 @@ void swap_end(Swap swap) {
     pthread_detach(thread);
     g_swaps_pid = getpid();
   }
-  if (swap.surface && swap.waits.empty() && swap.signals.empty()) {
+  // A layer's reference moves with the swap and outlives presentation. Only pin the
+  // surface again for a short state without layers or if its layer hold failed.
+  if (swap.surface && swap.waits.empty() && swap.signals.empty() &&
+      std::none_of(swap.layers.begin(), swap.layers.end(),
+                   [&](const SwapLayer& l) { return l.surface == swap.surface && l.held; })) {
     iosurface::Props lay;
     void* base = nullptr;
     swap.held = iosurface::hold(swap.surface, &lay, &base);

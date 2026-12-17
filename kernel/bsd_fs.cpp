@@ -1795,21 +1795,15 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       // XNU's rules (cred.h): the superuser sets any id (setuid/setgid set all three);
       // another process only moves between the ids it has, and setreuid/setregid make the
       // saved id the new effective one when neither id asked for is it.
-      proc::Cred& cr = proc::cred();
+      proc::Cred cr;
       bool gid = n == B_setgid || n == B_setegid || n == B_setregid;
-      cred::Ids ids{gid ? cr.rgid : cr.ruid, gid ? cr.egid : cr.euid,
-                    gid ? cr.svgid : cr.svuid};
       cred::Which which = cred::kSet;
       if (n == B_seteuid || n == B_setegid) which = cred::kSetEffective;
       else if (n == B_setreuid || n == B_setregid) which = cred::kSetBoth;
-      if (!cred::set_ids(ids, which, static_cast<uint32_t>(a[0]),
-                         static_cast<uint32_t>(a[1]), cr.euid == 0)) {
+      if (!proc::set_ids(gid, which, static_cast<uint32_t>(a[0]), static_cast<uint32_t>(a[1]), &cr)) {
         *out = Sys::fail(d::EPERM_);
         return true;
       }
-      (gid ? cr.rgid : cr.ruid) = ids.real;
-      (gid ? cr.egid : cr.euid) = ids.eff;
-      (gid ? cr.svgid : cr.svuid) = ids.saved;
       ILOG(kTrap, "  cred uid %u/%u/%u gid %u/%u/%u", cr.ruid, cr.euid, cr.svuid, cr.rgid, cr.egid, cr.svgid);
       *out = Sys::ok();
       return true;

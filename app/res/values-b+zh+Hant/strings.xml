@@ -178,6 +178,13 @@
     <string name="settings_beta_detail">同時提示由最新程式碼構建的測試版（每次程式碼更新都會構建）</string>
     <string name="settings_beta_note">測試版釋出前未經測試。關閉後，已安裝的測試版會保留到下一個正式版：安卓不能用舊版本覆蓋安裝新版本。</string>
     <string name="settings_device">裝置</string>
+    <string name="settings_cat_display">顯示與圖形</string>
+    <string name="settings_cat_controls">導航與輸入</string>
+    <string name="settings_cat_apps">應用與檔案</string>
+    <string name="settings_cat_hardware">硬體與權限</string>
+    <string name="settings_cat_support">反饋與診斷</string>
+    <string name="settings_cat_about">關於與更新</string>
+    <string name="settings_advanced">進階</string>
     <string name="settings_device_current">當前執行</string>
     <string name="settings_device_switch">切換到 %1$s？</string>
     <string name="settings_device_switch_detail">%1$s 會關機，裡面的資料保留。還沒有韌體的裝置會先下載自己的韌體。</string>
@@ -242,7 +249,6 @@
     <string name="logs_text_detail">若 ZIP 上傳失敗，可預覽裝置資訊和日誌片段。分享前請刪除個人資訊。</string>
     <string name="logs_collecting">正在收集日誌…</string>
     <string name="logs_failed">收集日誌失敗：%1$s</string>
-    <string name="settings_about">關於</string>
     <string name="settings_licenses">開源許可</string>
     <string name="about_body">iDroid 在一個 Android App 裡執行 iPhone 的系統 iOS，直接跑在這臺裝置的處理器上。</string>
     <string name="about_site">網站</string>

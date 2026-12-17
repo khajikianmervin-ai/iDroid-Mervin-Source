@@ -120,18 +120,35 @@ void kv_file_of(uint32_t id, char* out, size_t cap) {
   snprintf(out, cap, "%s/ios-%u-kv", path::shm_dir(), id);
 }
 
+constexpr size_t kMaxKvStoreBytes = 4u << 20;
+
 // Full OSSerializeBinary value tree so object references (type 12) can be resolved
 // against the original stream before serializing standalone per-key attachment blobs.
 struct OssVal {
   uint32_t type = 0;   // 1=dict, 2=array, 3=set, 4=number, 8=symbol, 9=string, 10=data, 11=bool
   uint32_t meta = 0;   // number bit-width or bool value
+  size_t footprint = 0;
+  int height = 0;
   uint64_t num = 0;
   std::vector<uint8_t> bytes;
   std::vector<OssVal> items;  // for dict: alternating key, val
 };
 
+// Bound both the expanded tree and the copies retained for later references.
+// The in-memory representation includes vector headers as well as the wire data.
+struct OssDecode {
+  std::vector<OssVal> objects;
+  size_t remaining = 4 * kMaxKvStoreBytes;
+
+  bool reserve(size_t bytes) {
+    if (bytes > remaining) return false;
+    remaining -= bytes;
+    return true;
+  }
+};
+
 bool oss_decode_one(const uint8_t* buf, size_t len, size_t& off, int depth,
-                    std::vector<OssVal>& objs, OssVal& out, bool* end_out) {
+                    OssDecode& state, OssVal& out, bool* end_out) {
   if (depth > 16 || off > len || len - off < 4) return false;
   uint32_t hdr = 0;
   memcpy(&hdr, buf + off, 4);
@@ -140,12 +157,16 @@ bool oss_decode_one(const uint8_t* buf, size_t len, size_t& off, int depth,
   uint32_t type = (hdr >> 24) & 0x7fu;
   uint32_t count = hdr & 0x00ffffffu;
   if (type == 12) {  // kOSSerializeObject: reference to earlier object
-    if (count >= objs.size()) return false;
-    out = objs[count];
+    if (count >= state.objects.size()) return false;
+    const auto& prior = state.objects[count];
+    // Ancestors have a slot, but no completed value yet.
+    if (!prior.type || depth + prior.height > 16 || !state.reserve(prior.footprint)) return false;
+    out = prior;
     return true;
   }
-  const size_t my_idx = objs.size();
-  objs.emplace_back();
+  if (!state.reserve(sizeof(OssVal))) return false;
+  const size_t my_idx = state.objects.size();
+  state.objects.emplace_back();
   out = OssVal{};
   out.type = type;
   switch (type) {
@@ -155,8 +176,8 @@ bool oss_decode_one(const uint8_t* buf, size_t len, size_t& off, int depth,
         if (out.items.size() >= 4096) return false;
         OssVal k, v;
         bool ke = false;
-        if (!oss_decode_one(buf, len, off, depth + 1, objs, k, &ke)) return false;
-        if (!oss_decode_one(buf, len, off, depth + 1, objs, v, &done)) return false;
+        if (!oss_decode_one(buf, len, off, depth + 1, state, k, &ke)) return false;
+        if (!oss_decode_one(buf, len, off, depth + 1, state, v, &done)) return false;
         out.items.push_back(std::move(k));
         out.items.push_back(std::move(v));
       }
@@ -167,7 +188,7 @@ bool oss_decode_one(const uint8_t* buf, size_t len, size_t& off, int depth,
       while (!done) {
         if (out.items.size() >= 4096) return false;
         OssVal elem;
-        if (!oss_decode_one(buf, len, off, depth + 1, objs, elem, &done)) return false;
+        if (!oss_decode_one(buf, len, off, depth + 1, state, elem, &done)) return false;
         out.items.push_back(std::move(elem));
       }
       break;
@@ -180,7 +201,7 @@ bool oss_decode_one(const uint8_t* buf, size_t len, size_t& off, int depth,
       break;
     case 8: case 9: case 10: {  // Symbol / String / Data: count bytes padded to 4
       size_t padded = (static_cast<size_t>(count) + 3u) & ~3ull;
-      if (padded > len - off) return false;
+      if (padded > len - off || !state.reserve(count)) return false;
       out.bytes.assign(buf + off, buf + off + count);
       off += padded;
       break;
@@ -191,7 +212,13 @@ bool oss_decode_one(const uint8_t* buf, size_t len, size_t& off, int depth,
     default:
       return false;
   }
-  objs[my_idx] = out;
+  out.footprint = sizeof(OssVal) + out.bytes.size();
+  for (const auto& item : out.items) {
+    out.footprint += item.footprint;
+    out.height = std::max(out.height, item.height + 1);
+  }
+  if (!state.reserve(out.footprint)) return false;
+  state.objects[my_idx] = out;
   return true;
 }
 
@@ -273,10 +300,10 @@ bool oss_parse_set_value(const uint8_t* buf, size_t len, std::vector<KvEntry>& u
   memcpy(&magic, buf, 4);
   if (magic != 0x000000d3u && magic != 0x000000d4u) return false;
   size_t off = 4;
-  std::vector<OssVal> objs;
+  OssDecode state;
   OssVal root;
   bool root_end = false;
-  if (!oss_decode_one(buf, len, off, 0, objs, root, &root_end)) return false;
+  if (!oss_decode_one(buf, len, off, 0, state, root, &root_end)) return false;
   if (root.type == 2 && root.items.size() == 2) {  // [value, key]
     std::string key;
     if (!oss_as_key(root.items[1], key)) return false;
@@ -326,8 +353,6 @@ void oss_build_dict(const std::vector<KvEntry>& entries, std::vector<uint8_t>& o
     out.insert(out.end(), e.val.begin() + 8, e.val.end());
   }
 }
-
-constexpr size_t kMaxKvStoreBytes = 4u << 20;
 
 bool write_all_fd(int fd, const uint8_t* data, size_t len) {
   size_t off = 0;

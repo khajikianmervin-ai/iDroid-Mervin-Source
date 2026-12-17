@@ -297,7 +297,6 @@
     <string name="logs_text_detail">ZIP dosyası yüklenemezse aygıt ayrıntılarını ve günlüklerden alınan bölümleri gözden geçirin. Paylaşmadan önce kişisel bilgilerinizi kaldırın.</string>
     <string name="logs_collecting">Günlükler toplanıyor…</string>
     <string name="logs_failed">Günlükler toplanamadı: %1$s</string>
-    <string name="settings_about">Hakkında</string>
     <string name="settings_licenses">Lisanslar</string>
     <string name="about_body">iDroid, bir iPhone\'un sistemini, iOS\'u, bir Android uygulamasının içinde doğrudan bu aygıtın işlemcisi üzerinde çalıştırır.</string>
     <string name="about_site">Web sitesi</string>

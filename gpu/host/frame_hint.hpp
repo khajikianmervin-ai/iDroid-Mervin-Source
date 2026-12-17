@@ -254,24 +254,53 @@ class FrameHint {
     return tids;
   }
 
-  // Rank threads only on fallback: the thread reporting the frame, the window thread that
-  // draws it, the core translation/display threads, the frame-critical vGPU threads, the host's
-  // other threads, then the library's background workers. Within each group keep current members
-  // ahead of new arrivals, so a new thread of a tier can replace a lower tier without displacing a
-  // peer.
-  std::vector<int32_t> preferred() const {
-    std::vector<int32_t> held_window, fresh_window, held_frame, fresh_frame, held_vgpu,
-        fresh_vgpu, held_host, fresh_host, held_library, fresh_library;
-    std::vector<int32_t> chosen;
+  struct ClassifiedThread {
+    int32_t tid;
+    ThreadKind kind;
+    bool is_self;
+  };
+
+  // Eligible threads for an ADPF session: classifies each TID once per scan and excludes
+  // ThreadKind::kLibrary background workers (shader compile pool, age timers).
+  std::vector<ClassifiedThread> classify_eligible(const std::vector<int32_t>& source) const {
+    std::vector<ClassifiedThread> eligible;
+    eligible.reserve(source.size());
     const int32_t self = seams_.self();
-    for (int32_t tid : all_) {
+    for (int32_t tid : source) {
       if (tid == self) {
-        chosen.push_back(tid);
+        eligible.push_back({tid, ThreadKind::kWindow, true});
         continue;
       }
-      const bool held = std::binary_search(tids_.begin(), tids_.end(), tid);
+      const ThreadKind kind = seams_.thread_kind(tid);
+      if (kind != ThreadKind::kLibrary) eligible.push_back({tid, kind, false});
+    }
+    return eligible;
+  }
+
+  static std::vector<int32_t> extract_tids(const std::vector<ClassifiedThread>& classified) {
+    std::vector<int32_t> tids;
+    tids.reserve(classified.size());
+    for (const ClassifiedThread& entry : classified) tids.push_back(entry.tid);
+    return tids;
+  }
+
+  // Rank eligible threads (excluding kLibrary) using the already-captured classification: the
+  // thread reporting the frame, the window thread that draws it, the core translation/display
+  // threads, the frame-critical vGPU threads, then the host's other threads. Within each group
+  // keep current members ahead of new arrivals, so a new thread of a tier can replace a lower
+  // tier without displacing a peer.
+  std::vector<int32_t> preferred(const std::vector<ClassifiedThread>& classified) const {
+    std::vector<int32_t> held_window, fresh_window, held_frame, fresh_frame, held_vgpu,
+        fresh_vgpu, held_host, fresh_host;
+    std::vector<int32_t> chosen;
+    for (const ClassifiedThread& entry : classified) {
+      if (entry.is_self) {
+        chosen.push_back(entry.tid);
+        continue;
+      }
+      const bool held = std::binary_search(tids_.begin(), tids_.end(), entry.tid);
       std::vector<int32_t>* list = nullptr;
-      switch (seams_.thread_kind(tid)) {
+      switch (entry.kind) {
         case ThreadKind::kWindow:
           list = held ? &held_window : &fresh_window;
           break;
@@ -282,22 +311,23 @@ class FrameHint {
           list = held ? &held_vgpu : &fresh_vgpu;
           break;
         case ThreadKind::kLibrary:
-          list = held ? &held_library : &fresh_library;
-          break;
+          continue;
         case ThreadKind::kHost:
           list = held ? &held_host : &fresh_host;
           break;
       }
-      list->push_back(tid);
+      list->push_back(entry.tid);
     }
     for (const auto* list : {&held_window, &fresh_window, &held_frame, &fresh_frame, &held_vgpu,
-                             &fresh_vgpu, &held_host, &fresh_host, &held_library, &fresh_library})
+                             &fresh_vgpu, &held_host, &fresh_host})
       chosen.insert(chosen.end(), list->begin(), list->end());
     return chosen;
   }
 
   // A refused setThreads leaves the previous session in place.
   bool try_threads(const std::vector<int32_t>& want, size_t count) {
+    count = std::min(count, want.size());
+    if (count == 0) return false;
     if (session_) {
       if (seams_.set_threads(session_, want.data(), count) != 0) return false;
     } else {
@@ -311,31 +341,66 @@ class FrameHint {
     return true;
   }
 
+  bool matches_current_session(const std::vector<int32_t>& eligible) const {
+    if (!session_) return false;
+    std::vector<int32_t> sorted = eligible;
+    std::sort(sorted.begin(), sorted.end());
+    return sorted == tids_;
+  }
+
   void update_threads(int64_t now) {
     threads_at_ = now;
     auto all = seams_.threads();
     if (all.empty() || all == all_) return;
     all_ = std::move(all);
-    if (session_ && all_ == tids_) return;
+    std::vector<ClassifiedThread> classified = classify_eligible(all_);
+    if (classified.empty()) return;
+    std::vector<int32_t> eligible = extract_tids(classified);
+    if (matches_current_session(eligible)) return;
     if (session_ && !seams_.set_threads) {
       seams_.close(session_);
       session_ = nullptr;
     }
 
-    size_t n = all_.size();
+    auto try_initial = [&](const std::vector<ClassifiedThread>& src_classified,
+                           const std::vector<int32_t>& src, std::vector<int32_t>& ranked,
+                           size_t& n) -> bool {
+      ranked.clear();
+      if (src.size() > kMaxSessionThreads) {
+        ranked = preferred(src_classified);
+        n = std::min(ranked.size(), kMaxSessionThreads);
+        return try_threads(ranked, n);
+      }
+      n = src.size();
+      return try_threads(src, n);
+    };
+
+    size_t n = 0;
     std::vector<int32_t> ranked;
-    if (n > kMaxSessionThreads) {
-      ranked = preferred();
-      n = kMaxSessionThreads;
-      if (try_threads(ranked, n)) return;
-    } else if (try_threads(all_, n)) return;
+    if (try_initial(classified, eligible, ranked, n)) return;
+
+    // A transient thread exit between /proc/self/task scan and create/setThreads can cause
+    // EINVAL. Re-read live TIDs once and retry the filtered set before shrinking the session.
+    auto fresh = seams_.threads();
+    if (!fresh.empty() && fresh != all_) {
+      all_ = std::move(fresh);
+      classified = classify_eligible(all_);
+      if (classified.empty()) return;
+      eligible = extract_tids(classified);
+      if (matches_current_session(eligible)) return;
+      if (try_initial(classified, eligible, ranked, n)) return;
+    }
+
     const size_t first = n;  // the largest count actually handed over, for the refusal line
     if (n > 1) {
-      if (ranked.empty()) ranked = preferred();
-      const size_t cap = platform_limit();
-      while (n > 1) {
-        n = cap && cap < n ? cap : (n + 1) / 2;
-        if (try_threads(ranked, n)) return;
+      if (ranked.empty()) ranked = preferred(classified);
+      if (!ranked.empty()) {
+        n = std::min(n, ranked.size());
+        const size_t cap = platform_limit();
+        while (n > 1) {
+          n = cap && cap < n ? cap : (n + 1) / 2;
+          if (try_threads(ranked, std::min(n, ranked.size()))) return;
+        }
       }
     }
     if (!session_) tids_.clear();

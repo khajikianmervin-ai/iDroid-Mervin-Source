@@ -268,7 +268,6 @@
     <string name="logs_text_detail">ZIP をアップロードできない場合に端末情報とログの抜粋を確認できます。共有前に個人情報を削除してください。</string>
     <string name="logs_collecting">ログを収集中…</string>
     <string name="logs_failed">ログを収集できませんでした：%1$s</string>
-    <string name="settings_about">このアプリについて</string>
     <string name="settings_licenses">ライセンス</string>
     <string name="about_body">iDroid は、iPhone のシステムである iOS を Android アプリ内で、このデバイスのプロセッサ上で直接実行します。</string>
     <string name="about_site">ウェブサイト</string>
