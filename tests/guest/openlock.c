@@ -544,7 +544,46 @@ static void setexec_race(const char *program, char *path, int source) {
   assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
 }
 
+static void redirect_last_slot(const char *program, int source) {
+  struct rlimit limit;
+  assert(!getrlimit(RLIMIT_NOFILE, &limit));
+  if (limit.rlim_cur > 65536) return;
+  pid_t child = fork();
+  assert(child >= 0);
+  if (!child) {
+    if (!geteuid()) assert(!setgid(501) && !setuid(501));
+    assert(geteuid() && dup2(source, STDOUT_FILENO) == STDOUT_FILENO);
+    posix_spawn_file_actions_t actions;
+    posix_spawnattr_t attr;
+    assert(!posix_spawnattr_init(&attr));
+    assert(!posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETEXEC));
+    assert(!posix_spawn_file_actions_init(&actions));
+    int spare = dup(source);
+    assert(spare >= 0 && !posix_spawn_file_actions_addclose(&actions, spare));
+    assert(!posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0));
+    // Leave space for the new image only after the redirection.
+    for (int i = 0; i < 32; ++i) {
+      int fd = dup(source);
+      assert(fd >= 0 && !posix_spawn_file_actions_addclose(&actions, fd));
+    }
+    while (dup(source) >= 0) {}
+    assert(errno == EMFILE);
+    char *args[] = {(char *)program, "check-stdout", NULL};
+    pid_t pid;
+    posix_spawn(&pid, program, &actions, &attr, args, environ);
+    _exit(2);
+  }
+  int status;
+  assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
+  puts("last-slot SETEXEC redirection: ok");
+}
+
 int main(int argc, char **argv) {
+  if (argc == 2 && !strcmp(argv[1], "check-stdout")) {
+    struct stat out, expected;
+    return fstat(STDOUT_FILENO, &out) || stat("/dev/null", &expected) ||
+           !S_ISCHR(out.st_mode) || out.st_rdev != expected.st_rdev;
+  }
   if (argc > 1) return 1;
   char path[] = "/tmp/openlock.XXXXXX", other[] = "/tmp/other.XXXXXX";
   int reader = mkstemp(path), source = mkstemp(other);
@@ -558,6 +597,7 @@ int main(int argc, char **argv) {
   mapped_reader();
   denied_truncate();
   guest_permissions(argv[0]);
+  redirect_last_slot(argv[0], source);
   creation_race();
   restrictive_mapping(FORK_FIRST);
   restrictive_mapping(MAP_FIRST);

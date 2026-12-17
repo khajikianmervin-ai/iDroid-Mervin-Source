@@ -433,7 +433,13 @@ int reopen_last_slot(int path, int flags) {
 // the private slot protected, but do not hold the guard over a FIFO open.
 int checked_write_open(const char* name, int flags, mode_t mode, bool& created) {
   const auto& cr = proc::cred();
-  if (!cr.euid || !needs_write(flags) || (flags & O_PATH))
+  // resolve_impl maps these fixed system devices directly to the host.
+  // They carry no guest mode and need only the returned slot, even for
+  // a SETEXEC redirection with one descriptor left. Never match /dev/fd.
+  if (!cr.euid || !needs_write(flags) || (flags & O_PATH) ||
+      !strcmp(name, "/dev/null") || !strcmp(name, "/dev/zero") ||
+      !strcmp(name, "/dev/random") || !strcmp(name, "/dev/urandom") ||
+      !strcmp(name, "/dev/tty") || !strcmp(name, "/dev/full"))
     return open(name, flags, mode);
   int pinned;
   int reopen = flags & ~(O_CREAT | O_EXCL | O_NOFOLLOW);
