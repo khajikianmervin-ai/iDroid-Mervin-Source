@@ -1,0 +1,669 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lancy <i@lancy.me>
+Date: Thu, 17 Dec 2026 15:18:26 +0000
+Subject: [PATCH] Support linear padded ten-bit photo planes at texture slots
+
+The Photos log in tiann/iDroid#2944 shows conversion refusals for
+R10Unorm_X6 and RG10Unorm_X12. Keep the original integer words and
+select the existing extended-range decode and encode at direct slots.
+Drop padding before filtering and write zero padding on stores and
+clears. Restrict creation to unswizzled single-level 2D planes, where
+the sampler word supplies enough information for the mip clamp.
+
+Bump SEMANTICS_VERSION for the sampled unsigned identity slot and
+RUNTIME_VERSION for texture creation, clears and variant selection.
+Exercise the reported descriptor, dirty padding, nearest and linear
+filtering, and compute and fragment storage writes.
+
+Upstream-Status: Pending
+Signed-off-by: Lancy <i@lancy.me>
+---
+ crates/metal2vulkan-runtime/README.md         | 18 +++--
+ crates/metal2vulkan-runtime/src/encoder.rs    | 22 +++++-
+ crates/metal2vulkan-runtime/src/pass.rs       |  6 ++
+ .../src/render_encoder.rs                     | 24 ++++--
+ .../src/tests/extended_range.rs               | 74 +++++++++++++++++++
+ .../metal2vulkan-runtime/src/tests/labels.rs  |  1 +
+ crates/metal2vulkan-runtime/src/tests/pass.rs | 13 ++++
+ .../src/tests/sampled_view.rs                 | 34 +++++++++
+ .../src/tests/storage_alias.rs                | 24 +++++-
+ crates/metal2vulkan-runtime/src/texture.rs    | 35 ++++++++-
+ crates/metal2vulkan/src/cache/mod.rs          |  4 +-
+ crates/metal2vulkan/src/lower/sampler/emit.rs |  2 +-
+ .../src/lower/sampler/extended.rs             | 20 +++--
+ .../metal2vulkan/src/lower/sampler/select.rs  |  2 +-
+ crates/metal2vulkan/src/lower/texture/slot.rs | 10 ++-
+ crates/metal2vulkan/src/metal/format/mod.rs   | 16 ++++
+ .../src/tests/engine_extended_range/levels.rs | 18 +++--
+ 17 files changed, 284 insertions(+), 39 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index 6ff5e455ffbd9820c66a66a0b06cf7b5159cca02..d8473d416876c75a62480a3cee884f2e17590126 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -2486,10 +2486,13 @@ that may reach one through a handle (`Metrics::two_plane_contents`,
+   texture of the format is 2D, else `Gap::TextureFormat`, and one that shaders read is
+   unswizzled, else `Gap::TwoPlaneUse` of `TwoPlaneGap::Swizzle`. On a device whose format query
+   lacks that format for the usage the texture is `Gap::TextureFormat`, and one made for shader writes has no storage element (below). Elsewhere it is `Gap::TextureFormat`: the shaders of the
+-  identity domains read a texture through its view alone, so another format whose texels the
+-  shader converts (the
+-  extended-range `_sRGB` formats, the two-plane one's among them, the padded 10-bit ones, bfloat, YCbCr, decoded,
+-  copies-only, 24-bit depth held as 32-bit float) is not made. Past the query's extent, layers or
++  identity domains can also read the linear photo planes `R10Unorm_X6` and `RG10Unorm_X12` at
++  direct texture slots. For a single-level, unswizzled 2D texture the runtime binds `R16_UINT` or
++  `R16G16_UINT` and specializes the shader to decode the high ten bits per channel before
++  filtering and to pad storage writes with zeros. Indirect bindings and precompiled functions
++  lack this specialization. Other formats requiring conversion (the extended-range `_sRGB`
++  formats, the two-plane one's among them, bfloat, YCbCr, decoded,
++  copies-only, 24-bit depth held as 32-bit float) remain unsupported. Past the query's extent, layers or
+   sample counts it is `Limit::TextureSize` or `Limit::TextureSamples`.
+ - Refused as Metal refuses each descriptor (`Refusal::TextureZeroExtent`,
+   `TextureExtentForType`, `TextureCubeNotSquare`, `TextureArrayLength`, `TextureLevelCount`,
+@@ -3087,10 +3090,11 @@ that may reach one through a handle (`Metrics::two_plane_contents`,
+   layout, or whose texture lies over a surface's two planes (`Buffer::new_ycbcr_texture`, whose
+   alpha plane is never at home there), is `Gap::Draw` of `FetchedAttachment`. Trigger for the
+   refusals: a guest's walk or kept stream that meets one.
+-- The runtime makes no texture of a padded 10-bit format (`R10Unorm_X6`, `RG10Unorm_X12`, their
+-  `_sRGB` twins, `RGB10A2Unorm_sRGB`), a bfloat format or an extended-range `_sRGB` twin
++- The runtime makes no texture of a padded 10-bit `_sRGB` format, `RGB10A2Unorm_sRGB`,
++  a bfloat format or an extended-range `_sRGB` twin
+   (`BGR10_XR_sRGB`, `BGRA10_XR_sRGB`, `RGB10A8_2P_XR10_sRGB`) (`Gap::TextureFormat`, above), and
+-  the translator refuses a fragment function's read (`[[color(n)]]`) of an attachment of one on
++  the translator refuses a fragment function's read (`[[color(n)]]`) of these attachments
++  and the linear `R10Unorm_X6` and `RG10Unorm_X12` planes on
+   every device (`NotImplemented(Format)` naming `FormatCause::ExtendedRangeRead`). Metal's read of
+   the padded formats is measured (the conformance ledger's eleven `padded-fetch-*` rows), with no
+   lane until a guest meets it; Metal's read of the bfloat formats and the `_sRGB` twins is
+diff --git a/crates/metal2vulkan-runtime/src/encoder.rs b/crates/metal2vulkan-runtime/src/encoder.rs
+index 9758b4f9402af9e72035019035c1a4826e455a70..bcc33b8066030801736ce5eb5d29fb20e7e74678 100644
+--- a/crates/metal2vulkan-runtime/src/encoder.rs
++++ b/crates/metal2vulkan-runtime/src/encoder.rs
+@@ -1045,6 +1045,10 @@ impl ComputeCommandEncoder {
+                 if !texture.is_of(building.device.core()) {
+                     return Err(Error::Refused(Refusal::OtherDevice));
+                 }
++                // An indirect read has no slot at which to specialize the shader.
++                if texture.sampled_codes().is_some() {
++                    return Err(texture.conversion_gap());
++                }
+                 // A texture of `Memoryless` storage: plain Metal fails the command buffer.
+                 if texture.memoryless() {
+                     building.invalid_resource();
+@@ -1390,14 +1394,24 @@ impl ComputeCommandEncoder {
+                     Some(Some(texture)) if stored => match texture.alias() {
+                         Some(alias) => {
+                             aliases.push((slot, alias.form));
+-                            first =
+-                                first.or(texture.storage_gap(true, false).map(|gap| (slot, gap)));
++                            first = first.or_else(|| {
++                                texture
++                                    .storage_gap(true, false)
++                                    .map(|gap| element(slot, gap))
++                            });
+                             None
+                         }
+                         None => {
+                             texture.storage_gap(formatless && access.writes(), formatless && read)
+                         }
+                     },
++                    Some(Some(texture)) => {
++                        if let Some(codes) = texture.sampled_codes() {
++                            aliases.push((slot, codes));
++                            first.get_or_insert_with(|| texture.conversion_gap());
++                        }
++                        None
++                    }
+                     _ => None,
+                 };
+                 if let Some(gap) = unstored {
+@@ -1434,7 +1448,7 @@ impl ComputeCommandEncoder {
+                 (None, 0, false) => None,
+                 (first, words, _) => {
+                     let aliases = Aliases {
+-                        slots: [first.map_or(Vec::new(), |_| aliases), Vec::new()],
++                        slots: [first.as_ref().map_or(Vec::new(), |_| aliases), Vec::new()],
+                     };
+                     match state.variant(aliases, words, chroma) {
+                         Some(variant) => {
+@@ -1460,7 +1474,7 @@ impl ComputeCommandEncoder {
+                                 }));
+                             }
+                             match first {
+-                                Some((slot, gap)) => return Err(element(slot, gap)),
++                                Some(error) => return Err(error),
+                                 None => None,
+                             }
+                         }
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index 5b04f87a333154d12d03133395fe2dfff3dfea61..af11469f0db2f363ef308afe3a17a6f44ebbd9d8 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -2465,6 +2465,7 @@ pub(crate) fn srgb_code(x: f32) -> u32 {
+ /// `R8_UNORM`, rotated (`to_rotated_image`), so its alpha lands in red; `BGR10_XR`'s and
+ /// `BGRA10_XR`'s and `RGB10A8_2P_XR10`'s color plane's as the UNORM codes Metal's clear stores
+ /// (`metal::format::extended_unorm_clear`; the alpha plane's is [`planes`]').
++/// Linear padded planes clear to unsigned lanes with six low zero bits per channel.
+ /// `None` where only a shader clears the format: another extended-range, bfloat or YCbCr format.
+ pub(crate) fn clear_color(
+     pf: PixelFormat,
+@@ -2472,6 +2473,11 @@ pub(crate) fn clear_color(
+     color: ClearColor,
+ ) -> Option<vk::ClearColorValue> {
+     let rgba = [color.red, color.green, color.blue, color.alpha];
++    if emulation == FormatEmulation::ExtendedRange {
++        return formats::ExtendedRange::of(pf)?
++            .padded_plane_clear(rgba)
++            .map(|uint32| vk::ClearColorValue { uint32 });
++    }
+     if emulation == FormatEmulation::ExtendedRangeUnorm {
+         return formats::extended_unorm_clear(pf, rgba)
+             .map(|float32| vk::ClearColorValue { float32 });
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index e5a3b1785086c4b5e555802b652a57532177446b..3a137dd838cab46b363c86ab712aefe4463d0be1 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -1940,11 +1940,21 @@ impl RenderCommandEncoder {
+         let mut aliases = Aliases::default();
+         for &(table, slot, access) in &draws.textures {
+             let stored = access.writes() || draws.storage_reads.contains(&(table, slot));
+-            let alias = (self.tables[table].texture(slot)).and_then(|t| t.alias());
+-            if let (true, true, Some(alias), Some(slots)) =
+-                (lowered[table], stored, alias, aliases.slots.get_mut(table))
+-            {
+-                slots.push((slot, alias.form));
++            let Some(texture) = self.tables[table].texture(slot) else {
++                continue;
++            };
++            if stored {
++                if let (true, Some(alias), Some(slots)) =
++                    (lowered[table], texture.alias(), aliases.slots.get_mut(table))
++                {
++                    slots.push((slot, alias.form));
++                }
++            } else if let Some(codes) = texture.sampled_codes() {
++                // A sampled photo plane also needs a shader specialized for its codes.
++                match (lowered[table], aliases.slots.get_mut(table)) {
++                    (true, Some(slots)) => slots.push((slot, codes)),
++                    _ => return Err(texture.conversion_gap()),
++                }
+             }
+         }
+         let mut words = 0;
+@@ -3777,6 +3787,10 @@ impl RenderCommandEncoder {
+                 if !texture.is_of(building.device.core()) {
+                     return Err(Error::Refused(Refusal::OtherDevice));
+                 }
++                // An indirect read has no slot at which to specialize the shader.
++                if texture.sampled_codes().is_some() {
++                    return Err(texture.conversion_gap());
++                }
+                 // A texture of `Memoryless` storage: plain Metal fails the command buffer.
+                 if texture.memoryless() {
+                     building.invalid_resource();
+diff --git a/crates/metal2vulkan-runtime/src/tests/extended_range.rs b/crates/metal2vulkan-runtime/src/tests/extended_range.rs
+index 63159280dd91cec2f9b7f26a264fb49802af87f0..2bca7a6f5ceff0fb9e47c9cae45a2779bb5efe50 100644
+--- a/crates/metal2vulkan-runtime/src/tests/extended_range.rs
++++ b/crates/metal2vulkan-runtime/src/tests/extended_range.rs
+@@ -251,6 +251,80 @@ mod on_device {
+         x.map(f32::to_bits)
+     }
+ 
++    #[test]
++    fn every_device_reads_and_samples_padded_photo_planes() {
++        let Some(library) = library() else {
++            return;
++        };
++        each_device(Label::PaddedPhotoPlanes, |name, _, device| {
++            let _textures = device.grant_indices(IndexClass::Texture, 1, 2).unwrap();
++            let _samplers = device.grant_indices(IndexClass::Sampler, 1, 2).unwrap();
++            let sampler = device
++                .new_sampler_state(&SamplerDescriptor::new(), 1)
++                .unwrap();
++            let mut desc = SamplerDescriptor::new();
++            desc.min_filter = SamplerMinMagFilter::Linear;
++            desc.mag_filter = SamplerMinMagFilter::Linear;
++            let linear = device.new_sampler_state(&desc, 2).unwrap();
++            let read = state(&device, &library, "fpv_swz_read");
++            let sample = state(&device, &library, "fpv_swz_sample");
++            for (i, pf) in [PixelFormat::R10UnormX6, PixelFormat::RG10UnormX12]
++                .into_iter()
++                .enumerate()
++            {
++                let mut d = TextureDescriptor::new(TextureType::Type2D, pf, 2, 1);
++                d.usage = TextureUsage::empty();
++                d.storage_mode = StorageMode::Shared;
++                let texture = device.new_texture(&d, Some(1 + i as u32)).unwrap();
++                // Set all six padding bits. They must never contribute to the decoded channels.
++                let data: Vec<u8> = [[0u16, 1023], [700, 213]]
++                    .iter()
++                    .flat_map(|texel| texel[..=i].iter().flat_map(|c| (c << 6 | 63).to_le_bytes()))
++                    .collect();
++                let row = data.len() as u64;
++                texture
++                    .replace_region(
++                        Region {
++                            origin: [0; 3],
++                            size: [2, 1, 1],
++                        },
++                        0,
++                        0,
++                        HostBytes::from(&data[..]),
++                        row,
++                        row,
++                    )
++                    .unwrap();
++                let mid = run(&device, (&sample, &texture, &linear), &[point(0.5, 0.5)])[0];
++                let expected = [350.0 / 1023.0, i as f32 * 618.0 / 1023.0, 0.0, 1.0];
++                for (a, b) in mid.into_iter().zip(expected) {
++                    assert!((a - b).abs() <= f32::EPSILON, "{name}: {pf:?}: {mid:?}");
++                }
++                for got in [
++                    run(
++                        &device,
++                        (&read, &texture, &sampler),
++                        &[texel_at(0, 0), texel_at(1, 0)],
++                    ),
++                    run(
++                        &device,
++                        (&sample, &texture, &sampler),
++                        &[point(0.25, 0.5), point(0.75, 0.5)],
++                    ),
++                ] {
++                    let green = i as f32;
++                    let want = [
++                        [0.0, green, 0.0, 1.0],
++                        [700.0 / 1023.0, green * 213.0 / 1023.0, 0.0, 1.0],
++                    ];
++                    for (a, b) in got.iter().flatten().zip(want.iter().flatten()) {
++                        assert!((a - b).abs() <= f32::EPSILON, "{name}: {pf:?}: {got:?}");
++                    }
++                }
++            }
++        });
++    }
++
+     #[test]
+     fn every_device_reads_samples_and_gathers_extended_range_values() {
+         let Some(library) = library() else {
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index 0dbbbad9d4ed21100d159848355ed1a5c21b2fa7..c7fe218e30cb4d01174dbdd73054c9d0cc310b9c 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -451,6 +451,7 @@ labels! {
+     ExportSubmits = "export_submits",
+     ExportedOvers = "exported_overs",
+     ExtendedRangeArgumentBuffer = "extended_range_argument_buffer",
++    PaddedPhotoPlanes = "padded_photo_planes",
+     ExtendedRangeKernels = "extended_range_kernels",
+     ExtendedRangeSrgbTwins = "extended_range_srgb_twins",
+     ExtendedRangeTargets = "extended_range_targets",
+diff --git a/crates/metal2vulkan-runtime/src/tests/pass.rs b/crates/metal2vulkan-runtime/src/tests/pass.rs
+index 3ca6962d850e23b74d34b302baafe2caaedbac15..feb169aa54f699032964eb1b2da425e7d8aca065 100644
+--- a/crates/metal2vulkan-runtime/src/tests/pass.rs
++++ b/crates/metal2vulkan-runtime/src/tests/pass.rs
+@@ -178,6 +178,19 @@ fn a_clear_color_is_a_float_or_a_saturated_integer() {
+     .expect("a clear value");
+     // SAFETY: a signed integer format's value is its int32 member.
+     assert_eq!(unsafe { value.int32 }, [127, -128, -1, 1]);
++    for (pf, green) in [
++        (PixelFormat::R10UnormX6, 0),
++        (PixelFormat::RG10UnormX12, 1023 << 6),
++    ] {
++        let value = clear_color(
++            pf,
++            FormatEmulation::ExtendedRange,
++            ClearColor::new(0.5, 1.0, 0.0, 0.0),
++        )
++        .expect("padded clear");
++        // SAFETY: the planes are backed by unsigned integer images.
++        assert_eq!(unsafe { value.uint32 }, [512 << 6, green, 0, 0]);
++    }
+     let none = |pf, emulation| clear_color(pf, emulation, ClearColor::default()).is_none();
+     assert!(none(PixelFormat::BGR10XR, FormatEmulation::ExtendedRange));
+     assert!(none(PixelFormat::RGBA16Float, FormatEmulation::Bfloat));
+diff --git a/crates/metal2vulkan-runtime/src/tests/sampled_view.rs b/crates/metal2vulkan-runtime/src/tests/sampled_view.rs
+index aae5e725d673d320ca653df20c90b1506e8d21b2..5d44d934ad9ffe9801ff8aff8c828c5563c8e01b 100644
+--- a/crates/metal2vulkan-runtime/src/tests/sampled_view.rs
++++ b/crates/metal2vulkan-runtime/src/tests/sampled_view.rs
+@@ -109,3 +109,37 @@ fn a_compressed_texture_with_render_target_usage_keeps_its_sampled_view() {
+         assert!(plan.attachment_word.is_none());
+     }
+ }
++
++#[test]
++fn photo_planes_keep_their_padded_codes_for_sampling_storage_and_rendering() {
++    use super::{listed, AliasForm};
++    use ash::vk::{Format, ImageUsageFlags as U};
++    use metal2vulkan::metal::format::ExtendedRange;
++    let (_, profile) = profile("lavapipe");
++    for (pf, raw, codes) in [
++        (
++            PixelFormat::R10UnormX6,
++            Format::R16_UINT,
++            ExtendedRange::R10X6,
++        ),
++        (
++            PixelFormat::RG10UnormX12,
++            Format::R16G16_UINT,
++            ExtendedRange::Rg10X12,
++        ),
++    ] {
++        let mut d = TextureDescriptor::new(TextureType::Type2D, pf, 1170, 1560);
++        d.usage = TextureUsage::empty();
++        let (_, usage) = checked(&d).expect("the photo descriptor");
++        let plan = form(&profile, &d, usage).expect("a padded plane");
++        let plan = listed(&profile, &d, usage, plan, true);
++        assert!(plan.format == raw);
++        assert!(plan.sampled.is_some());
++        assert!(plan
++            .usage
++            .contains(U::SAMPLED | U::STORAGE | U::COLOR_ATTACHMENT));
++        assert_eq!(plan.alias.map(|a| a.form), Some(AliasForm::Codes(codes)));
++        d.mipmap_level_count = 2;
++        assert!(form(&profile, &d, usage).is_err());
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/tests/storage_alias.rs b/crates/metal2vulkan-runtime/src/tests/storage_alias.rs
+index 44e8990061998af9f2e225fa18ec2071e17f7ad3..56ee1d9508d693ca85331e754d945e95a4ed1f9e 100644
+--- a/crates/metal2vulkan-runtime/src/tests/storage_alias.rs
++++ b/crates/metal2vulkan-runtime/src/tests/storage_alias.rs
+@@ -215,6 +215,14 @@ mod on_device {
+                 .iter()
+                 .flat_map(|&v| half(v).to_le_bytes())
+                 .collect(),
++            PixelFormat::R10UnormX6 | PixelFormat::RG10UnormX12 => {
++                let lane = |x| ((unorm(x, 1023.0) as u16) << 6).to_le_bytes();
++                let mut bytes = lane(r).to_vec();
++                if format == PixelFormat::RG10UnormX12 {
++                    bytes.extend(lane(g));
++                }
++                bytes
++            }
+             PixelFormat::BGR10XR => {
+                 let c = |v| xr(v, false) as u32;
+                 (c(b) | c(g) << 10 | c(r) << 20 | 3 << 30)
+@@ -249,6 +257,17 @@ mod on_device {
+                 let h = |at: usize| unhalf(u16::from_le_bytes([bytes[at], bytes[at + 1]]));
+                 [h(0), h(2), h(4), 1.0]
+             }
++            PixelFormat::R10UnormX6 | PixelFormat::RG10UnormX12 => {
++                let lane = |at: usize| {
++                    f32::from(u16::from_le_bytes([bytes[at], bytes[at + 1]]) >> 6) / 1023.0
++                };
++                [
++                    lane(0),
++                    if bytes.len() == 4 { lane(2) } else { 0.0 },
++                    0.0,
++                    1.0,
++                ]
++            }
+             PixelFormat::BGR10XR => {
+                 let w = u64::from(word(0));
+                 [
+@@ -318,7 +337,10 @@ mod on_device {
+             ("fpv_srgb_cover", Some("fpv_srgb_fragment_write")),
+         );
+         let mut through = Vec::new();
+-        for (format, len, own, _) in CASES {
++        for (format, len, own, _) in CASES.into_iter().chain([
++            (PixelFormat::R10UnormX6, 2, None, None),
++            (PixelFormat::RG10UnormX12, 4, None, None),
++        ]) {
+             let direct = !through_alias(device, own);
+             if !direct {
+                 through.push(format);
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..bd6a4502c527d48557947dfba6fc77f4f6947ccb 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -4539,6 +4539,12 @@ pub(crate) enum AliasForm {
+     Codes(ExtendedRange),
+ }
+ 
++/// A photo plane holds the ten significant bits at the top of each 16-bit word.
++/// Both sampled and storage slots need the translator's raw-code variant.
++fn padded_plane(pf: PixelFormat) -> Option<ExtendedRange> {
++    ExtendedRange::of(pf).filter(|form| form.linear_padded_plane())
++}
++
+ /// The storage alias of a texture of `pf` whose image is of `image` ([`StorageAlias`]): for
+ /// `BGR10_XR` and `BGRA10_XR`, held as the UNORM codes of their bits, their raw texels through
+ /// `R32_UINT` and `R16G16B16A16_UINT` (`ExtendedRange::of_codes`), where the device stores that
+@@ -4555,7 +4561,7 @@ fn storage_alias(
+     pf: PixelFormat,
+     image: vk::Format,
+ ) -> Option<StorageAlias> {
+-    if let Some(codes) = ExtendedRange::of_codes(pf) {
++    if let Some(codes) = ExtendedRange::of_codes(pf).or_else(|| padded_plane(pf)) {
+         let raw = codes.raw_format();
+         return profile
+             .supports_format(raw, FormatUsage::StorageImage)
+@@ -4657,7 +4663,16 @@ fn form(
+     }
+     let mapping = (formats::vk_format(pf, &usages, profile))
+         .map_err(|_| gap(TextureFormatCause::FormatQuery))?;
+-    if !viewed(mapping.emulation) {
++    if mapping.emulation == FormatEmulation::ExtendedRange && padded_plane(pf).is_some() {
++        // A photo plane is a single-level 2D image. No fractional mip clamp
++        // is needed from a runtime sampler, whose word holds whole levels.
++        if d.texture_type != TextureType::Type2D || d.mipmap_level_count != 1 {
++            return Err(gap(TextureFormatCause::Conversion));
++        }
++        if d.swizzle != TextureSwizzleChannels::DEFAULT {
++            return Err(gap(TextureFormatCause::Swizzle));
++        }
++    } else if !viewed(mapping.emulation) {
+         return Err(gap(TextureFormatCause::Conversion));
+     }
+     let direct = mapping.emulation == FormatEmulation::Direct
+@@ -8876,6 +8891,22 @@ pub(crate) trait TextureObject {
+         self.object().alias
+     }
+ 
++    /// A sampled slot of an integer-backed photo plane must decode the codes.
++    /// Precompiled functions and argument-buffer handles cannot select that variant.
++    fn sampled_codes(&self) -> Option<AliasForm> {
++        if self.emulation() != FormatEmulation::ExtendedRange {
++            return None;
++        }
++        padded_plane(self.descriptor().pixel_format).map(AliasForm::Codes)
++    }
++
++    fn conversion_gap(&self) -> Error {
++        Error::Unsupported(Gap::TextureFormat {
++            pixel_format: self.descriptor().pixel_format,
++            cause: TextureFormatCause::Conversion,
++        })
++    }
++
+     /// Whether it is a view with a storage element through the storage usage its image took for
+     /// the view's format alone (`View`'s `extended`), which
+     /// [`Metrics::extended_view_dispatches`](crate::Metrics::extended_view_dispatches) counts.
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 9e9fd34c1139e516fe1267dd0de0df30a0806bb6..5135f84e7f3c5e6da9abea1743b50aa84cce35ae 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2481;
++pub const SEMANTICS_VERSION: u32 = 2482;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 633;
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2628;
++pub const RUNTIME_VERSION: u32 = 2629;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
+diff --git a/crates/metal2vulkan/src/lower/sampler/emit.rs b/crates/metal2vulkan/src/lower/sampler/emit.rs
+index 8b697539cf6d1fd8589d222b24fec775208ee683..8f8525f0b721ba5ffd0c8d6beb6ba7f2bd7a57fc 100644
+--- a/crates/metal2vulkan/src/lower/sampler/emit.rs
++++ b/crates/metal2vulkan/src/lower/sampler/emit.rs
+@@ -1840,7 +1840,7 @@ fn query_level(
+ /// clamp between whole levels this is not the clamp Metal was measured to answer
+ /// (`metal::sampler::query_min_level`); MSL leaves the query undefined outside a fragment function
+ /// (MSL 6.13).
+-fn word_min_level(fb: &mut FunctionBuilder<'_>, word: SValue) -> BResult<SValue> {
++pub(super) fn word_min_level(fb: &mut FunctionBuilder<'_>, word: SValue) -> BResult<SValue> {
+     let u32_const = |fb: &mut FunctionBuilder<'_>, v: u32| -> BResult<SValue> {
+         let c = fb.u32_const(v)?;
+         fb.module().const_value(c)
+diff --git a/crates/metal2vulkan/src/lower/sampler/extended.rs b/crates/metal2vulkan/src/lower/sampler/extended.rs
+index 46fe47df7cff3b8ebe957acda229f48e2a088b8e..3623596cb2a6bdabeb422198f3dffdc70c3b5af4 100644
+--- a/crates/metal2vulkan/src/lower/sampler/extended.rs
++++ b/crates/metal2vulkan/src/lower/sampler/extended.rs
+@@ -56,7 +56,8 @@
+ //! states a mip filter). A constexpr sampler's clamp bounds are its `half`s; a runtime sampler's
+ //! are its `f32`s, which its word states for a nearest mip filter (the levels a nearest mip filter
+ //! reads at them) and its slot's `SamplerMinLevel` specialization for a linear one (the minimum on
+-//! the grid); a linear one's maximum is not read (the runtime sampler's open gap above). A linear
++//! the grid). Single-level linear padded planes only need the word's whole-level minimum.
++//! A linear mip filter's maximum is not read (the runtime sampler's open gap above). A linear
+ //! mip filter is built for the `BGR10_XR` and `BGRA10_XR` forms, the padded forms and their twins
+ //! (`ExtendedRange::blends_levels`, below); a bfloat form's is its nearest one, as Metal's; a
+ //! two-plane form's and `RGB10A2Unorm_sRGB`'s (not measured) are refused through a constexpr
+@@ -897,13 +898,18 @@ fn levels(
+             }
+             // A linear one's: its clamp's minimum on Metal's grid, in sixty-fourths; its maximum
+             // is not read (the module docs' open gap).
+-            let Some(min) = cx.decl.families.sampler.min_levels.get(&sampler).copied() else {
+-                return Err(cx.fail(format!("sampler slot {sampler} has no minimum level")));
++            let min = if r.form.linear_padded_plane() {
++                // Identity slots supply the sampler word, with a whole-level minimum.
++                super::emit::word_min_level(fb, word)?
++            } else {
++                let Some(min) = cx.decl.families.sampler.min_levels.get(&sampler).copied() else {
++                    return Err(cx.fail(format!("sampler slot {sampler} has no minimum level")));
++                };
++                let min = fb.convert(ConvOp::ConvertUToF, min, t.f32_)?;
++                let step = scalar(fb, t.f32_, u64::from((1f32 / 64.0).to_bits()))?;
++                let step = value(fb, step)?;
++                fb.binary_no_contraction(BinOp::FMul, min, step)?
+             };
+-            let min = fb.convert(ConvOp::ConvertUToF, min, t.f32_)?;
+-            let step = scalar(fb, t.f32_, u64::from((1f32 / 64.0).to_bits()))?;
+-            let step = value(fb, step)?;
+-            let min = fb.binary_no_contraction(BinOp::FMul, min, step)?;
+             let (l0, l1, w) = pair(fb, (min, None))?;
+             let mip = scalar(fb, t.u32_, u64::from(SamplerWord::MIP_FILTER))?;
+             let mip = value(fb, mip)?;
+diff --git a/crates/metal2vulkan/src/lower/sampler/select.rs b/crates/metal2vulkan/src/lower/sampler/select.rs
+index 14c81c3d5cd750d56802e5c6bfc700325c29d784..4d763d2427330f378d1a38bb23a6f3923c16b3f1 100644
+--- a/crates/metal2vulkan/src/lower/sampler/select.rs
++++ b/crates/metal2vulkan/src/lower/sampler/select.rs
+@@ -1289,7 +1289,7 @@ fn select_extended(
+                 s.linear = true;
+                 if gather.is_none() {
+                     s.fetch_levels = true;
+-                    s.min_level |= form.blends_levels();
++                    s.min_level |= form.blends_levels() && !form.linear_padded_plane();
+                     level = Level::Word {
+                         sampler: n,
+                         at: at_level,
+diff --git a/crates/metal2vulkan/src/lower/texture/slot.rs b/crates/metal2vulkan/src/lower/texture/slot.rs
+index 32acb9ef25f846a70bbb4ab96d8d5e7479a99001..2d07328580098d0a3b0a3c4f1684b0d6565fa6a8 100644
+--- a/crates/metal2vulkan/src/lower/texture/slot.rs
++++ b/crates/metal2vulkan/src/lower/texture/slot.rs
+@@ -1431,9 +1431,17 @@ impl SlotPlan {
+ pub(crate) fn identity_class(decl: &ImageDecl) -> Option<ImageHandleClass> {
+     let storage = decl.usage == ImageUsage::Storage;
+     let run = storage && decl.level_views.is_some();
++    // Linear padded planes are sampled through the unsigned image array.
++    // The shader knows the channel count and padding from its slot variant.
++    use crate::metal::format::ExtendedRange;
++    let plane = !storage
++        && decl.dim == Dim::D2
++        && decl
++            .extended
++            .is_some_and(ExtendedRange::linear_padded_plane);
+     let plain = !(decl.cube_as_array && !storage)
+         && (run
+-            || (decl.extended.is_none()
++            || ((plane || decl.extended.is_none())
+                 && !decl.x_channel
+                 && decl.class == StorageImageClass::Identity));
+     let dim = match decl.dim {
+diff --git a/crates/metal2vulkan/src/metal/format/mod.rs b/crates/metal2vulkan/src/metal/format/mod.rs
+index 9407c9f829f3beda2535ee14e0ab59605c500d7d..970793a8b0249633b2d7f3114e5b862406be4c18 100644
+--- a/crates/metal2vulkan/src/metal/format/mod.rs
++++ b/crates/metal2vulkan/src/metal/format/mod.rs
+@@ -449,6 +449,22 @@ pub enum ExtendedRange {
+ }
+ 
+ impl ExtendedRange {
++    /// A linear one- or two-channel plane with ten significant bits in a 16-bit word.
++    pub fn linear_padded_plane(self) -> bool {
++        matches!(self, Self::R10X6 | Self::Rg10X12)
++    }
++
++    /// The integer lanes of a linear padded plane clear. Metal rounds the clear
++    /// through float and half before placing each ten-bit code above six zero bits.
++    pub fn padded_plane_clear(self, rgba: [f64; 4]) -> Option<[u32; 4]> {
++        let lane = |i: usize| word::half_unorm_code(rgba[i] as f32, 10) << 6;
++        match self {
++            Self::R10X6 => Some([lane(0), 0, 0, 0]),
++            Self::Rg10X12 => Some([lane(0), lane(1), 0, 0]),
++            _ => None,
++        }
++    }
++
+     /// The extended-range format `pf` is, if it is one held raw in one image: `None` for
+     /// `BGR10_XR`, `BGRA10_XR` and `RGB10A8_2P_XR10`, held as the UNORM codes of their bits
+     /// ([`FormatEmulation::ExtendedRangeUnorm`]).
+diff --git a/crates/metal2vulkan/src/tests/engine_extended_range/levels.rs b/crates/metal2vulkan/src/tests/engine_extended_range/levels.rs
+index 50ea43c7611b4147c93cf80103045b1c1c33290d..17a5e6216e84aba88bce5e15e2eac96d6a569819 100644
+--- a/crates/metal2vulkan/src/tests/engine_extended_range/levels.rs
++++ b/crates/metal2vulkan/src/tests/engine_extended_range/levels.rs
+@@ -2,10 +2,9 @@
+ //!
+ //! The conformance crate's probe `extended_linear_mip_blends` measures Metal's linear mip filter
+ //! of the `BGR10_XR` and `BGRA10_XR` forms, the padded forms (blending two levels) and the bfloat
+-//! forms (reading the nearest one's level). The identity domains hold no identity array class for
+-//! a slot bound in an extended-range format (`lower::texture::identity_class`), so such a sample is
+-//! refused with its texture argument, `IdentityCause::TextureState`, 2D and 3D, and the runtime
+-//! makes no texture of these formats (`Gap::TextureFormat`).
++//! forms (reading the nearest one's level). Linear padded planes use an unsigned 2D
++//! identity array. Other forms still refuse the slot with `IdentityCause::TextureState` only
++//! where their sampling rule is otherwise supported.
+ 
+ use super::samples::{sample_kernel, words, Through};
+ use super::*;
+@@ -19,10 +18,9 @@ fn constexpr_words(linear: bool, mip: SamplerMipFilter) -> u64 {
+ }
+ 
+ /// Each measured form's sample through a constexpr sampler of a nearest and a linear mip filter,
+-/// under a nearest and a linear filter, `float` and `half`: refused on every profile, naming the
+-/// texture argument (`IdentityCause::TextureState`).
++/// under a nearest and a linear filter, `float` and `half`. Only linear padded planes compile.
+ #[test]
+-fn an_extended_range_slot_textures_mip_filters_are_refused_with_its_slot() {
++fn only_linear_padded_planes_have_a_sampled_extended_range_slot() {
+     let forms = [
+         ExtendedRange::Bgr10 { srgb: false },
+         ExtendedRange::Bgr10 { srgb: true },
+@@ -59,6 +57,10 @@ fn an_extended_range_slot_textures_mip_filters_are_refused_with_its_slot() {
+                             &mut meter(),
+                             SPIRV_WORDS,
+                         );
++                        if matches!(form, ExtendedRange::R10X6 | ExtendedRange::Rg10X12) {
++                            r.unwrap_or_else(|e| panic!("{what}: {e}"));
++                            continue;
++                        }
+                         match r {
+                             Err(Error::Unsupported(u)) => assert_eq!(
+                                 u.cause,
+@@ -74,7 +76,7 @@ fn an_extended_range_slot_textures_mip_filters_are_refused_with_its_slot() {
+             }
+         }
+     }
+-    assert_eq!(refused, 2 * 2 * 2 * 3 * forms.len());
++    assert_eq!(refused, 2 * 2 * 2 * 3 * (forms.len() - 2));
+ }
+ 
+ /// [`sample_kernel`]'s nearest or linear sample through `through`, of `texture3d<float, sample>`
