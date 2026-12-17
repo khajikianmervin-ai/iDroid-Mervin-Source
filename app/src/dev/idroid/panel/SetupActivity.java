@@ -451,6 +451,19 @@ public final class SetupActivity extends Activity {
         return Gpu.cpuAllowed(this, Kernel.home(this));
     }
 
+    /**
+     * The way to chooseCpu, as the page's last and least word: a small line under all the
+     * step says, not a button beside its verdict. There for who looks for it, and nothing
+     * that reads as the next thing to press.
+     */
+    private void offerCpu() {
+        TextView link = text(body, getString(R.string.gpu_cpu_anyway), 13, GREY);
+        link.setPaintFlags(link.getPaintFlags() | android.graphics.Paint.UNDERLINE_TEXT_FLAG);
+        link.setAlpha(0.7f);
+        link.setPadding(0, dp(32), 0, dp(16));  // apart from what is above, and tall enough to touch
+        link.setOnClickListener(v -> chooseCpu());
+    }
+
     /** Seconds before CPU rendering can be confirmed: the time its dialog takes to read. */
     private static final int CPU_CONFIRM_SECONDS = 8;
 
@@ -523,7 +536,7 @@ public final class SetupActivity extends Activity {
             } else {
                 item(R.string.gpu_title, getString(R.string.gpu_required_android), RED);
                 offerCancelDownload();
-                flat(button(body, getString(R.string.gpu_cpu_anyway), v -> chooseCpu()));
+                offerCpu();
                 next.setEnabled(false);
             }
             return;
@@ -570,7 +583,7 @@ public final class SetupActivity extends Activity {
         }
         if (blocked) {
             offerCancelDownload();
-            flat(button(body, getString(R.string.gpu_cpu_anyway), v -> chooseCpu()));
+            offerCpu();
             next.setEnabled(false);
         }
     }

@@ -22,6 +22,7 @@
 #include <jni.h>
 #include <poll.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
@@ -124,6 +125,7 @@ static int (*g_hint_report_work)(APerformanceHintSession*, int64_t);
 static APerformanceHintSession* g_hint_session;
 static int64_t g_hint_target_ns = 8333333LL;  // 120 Hz default until iOS reports its rate (g_lock)
 static int64_t g_hint_applied_ns;             // the target the session was told (listener thread)
+static _Atomic float g_display_rate;          // live presented display refresh rate in Hz (0: unset)
 
 static int64_t mono_ns(void) {
   struct timespec ts;
@@ -148,10 +150,12 @@ static void hint_init_for_tid(int32_t tid) {
   if (!mgr) return;
   int64_t target = g_rate > 10.0f ? (int64_t)(1000000000.0 / g_rate) : g_hint_target_ns;
   g_hint_target_ns = target;
-  g_hint_session = g_hint_create(mgr, &tid, 1, target);
+  int64_t initial = display_clamp_period_ns(
+      target, display_refresh_period_ns(atomic_load_explicit(&g_display_rate, memory_order_relaxed)));
+  g_hint_session = g_hint_create(mgr, &tid, 1, initial);
   if (g_hint_session) {
-    g_hint_applied_ns = target;
-    LOGI("display link: ADPF hint session active (target %lld ns)", (long long)target);
+    g_hint_applied_ns = initial;
+    LOGI("display link: ADPF hint session active (target %lld ns)", (long long)initial);
   } else {
     // A rate of -1: the power HAL has no hint sessions, for this process or any other.
     int64_t (*rate)(APerformanceHintManager*) = (int64_t (*)(APerformanceHintManager*))
@@ -229,6 +233,39 @@ static void send_showing(void) {  // g_lock held
   do sent = send(g_client, &p, sizeof p, MSG_NOSIGNAL | MSG_DONTWAIT);
   while (sent < 0 && errno == EINTR);
   if (sent != (ssize_t)sizeof p) shutdown(g_client, SHUT_RDWR);
+}
+
+enum { kFlowFrames = 6 };
+static struct DisplayRefreshState g_display_state;  // active display refresh selection state (g_client_lock)
+static int64_t g_display_sent_ns;                   // last kDisplayRefresh period sent on g_client (g_client_lock)
+static int64_t g_frame_times[kFlowFrames];          // recent frame arrival timestamps (g_client_lock)
+static int g_frame_idx;                             // next slot in g_frame_times (g_client_lock)
+
+// True when frames are arriving continuously (>= kFlowFrames in 250 ms, newest within 100 ms).
+static int frames_flowing_locked(int64_t now_ns) {  // g_client_lock held
+  const int64_t newest = g_frame_times[(g_frame_idx + kFlowFrames - 1) % kFlowFrames];
+  const int64_t oldest = g_frame_times[g_frame_idx];
+  return oldest > 0 && (now_ns - newest) <= 100000000LL && (now_ns - oldest) <= 250000000LL;
+}
+
+static void send_display_refresh_locked(void) {  // g_client_lock held
+  const int64_t period_ns = display_refresh_period_ns(atomic_load_explicit(&g_display_rate, memory_order_relaxed));
+  if (g_client < 0 || period_ns <= 0 || period_ns == g_display_sent_ns) return;
+  struct DisplayPacket p = display_make_refresh_packet(period_ns);
+  ssize_t sent;
+  do sent = send(g_client, &p, sizeof p, MSG_NOSIGNAL | MSG_DONTWAIT);
+  while (sent < 0 && errno == EINTR);
+  if (sent == (ssize_t)sizeof p) {
+    g_display_sent_ns = period_ns;
+  } else if (!(sent < 0 && errno == EAGAIN)) {
+    shutdown(g_client, SHUT_RDWR);
+  }
+}
+
+static void send_display_refresh(void) {
+  pthread_mutex_lock(&g_client_lock);
+  send_display_refresh_locked();
+  pthread_mutex_unlock(&g_client_lock);
 }
 
 struct FrameRelease {
@@ -603,11 +640,15 @@ static void serve(int fd) {
   pthread_mutex_lock(&g_client_lock);
   g_client = fd;
   ++g_generation;
+  g_display_sent_ns = 0;
+  memset(g_frame_times, 0, sizeof g_frame_times);
+  g_frame_idx = 0;
   pthread_mutex_unlock(&g_client_lock);
   g_on_screen = 0;
   g_layer_shown = 0;
   g_hidden = 0;
   send_showing();
+  send_display_refresh();
   pthread_mutex_unlock(&g_lock);
   LOGI("display link: the host is here");
   for (;;) {
@@ -686,8 +727,9 @@ static void serve(int fd) {
       for (int i = 0; i < kBuffers; ++i)
         if (g_buffers[i].buffer && g_buffers[i].id == id) b = &g_buffers[i];
       int resized = 0;
-      if (b && g_layer) ++g_frames;
-      if (b && g_layer && !skip) {
+      const int had_frame = b && g_layer;
+      if (had_frame) ++g_frames;
+      if (had_frame && !skip) {
         apply(b->buffer, b->width, b->height, fence, p.c, p.d);
         resized = g_size_changed;
         g_size_changed = 0;
@@ -704,8 +746,18 @@ static void serve(int fd) {
       // so a setter calling in from the panel's thread would race this one.
       int64_t want;
       pthread_mutex_lock(&g_lock);
-      want = g_hint_target_ns;
+      want = display_clamp_period_ns(
+          g_hint_target_ns,
+          display_refresh_period_ns(atomic_load_explicit(&g_display_rate, memory_order_relaxed)));
       pthread_mutex_unlock(&g_lock);
+      // Record active frame flow and retry any EAGAIN-deferred kDisplayRefresh once the socket drains.
+      pthread_mutex_lock(&g_client_lock);
+      if (had_frame) {
+        g_frame_times[g_frame_idx] = t0;
+        g_frame_idx = (g_frame_idx + 1) % kFlowFrames;
+      }
+      send_display_refresh_locked();
+      pthread_mutex_unlock(&g_client_lock);
       if (g_hint_session && want != g_hint_applied_ns && g_hint_update_target &&
           g_hint_update_target(g_hint_session, want) == 0)
         g_hint_applied_ns = want;
@@ -723,6 +775,9 @@ static void serve(int fd) {
   pthread_mutex_lock(&g_client_lock);
   g_client = -1;
   ++g_generation;
+  g_display_sent_ns = 0;
+  memset(g_frame_times, 0, sizeof g_frame_times);
+  g_frame_idx = 0;
   // Wake workers holding a duplicate of this socket before we close the connection.
   shutdown(fd, SHUT_RDWR);
   pthread_mutex_unlock(&g_client_lock);
@@ -1195,4 +1250,26 @@ JNIEXPORT jboolean JNICALL Java_dev_idroid_panel_DisplayLink_listeningNative(JNI
   }
   close(fd);
   return answers;
+}
+
+// Live presented refresh rate of the physical Android display (bounded by its active mode),
+// used to relax ADPF targets under thermal or power caps without reacting to idle LTPO dips.
+JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setDisplayRefreshRate(
+    JNIEnv* env, jclass cls, jint display_id, jfloat mode_hz, jfloat live_hz, jboolean capped) {
+  (void)env;
+  (void)cls;
+  pthread_mutex_lock(&g_client_lock);
+  int switched = 0;
+  const float hz = display_update_refresh_state(&g_display_state, display_id, mode_hz, live_hz,
+                                                capped ? 1 : 0, frames_flowing_locked(mono_ns()),
+                                                &switched);
+  if (switched) {
+    memset(g_frame_times, 0, sizeof g_frame_times);
+    g_frame_idx = 0;
+  }
+  if (display_refresh_period_ns(hz) > 0) {
+    atomic_store_explicit(&g_display_rate, hz, memory_order_relaxed);
+    send_display_refresh_locked();
+  }
+  pthread_mutex_unlock(&g_client_lock);
 }

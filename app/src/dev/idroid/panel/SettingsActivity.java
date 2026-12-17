@@ -104,9 +104,15 @@ public final class SettingsActivity extends Activity {
         }
     }
 
+    private final HostPrivilege.Listener privilegeListener = tier ->
+            runOnUiThread(() -> {
+                if (!isFinishing() && !isDestroyed() && page == Page.MAIN) render();
+            });
+
     @Override protected void onStart() {
         super.onStart();
         diagnostics.resume();
+        HostPrivilege.addListener(privilegeListener);
         if (Device.current(this) == Device.MAC) {
             if (displayManager == null) displayManager = getSystemService(DisplayManager.class);
             if (displayManager != null) {
@@ -144,6 +150,7 @@ public final class SettingsActivity extends Activity {
     }
 
     @Override protected void onStop() {
+        HostPrivilege.removeListener(privilegeListener);
         diagnostics.pause();
         if (displayManager != null) displayManager.unregisterDisplayListener(desktopDisplayListener);
         if (panelPrefs != null) panelPrefs.unregisterOnSharedPreferenceChangeListener(panelPrefListener);
@@ -370,6 +377,13 @@ public final class SettingsActivity extends Activity {
                         prefs.edit().putBoolean(MainActivity.NAV_BAR, checked).apply();
                         button.post(this::render);
                     });
+            boolean room = prefs.getBoolean(MainActivity.STATUS_ROOM, false);
+            ui.switchRow(g, getString(R.string.settings_status_room),
+                    getString(room ? R.string.settings_status_room_on : R.string.settings_status_room_off), room,
+                    (button, checked) -> {
+                        prefs.edit().putBoolean(MainActivity.STATUS_ROOM, checked).apply();
+                        button.post(this::render);
+                    });
         }
         if (current == Device.PAD) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
@@ -380,6 +394,17 @@ public final class SettingsActivity extends Activity {
                     (button, checked) -> {
                         prefs.edit().putBoolean(PanelView.PAD_ZOOM, checked).apply();
                         button.post(this::render);  // refresh the explanation (not inside the switch's own callback)
+                    });
+        }
+        if (current == Device.PHONE) {
+            android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
+            boolean on = prefs.getBoolean(MainActivity.AUDIO_EFFECTS, false);
+            ui.switchRow(g, getString(R.string.settings_audio_effects),
+                    getString(on ? R.string.settings_audio_effects_on
+                            : R.string.settings_audio_effects_off), on,
+                    (button, checked) -> {
+                        prefs.edit().putBoolean(MainActivity.AUDIO_EFFECTS, checked).apply();
+                        button.post(this::render);
                     });
         }
         if (current == Device.WATCH) {
@@ -402,7 +427,7 @@ public final class SettingsActivity extends Activity {
             PhoneDisplay display = Device.phoneDisplay(this, prefs.getInt(PhoneDisplay.WIDTH, 390),
                     prefs.getInt(PhoneDisplay.SCALE, 3));
             LinearLayout screen = group(getString(R.string.phone_display));
-            row(screen, getString(R.string.phone_zoom), getString(R.string.phone_points, display.points),
+            row(screen, getString(R.string.phone_zoom), pointsLabel(display.points),
                     v -> chooseDisplay(prefs, display, true));
             row(screen, getString(R.string.phone_quality), qualityLabel(display),
                     v -> chooseDisplay(prefs, display, false));
@@ -412,6 +437,21 @@ public final class SettingsActivity extends Activity {
                     getString(R.string.phone_pixel_perfect_detail),
                     prefs.getBoolean(PhoneDisplay.PIXEL_PERFECT, false),
                     (button, checked) -> prefs.edit().putBoolean(PhoneDisplay.PIXEL_PERFECT, checked).apply());
+            android.content.SharedPreferences islandPrefs = getSharedPreferences("panel", MODE_PRIVATE);
+            String cutoutLabel = getString(R.string.settings_island);
+            String[] cutouts = {getString(R.string.settings_island_off), getString(R.string.settings_island_island),
+                    getString(R.string.settings_island_notch)};
+            String[] cutoutStyles = {"off", "island", "notch"};
+            int cutoutNow = PanelView.cutoutStyle(islandPrefs);
+            LinearLayout cutoutGroup = group(null);
+            row(cutoutGroup, cutoutLabel, cutouts[cutoutNow], v -> {
+                ui.choose(cutoutLabel, cutouts, cutoutNow, which -> {
+                    if (which == cutoutNow) return;
+                    islandPrefs.edit().putString(PanelView.NOTCH_STYLE, cutoutStyles[which]).apply();
+                    render();
+                });
+            });
+            ui.footer(cutoutGroup, getString(R.string.settings_island_note));
         }
         g = group(getString(R.string.panel_brightness));
         android.widget.SeekBar brightness = new android.widget.SeekBar(this);
@@ -427,7 +467,10 @@ public final class SettingsActivity extends Activity {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
             ui.switchRow(g, getString(R.string.panel_guest), getString(R.string.panel_guest_detail),
                     prefs.getBoolean(WindowBrightness.GUEST, false),
-                    (button, checked) -> prefs.edit().putBoolean(WindowBrightness.GUEST, checked).apply());
+                    (button, checked) -> {
+                        prefs.edit().putBoolean(WindowBrightness.GUEST, checked).apply();
+                        MainActivity.refreshBrightnessFromPrefs();
+                    });
         }
         if (current == Device.MAC) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
@@ -513,6 +556,58 @@ public final class SettingsActivity extends Activity {
                         button.post(this::render);
                     });
         }
+        if (Device.current(this) == Device.PHONE && SileoBootstrap.available(
+                new java.io.File(getApplicationInfo().sourceDir), new java.io.File(Kernel.home(this), "root"))) {
+            android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
+            String key = SileoBootstrap.ENABLED + Device.current(this).model;
+            boolean sileoOn = prefs.getBoolean(key, false);
+            String tweaksKey = SileoBootstrap.TWEAKS_ENABLED + Device.current(this).model;
+            boolean tweaksOn = sileoOn && prefs.getBoolean(tweaksKey, false);
+            LinearLayout jbGroup = group(null);
+            ui.switchRow(jbGroup, getString(R.string.settings_sileo),
+                    getString(R.string.settings_sileo_detail), sileoOn,
+                    (button, checked) -> {
+                        if (!checked) {
+                            prefs.edit().putBoolean(key, false).putBoolean(tweaksKey, false).apply();
+                            button.post(this::render);
+                            return;
+                        }
+                        button.setChecked(false);
+                        Dialogs.builder(this)
+                                .setTitle(R.string.settings_sileo_confirm)
+                                .setMessage(R.string.settings_sileo_warning)
+                                .setNegativeButton(android.R.string.cancel, null)
+                                .setPositiveButton(R.string.settings_sileo_enable, (dialog, which) -> {
+                                    prefs.edit().putBoolean(key, true).apply();
+                                    render();
+                                }).show();
+                    });
+            if (sileoOn) {
+                ui.switchRow(jbGroup, getString(R.string.settings_tweaks),
+                        getString(R.string.settings_tweaks_detail), tweaksOn,
+                        (button, checked) -> {
+                            if (!checked) {
+                                prefs.edit().putBoolean(tweaksKey, false).apply();
+                                return;
+                            }
+                            button.setChecked(false);
+                            Dialogs.builder(this)
+                                    .setTitle(R.string.settings_tweaks_confirm)
+                                    .setMessage(R.string.settings_tweaks_warning)
+                                    .setNegativeButton(android.R.string.cancel, null)
+                                    .setPositiveButton(R.string.settings_tweaks_enable, (dialog, which) -> {
+                                        prefs.edit().putBoolean(tweaksKey, true).apply();
+                                        render();
+                                    }).show();
+                        });
+            }
+            ui.footer(jbGroup, Device.current(this).words(getString(R.string.display_next_boot)));
+        }
+        if (Device.current(this).ios()) {
+            LinearLayout priv = group(null);
+            ui.row(priv, getString(R.string.settings_privilege), privilegeStatusText(),
+                    R.string.settings_privilege_help, v -> choosePrivilegeMode());
+        }
         g = group(null);
         ui.switchRow(g, getString(R.string.settings_performance),
                 getString(R.string.settings_performance_detail), PerformanceOverlay.enabled(this),
@@ -548,6 +643,50 @@ public final class SettingsActivity extends Activity {
         String[] labels = AppLanguage.guestLabels(this);
         ui.choose(getString(R.string.settings_language_guest), labels, AppLanguage.guestSelected(this), which -> {
             AppLanguage.saveGuest(this, AppLanguage.TAGS[which]);
+            render();
+        });
+    }
+
+    private String privilegeModeLabel(HostPrivilege.Mode mode) {
+        switch (mode) {
+            case OFF: return getString(R.string.settings_priv_mode_off);
+            case SHIZUKU: return getString(R.string.settings_priv_mode_shizuku);
+            case ROOT: return getString(R.string.settings_priv_mode_root);
+            default: return getString(R.string.settings_priv_mode_auto);
+        }
+    }
+
+    private String privilegeStatusText() {
+        HostPrivilege.Mode mode = HostPrivilege.getMode(this);
+        if (mode == HostPrivilege.Mode.OFF) return getString(R.string.settings_priv_status_off);
+        switch (HostPrivilege.activeTier()) {
+            case DIRECT_ROOT:
+                return getString(R.string.settings_priv_status_root);
+            case SHIZUKU_ROOT:
+                return getString(R.string.settings_priv_status_shizuku_root);
+            case SHIZUKU_ADB:
+                return getString(R.string.settings_priv_status_shizuku_adb);
+            default:
+                return getString(R.string.settings_priv_status_waiting, privilegeModeLabel(mode));
+        }
+    }
+
+    private void choosePrivilegeMode() {
+        HostPrivilege.Mode[] modes = {
+                HostPrivilege.Mode.OFF,
+                HostPrivilege.Mode.AUTO,
+                HostPrivilege.Mode.SHIZUKU,
+                HostPrivilege.Mode.ROOT
+        };
+        String[] labels = new String[modes.length];
+        HostPrivilege.Mode cur = HostPrivilege.getMode(this);
+        int selected = 1;
+        for (int i = 0; i < modes.length; i++) {
+            labels[i] = privilegeModeLabel(modes[i]);
+            if (modes[i] == cur) selected = i;
+        }
+        ui.choose(getString(R.string.settings_privilege), labels, selected, which -> {
+            HostPrivilege.setMode(this, modes[which], true);
             render();
         });
     }
@@ -845,6 +984,12 @@ public final class SettingsActivity extends Activity {
         }, "delete system files").start();
     }
 
+    /** A width in points, and whether at 3× it is this screen's resolution. */
+    private String pointsLabel(int points) {
+        return getString(Device.phoneDisplay(this, points, 3).nativeFit()
+                ? R.string.phone_points_native : R.string.phone_points, points);
+    }
+
     /** A backing scale and its pixels; at 2× iOS has no status-bar layout, so the clock is not shown. */
     private String qualityLabel(PhoneDisplay mode) {
         if (mode.quality == PhoneDisplay.AUTO) return getString(R.string.phone_quality_auto);
@@ -859,7 +1004,7 @@ public final class SettingsActivity extends Activity {
         for (int i = 0; i < choices.length; i++) {
             int n = choices[i];
             if (n == (zoom ? current.points : current.quality)) checked = i;
-            labels[i] = zoom ? getString(R.string.phone_points, n)
+            labels[i] = zoom ? pointsLabel(n)
                     : qualityLabel(Device.phoneDisplay(this, current.points, n));
         }
         ui.choose(getString(zoom ? R.string.phone_zoom : R.string.phone_quality), labels, checked, which -> {
