@@ -408,7 +408,7 @@ int write_denied(const char* path, int fd, uid_t uid, gid_t gid) {
 int reopen_last_slot(int path, int flags) {
   pid_t parent = getpid();
   alignas(16) char stack[16384];
-  int pid = clone([](void* arg) -> int {
+  int pid = proc::clone_helper([](void* arg) -> int {
     if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != *static_cast<pid_t*>(arg)) return 1;
     for (;;) poll(nullptr, 0, -1);
   }, stack + sizeof stack, 0, &parent);
@@ -423,7 +423,7 @@ int reopen_last_slot(int path, int flags) {
   int result = open(link, flags);
   error = errno;
   kill(pid, SIGKILL);
-  while (waitpid(pid, nullptr, __WCLONE) < 0 && errno == EINTR) {}
+  while (proc::wait_helper(pid, nullptr) < 0 && errno == EINTR) {}
   errno = error;
   return result;
 }
@@ -608,12 +608,12 @@ int wait_open(ThreadHost* th, int child, int receiver) {
   pollfd event{receiver, POLLIN, 0};
   int status;
   for (;;) {
-    int result = waitpid(child, &status, __WCLONE | WNOHANG);
+    int result = proc::wait_helper(child, &status, true);
     if (result == child) return WIFEXITED(status) ? WEXITSTATUS(status) : EIO;
     if (result < 0 && errno != EINTR) return errno;
     if (guest_signal_has_pending(th)) {
       kill(child, SIGKILL);
-      while (waitpid(child, &status, __WCLONE) < 0 && errno == EINTR) {}
+      while (proc::wait_helper(child, &status) < 0 && errno == EINTR) {}
       return EINTR;
     }
     // Bound the gap if the signal arrived just before entering poll.
@@ -651,7 +651,7 @@ int locked_open(ThreadHost* th, const char* name, int flags, mode_t mode, int op
     constexpr size_t size = 64 * 1024;
     void* stack = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     child = stack == MAP_FAILED ? -1 :
-        clone(acquire_open, static_cast<char*>(stack) + size, 0, &request);
+        proc::clone_helper(acquire_open, static_cast<char*>(stack) + size, 0, &request);
     error = errno;
     if (stack != MAP_FAILED) munmap(stack, size);
     close(pair[1]);
@@ -994,10 +994,10 @@ void* map_file(void* addr, size_t len, int prot, int flags, int fd, off_t off) {
   MapRequest request{addr, len, prot, flags, mode, fd, ownership == MappingLock::Unknown, off, {}};
   snprintf(request.path, sizeof request.path, "/proc/self/fd/%d", fd);
   alignas(16) char stack[16384];
-  int pid = clone(map_reopened, stack + sizeof stack, CLONE_VM | CLONE_VFORK, &request);
+  int pid = proc::clone_helper(map_reopened, stack + sizeof stack, CLONE_VM | CLONE_VFORK, &request);
   if (pid < 0) return MAP_FAILED;
   int result;
-  do result = waitpid(pid, &status, __WCLONE); while (result < 0 && errno == EINTR);
+  do result = proc::wait_helper(pid, &status); while (result < 0 && errno == EINTR);
   if (result < 0) return MAP_FAILED;
   if (WIFEXITED(status) && !WEXITSTATUS(status)) return addr;  // always MAP_FIXED
   errno = WIFEXITED(status) ? WEXITSTATUS(status) : EIO;
@@ -1877,10 +1877,10 @@ Sys checked_truncate(const char* name, int64_t length) {
     // a private file table without dropping the caller's record locks.
     request.private_table = true;
     alignas(16) char stack[16384];
-    int pid = clone(run, stack + sizeof stack, CLONE_VM | CLONE_VFORK, &request);
+    int pid = proc::clone_helper(run, stack + sizeof stack, CLONE_VM | CLONE_VFORK, &request);
     if (pid < 0) return host(-1);
     int status, result;
-    do result = waitpid(pid, &status, __WCLONE); while (result < 0 && errno == EINTR);
+    do result = proc::wait_helper(pid, &status); while (result < 0 && errno == EINTR);
     if (result < 0) return host(-1);
     error = WIFEXITED(status) ? WEXITSTATUS(status) : EIO;
   }

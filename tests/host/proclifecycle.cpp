@@ -5,6 +5,7 @@
 // discarded guest-entry paths are removed by --gc-sections (scripts/test-host.sh).
 #include <pthread.h>
 #include <signal.h>
+#include <sys/file.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -14,6 +15,17 @@
 
 // No guest signal-entry wrapper is needed by these native host threads.
 namespace idroid {
+ThreadHost* current_thread() { return nullptr; }
+namespace threads {
+void kevent_request(bool) {}
+void workloop_request(uint64_t, int32_t) {}
+}
+namespace trap {
+bool necp_has_route_watch() { return false; }
+void necp_route_tick() {}
+void necp_route_event() {}
+bool icmp_poll_err_is_readable(int) { return false; }
+}
 bool test_autoreap;
 std::atomic<int> thread_error{0};
 std::atomic<int> thread_attempts{0};
@@ -25,7 +37,14 @@ namespace torch {
 void on_process_exit() {}
 void release_process(int32_t) {}
 }
-namespace memobj { void task_gone(int) {} }
+namespace fileport { void collect() {} }
+namespace vm {
+int map_anon(uint64_t*, uint64_t, uint64_t, uint32_t, int) { fatal("unexpected mapping"); }
+}
+namespace memobj {
+void task_gone(int) {}
+void note_region(uint64_t, uint64_t) { fatal("unexpected memory region"); }
+}
 // The dyld test calls task_info directly and never queries audit or VM statistics.
 namespace trap {
 AuditIdentity audit_identity_of_pid(int32_t) { fatal("unexpected audit query"); }
@@ -44,12 +63,18 @@ int create_host_thread(pthread_t* th, const pthread_attr_t* attr, void* (*fn)(vo
 // WNOHANG, no WNOWAIT: the stray path) with a chosen errno.
 std::atomic<int> g_waitid_fail_left{0};
 int g_waitid_fail_errno = 0;
+idroid::proc::Proc* publish_error;
 extern "C" int __real_waitid(idtype_t, id_t, siginfo_t*, int);
 extern "C" int __wrap_waitid(idtype_t type, id_t id, siginfo_t* si, int options) {
   if (type == P_PID && (options & WNOHANG) && !(options & WNOWAIT) && g_waitid_fail_left > 0) {
     g_waitid_fail_left--;
     errno = g_waitid_fail_errno;
     return -1;
+  }
+  if (publish_error && id == static_cast<id_t>(publish_error->host_pid)) {
+    publish_error->spawn_err = idroid::darwin::ENOENT_;
+    publish_error->spawn_state.store(2, std::memory_order_release);
+    publish_error = nullptr;
   }
   return __real_waitid(type, id, si, options);
 }
@@ -93,7 +118,7 @@ Child reserve_child(bool pending, int parent_slot = 0) {
     shm::Hold h(p::g->lock);
     c.slot = -1;
     for (int i = 1; i < p::kMaxProcs; ++i)
-      if (!p::g->procs[i].used) { c.slot = i; break; }
+      if (!p::g->procs[i].used && !p::g->procs[i].cleanup_pending) { c.slot = i; break; }
     check(c.slot >= 0, "free process slot");
     c.pid = p::g->next_pid++;
     c.task = ipc::task_create_for_spawn(c.pid, p::g->procs[parent_slot].task);
@@ -288,6 +313,72 @@ void killed_after_exit_report() {
   ipc::task_destroy(replacement, c.pid + 10000);
   refs(baseline_refs);
   puts("ok exit-report/SIGKILL, observer/reaper cleanup and task-slot reuse");
+}
+
+void loader_failure_and_terminate() {
+  for (bool dead : {true, false}) {
+    Child c = child(true, false);
+    if (dead) {
+      check(!::kill(c.host, SIGKILL), "exit without on_exit publication");
+      host_ended(c);
+    }
+    auto& proc = p::g->procs[c.slot];
+    publish_error = &proc;
+    check(p::await_suspended_image(proc, c.host, std::chrono::nanoseconds(0)) == d::ENOENT_,
+          "loader error published during waitid takes priority over death and deadline");
+    if (!dead) {
+      auto seq = p::self().child_events.load();
+      check(!p::terminate_process(c.pid) && p::self().child_events.load() != seq,
+            "proc_terminate wakes the parent observer");
+      host_ended(c);
+    }
+    close(c.go);
+    p::poll_children();
+    check(!proc.used && !proc.cleanup_pending, "failed image collected");
+  }
+  puts("ok concurrent loader error and proc_terminate wake");
+}
+
+// Start the real kevent threads only after the manual polling tests.
+// No child observer is running, so collection always precedes its exit report.
+void exit_knote() {
+  namespace k = idroid::kevent;
+  auto queue = k::kqueue_create();
+  check(!queue.err, "exit queue");
+  for (bool automatic : {false, true}) {
+    Child c = child(false, false, 6, 134);
+    // Darwin kevent64_s, EVFILT_PROC, EV_ADD | EV_RECEIPT, NOTE_EXIT | NOTE_EXITSTATUS.
+    struct Event {
+      uint64_t ident;
+      int16_t filter;
+      uint16_t flags;
+      uint32_t fflags;
+      int64_t data;
+      uint64_t udata, ext[2];
+    } watch{static_cast<uint64_t>(c.pid), -5, 0x41, 0x84000000u}, out{};
+    idroid::trap::Ctx ctx{};
+    int64_t timeout[2] = {3, 0};
+    uint64_t args[] = {queue.v0, reinterpret_cast<uint64_t>(&watch), 1,
+                       reinterpret_cast<uint64_t>(&out), 1, 0, reinterpret_cast<uint64_t>(timeout), 0};
+    auto added = k::kevent(ctx, 369, args);
+    check(!added.err && added.v0 == 1 && (out.flags & 0x4000) && !out.data, "exit watch registered");
+    byte(c.go, true); close(c.go);
+    host_ended(c);
+    int status = 0;
+    if (automatic) {
+      { shm::Hold lock(p::g->lock); p::g->procs[c.slot].auto_collect = true; }
+      p::poll_children();
+    } else {
+      check(!wait_guest(c.pid, 0, &status).err && status == 6, "wait-first SIGABRT");
+    }
+    check(!p::g->procs[c.slot].used, "collected before reading NOTE_EXITSTATUS");
+    args[1] = args[2] = 0;
+    auto note = k::kevent(ctx, 369, args);
+    check(!note.err && note.v0 == 1 && out.ident == watch.ident && (out.fflags & 0x80000000u) &&
+          out.data == 6, "actual NOTE_EXITSTATUS after collection");
+    check(!p::g->watches, "one-shot watch released");
+  }
+  puts("ok real NOTE_EXITSTATUS after wait-first and automatic collection");
 }
 
 void guest_abort() {
@@ -486,6 +577,156 @@ bool strays_empty() {
 bool host_reaped(pid_t host) {  // not even a zombie of ours any more
   siginfo_t si{};
   return waitid(P_PID, host, &si, WEXITED | WNOHANG | WNOWAIT) < 0 && errno == ECHILD;
+}
+
+// Stop the collector exactly between host collection and IPC teardown.
+void interrupted_cleanup(bool automatic) {
+  Child parent = reserve_child(false), grand = reserve_child(false, parent.slot);
+  int gate[2];
+  check(!pipe(gate), "cleanup gate");
+  parent.host = ::fork();
+  check(parent.host >= 0, "collector fork");
+  if (!parent.host) {
+    alarm(6);
+    p::g_self = parent.slot;
+    ipc::become_task(parent.task);
+    pid_t host = ::fork();
+    if (!host) _exit(0);
+    check(host > 0, "collected child fork");
+    {
+      shm::Hold lock(p::g->lock);
+      auto& proc = p::g->procs[grand.slot];
+      proc.host_pid = host;
+      proc.auto_collect = automatic;
+    }
+    grand.host = host;
+    host_ended(grand);
+    byte(gate[0], false);
+    int st;
+    if (automatic) p::poll_children();
+    else wait_guest(grand.pid, 0, &st);
+    _exit(1);
+  }
+  auto& proc = p::g->procs[grand.slot];
+  p::g->procs[parent.slot].host_pid = parent.host;
+  {
+    shm::Hold ipc_lock(ipc::g->lock);
+    byte(gate[1], true);
+    bool pending = false;
+    for (int i = 0; i < 2000 && !pending; ++i) {
+      usleep(1000);
+      shm::Hold lock(p::g->lock);
+      pending = !proc.used && proc.cleanup_pending;
+    }
+    check(pending, "host collected with task still pending");
+    check(!::kill(parent.host, SIGKILL), "interrupt collector");
+    host_ended(parent);
+  }
+  close(gate[0]); close(gate[1]);
+  int st;
+  check(!wait_guest(parent.pid, 0, &st).err && st == 9, "reap interrupted collector");
+  check(ipc::pid_of_task(grand.task) == grand.pid, "task still recoverable");
+  p::poll_children();
+  check(!proc.cleanup_pending && ipc::pid_of_task(grand.task) == -1, "pid 1 finished IPC without a second wait");
+  refs(baseline_refs);
+  puts("ok parent lost after host collection and before IPC teardown");
+}
+
+void orphaned_spawn(bool committed) {
+  Child parent = reserve_child(false), grand = reserve_child(!committed, parent.slot);
+  auto& proc = p::g->procs[grand.slot];
+  proc.suspended_spawn = true;
+  proc.suspend_count = 1;
+  int gate[2];
+  check(!pipe(gate), "suspended load gate");
+  parent.host = ::fork();
+  check(parent.host >= 0, "spawner fork");
+  if (!parent.host) {
+    pid_t host = ::fork();
+    if (!host) {
+      alarm(6);
+      byte(gate[0], false);
+      _exit(0);
+    }
+    check(host > 0, "suspended child fork");
+    shm::Hold lock(p::g->lock);
+    proc.host_pid = host;
+    if (committed) proc.spawn_state.store(1);
+  }
+  if (!parent.host) _exit(0);
+  p::g->procs[parent.slot].host_pid = parent.host;
+  int status;
+  check(!wait_guest(parent.pid, 0, &status).err && !status, "spawner died");
+  grand.host = proc.host_pid;
+  check(grand.host > 0, "host published");
+  p::poll_children();
+  if (committed) {
+    check(proc.used && proc.auto_collect && proc.suspend_count == 1, "committed suspension preserved");
+    byte(gate[1], true);
+  }
+  close(gate[0]); close(gate[1]);
+  for (int i = 0; i < 2000 && proc.used; ++i) { usleep(1000); p::poll_children(); }
+  check(!proc.used && proc.status == (committed ? 0 : 9) && host_reaped(grand.host),
+        "only the uncommitted suspended spawn is killed on adoption");
+  check(ipc::pid_of_task(grand.task) == -1, "adopted task released");
+  refs(baseline_refs);
+  puts("ok adoption observes suspended image commit boundary");
+}
+
+// Exercise the clone contract used by O_EXLOCK, including a helper blocked
+// on another open description when its owning process is killed.
+void orphaned_helper() {
+  char name[64] = "/tmp/idroid-flock-XXXXXX";
+  int fd = mkstemp(name), ready[2];
+  if (fd < 0) {
+    strcpy(name, "/data/local/tmp/idroid-flock-XXXXXX");
+    fd = mkstemp(name);
+  }
+  if (fd >= 0) unlink(name);
+  check(fd >= 0 && !flock(fd, LOCK_EX) && !pipe(ready), "exclusive file lock");
+  Child owner = reserve_child(false);
+  owner.host = ::fork();
+  check(owner.host >= 0, "helper owner fork");
+  if (!owner.host) {
+    alarm(6);
+    p::g_self = owner.slot;
+    alignas(16) char stack[65536];
+    int status;
+    int normal = p::clone_helper([](void*) { return 7; }, stack + sizeof stack, 0, nullptr);
+    check(normal > 0 && p::wait_helper(normal, &status) == normal && WEXITSTATUS(status) == 7,
+          "ordinary helper status");
+    int args[] = {fd, ready[1], getpid()};
+    int pid = p::clone_helper([](void* arg) {
+      auto* args = static_cast<int*>(arg);
+      alarm(6);
+      if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != args[2]) return 1;
+      char path[64];
+      snprintf(path, sizeof path, "/proc/self/fd/%d", args[0]);
+      int other = open(path, O_RDWR);
+      if (other < 0 || !flock(other, LOCK_EX | LOCK_NB) || errno != EWOULDBLOCK) return 1;
+      byte(args[1], true);
+      return flock(other, LOCK_EX);
+    }, stack + sizeof stack, 0, args);
+    check(pid > 0, "lock helper clone");
+    p::wait_helper(pid, &status);
+    _exit(1);
+  }
+  p::g->procs[owner.slot].host_pid = owner.host;
+  close(ready[1]); byte(ready[0], false); close(ready[0]);
+  pid_t helper;
+  {
+    shm::Hold lock(p::g->lock);
+    check(p::g->helpers && !p::g->helpers->next, "only blocked helper registered");
+    helper = p::g->helpers->host;
+  }
+  check(helper > 0 && !::kill(owner.host, SIGKILL), "kill locked opener");
+  int st;
+  check(!wait_guest(owner.pid, 0, &st).err && st == 9, "locked opener collected");
+  for (int i = 0; i < 2000 && p::g->helpers; ++i) { usleep(1000); p::poll_children(); }
+  check(!p::g->helpers && host_reaped(helper), "subreaper collected blocked clone helper");
+  close(fd);
+  refs(baseline_refs);
+  puts("ok adopted locked-open helper collected");
 }
 
 // Scenario A: the parent reserved a slot and IPC task, then died before fork_guest().
@@ -732,6 +973,7 @@ void q1_stray_waitid_errors() {
 }  // namespace
 
 int main(int argc, char** argv) {
+  setvbuf(stdout, nullptr, _IOLBF, 0);
   alarm(30);
   idroid::log_init();
   shm::init(); p::init_first(1); ipc::init(1);
@@ -758,8 +1000,21 @@ int main(int argc, char** argv) {
   // Manual polls must not race an observer thread: run them before any test starts one
   // (the observer, once started, runs for the rest of the process).
   if (!strcmp(group, "all") || !strcmp(group, "q1")) {
+    loader_failure_and_terminate();
+    interrupted_cleanup(false); interrupted_cleanup(true);
+    orphaned_spawn(false); orphaned_spawn(true);
+    orphaned_helper();
     q1_no_fork(); suspended_timeout(); q1_late_child(false);
     q1_stray_overflow(); q1_stray_waitid_errors();
+  }
+  if (!strcmp(group, "all") || !strcmp(group, "note")) {
+    // Isolate the permanent kevent threads and their thread creation counts.
+    fflush(stdout);
+    pid_t pid = ::fork();
+    check(pid >= 0, "fork note test");
+    if (!pid) { alarm(10); exit_knote(); fflush(stdout); _exit(0); }
+    int status;
+    check(waitpid(pid, &status, 0) == pid && !status, "exit knote test");
   }
   if (!strcmp(group, "all") || !strcmp(group, "reap")) background_and_orphan_cleanup();
   if (!strcmp(group, "all") || !strcmp(group, "q1")) q1_late_child(true);

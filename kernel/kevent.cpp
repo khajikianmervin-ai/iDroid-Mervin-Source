@@ -84,6 +84,7 @@ struct Knote {
   uint64_t edge_token;
   uint32_t sock_state;  // EVFILT_SOCK: last observed connection and half-close flags
   bool wl_woken;     // workloop sync waiter: SYNC_WAKE arrived
+  proc::ExitWatch* exit_watch;
   uint32_t p_execs, p_forks;  // EVFILT_PROC: the target's counters when last seen
   uint32_t p_pending;         // EVFILT_PROC: NOTE_* bits not yet delivered
   int32_t p_status;           // its exit status
@@ -631,6 +632,7 @@ void attach_knote(int i, int kq) {
 void detach_knote(int i) {
   Knote& k = g_knotes[i];
   if (!k.used) return;
+  if (k.exit_watch) proc::unwatch_exit(k.exit_watch);
   timer_list_remove(i);
   uint16_t prev = k.kq_prev, next = k.kq_next;
   if (prev) g_knotes[prev - 1].kq_next = next;
@@ -799,14 +801,13 @@ void proc_check(int i) {
   Knote& k = g_knotes[i];
   uint32_t execs, forks;
   bool exited;
-  int32_t status;
+  int32_t status = k.p_status;
   uint32_t notes = 0;
-  if (proc::event_state(static_cast<int32_t>(k.kev.ident), &execs, &forks, &exited, &status)) {
+  if (proc::event_state(static_cast<int32_t>(k.kev.ident), &execs, &forks, &exited, &status, &k.exit_watch)) {
     if (execs != k.p_execs) { notes |= NOTE_EXEC; k.p_execs = execs; }
     if (forks != k.p_forks) { notes |= NOTE_FORK; k.p_forks = forks; }
   } else {
     exited = true;  // reaped meanwhile
-    status = k.p_status;
   }
   if (exited && !(k.p_pending & NOTE_EXIT) && !(k.kev.flags & EV_EOF)) { notes |= NOTE_EXIT; k.p_status = status; }
   notes &= (k.kev.fflags | NOTE_EXIT);  // exit is always reported
@@ -1101,7 +1102,7 @@ int apply(int kq, const Kev& c) {
         uint32_t execs, forks;
         bool exited;
         int32_t status;
-        if (!proc::event_state(static_cast<int32_t>(c.ident), &execs, &forks, &exited, &status)) {
+        if (!proc::event_state(static_cast<int32_t>(c.ident), &execs, &forks, &exited, &status, &k.exit_watch)) {
           detach_knote(i);
           return d::ESRCH_;
         }

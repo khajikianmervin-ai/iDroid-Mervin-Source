@@ -17,6 +17,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <sched.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/sysinfo.h>
@@ -50,6 +51,12 @@ extern char g_exe_path[1024];
 }
 
 namespace idroid::proc {
+// A knote lives in its owner's private address space. Keep its last status
+// in shared memory so collection in another process can precede delivery.
+struct ExitWatch {
+  ExitWatch* next;
+  int32_t owner, target, status;
+};
 const char* g_guest_env[16];
 bool g_guest_env_all[16];
 int g_nguest_env = 0;
@@ -112,6 +119,8 @@ struct Proc {
   DyldInfo dyld;
   bool used;
   bool exited;
+  bool cleanup_pending;  // collected, invisible to lookup, slot reserved until task_destroy returns
+  bool suspended_spawn;  // distinguish image startup from setpgid-only publication
   bool auto_collect;              // adopted orphan or abandoned spawn, never a guest wait target
   bool exit_reported;             // on_exit ran; host death is confirmed separately by the parent
   int32_t pid;
@@ -160,8 +169,17 @@ constexpr int kMaxTweakDaemons = 64;
 constexpr uint32_t kTweakDaemonCrashes = 3;
 constexpr int kStrays = 16;
 
+struct Helper {
+  Helper* next;
+  int owner_slot;
+  int32_t owner;
+  pid_t host;
+};
+
 struct Table {
+  Helper* helpers;
   bool subreaper;
+  ExitWatch* watches;
   Transfers transfers;
   shm::Lock lock;
   std::atomic<uint32_t> events;  // bumped on every exec, fork and exit (EVFILT_PROC)
@@ -225,6 +243,32 @@ int take_task(Proc& p) {
   return p.task;
 }
 
+// Under the process lock. Preserve the result for existing watches only.
+// The owner can itself die without closing its kqueues.
+void retire(Proc& p) {
+  for (auto** link = &g->watches; *link;) {
+    ExitWatch* w = *link;
+    if (w->owner == p.pid) {
+      *link = w->next;
+      shm::free(w);
+      continue;
+    }
+    if (w->target == p.pid) w->status = p.status;
+    link = &w->next;
+  }
+  p.cleanup_pending = !p.task_gone;
+  p.used = false;
+}
+
+void finish_cleanup(int slot, int task, int32_t pid) {
+  ipc::task_destroy(task, pid);
+  shm::Hold h(g->lock);
+  Proc& p = g->procs[slot];
+  if (p.pid != pid) return;
+  p.task_gone = true;
+  p.cleanup_pending = false;
+}
+
 // A failed fork (host == 0), or a child reaped after a failed spawn. A watcher
 // or a concurrent wait4 may already have retired the task or the process.
 void discard_child(int pslot, int slot, int32_t pid, pid_t host) {
@@ -234,10 +278,10 @@ void discard_child(int pslot, int slot, int32_t pid, pid_t host) {
     Proc& p = g->procs[pslot];
     if (!p.used || p.pid != pid || p.host_pid != host || p.task != slot) return;
     p.exited = true;
-    p.used = false;
-    task = take_task(p);
+    retire(p);
+    task = p.cleanup_pending ? p.task : -1;
   }
-  if (task >= 0) ipc::task_destroy(task, pid);
+  if (task >= 0) finish_cleanup(pslot, task, pid);
   shm::wake_all(&self().child_events);
   shm::wake_all(&g->events);
 }
@@ -518,10 +562,77 @@ Transfers& transfers() { return g->transfers; }
 
 std::atomic<uint32_t>* events_word() { return g ? &g->events : nullptr; }
 
-bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, int32_t* status) {
+// Called with the process lock held.
+static void remove_helper(Helper** link) {
+  Helper* h = *link;
+  *link = h->next;
+  shm::free(h);
+}
+
+int clone_helper(int (*fn)(void*), void* stack, int flags, void* arg) {
+  if (!g || !g->subreaper || g_self == 0) return clone(fn, stack, flags, arg);
+  Helper* h = shm::make<Helper>();
+  {
+    shm::Hold lock(g->lock);
+    *h = {g->helpers, g_self, self().pid, 0};
+    g->helpers = h;
+  }
+  // Publish before either side returns from clone. Never hold the process
+  // lock across CLONE_VFORK or the operation the helper performs.
+  int pid = clone(fn, stack, flags | CLONE_PARENT_SETTID, arg, &h->host);
+  if (pid < 0) {
+    int error = errno;
+    {
+      shm::Hold lock(g->lock);
+      for (auto** link = &g->helpers; *link; link = &(*link)->next)
+        if (*link == h) { remove_helper(link); break; }
+    }
+    errno = error;
+  }
+  return pid;
+}
+
+int wait_helper(int pid, int* status, bool nohang) {
+  if (!g || !g->subreaper || g_self == 0)
+    return waitpid(pid, status, __WCLONE | (nohang ? WNOHANG : 0));
+  if (!nohang) {
+    siginfo_t info{};
+    if (waitid(P_PID, pid, &info, __WCLONE | WEXITED | WNOWAIT)) return -1;
+  }
+  // Consume and unlink together so an adopted helper cannot be mistaken
+  // for an unrelated guest that later reuses its host PID.
+  shm::Hold lock(g->lock);
+  int result = waitpid(pid, status, __WCLONE | WNOHANG);
+  if (result == pid || (result < 0 && errno == ECHILD)) {
+    for (auto** link = &g->helpers; *link; link = &(*link)->next)
+      if ((*link)->owner == self().pid && (*link)->host == pid) { remove_helper(link); break; }
+  }
+  return result;
+}
+
+void unwatch_exit(ExitWatch* watch) {
+  shm::Hold h(g->lock);
+  for (auto** link = &g->watches; *link; link = &(*link)->next) {
+    if (*link != watch) continue;
+    *link = watch->next;
+    shm::free(watch);
+    return;
+  }
+}
+
+bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, int32_t* status,
+                 ExitWatch** watch) {
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
-  if (!p) return false;
+  if (!p) {
+    if (watch && *watch) *status = (*watch)->status;
+    return false;
+  }
+  if (watch && !*watch) {
+    *watch = shm::make<ExitWatch>();
+    **watch = {g->watches, self().pid, pid, p->status};
+    g->watches = *watch;
+  }
   *execs = p->execs;
   *forks = p->forks;
   *exited = p->exited;
@@ -1272,7 +1383,7 @@ void shed_under_pressure() {
 static bool poll_children(bool* exiting = nullptr) {
   struct Child { int slot; pid_t host; int32_t pid; bool detached; };
   static thread_local Child kids[kMaxProcs];
-  struct Retired { int task; int32_t pid; };
+  struct Retired { int slot, task; int32_t pid; };
   static thread_local Retired retired[kMaxProcs];
   struct Stray { int idx; int32_t host; };
   Stray strays[kStrays];
@@ -1284,6 +1395,23 @@ static bool poll_children(bool* exiting = nullptr) {
   const bool collect = g_self == 0 && !collecting.exchange(true, std::memory_order_acquire);
   {
     shm::Hold h(g->lock);
+    if (g_self == 0) {
+      for (auto** link = &g->helpers; *link;) {
+        Helper& helper = **link;
+        const Proc& owner = g->procs[helper.owner_slot];
+        if (!owner.used || owner.pid != helper.owner || owner.exited) {
+          // Reparenting can change a clone child's exit signal to SIGCHLD.
+          // __WALL accepts both kinds, always by exact host PID.
+          int result = helper.host ? waitpid(helper.host, nullptr, __WALL | WNOHANG) : 0;
+          if (result == helper.host || (result < 0 && errno == ECHILD)) {
+            remove_helper(link);
+            continue;
+          }
+          running = true;
+        }
+        link = &helper.next;
+      }
+    }
     if (g_self == 0)
       for (int i = 0; i < kStrays; ++i) {
         if (!g->strays[i]) continue;
@@ -1292,7 +1420,16 @@ static bool poll_children(bool* exiting = nullptr) {
       }
     for (int k = 1; k < kMaxProcs; ++k) {
       Proc& p = g->procs[k];
-      if (!p.used) continue;
+      if (!p.used) {
+        // A parent can die after consuming wait status but before entering
+        // IPC. The host PID may already be reused. Never wait on it again.
+        if (g_self == 0 && p.cleanup_pending) {
+          const Proc& owner = g->procs[p.parent_slot];
+          if (!owner.used || owner.pid != p.ppid || owner.exited)
+            retired[nretired++] = {k, p.task, p.pid};
+        }
+        continue;
+      }
       // One pass even in launchd. A reused slot no longer names the original parent.
       if (g_self == 0 && p.parent_slot != 0) {
         const Proc& parent = g->procs[p.parent_slot];
@@ -1301,10 +1438,16 @@ static bool poll_children(bool* exiting = nullptr) {
             // The parent died between reserving this slot and publishing a host child.
             // Retire it; a real child that arrives later fails its claim (see above).
             p.exited = true;
-            p.used = false;
-            int t = take_task(p);
-            if (t >= 0) retired[nretired++] = {t, p.pid};
+            retire(p);
+            if (p.cleanup_pending) retired[nretired++] = {k, p.task, p.pid};
             continue;
+          }
+          // No caller survives to resume an uncommitted suspended
+          // image or enforce its deadline. A committed suspension belongs
+          // to the guest, even if its original parent is gone.
+          if (p.spawn_pending && p.suspended_spawn && !p.exited) {
+            ::kill(p.host_pid, SIGKILL);
+            if (exiting) *exiting = true;
           }
           p.ppid = self().pid;
           p.parent_slot = 0;
@@ -1321,7 +1464,7 @@ static bool poll_children(bool* exiting = nullptr) {
       kids[n++] = {k, p.host_pid, p.pid, p.auto_collect && !g->subreaper && g_self == 0};
     }
   }
-  for (int i = 0; i < nretired; ++i) ipc::task_destroy(retired[i].task, retired[i].pid);
+  for (int i = 0; i < nretired; ++i) finish_cleanup(retired[i].slot, retired[i].task, retired[i].pid);
   if (nretired) shm::wake_all(&g->events);
   bool freed = false;
   for (int i = 0; i < nstrays; ++i) {
@@ -1372,36 +1515,32 @@ static bool poll_children(bool* exiting = nullptr) {
           running = true;
           continue;
         }
-        p.used = false;
         newly_exited = true;
-      } else if (!p.exited) {
+      }
+      if (!p.exited) {
         // It ended without saying so: by a signal of the host's (the guest's own faults and
         // exits are reported by the process itself).
-        if (!p.exit_reported)
+        if (!p.exit_reported && !p.auto_collect)
           logf("ikernel: pid %d (%s, host %d) ended without notice: %s %d", p.pid, p.path, kids[i].host,
                si.si_code == CLD_EXITED ? "exit status" : "host signal", si.si_status);
         // A guest abort reports SIGABRT before the host calls _exit(134).
         // Only a real host signal supersedes an already reported guest status.
-        if (si.si_code != CLD_EXITED)
+        if (!gone && si.si_code != CLD_EXITED)
           p.status = linux_signal_to_darwin(si.si_status) & 0x7f;
         else if (!p.exit_reported)
           p.status = (si.si_status & 0xff) << 8;
         p.exited = true;
-        __atomic_store_n(&self().child_exited, 1, __ATOMIC_RELEASE);
+        if (!p.auto_collect) __atomic_store_n(&self().child_exited, 1, __ATOMIC_RELEASE);
         newly_exited = true;
       }
+      if (p.auto_collect) retire(p);
       if (!p.auto_collect && !p.sigchld_posted) {
         p.sigchld_posted = true;
         posted = true;
       }
       if (!p.task_gone) { task = p.task; dead_pid = p.pid; }
     }
-    if (task >= 0) {
-      ipc::task_destroy(task, dead_pid);
-      shm::Hold h(g->lock);
-      Proc& p = g->procs[kids[i].slot];
-      if (p.used && p.pid == dead_pid) p.task_gone = true;
-    }
+    if (task >= 0) finish_cleanup(kids[i].slot, task, dead_pid);
     if (posted) post_signal(self_pid(), 20 /*SIGCHLD*/);
     if (newly_exited) {
       torch::release_process(kids[i].host);
@@ -1465,10 +1604,12 @@ int await_suspended_image(Proc& child, pid_t host, std::chrono::nanoseconds time
     }
     siginfo_t si{};
     int wr = waitid(P_PID, static_cast<id_t>(host), &si, WEXITED | WNOHANG | WNOWAIT);
-    if ((wr == 0 && si.si_pid) || (wr < 0 && errno == ECHILD)) break;
+    bool dead = (wr == 0 && si.si_pid) || (wr < 0 && errno == ECHILD);
     auto remaining = duration_cast<nanoseconds>(deadline - steady_clock::now());
-    if (remaining <= nanoseconds::zero()) {
-      if (child.spawn_state.load(std::memory_order_acquire) == 1) return 0;
+    if (dead || remaining <= nanoseconds::zero()) {
+      // Publication can race both waitid and the last deadline check.
+      if (child.spawn_state.load(std::memory_order_acquire) != 0) continue;
+      if (dead) break;
       error = d::ETIMEDOUT_;
       ::kill(host, SIGKILL);
       break;
@@ -1684,7 +1825,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     shm::Hold h(g->lock);
     pslot = -1;
     for (int k = 0; k < kMaxProcs; ++k)
-      if (!g->procs[k].used) { pslot = k; break; }
+      if (!g->procs[k].used && !g->procs[k].cleanup_pending) { pslot = k; break; }
     if (pslot < 0) return trap::Sys::fail(d::EAGAIN_);
     pid = g->next_pid++;
     slot = ipc::task_create_for_spawn(pid, self().task);
@@ -1714,7 +1855,8 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     shm::wake_all(&g->events);
     p.task = slot;
     p.suspend_count = (flags & 0x80) ? 1 : 0;  // POSIX_SPAWN_START_SUSPENDED
-    p.spawn_pending = (flags & 0x80) || want_setpgroup;
+    p.suspended_spawn = (flags & 0x80) != 0;
+    p.spawn_pending = p.suspended_spawn || want_setpgroup;
     snprintf(p.path, sizeof p.path, "%s", spawn_path);
     set_comm(p, spawn_path);
   }
@@ -1909,7 +2051,7 @@ trap::Sys fork() {
   {
     shm::Hold h(g->lock);
     for (int k = 0; k < kMaxProcs; ++k)
-      if (!g->procs[k].used) { pslot = k; break; }
+      if (!g->procs[k].used && !g->procs[k].cleanup_pending) { pslot = k; break; }
     if (pslot < 0) return trap::Sys::fail(d::EAGAIN_);
     pid = g->next_pid++;
     slot = ipc::task_create_for_spawn(pid, self().task, /*inherit_vm=*/true);
@@ -2554,6 +2696,7 @@ trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread)
     uint32_t ev = self().child_events.load(std::memory_order_acquire);
     bool live = false, exiting = false, posted = false;
     pid_t wait_host = 0;
+    int slot = -1;
     int task = -1;
     int32_t pid = 0;
     pid_t host = 0;
@@ -2593,16 +2736,18 @@ trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread)
           st = wait_status_to_darwin(st);
         if (WIFEXITED(st) || WIFSIGNALED(st)) {
           p.exited = true;
-          p.used = false;
+          p.status = st;
           posted = !p.sigchld_posted;
-          task = take_task(p);
+          slot = static_cast<int>(&p - g->procs);
+          retire(p);
+          if (p.cleanup_pending) task = p.task;
         }
         break;
       }
     }
     if (pid) {
       if (posted) post_signal(self_pid(), 20 /*SIGCHLD*/);
-      if (task >= 0) ipc::task_destroy(task, pid);
+      if (task >= 0) finish_cleanup(slot, task, pid);
       if (WIFEXITED(st) || WIFSIGNALED(st)) {
         torch::release_process(host);
         shm::wake_all(&self().child_events);
@@ -2661,22 +2806,9 @@ trap::Sys wait4(trap::Ctx& c, const uint64_t* a) {
   }
 }
 
-// The action of XNU's proc_terminate(pid, &sig): it sends the chosen signal and its caller
-// (launchd) then waits for the process to exit; libproc takes the signal from proc_info's
-// return value. iDroid has no memorystatus dirty state, so use the clean-process SIGKILL
-// path that launchd takes for the loginwindow prelogin jobs.
-int terminate_process(int32_t gpid) {
-  pid_t hpid;
-  {
-    shm::Hold h(g->lock);
-    Proc* p = by_pid(gpid);
-    if (!p || p->exited || p->host_pid <= 0) return d::ESRCH_;
-    hpid = p->host_pid;
-  }
-  if (::kill(hpid, SIGKILL) != 0) return d::err(errno);
-  // The same completion as kill's SIGKILL: its parent looks for dead children when the
-  // process events change, so wait briefly for the host side to become a zombie and wake
-  // the waiters.
+// Give SIGKILL a short chance to take effect, then wake the observer
+// that confirms host death. The target may have been reaped meanwhile.
+static void wake_after_kill(int32_t gpid, pid_t hpid) {
   for (int i = 0; i < 50; ++i) {
     char path[40], buf[128];
     snprintf(path, sizeof path, "/proc/%d/stat", hpid);
@@ -2690,7 +2822,25 @@ int terminate_process(int32_t gpid) {
     if (paren && (paren[2] == 'Z' || paren[2] == 'X')) break;
     usleep(2000);
   }
-  shm::wake_all(&g->events);
+  shm::Hold h(g->lock);
+  Proc* victim = by_pid(gpid);
+  if (victim && victim->host_pid == hpid) wake_parent(*victim);
+}
+
+// The action of XNU's proc_terminate(pid, &sig): it sends the chosen signal and its caller
+// (launchd) then waits for the process to exit; libproc takes the signal from proc_info's
+// return value. iDroid has no memorystatus dirty state, so use the clean-process SIGKILL
+// path that launchd takes for the loginwindow prelogin jobs.
+int terminate_process(int32_t gpid) {
+  pid_t hpid;
+  {
+    shm::Hold h(g->lock);
+    Proc* p = by_pid(gpid);
+    if (!p || p->exited || p->host_pid <= 0) return d::ESRCH_;
+    hpid = p->host_pid;
+  }
+  if (::kill(hpid, SIGKILL) != 0) return d::err(errno);
+  wake_after_kill(gpid, hpid);
   return 0;
 }
 
@@ -2768,26 +2918,7 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
     return trap::Sys::ok();
   }
   if (::kill(hpid, sig) != 0) return trap::Sys::fail(d::err(errno));
-  if (sig == SIGKILL) {
-    // Its parent looks for dead children when the process events change: tell it once
-    // the process is gone (a moment; not waited for longer).
-    for (int i = 0; i < 50; ++i) {
-      char path[40], buf[128];
-      snprintf(path, sizeof path, "/proc/%d/stat", hpid);
-      int fd = open(path, O_RDONLY | O_CLOEXEC);
-      if (fd < 0) break;
-      ssize_t n = read(fd, buf, sizeof buf - 1);
-      close(fd);
-      if (n <= 0) break;
-      buf[n] = 0;
-      const char* paren = strrchr(buf, ')');
-      if (paren && (paren[2] == 'Z' || paren[2] == 'X')) break;
-      usleep(2000);
-    }
-    shm::Hold h(g->lock);
-    Proc* victim = by_pid(gpid);
-    if (victim && victim->host_pid == hpid) wake_parent(*victim);
-  }
+  if (sig == SIGKILL) wake_after_kill(gpid, hpid);
   return trap::Sys::ok();
 }
 

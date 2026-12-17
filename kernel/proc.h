@@ -17,6 +17,11 @@ namespace idroid::proc {
 void init_first(int32_t pid);
 int32_t self_pid();
 
+// Private file-table helpers have no guest PID. Pair every successful
+// clone_helper with wait_helper so pid 1 can collect abandoned helpers.
+int clone_helper(int (*fn)(void*), void* stack, int flags, void* arg);
+int wait_helper(int pid, int* status, bool nohang = false);
+
 // A kernel object shared by every process, created in the first one (names are fixed in
 // proc.cpp: "personas").
 void* shared_slot(const char* name, size_t size);
@@ -24,7 +29,12 @@ void* shared_slot(const char* name, size_t size);
 // EVFILT_PROC: a shared word bumped (and futex-woken) on every exec, fork and exit, and a
 // process's counters. False if there is no such process.
 std::atomic<uint32_t>* events_word();
-bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, int32_t* status);
+struct ExitWatch;
+void unwatch_exit(ExitWatch* watch);
+// A knote passes a null handle at registration and keeps the resulting
+// handle until detach. After collection, false still returns its exit status.
+bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, int32_t* status,
+                 ExitWatch** watch = nullptr);
 
 // EVFILT_SIGNAL: a signal posted to guest process `pid`, counted per signal number so a
 // watching kevent gets it whether the signal is masked, ignored or handled. Only counted
