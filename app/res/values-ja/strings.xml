@@ -322,10 +322,12 @@
     <string name="running_title">iOS を実行中</string>
     <string name="running_text">通知やタイマーが動作し続けるよう、バックグラウンドで実行を維持しています。</string>
     <string name="settings_sileo">Sileo と rootless ブートストラップ</string>
-    <string name="settings_sileo_detail">/var/jb に Procursus CLI ツール、dpkg/apt、Sileo を導入</string>
+    <string name="settings_sileo_detail">Procursus CLI ツール、dpkg/apt、Sileo をダウンロードして /var/jb に導入</string>
     <string name="settings_sileo_confirm">Sileo を有効にしますか？</string>
     <string name="settings_sileo_enable">有効にする</string>
-    <string name="settings_sileo_warning">学習目的でのみご利用ください。Sileo は初期設定では無効です。有効にした後の初回起動時に Sileo と Procursus をインストールします。再度有効にすると既存の環境を使用し、削除したパッケージは復元しません。スクリプトの実行やゲストのファイルの変更が可能なため、信頼できるパッケージのみをインストールしてください。\n\n拡張機能の注入には別のスイッチとインジェクターの導入が必要です。Sileo を無効にしても、インストール済みのパッケージとアイコンは残ります。</string>
+    <string name="settings_sileo_warning">学習目的でのみご利用ください。Sileo は初期設定では無効です。Sileo と Procursus ブートストラップは iDroid の一部ではありません。有効にすると、それぞれのプロジェクト（github.com/Sileo と apt.procurs.us）からダウンロードし（約 23 MB、各自のライセンスで提供）、次回の起動時にインストールします。再度有効にすると既存の環境を使用し、削除したパッケージは復元しません。スクリプトの実行やゲストのファイルの変更が可能なため、信頼できるパッケージのみをインストールしてください。\n\n拡張機能の注入には別のスイッチとインジェクターの導入が必要です。Sileo を無効にしても、インストール済みのパッケージとアイコンは残ります。</string>
+    <string name="settings_sileo_downloading">Sileo と Procursus ブートストラップをダウンロード中… %1$d%%</string>
+    <string name="settings_sileo_download_failed">Sileo と Procursus ブートストラップをダウンロードできませんでした。Sileo は無効のままです。\n\n%1$s</string>
     <string name="settings_tweaks">Tweak インジェクションを有効化</string>
     <string name="settings_tweaks_detail">次回起動時に導入済みの Tweak を SpringBoard とゲストアプリへ読み込む</string>
     <string name="settings_tweaks_confirm">Tweak インジェクションを有効にしますか？</string>
