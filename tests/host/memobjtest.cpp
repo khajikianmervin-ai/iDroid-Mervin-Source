@@ -13,6 +13,7 @@
 #include <setjmp.h>
 #include <signal.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <ucontext.h>
 #include <unistd.h>
@@ -77,7 +78,8 @@ int host_pids(int32_t* out, int cap) {
 
 namespace ipc {
 static std::atomic<int> g_self_task{1};
-static uint64_t g_port_entry[1024];
+static constexpr uint32_t kPortCap = 8192;
+static uint64_t g_port_entry[kPortCap];
 static std::atomic<uint32_t> g_next_port{1};
 
 int current_task() { return g_self_task.load(std::memory_order_relaxed); }
@@ -86,18 +88,18 @@ int32_t pid_of_task(int task) { return task > 0 ? static_cast<int32_t>(getpid())
 uint32_t kobject_port(mig::Kobj kind, uint64_t data) {
   (void)kind;
   uint32_t p = g_next_port.fetch_add(1, std::memory_order_relaxed);
-  if (p < 1024) g_port_entry[p] = data;
+  if (p < kPortCap) g_port_entry[p] = data;
   return p;
 }
 
 mig::Kobj kobject_of(uint32_t name, uint64_t* data) {
-  if (name == 0 || name >= 1024 || g_port_entry[name] == 0) return mig::Kobj::kNone;
+  if (name == 0 || name >= kPortCap || g_port_entry[name] == 0) return mig::Kobj::kNone;
   if (data) *data = g_port_entry[name];
   return mig::Kobj::kMemEntry;
 }
 
 int port_deallocate(uint32_t name) {
-  if (name > 0 && name < 1024 && g_port_entry[name]) {
+  if (name > 0 && name < kPortCap && g_port_entry[name]) {
     uint64_t idx = g_port_entry[name];
     g_port_entry[name] = 0;
     memobj::port_gone(idx);
@@ -241,6 +243,34 @@ static void* race_reader_thread(void* arg) {
   return nullptr;
 }
 
+static int count_mem_files(const char* dir) {
+  DIR* d = opendir(dir);
+  if (!d) return -1;
+  int n = 0;
+  struct dirent* de;
+  while ((de = readdir(d)) != nullptr) {
+    if (strncmp(de->d_name, "mem-", 4) == 0) ++n;
+  }
+  closedir(d);
+  return n;
+}
+
+static uint64_t read_vm_size_bytes() {
+  FILE* f = fopen("/proc/self/status", "re");
+  if (!f) return 0;
+  char line[256];
+  uint64_t kb = 0;
+  while (fgets(line, sizeof line, f)) {
+    unsigned long long v = 0;
+    if (sscanf(line, "VmSize: %llu kB", &v) == 1) {
+      kb = v;
+      break;
+    }
+  }
+  fclose(f);
+  return kb * 1024ull;
+}
+
 static void cleanup_dir(const char* dir) {
   DIR* d = opendir(dir);
   if (!d) return;
@@ -258,7 +288,10 @@ static void cleanup_dir(const char* dir) {
 int main() {
   const char* base = getenv("TMPDIR");
   if (!base || !*base) base = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
-  snprintf(path::g_shm_dir, sizeof path::g_shm_dir, "%s/memobjtest.%d", base, getpid());
+  char root_dir[240];
+  snprintf(root_dir, sizeof root_dir, "%s/memobjtest.%d", base, getpid());
+  if (mkdir(root_dir, 0700) != 0) fatal("mkdir %s failed", root_dir);
+  snprintf(path::g_shm_dir, sizeof path::g_shm_dir, "%s/.ikernel-shm", root_dir);
   if (mkdir(path::g_shm_dir, 0700) != 0) fatal("mkdir %s failed", path::g_shm_dir);
 
   // Reserve a portion of the remote VA window as PROT_NONE so MAP_FIXED is safe on any host.
@@ -745,9 +778,14 @@ int main() {
     using Fn = int (*)();
     uint64_t esz = vm::kPage;
     uint32_t eport = 0;
+    const int files_before_exec = count_mem_files(path::shm_dir());
     int mkr = memobj::make_entry(&esz, code_src, PROT_READ | PROT_WRITE | PROT_EXEC, 0, &eport);
     check((mkr == 0 && eport != 0) || mkr == 2,
           "exec entry: make_entry from RX code page succeeds or reports protection refusal");
+    if (mkr != 0) {
+      check(count_mem_files(path::shm_dir()) == files_before_exec,
+            "exec entry: refused make_entry leaves no orphan backing file");
+    }
     check(reinterpret_cast<Fn>(code_src)() == 21,
           "exec entry: source code page remains executable after make_entry");
 
@@ -1297,7 +1335,245 @@ int main() {
     vm::release(peer2_va, len);
   }
 
+  // 14. Early orphan reclamation (dead-entry count and byte thresholds), adaptive backoff for
+  //     permanently-mapped zero-port entries, sub-range view reclamation, and error-path cleanup.
+  {
+    constexpr uint32_t kNamedCreate = 0x020000u;
+    constexpr uint32_t kVmCopy = 0x200000u;
+
+    // Flush leftover unmapped dead entries from the handoff test above so thresholds start clean.
+    uint64_t flush_sz = vm::kPage;
+    uint32_t flush_port = 0;
+    check(memobj::make_entry(&flush_sz, 0, PROT_READ | PROT_WRITE | kNamedCreate, 0, &flush_port) == 0 &&
+              flush_port != 0,
+          "orphan gc: baseline flush allocation succeeds");
+
+    static std::atomic<int> scan_count{0};
+    proc::g_host_pids_hook = [](int32_t* out, int cap) -> int {
+      scan_count.fetch_add(1, std::memory_order_relaxed);
+      if (cap <= 0) return 0;
+      out[0] = static_cast<int32_t>(getpid());
+      return 1;
+    };
+
+    // 14a. 64 unmapped dead entries trigger early reclamation on the next allocation.
+    scan_count.store(0, std::memory_order_relaxed);
+    const int base_files = count_mem_files(path::shm_dir());
+    check(base_files == 1, "orphan gc: baseline has only the live flush backing file");
+    for (int i = 0; i < 64; ++i) {
+      uint64_t sz = vm::kPage;
+      uint32_t p = 0;
+      if (memobj::make_entry(&sz, 0, PROT_READ | PROT_WRITE | kNamedCreate, 0, &p) != 0 || !p)
+        fatal("orphan gc: 14a make_entry failed");
+      ipc::port_deallocate(p);
+    }
+    check(scan_count.load(std::memory_order_relaxed) == 0 &&
+              count_mem_files(path::shm_dir()) == base_files + 64,
+          "orphan gc: 64 dead entries accumulate before next allocation triggers scan");
+    uint64_t trig_sz = vm::kPage;
+    uint32_t trig_port = 0;
+    check(memobj::make_entry(&trig_sz, 0, PROT_READ | PROT_WRITE | kNamedCreate, 0, &trig_port) == 0 &&
+              trig_port != 0,
+          "orphan gc: 65th allocation succeeds");
+    check(scan_count.load(std::memory_order_relaxed) == 1 &&
+              count_mem_files(path::shm_dir()) == base_files + 1,
+          "orphan gc: dead-entry count threshold reclaims all 64 unmapped orphans");
+    ipc::port_deallocate(trig_port);
+
+    // 14b. 32 MiB of unmapped dead bytes (only 2 entries) triggers early reclamation.
+    scan_count.store(0, std::memory_order_relaxed);
+    for (int i = 0; i < 2; ++i) {
+      uint64_t sz = 16ull << 20;
+      uint32_t p = 0;
+      if (memobj::make_entry(&sz, 0, PROT_READ | PROT_WRITE | kNamedCreate, 0, &p) != 0 || !p)
+        fatal("orphan gc: 14b make_entry failed");
+      ipc::port_deallocate(p);
+    }
+    check(scan_count.load(std::memory_order_relaxed) == 0 &&
+              count_mem_files(path::shm_dir()) == base_files + 3,
+          "orphan gc: two 16 MiB dead entries wait until next allocation");
+    trig_sz = vm::kPage;
+    trig_port = 0;
+    check(memobj::make_entry(&trig_sz, 0, PROT_READ | PROT_WRITE | kNamedCreate, 0, &trig_port) == 0 &&
+              trig_port != 0,
+          "orphan gc: allocation after 32 MiB dead bytes succeeds");
+    check(scan_count.load(std::memory_order_relaxed) == 1 &&
+              count_mem_files(path::shm_dir()) == base_files + 1,
+          "orphan gc: dead-bytes threshold reclaims both 16 MiB unmapped orphans");
+    ipc::port_deallocate(trig_port);
+
+    // 14c. Permanently-mapped zero-port entries (both 64 count and 32 MiB bytes) must not
+    //      cause a GC storm on subsequent allocations, and their backing files stay on disk.
+    scan_count.store(0, std::memory_order_relaxed);
+    constexpr int kMappedCount = 64;
+    const uint64_t mapped_base = 0x500000000ull;
+    for (int i = 0; i < kMappedCount; ++i) {
+      uint64_t sz = vm::kPage;
+      uint32_t p = 0;
+      if (memobj::make_entry(&sz, 0, PROT_READ | PROT_WRITE | kNamedCreate, 0, &p) != 0 || !p)
+        fatal("orphan gc: 14c make_entry failed");
+      uint64_t eid = 0;
+      ipc::kobject_of(p, &eid);
+      uint64_t va = mapped_base + static_cast<uint64_t>(i) * (2 * vm::kPage);
+      if (memobj::map_entry(eid, &va, vm::kPage, 0, 0, 0, false, PROT_READ | PROT_WRITE) != 0)
+        fatal("orphan gc: 14c map_entry failed");
+      ipc::port_deallocate(p);
+    }
+    // One allocation triggers a single scan that advances dead_collect_at = remaining_dead + 64.
+    std::vector<uint32_t> hold_ports;
+    for (int i = 0; i < 32; ++i) {
+      uint64_t sz = vm::kPage;
+      uint32_t p = 0;
+      if (memobj::make_entry(&sz, 0, PROT_READ | PROT_WRITE | kNamedCreate, 0, &p) != 0 || !p)
+        fatal("orphan gc: 14c followup make_entry failed");
+      hold_ports.push_back(p);
+    }
+    check(scan_count.load(std::memory_order_relaxed) == 1 &&
+              count_mem_files(path::shm_dir()) == base_files + kMappedCount + 32,
+          "orphan gc: 64 mapped zero-port entries trigger only one scan with no GC storm");
+
+    // Now also add 32 MiB of permanently-mapped zero-port backing bytes (sparse, 0 RAM touched).
+    scan_count.store(0, std::memory_order_relaxed);
+    const uint64_t big_base = 0x502000000ull;
+    constexpr uint64_t kBigSize = 16ull << 20;
+    for (int i = 0; i < 2; ++i) {
+      uint64_t sz = kBigSize;
+      uint32_t p = 0;
+      if (memobj::make_entry(&sz, 0, PROT_READ | PROT_WRITE | kNamedCreate, 0, &p) != 0 || !p)
+        fatal("orphan gc: 14c big make_entry failed");
+      uint64_t eid = 0;
+      ipc::kobject_of(p, &eid);
+      uint64_t va = big_base + static_cast<uint64_t>(i) * (2 * kBigSize);
+      if (memobj::map_entry(eid, &va, kBigSize, 0, 0, 0, false, PROT_READ | PROT_WRITE) != 0)
+        fatal("orphan gc: 14c big map_entry failed");
+      ipc::port_deallocate(p);
+    }
+    for (int i = 0; i < 16; ++i) {
+      uint64_t sz = vm::kPage;
+      uint32_t p = 0;
+      if (memobj::make_entry(&sz, 0, PROT_READ | PROT_WRITE | kNamedCreate, 0, &p) != 0 || !p)
+        fatal("orphan gc: 14c big followup make_entry failed");
+      hold_ports.push_back(p);
+    }
+    check(scan_count.load(std::memory_order_relaxed) == 1 &&
+              count_mem_files(path::shm_dir()) ==
+                  base_files + kMappedCount + 2 + static_cast<int>(hold_ports.size()),
+          "orphan gc: 32 MiB mapped zero-port entries trigger only one scan with no GC storm");
+
+    // 14d. Repeated whole-entry 0->1->0 re-acquisitions on a mapped 16 MiB entry do not drift
+    //      dead_bytes or trigger spurious scans.
+    scan_count.store(0, std::memory_order_relaxed);
+    for (int i = 0; i < 8; ++i) {
+      uint64_t rsz = kBigSize;
+      uint32_t rp = 0;
+      if (memobj::make_entry(&rsz, big_base, PROT_READ | PROT_WRITE, 0, &rp) != 0 || !rp)
+        fatal("orphan gc: 14d reacquire 16 MiB entry failed");
+      ipc::port_deallocate(rp);
+    }
+    uint64_t probe_sz = vm::kPage;
+    uint32_t probe_port = 0;
+    check(memobj::make_entry(&probe_sz, 0, PROT_READ | PROT_WRITE | kNamedCreate, 0, &probe_port) == 0 &&
+              probe_port != 0,
+          "orphan gc: probe allocation after repeated 16 MiB 0->1->0 cycles succeeds");
+    check(scan_count.load(std::memory_order_relaxed) == 0,
+          "orphan gc: repeated 0->1->0 cycles do not inflate dead_bytes or trigger spurious GC");
+    ipc::port_deallocate(probe_port);
+
+    // Unmap all 14c entries, release held ports, and flush them with a 32 MiB unmapped drop.
+    for (int i = 0; i < kMappedCount; ++i)
+      vm::release(mapped_base + static_cast<uint64_t>(i) * (2 * vm::kPage), vm::kPage);
+    for (int i = 0; i < 2; ++i)
+      vm::release(big_base + static_cast<uint64_t>(i) * (2 * kBigSize), kBigSize);
+    for (uint32_t p : hold_ports) ipc::port_deallocate(p);
+    {
+      uint64_t drop_sz = 32ull << 20;
+      uint32_t drop_p = 0;
+      if (memobj::make_entry(&drop_sz, 0, PROT_READ | PROT_WRITE | kNamedCreate, 0, &drop_p) != 0 || !drop_p)
+        fatal("orphan gc: 14d flush drop make_entry failed");
+      ipc::port_deallocate(drop_p);
+      uint64_t wake_sz = vm::kPage;
+      uint32_t wake_p = 0;
+      if (memobj::make_entry(&wake_sz, 0, PROT_READ | PROT_WRITE | kNamedCreate, 0, &wake_p) != 0 || !wake_p)
+        fatal("orphan gc: 14d flush wake make_entry failed");
+      check(count_mem_files(path::shm_dir()) == base_files + 1,
+            "orphan gc: all unmapped 14c entries are reclaimed after unmap");
+      ipc::port_deallocate(wake_p);
+    }
+
+    // Sub-range view + unmapped backing file are reclaimed together in a single scan pass.
+    // (wake_p above is 1 dead entry, sub_view below makes 2, plus 62 more = 64.)
+    scan_count.store(0, std::memory_order_relaxed);
+    uint64_t view_root_sz = 32ull << 20;
+    uint32_t view_root_port = 0;
+    uint64_t sub_view_sz = vm::kPage;
+    uint32_t sub_view_port = 0;
+    check(memobj::make_entry(&view_root_sz, 0, PROT_READ | PROT_WRITE | kNamedCreate, 0, &view_root_port) == 0 &&
+              memobj::make_entry(&sub_view_sz, 0, PROT_READ | PROT_WRITE, view_root_port, &sub_view_port) == 0,
+          "orphan gc: create 32 MiB backing with sub-range view");
+    ipc::port_deallocate(view_root_port);
+    ipc::port_deallocate(sub_view_port);
+    for (int i = 0; i < 62; ++i) {
+      uint64_t sz = vm::kPage;
+      uint32_t p = 0;
+      if (memobj::make_entry(&sz, 0, PROT_READ | PROT_WRITE | kNamedCreate, 0, &p) != 0 || !p)
+        fatal("orphan gc: 14d view drain make_entry failed");
+      ipc::port_deallocate(p);
+    }
+    uint64_t sweep_sz = vm::kPage;
+    uint32_t sweep_port = 0;
+    check(memobj::make_entry(&sweep_sz, 0, PROT_READ | PROT_WRITE | kNamedCreate, 0, &sweep_port) == 0 &&
+              sweep_port != 0,
+          "orphan gc: sub-range view sweep allocation succeeds");
+    check(scan_count.load(std::memory_order_relaxed) == 1 &&
+              count_mem_files(path::shm_dir()) == base_files + 1,
+          "orphan gc: dead sub-range view and its unmapped backing file are reclaimed in one pass");
+    ipc::port_deallocate(sweep_port);
+
+    // 14e. Unmapped error paths in make_entry(VM_COPY) and vm_copy() (tmp == MAP_FAILED)
+    //      free and unlink the backing entry immediately without leaving an orphan file.
+    proc::g_host_pids_hook = nullptr;
+    struct rlimit orig_as {};
+    const uint64_t vm_now = read_vm_size_bytes();
+    if (getrlimit(RLIMIT_AS, &orig_as) == 0 && vm_now > 0) {
+      constexpr uint64_t kErrLen = 64ull << 20;
+      const uint64_t err_src = 0x510000000ull;
+      const uint64_t err_dst = 0x520000000ull;
+      void* ms = mmap(reinterpret_cast<void*>(err_src), kErrLen, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
+      void* md = mmap(reinterpret_cast<void*>(err_dst), kErrLen, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
+      if (ms != MAP_FAILED && md != MAP_FAILED) {
+        const uint64_t vm_after = read_vm_size_bytes();
+        const uint64_t cap = vm_after + (16ull << 20);
+        if (orig_as.rlim_max == RLIM_INFINITY || cap <= orig_as.rlim_max) {
+          const int files_before = count_mem_files(path::shm_dir());
+          struct rlimit tight = orig_as;
+          tight.rlim_cur = static_cast<rlim_t>(cap);
+          if (setrlimit(RLIMIT_AS, &tight) == 0) {
+            uint64_t fail_sz = kErrLen;
+            uint32_t fail_port = 0;
+            int mk_err = memobj::make_entry(&fail_sz, err_src, PROT_READ | PROT_WRITE | kVmCopy, 0, &fail_port);
+            int cp_err = memobj::vm_copy(err_src, kErrLen, err_dst);
+            setrlimit(RLIMIT_AS, &orig_as);
+            const int files_after = count_mem_files(path::shm_dir());
+            check(mk_err == 6 && fail_port == 0,
+                  "orphan gc: make_entry(VM_COPY) fails cleanly when staging mmap hits RLIMIT_AS");
+            check(cp_err == 6,
+                  "orphan gc: vm_copy fails cleanly when staging mmap hits RLIMIT_AS");
+            check(files_after == files_before,
+                  "orphan gc: failed make_entry and vm_copy leave zero orphan backing files");
+          }
+        }
+        vm::release(err_src, kErrLen);
+        vm::release(err_dst, kErrLen);
+      }
+    }
+
+    ipc::port_deallocate(flush_port);
+  }
+
   cleanup_dir(path::g_shm_dir);
+  rmdir(root_dir);
   printf("memobjtest: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }
