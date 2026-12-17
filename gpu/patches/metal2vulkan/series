@@ -51,5 +51,7 @@ Wake-command-buffer-waiters-at-their-requested-miles.patch
 Runtime-share-barriers-and-merge-adjacent-same-value.patch
 Trace-coherence-range-amplification-behind-a-diagnos.patch
 Runtime-order-in-place-reads-after-unflagged-draws.patch
+Without-rasterization-order-a-fetching-draw-s-instan.patch
+Without-rasterization-order-a-whole-fetching-draw-re.patch
 Runtime-omit-memoryless-stores-on-dynamic-rendering-.patch
 Runtime-bound-dynamic-rendering-with-discarded-scrat.patch
