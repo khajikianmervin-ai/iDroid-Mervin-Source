@@ -557,6 +557,235 @@ int main() {
     return ok;
   });
 
+  run_child("open_lock before gpu::before_fork avoids AB-BA deadlock with empty-slot FdGuard", [&] {
+    alarm(15);
+    gpu::reset_after_fork();
+    const int empty_fd = fileport::kPrivate - 1;
+    if (fcntl(empty_fd, F_GETFD) >= 0) return false;
+    std::mutex open_lock;
+    std::atomic<bool> stop{false};
+    std::atomic<uint32_t> empty_ops{0};
+    const uint32_t locks0 = state->count(gpulink::kSurfaceLock);
+    std::thread empty_closer([&] {
+      while (!stop.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> open_hold(open_lock);
+        if (fcntl(empty_fd, F_GETFD) < 0) {
+          gpu::FdGuard g(empty_fd);
+          if (!gpu::is_internal_fd(empty_fd)) (void)close(empty_fd);
+        }
+        empty_ops.fetch_add(1, std::memory_order_relaxed);
+      }
+    });
+    std::thread plain_cycler([&] {
+      while (!stop.load(std::memory_order_acquire)) gpu::surface_lock(7, true);
+    });
+    bool clean_all = true;
+    for (int i = 0; i < 25 && clean_all; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      // Mirror fork_guest(): open_before_fork() -> gpu::before_fork() -> fork -> reverse.
+      open_lock.lock();
+      gpu::before_fork();
+      const pid_t c = fork();
+      gpu::after_fork(c == 0);
+      open_lock.unlock();
+      if (c == 0) {
+        alarm(10);
+        gpu::reset_after_fork();
+        bool clean = !has_low_fd(baseline);
+        for (int fd = fileport::kPrivate; clean && fd < fileport::kPrivate + 128; ++fd)
+          if (fcntl(fd, F_GETFD) >= 0 || gpu::is_internal_fd(fd)) clean = false;
+        _exit(clean ? 0 : 1);
+      }
+      int cst = 0;
+      if (c < 0 || waitpid(c, &cst, 0) != c || !WIFEXITED(cst) || WEXITSTATUS(cst) != 0) clean_all = false;
+    }
+    for (int w = 0; w < 2000 && (empty_ops.load(std::memory_order_relaxed) < 20 ||
+                                 state->count(gpulink::kSurfaceLock) < locks0 + 5); ++w)
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    stop.store(true, std::memory_order_release);
+    empty_closer.join();
+    plain_cycler.join();
+    return clean_all && empty_ops.load(std::memory_order_relaxed) >= 20 &&
+           state->count(gpulink::kSurfaceLock) >= locks0 + 5;
+  });
+
+  run_child("reset_on_exec closes GPU fds under live locks concurrently with FdGuard and GPU calls", [&] {
+    alarm(15);
+    gpu::reset_after_fork();
+    int rfd = -1; uint64_t rsz = 0;
+    std::vector<uint64_t> ctx_out(5, 0);
+    std::vector<uint8_t> ctx_sout;
+    if (!gpu::surface_ram(&rfd, &rsz) || !gpu::present_surface(5) || gpu::event_port_open() != 42 ||
+        gpu::open(gpu::kBundleClient) != 0 || call_rgfx() != 0 ||
+        gpu::method(gpu::kBundleClient, 0x100, {}, "", 0, ctx_out, ctx_sout) != 0 || ctx_out[3] == 0)
+      return false;
+    auto before = private_fds();
+    if (before.size() < 5) return false;
+    gpu::reset_on_exec();
+    bool closed_others = is_priv_cloexec(rfd) && !has_low_fd(baseline);
+    for (int fd : before) {
+      if (fd == rfd) continue;
+      if (fcntl(fd, F_GETFD) >= 0 || gpu::is_internal_fd(fd)) closed_others = false;
+    }
+    if (!closed_others || private_fds() != std::vector<int>{rfd}) return false;
+
+    state->close_after_present.store(true, std::memory_order_release);
+    std::atomic<bool> stop{false};
+    std::atomic<uint32_t> guard_ops{0}, plain_ops{0}, disp_ops{0}, client_ops{0}, ram_ops{0};
+    std::thread guard_worker([&] {
+      while (!stop.load(std::memory_order_acquire)) {
+        gpu::FdGuard g(3);
+        if (g.locked()) guard_ops.fetch_add(1, std::memory_order_relaxed);
+      }
+    });
+    std::thread plain_worker([&] {
+      while (!stop.load(std::memory_order_acquire)) {
+        gpu::surface_lock(7, true);
+        plain_ops.fetch_add(1, std::memory_order_relaxed);
+      }
+    });
+    std::thread disp_worker([&] {
+      while (!stop.load(std::memory_order_acquire)) {
+        (void)gpu::present_surface(4);
+        disp_ops.fetch_add(1, std::memory_order_relaxed);
+      }
+    });
+    std::thread client_worker([&] {
+      while (!stop.load(std::memory_order_acquire)) {
+        if (gpu::open(gpu::kBundleClient) == 0) {
+          (void)call_rgfx();
+          gpu::close(gpu::kBundleClient);
+        }
+        client_ops.fetch_add(1, std::memory_order_relaxed);
+      }
+    });
+    std::thread ram_worker([&] {
+      while (!stop.load(std::memory_order_acquire)) {
+        int fd = -1; uint64_t sz = 0;
+        (void)gpu::surface_ram(&fd, &sz);
+        ram_ops.fetch_add(1, std::memory_order_relaxed);
+      }
+    });
+    for (int i = 0; i < 25; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      gpu::reset_on_exec();
+    }
+    for (int w = 0; w < 2000 && (guard_ops.load(std::memory_order_relaxed) < 20 ||
+                                 plain_ops.load(std::memory_order_relaxed) < 5 ||
+                                 disp_ops.load(std::memory_order_relaxed) < 5 ||
+                                 client_ops.load(std::memory_order_relaxed) < 5 ||
+                                 ram_ops.load(std::memory_order_relaxed) < 5); ++w)
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    stop.store(true, std::memory_order_release);
+    state->close_after_present.store(false, std::memory_order_release);
+    guard_worker.join(); plain_worker.join(); disp_worker.join(); client_worker.join(); ram_worker.join();
+    gpu::reset_on_exec();
+    const bool drained = private_fds() == std::vector<int>{rfd} && is_priv_cloexec(rfd) && !has_low_fd(baseline);
+    int rfd2 = -1; uint64_t rsz2 = 0;
+    const bool works_after = gpu::surface_ram(&rfd2, &rsz2) && rfd2 == rfd && is_priv_cloexec(rfd2) &&
+                             gpu::present_surface(6) && gpu::open(gpu::kBundleClient) == 0 &&
+                             call_rgfx() == 0 && gpu::event_port_open() == 42 && !has_low_fd(baseline);
+    return drained && works_after &&
+           guard_ops.load(std::memory_order_relaxed) >= 20 &&
+           plain_ops.load(std::memory_order_relaxed) >= 5 &&
+           disp_ops.load(std::memory_order_relaxed) >= 5 &&
+           client_ops.load(std::memory_order_relaxed) >= 5 &&
+           ram_ops.load(std::memory_order_relaxed) >= 5;
+  });
+
+  run_child("releasing FdGuard for live guest close/dup2 lets GPU descriptor ops proceed concurrently", [&] {
+    alarm(15);
+    gpu::reset_after_fork();
+    int pfd[2] = {-1, -1};
+    if (pipe2(pfd, O_CLOEXEC) != 0) return false;
+    const int live_fd = pfd[0];
+    const int src_fd = pfd[1];
+    const int empty_fd = fileport::kPrivate - 1;
+    if (fcntl(empty_fd, F_GETFD) >= 0) { close(live_fd); close(src_fd); return false; }
+
+    // Mirror close_guest_slot(): live non-GPU fd drops FdGuard before a lingering close().
+    std::atomic<bool> lingering{false}, finish_close{false};
+    bool close_ok = false;
+    std::thread closer([&] {
+      bool close_outside = false;
+      {
+        gpu::FdGuard g(live_fd);
+        if (!gpu::is_internal_fd(live_fd) && fcntl(live_fd, F_GETFD) >= 0) close_outside = true;
+      }
+      if (!close_outside) return;
+      lingering.store(true, std::memory_order_release);
+      wait_flag(finish_close, 5000);
+      close_ok = (close(live_fd) == 0);
+    });
+    if (!wait_flag(lingering)) {
+      finish_close.store(true, std::memory_order_release);
+      closer.join();
+      close(src_fd);
+      return false;
+    }
+    int rfd = -1; uint64_t rsz = 0;
+    const bool gpu_during_close = gpu::surface_ram(&rfd, &rsz) && is_priv_cloexec(rfd) &&
+                                  gpu::open(gpu::kBundleClient) == 0 && call_rgfx() == 0 &&
+                                  gpu::present_surface(6) && gpu::event_port_open() == 42;
+    gpu::surface_lock(8, true);
+    const bool still_live = fcntl(live_fd, F_GETFD) >= 0 && !gpu::is_internal_fd(live_fd);
+    finish_close.store(true, std::memory_order_release);
+    closer.join();
+
+    // Mirror replace_guest_slot(): live both-fds drops FdGuard before a lingering dup2().
+    const int dst_fd = dup(src_fd);
+    if (dst_fd < 0) { close(src_fd); return false; }
+    std::atomic<bool> dup_lingering{false}, finish_dup{false};
+    bool dup_ok = false;
+    std::thread replacer([&] {
+      bool replace_outside = false;
+      {
+        gpu::FdGuard g(src_fd, dst_fd);
+        if (!gpu::is_internal_fd(src_fd) && !gpu::is_internal_fd(dst_fd) &&
+            fcntl(src_fd, F_GETFD) >= 0 && fcntl(dst_fd, F_GETFD) >= 0)
+          replace_outside = true;
+      }
+      if (!replace_outside) return;
+      dup_lingering.store(true, std::memory_order_release);
+      wait_flag(finish_dup, 5000);
+      dup_ok = (dup2(src_fd, dst_fd) == dst_fd);
+    });
+    if (!wait_flag(dup_lingering)) {
+      finish_dup.store(true, std::memory_order_release);
+      replacer.join();
+      close(dst_fd); close(src_fd);
+      return false;
+    }
+    gpu::reset_on_exec();
+    int rfd2 = -1; uint64_t rsz2 = 0;
+    const bool gpu_during_dup = gpu::surface_ram(&rfd2, &rsz2) && is_priv_cloexec(rfd2) &&
+                                gpu::present_surface(7) && gpu::event_port_open() == 42;
+    gpu::surface_lock(9, false);
+    const bool dst_still_live = fcntl(dst_fd, F_GETFD) >= 0 && !gpu::is_internal_fd(dst_fd);
+    finish_dup.store(true, std::memory_order_release);
+    replacer.join();
+
+    // Empty slots still fail fast with EBADF under FdGuard, and GPU fds stay rejected.
+    int empty_r = 0, empty_err = 0;
+    bool internal_rejected = false;
+    {
+      gpu::FdGuard g(empty_fd);
+      if (!gpu::is_internal_fd(empty_fd) && fcntl(empty_fd, F_GETFD) < 0) {
+        empty_r = close(empty_fd);
+        empty_err = errno;
+      }
+    }
+    {
+      gpu::FdGuard g(rfd2, dst_fd);
+      internal_rejected = gpu::is_internal_fd(rfd2);
+    }
+    close(dst_fd);
+    close(src_fd);
+    return gpu_during_close && still_live && close_ok &&
+           gpu_during_dup && dst_still_live && dup_ok &&
+           empty_r == -1 && empty_err == EBADF && internal_rejected && !has_low_fd(baseline);
+  });
+
   gpu::close(gpu::kBundleClient);
   check(gpu::is_internal_fd(ram_fd) && gpu::is_internal_fd(display_fd) && gpu::is_internal_fd(plain_fd),
         "closing RGFX client keeps ram, display, and plain private fds tracked");

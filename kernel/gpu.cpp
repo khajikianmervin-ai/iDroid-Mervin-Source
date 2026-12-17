@@ -203,6 +203,7 @@ std::atomic<bool> g_has_host{false};
 std::mutex g_plain_lock;
 std::vector<int> g_plain;      // idle
 std::vector<int> g_plain_all;  // includes sockets being connected or waiting for a reply
+uint32_t g_plain_generation = 0;  // bumped on exec so in-flight plain sockets close on return
 
 // The surface RAM's file here: -1 before the first ask, -2 where the host has none.
 std::mutex g_ram_lock;
@@ -680,10 +681,11 @@ void close_plain_locked() {
 // socket per guest process and close burst overflow sockets on return.
 constexpr size_t kMaxIdlePlain = 1;
 
-void give_plain(int fd, bool good) {
+void give_plain(int fd, uint32_t generation, bool good) {
   std::lock_guard<std::mutex> hold(g_plain_lock);
-  // Never cache a low one-shot fallback socket in the idle pool.
-  if (good && fd >= fileport::kPrivate && g_plain.size() < kMaxIdlePlain) {
+  // Never cache a stale or low one-shot fallback socket in the idle pool.
+  if (good && generation == g_plain_generation && fd >= fileport::kPrivate &&
+      g_plain.size() < kMaxIdlePlain) {
     g_plain.push_back(fd);
     return;
   }
@@ -691,12 +693,13 @@ void give_plain(int fd, bool good) {
   close_private_fd(fd);
 }
 
-int take_plain() {
+int take_plain(uint32_t* generation) {
   int fd;
   FdFail fail = FdFail::kNone;
   int err = 0;
   {
     std::lock_guard<std::mutex> hold(g_plain_lock);
+    *generation = g_plain_generation;
     if (!g_plain.empty()) {
       fd = g_plain.back();
       g_plain.pop_back();
@@ -712,17 +715,18 @@ int take_plain() {
   if (fail != FdFail::kNone) log_fd_failure("GPU plain link", fail, err);
   if (fd < 0) return -1;
   if (connect_host(fd)) return fd;
-  give_plain(fd, false);
+  give_plain(fd, *generation, false);
   return -1;
 }
 
 int32_t any_call(gpulink::Op op, std::initializer_list<uint64_t> in, uint64_t* out0 = nullptr) {
   if (g_host.empty()) return kIOReturnUnsupported;
-  const int fd = take_plain();
+  uint32_t generation = 0;
+  const int fd = take_plain(&generation);
   if (fd < 0) return kIOReturnNotReady;
   const int32_t r = plain_call(fd, op, in, out0);
   // 断链时主机可能已经分配了事件名，不可重发同一请求。
-  give_plain(fd, r != kIOReturnNotReady);
+  give_plain(fd, generation, r != kIOReturnNotReady);
   return r;
 }
 
@@ -738,15 +742,16 @@ void tell_gone_ports() {
   }
   // Keep one connection for the batch. On a broken link, resume with the next name.
   int fd = -1;
+  uint32_t generation = 0;
   for (uint64_t name : names) {
-    if (fd < 0) fd = take_plain();
+    if (fd < 0) fd = take_plain(&generation);
     if (fd < 0) return;
     if (plain_call(fd, gpulink::kEventUnname, {name}) == kIOReturnNotReady) {
-      give_plain(fd, false);
+      give_plain(fd, generation, false);
       fd = -1;
     }
   }
-  if (fd >= 0) give_plain(fd, true);
+  if (fd >= 0) give_plain(fd, generation, true);
 }
 
 int32_t host_method(uint32_t selector, const std::vector<uint64_t>& in, const std::string& struct_in,
@@ -1033,6 +1038,7 @@ void reset_after_fork() {
   // walk torn parent pointers inside g_idle/g_busy/g_blocks.
   new (&g_plain_all) std::vector<int>();
   new (&g_plain) std::vector<int>();
+  g_plain_generation = 0;
   if (g_host.empty()) {
     g_slot = -1;  // the parent's, by its pid in the table
   } else {
@@ -1052,6 +1058,57 @@ void reset_after_fork() {
   if (g_window) vm::release(g_window, g_record.region_size);
   g_window = 0;
   g_opens = 0;
+}
+
+void reset_on_exec() {
+  // execve runs in place while sibling threads may still hold GPU locks, so acquire
+  // each live lock before g_fd_lock instead of reconstructing mutexes.
+  {
+    std::lock_guard<std::mutex> hold(g_calls_lock);
+    g_calls = {};
+  }
+  g_fd_fails_logged.store(0, std::memory_order_relaxed);
+  {
+    std::lock_guard<std::mutex> hold(g_plain_lock);
+    if (!g_plain.empty()) {
+      std::unique_lock<std::shared_mutex> fd_hold(g_fd_lock);
+      for (int fd : g_plain) {
+        std::erase(g_plain_all, fd);
+        close_private_fd_locked(fd);
+      }
+      g_plain.clear();
+    }
+    // In-flight plain calls still own their socket and close it on return.
+    for (int fd : g_plain_all) shutdown(fd, SHUT_RDWR);
+    g_plain_generation++;
+  }
+  // Keep g_ram_fd open and tracked across in-place execve: it is the global surface RAM
+  // file in the private range, and sibling threads in iosurface.cpp may still hold a
+  // borrowed fd until exec_image() finishes.
+  {
+    std::lock_guard<std::mutex> hold(g_display_lock);
+    const int disp = g_display_fd;
+    g_display_fd = -1;
+    g_display_pid = 0;
+    if (disp >= 0) close_private_fd(disp);
+  }
+  {
+    std::lock_guard<std::mutex> hold(g_lock);
+    g_opens = 0;
+    // Unmap the shared GPU window before disconnecting so gpu-host cannot reassign
+    // blocks while a sibling thread still has a writable mapping.
+    if (g_window) {
+      vm::release(g_window, g_record.region_size);
+      g_window = 0;
+    }
+    if (!g_host.empty()) {
+      end_client();
+    } else {
+      give_back();
+      g_closes.fetch_add(1);
+      shm::wake_all(&g_closes);
+    }
+  }
 }
 
 int32_t method(uint32_t type, uint32_t selector, const std::vector<uint64_t>& in,

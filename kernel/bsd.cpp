@@ -341,16 +341,17 @@ struct LockedOpen {
 // replaces it). Never hold the open guard across its SO_LINGER wait.
 // For an empty slot, serialize the replacement with descriptor delivery.
 template<class F>
-int change_fd(int fd, F change) {
+int change_fd(int fd, F change, int source = -1) {
   {
     Hold hold(g_open_lock);
     for (int pending : g_pending_opens) {
-      if (pending == fd) {
+      if (pending == fd || (source >= 0 && pending == source)) {
         errno = EBADF;
         return -1;
       }
     }
-    if (fcntl(fd, F_GETFD) < 0) return change();
+    if (fcntl(fd, F_GETFD) < 0 || (source >= 0 && fcntl(source, F_GETFD) < 0))
+      return change();
   }
   return change();
 }
@@ -1141,7 +1142,26 @@ ssize_t pipe_write(int fd, Write op, ShortWrite short_write) {
 // private dup would discard POSIX record locks held by the guest process.
 // Stripe by destination so unrelated close/dup calls can proceed.
 Lock fd_slots[256];
-Lock& fd_slot(int fd) { return fd_slots[static_cast<unsigned>(fd) % std::size(fd_slots)]; }
+size_t fd_slot_index(int fd) { return static_cast<unsigned>(fd) % std::size(fd_slots); }
+Lock& fd_slot(int fd) { return fd_slots[fd_slot_index(fd)]; }
+
+struct FdSlotPair {
+  size_t first, second;
+  FdSlotPair(int a, int b) {
+    size_t ia = fd_slot_index(a), ib = fd_slot_index(b);
+    if (ia > ib) std::swap(ia, ib);
+    first = ia;
+    second = ib;
+    fd_slots[first].lock();
+    if (second != first) fd_slots[second].lock();
+  }
+  ~FdSlotPair() {
+    if (second != first) fd_slots[second].unlock();
+    fd_slots[first].unlock();
+  }
+  FdSlotPair(const FdSlotPair&) = delete;
+  FdSlotPair& operator=(const FdSlotPair&) = delete;
+};
 
 Sys do_fcntl(const uint64_t* a) {
   int fd = static_cast<int>(a[0]);
@@ -1954,36 +1974,49 @@ int close_guest_slot(int fd) {
   Hold guard(fd_slot(fd));
   return change_fd(fd, [&] {
     int r = -1, err = 0;
+    bool close_outside = false;
     {
       gpu::FdGuard gpu_guard(fd);
       if (gpu::is_internal_fd(fd)) {
         err = EBADF;
+      } else if (fcntl(fd, F_GETFD) >= 0) {
+        // Live non-GPU descriptor: fd_slot(fd) prevents guest replacement and Linux
+        // cannot allocate an occupied slot to a GPU socket until close() finishes,
+        // so drop g_fd_lock first and keep SO_LINGER waits off GPU descriptor ops.
+        close_outside = true;
       } else {
         r = close(fd);
         if (r < 0) err = errno;
       }
     }
+    if (close_outside) return close(fd);
     if (r < 0) errno = err;
     return r;
   });
 }
 
 int replace_guest_slot(int from, int to, int flags) {
-  Hold guard(fd_slot(to));
+  FdSlotPair guard(from, to);
   return change_fd(to, [&] {
     int r = -1, err = 0;
+    bool replace_outside = false;
     {
       gpu::FdGuard gpu_guard(from, to);
       if (gpu::is_internal_fd(from) || gpu::is_internal_fd(to)) {
         err = EBADF;
+      } else if (from >= 0 && to >= 0 && fcntl(from, F_GETFD) >= 0 && fcntl(to, F_GETFD) >= 0) {
+        // Both descriptors are live non-GPU slots held by FdSlotPair, so neither can
+        // be allocated to a GPU socket while dup2/dup3 runs or lingers on `to`.
+        replace_outside = true;
       } else {
         r = flags ? dup3(from, to, flags) : dup2(from, to);
         if (r < 0) err = errno;
       }
     }
+    if (replace_outside) return flags ? dup3(from, to, flags) : dup2(from, to);
     if (r < 0) errno = err;
     return r;
-  });
+  }, from);
 }
 
 namespace {

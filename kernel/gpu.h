@@ -55,6 +55,8 @@ void before_fork();
 void after_fork(bool child);
 // In a fork's child: the parent's client and context are not its own.
 void reset_after_fork();
+// In-place execve: closes GPU descriptors under live locks without reconstructing mutexes.
+void reset_on_exec();
 // Whether a GPU host socket (--gpu) is active in this process.
 bool has_host();
 // Whether fd belongs to the kernel's GPU host link or backing files (not guest-closable).
