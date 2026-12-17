@@ -93,6 +93,13 @@ struct Volume {
   bool used;
   bool pending;  // reserved by an attach still moving its folder in: read-only, not yet listed
   char on[diskimage::kMountPointMax], from[diskimage::kSourceMax], name[256];  // mount point, f_mntfromname, the volume's own name
+  // Where an eject is moving the volume's folder to (set_leaving): read-only as well, so a
+  // descriptor kept into the folder writes nothing there while it waits to be deleted.
+  char leaving[diskimage::kMountPointMax];
+  // The process a pending slot is the work of (attach, or an eject deleting the folder): a
+  // slot whose process is gone (killed in the middle) is freed (stale_pending).
+  int32_t owner_pid;
+  uint64_t owner_start;
   char image[1024];                    // the image's guest path
   uint32_t flags;
   int32_t fsid;
@@ -1005,12 +1012,67 @@ void init_ino_cache() {
   d::g_on_attached_volume = on_attached_volume;
 }
 
+namespace {
+// A process's start time (/proc/PID/stat, field 22), 0 when it is gone: with its pid, which
+// process it is (a pid can be reused).
+[[gnu::noinline]] uint64_t process_start(int pid) {
+  char p[40], buf[512];
+  snprintf(p, sizeof p, "/proc/%d/stat", pid);
+  int fd = open(p, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return 0;
+  ssize_t n = read(fd, buf, sizeof buf - 1);
+  close(fd);
+  if (n <= 0) return 0;
+  buf[n] = 0;
+  const char* c = strrchr(buf, ')');  // the name can hold spaces and parentheses
+  if (!c) return 0;
+  // Field 3 (the state) follows ") "; the start time is field 22.
+  int field = 2;
+  for (; *c && field < 22; ++c)
+    if (*c == ' ') ++field;
+  return *c ? strtoull(c, nullptr, 10) : 0;
+}
+
+uint64_t self_start() {
+  static uint64_t start = 0;
+  static int pid = 0;
+  int now = getpid();
+  if (pid != now) {  // taken again in a forked child
+    start = process_start(now);
+    pid = now;
+  }
+  return start;
+}
+
+void own(Volume& v) {
+  v.owner_pid = getpid();
+  v.owner_start = self_start();
+}
+
+// A pending slot left by a process that is gone: an attach or an eject cut short (the
+// process killed between reserving and publishing or removing it). Under the lock.
+bool stale_pending(const Volume& v) {
+  if (!v.used || !v.pending || v.owner_pid <= 0) return false;
+  if (v.owner_pid == getpid()) return false;
+  uint64_t start = process_start(v.owner_pid);
+  return start == 0 || start != v.owner_start;
+}
+
+void free_slot(Volume& v) {
+  v.used = false;
+  g_volumes->count.fetch_sub(1, std::memory_order_acq_rel);
+  g_volumes->gen.fetch_add(1, std::memory_order_acq_rel);
+}
+}  // namespace
+
 int add_volume(const char* on, const char* from, const char* name, uint32_t flags, const char* image,
                uint64_t image_dev, uint64_t image_ino, uint64_t size, uint64_t free, bool pending) {
   if (!g_volumes || strlen(on) >= sizeof Volume::on || strlen(from) >= sizeof Volume::from) return -1;
   int32_t fsid = -1;
   {
     shm::Hold h(g_volumes->lock);
+    for (Volume& v : g_volumes->v)
+      if (stale_pending(v)) free_slot(v);
     for (int i = 0; i < kMaxVolumes; ++i) {
       Volume& v = g_volumes->v[i];
       if (v.used) continue;
@@ -1027,6 +1089,7 @@ int add_volume(const char* on, const char* from, const char* name, uint32_t flag
       v.image_dev = image_dev;
       v.image_ino = image_ino;
       v.pending = pending;
+      if (pending) own(v);
       v.used = true;
       g_volumes->count.fetch_add(1, std::memory_order_acq_rel);
       fsid = v.fsid;
@@ -1041,8 +1104,9 @@ bool publish_volume(const char* on) {
   if (!g_volumes) return false;
   shm::Hold h(g_volumes->lock);
   for (Volume& v : g_volumes->v) {
-    if (!v.used || !v.pending || strcmp(v.on, on) != 0) continue;
+    if (!v.used || !v.pending || v.leaving[0] || strcmp(v.on, on) != 0) continue;
     v.pending = false;
+    v.owner_pid = 0;
     g_volumes->gen.fetch_add(1, std::memory_order_acq_rel);
     return true;
   }
@@ -1054,9 +1118,45 @@ bool remove_volume(const char* on) {
   shm::Hold h(g_volumes->lock);
   for (Volume& v : g_volumes->v) {
     if (!v.used || strcmp(v.on, on) != 0) continue;
-    v.used = false;
-    g_volumes->count.fetch_sub(1, std::memory_order_acq_rel);
+    free_slot(v);
+    return true;
+  }
+  return false;
+}
+
+bool set_leaving(const char* on, const char* to) {
+  if (!g_volumes || strlen(to) >= sizeof Volume::leaving) return false;
+  shm::Hold h(g_volumes->lock);
+  for (Volume& v : g_volumes->v) {
+    if (!v.used || v.pending || strcmp(v.on, on) != 0) continue;
+    snprintf(v.leaving, sizeof v.leaving, "%s", to);
+    return true;
+  }
+  return false;
+}
+
+bool finish_leaving(const char* on) {
+  if (!g_volumes) return false;
+  shm::Hold h(g_volumes->lock);
+  for (Volume& v : g_volumes->v) {
+    if (!v.used || v.pending || !v.leaving[0] || strcmp(v.on, on) != 0) continue;
+    // Out of the mount table and every query, read-only where it went until removed.
+    snprintf(v.on, sizeof v.on, "%s", v.leaving);
+    v.leaving[0] = 0;
+    v.pending = true;
+    own(v);
     g_volumes->gen.fetch_add(1, std::memory_order_acq_rel);
+    return true;
+  }
+  return false;
+}
+
+bool cancel_leaving(const char* on) {
+  if (!g_volumes) return false;
+  shm::Hold h(g_volumes->lock);
+  for (Volume& v : g_volumes->v) {
+    if (!v.used || strcmp(v.on, on) != 0) continue;
+    v.leaving[0] = 0;
     return true;
   }
   return false;
@@ -1107,10 +1207,21 @@ bool on_attached_volume(const char* host_path) {
   if (strncmp(host_path, path::root(), rl) != 0 || host_path[rl] != '/') return false;
   const char* guest = host_path + rl;
   shm::Hold h(g_volumes->lock);
-  for (const Volume& v : g_volumes->v) {
+  auto under = [guest](const char* on) {
+    size_t len = strlen(on);
+    return len > 0 && strncmp(guest, on, len) == 0 && (guest[len] == 0 || guest[len] == '/');
+  };
+  for (Volume& v : g_volumes->v) {
     if (!v.used) continue;
-    size_t len = strlen(v.on);
-    if (strncmp(guest, v.on, len) == 0 && (guest[len] == 0 || guest[len] == '/')) return true;
+    if (under(v.on)) {
+      // A reservation whose attach or eject was cut short protects nothing any more.
+      if (stale_pending(v)) {
+        free_slot(v);
+        continue;
+      }
+      return true;
+    }
+    if (v.leaving[0] && under(v.leaving)) return true;
   }
   return false;
 }

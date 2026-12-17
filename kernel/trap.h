@@ -121,6 +121,16 @@ struct AttachedVolume {
 };
 int list_volumes(AttachedVolume* out, int cap);
 bool remove_volume(const char* on);
+// An eject, in three steps: set_leaving names where the volume's folder is moving to (read-only
+// as well from then on, while the volume is still mounted at on); finish_leaving, once it has
+// moved, takes the volume out of the mount table and every query but keeps the new place
+// read-only (a pending slot, now under its new name: remove_volume with it once the folder is
+// deleted); cancel_leaving, if it could not move, forgets the new place. A pending slot whose
+// process is gone (an attach or eject killed in the middle) is freed by the next add_volume or
+// read-only check that meets it.
+bool set_leaving(const char* on, const char* to);
+bool finish_leaving(const char* on);
+bool cancel_leaving(const char* on);
 // The mount point of the volume attached from the image file (dev, ino), if there is one.
 bool volume_of_image(uint64_t image_dev, uint64_t image_ino, char* on, size_t cap);
 bool is_volume(const char* on);

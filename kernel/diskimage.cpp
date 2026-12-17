@@ -565,18 +565,33 @@ const char* g_fwprep = nullptr;
   }
   snprintf(slash + 1, sizeof gone - static_cast<size_t>(slash + 1 - gone), "%s%d-%u", kDetachPrefix,
            static_cast<int>(getpid()), detaches.fetch_add(1, std::memory_order_relaxed));
+  // Its new place is read-only before it moves and until it is deleted: a descriptor a
+  // program keeps into the folder (a directory open in it) follows it there, and nothing
+  // written through it would survive the deletion.
+  char gone_guest[path::kMax];
+  snprintf(gone_guest, sizeof gone_guest, "%s", on);
+  char* gslash = strrchr(gone_guest, '/');
+  if (!gslash || snprintf(gslash + 1, sizeof gone_guest - static_cast<size_t>(gslash + 1 - gone_guest), "%s",
+                          slash + 1) >= static_cast<int>(sizeof gone_guest - static_cast<size_t>(gslash + 1 - gone_guest)) ||
+      !trap::set_leaving(on, gone_guest)) {
+    unlock_list(list);
+    logf("ikernel: disk image volume %s: cannot protect its eject: not detached", on);
+    return d::EIO_;
+  }
   if (rename(host, gone) != 0) {
     int e = errno;
+    trap::cancel_leaving(on);
     unlock_list(list);
     logf("ikernel: disk image volume %s: cannot move it away (%s): not detached", on, strerror(e));
     return d::EIO_;
   }
-  trap::remove_volume(on);
+  trap::finish_leaving(on);
   // A record left (the list could not be written) is harmless: a boot removes only a folder
   // that still carries the record's token (kMarkAttr), and this one is gone.
   update_list(list, nullptr, host, true);
   unlock_list(list);
   remove_tree(gone);
+  trap::remove_volume(gone_guest);
   logf("ikernel: disk image volume %s detached", on);
   return 0;
 }

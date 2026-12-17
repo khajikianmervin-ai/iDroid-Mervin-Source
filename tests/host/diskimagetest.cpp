@@ -377,6 +377,61 @@ static void test_pending_slot(const std::string& top) {
   check(!darwin::is_read_only_host_path((place + "/new").c_str()), "a cancelled slot's place is writable again");
 }
 
+// A reservation left by an attach killed before publishing it protects nothing once its
+// process is gone, and its slot is free again.
+static void test_stale_pending(const std::string& top) {
+  std::string place = top + "/root/Volumes/Orphan";
+  pid_t child = fork();
+  if (child == 0) {
+    int r = trap::add_volume("/Volumes/Orphan", "idroid-dmg:O", "O", 0x1, "/Users/u/O.dmg", 7, 78, 1 << 20, 0, true);
+    _exit(r >= 0 ? 0 : 1);
+  }
+  int status = 0;
+  waitpid(child, &status, 0);
+  check(WIFEXITED(status) && WEXITSTATUS(status) == 0, "a killed attach reserved a slot");
+  check(!darwin::is_read_only_host_path((place + "/new").c_str()), "its place is writable once its process is gone");
+  std::vector<std::string> fillers;
+  for (int i = 0; i < 64; ++i) {
+    std::string on_i = "/Volumes/Room" + std::to_string(i);
+    if (trap::add_volume(on_i.c_str(), "idroid-dmg:R", "R", 0x1, "/Users/u/R.dmg", 9, 200 + i, 1 << 20, 0) < 0) break;
+    fillers.push_back(on_i);
+  }
+  check(fillers.size() == 8, "and its slot is free again");
+  for (const std::string& f : fillers) trap::remove_volume(f.c_str());
+  check(trap::add_volume("/Volumes/Mine", "idroid-dmg:M", "M", 0x1, "/Users/u/M.dmg", 7, 79, 1 << 20, 0, true) >= 0 &&
+            darwin::is_read_only_host_path((top + "/root/Volumes/Mine/x").c_str()),
+        "a live process's reservation stays");
+  trap::remove_volume("/Volumes/Mine");
+}
+
+// A directory kept open in a volume follows its folder when an eject moves it away: nothing
+// can be written through it while the folder waits to be deleted, nor once it is gone.
+static void test_eject_open_directory(const std::string& top) {
+  std::string volumes = top + "/root/Volumes", vol = volumes + "/Held";
+  make_tree(vol);
+  mkdir((vol + "/sub").c_str(), 0755);
+  if (trap::add_volume("/Volumes/Held", "idroid-dmg:H", "H", 0x1, "/Users/u/H.dmg", 1, 9, 1 << 20, 0) < 0)
+    fatal("add_volume Held");
+  int dir = open((vol + "/sub").c_str(), O_RDONLY | O_DIRECTORY);
+  if (dir < 0) fatal("open sub");
+  std::string gone = volumes + "/.idroid-detach-" + std::to_string(getpid()) + "-x";
+  check(trap::set_leaving("/Volumes/Held", ("/Volumes/" + gone.substr(volumes.size() + 1)).c_str()),
+        "an eject names where the folder goes");
+  if (rename(vol.c_str(), gone.c_str()) != 0) fatal("rename Held");
+  check(trap::finish_leaving("/Volumes/Held") && !trap::is_volume("/Volumes/Held"), "the volume is no longer mounted");
+  check(darwin::is_read_only_fd(dir), "a directory kept open in it is read-only while it is deleted");
+  check(!darwin::is_read_only_host_path((vol + "/new").c_str()), "its old mount point is free");
+  check(trap::remove_volume(("/Volumes/" + gone.substr(volumes.size() + 1)).c_str()), "the hidden slot is removed");
+  close(dir);
+  if (rename(gone.c_str(), vol.c_str()) != 0) fatal("rename back");
+  if (trap::add_volume("/Volumes/Held", "idroid-dmg:H", "H", 0x1, "/Users/u/H.dmg", 1, 9, 1 << 20, 0) < 0)
+    fatal("add_volume Held again");
+  check(diskimage::detach("/Volumes/Held", true) == 0 && !exists(vol) && count_prefixed(volumes, ".idroid-detach-") == 0,
+        "a whole eject leaves nothing");
+  check(!darwin::is_read_only_host_path((volumes + "/.idroid-detach-x/y").c_str()) && !trap::volumes_attached(),
+        "and no slot");
+}
+
 // An eject whose folder cannot move away (its hidden folder's places all taken) leaves it
 // mounted and read-only with its files: nothing is unprotected while it stays.
 static void test_eject_cannot_move(const std::string& top) {
@@ -526,6 +581,8 @@ int main() {
   test_attach_mount_point(top);
   test_pending_slot(top);
   test_eject_cannot_move(top);
+  test_stale_pending(top);
+  test_eject_open_directory(top);
   std::string rm = std::string("rm -rf '") + top + "'";
   if (system(rm.c_str()) != 0) {}
 
