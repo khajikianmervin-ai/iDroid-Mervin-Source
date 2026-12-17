@@ -3322,42 +3322,92 @@ func TestEnsureMacDisplayOverride(t *testing.T) {
 	if ppmm, ok := doc["target-default-ppmm"].(float64); !ok || ppmm != 10.0 {
 		t.Errorf("target-default-ppmm = %#v, want 10.0", doc["target-default-ppmm"])
 	}
+	// Without mac-panel or identity the override follows the default MacBookAir10,1 panel,
+	// 2560x1600, as 12-byte (width, height, 1) entries WindowServer turns into 1x and 2x modes.
 	scales, _ := doc["scale-resolutions"].([]any)
-	if len(scales) != 13 {
-		t.Fatalf("scale-resolutions len = %d, want 13", len(scales))
+	want := [][2]uint32{{2560, 1600}, {2400, 1500}, {2240, 1400}, {2048, 1280}, {1920, 1200}, {1680, 1050}, {1600, 1000}, {1440, 900}, {1280, 800}}
+	if len(scales) != len(want) {
+		t.Fatalf("scale-resolutions len = %d, want %d", len(scales), len(want))
 	}
-	pairs := make([][2]uint32, 0, len(scales))
-	for _, item := range scales {
+	for i, item := range scales {
 		b, ok := item.([]byte)
-		if !ok || len(b) != 8 {
-			t.Fatalf("scale-resolutions entry = %T (len %d), want 8-byte []byte", item, len(b))
+		if !ok || len(b) != 12 {
+			t.Fatalf("scale-resolutions[%d] = %T (len %d), want 12-byte []byte", i, item, len(b))
 		}
-		pairs = append(pairs, [2]uint32{
-			uint32(b[0])<<24 | uint32(b[1])<<16 | uint32(b[2])<<8 | uint32(b[3]),
-			uint32(b[4])<<24 | uint32(b[5])<<16 | uint32(b[6])<<8 | uint32(b[7]),
-		})
+		w := uint32(b[0])<<24 | uint32(b[1])<<16 | uint32(b[2])<<8 | uint32(b[3])
+		h := uint32(b[4])<<24 | uint32(b[5])<<16 | uint32(b[6])<<8 | uint32(b[7])
+		flag := uint32(b[8])<<24 | uint32(b[9])<<16 | uint32(b[10])<<8 | uint32(b[11])
+		if w != want[i][0] || h != want[i][1] || flag != 1 {
+			t.Errorf("scale-resolutions[%d] = %dx%d flag %#x, want %dx%d flag 1", i, w, h, flag, want[i][0], want[i][1])
+		}
 	}
-	has := func(w, h uint32) bool {
-		for _, p := range pairs {
-			if p[0] == w && p[1] == h {
-				return true
+
+	// The list follows the booted panel geometry: mac-panel beside the root gets 4:3
+	// resolutions fitting 2560x1920, without other aspects' modes; the identity file is
+	// the fallback (16:9 1920x1080).
+	checkPanel := func(name, macPanel, identity string, want [][2]uint32, reject [][2]uint32) {
+		t.Helper()
+		base := t.TempDir()
+		root := filepath.Join(base, "root")
+		if err := os.MkdirAll(filepath.Join(root, "System/Library/Caches/idroid"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if macPanel != "" {
+			if err := os.WriteFile(filepath.Join(base, "mac-panel"), []byte(macPanel+"\n"), 0o600); err != nil {
+				t.Fatal(err)
 			}
 		}
-		return false
-	}
-	for _, want := range [][2]uint32{{3840, 2160}, {2880, 1620}, {2560, 1440}, {2560, 1600}, {3440, 1440}, {2340, 1080}, {2400, 1080}} {
-		if !has(want[0], want[1]) {
-			t.Errorf("scale-resolutions missing %dx%d", want[0], want[1])
+		if identity != "" {
+			if err := os.WriteFile(filepath.Join(root, "System/Library/Caches/idroid/identity"), []byte(identity), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := ensureMacDisplayOverride(root); err != nil {
+			t.Fatalf("%s: ensureMacDisplayOverride: %v", name, err)
+		}
+		raw, err := os.ReadFile(filepath.Join(root, "Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610/DisplayProductID-a045"))
+		if err != nil {
+			t.Fatalf("%s: read override: %v", name, err)
+		}
+		var d map[string]any
+		if _, err := plist.Unmarshal(raw, &d); err != nil {
+			t.Fatalf("%s: decode override: %v", name, err)
+		}
+		arr, _ := d["scale-resolutions"].([]any)
+		if len(arr) != len(want) {
+			t.Fatalf("%s: scale-resolutions len = %d, want %d", name, len(arr), len(want))
+		}
+		for i, item := range arr {
+			b, ok := item.([]byte)
+			if !ok || len(b) != 12 {
+				t.Fatalf("%s: scale-resolutions[%d] = %T (len %d), want 12-byte []byte", name, i, item, len(b))
+			}
+			got := [2]uint32{
+				uint32(b[0])<<24 | uint32(b[1])<<16 | uint32(b[2])<<8 | uint32(b[3]),
+				uint32(b[4])<<24 | uint32(b[5])<<16 | uint32(b[6])<<8 | uint32(b[7]),
+			}
+			if got != want[i] {
+				t.Errorf("%s: scale-resolutions[%d] = %dx%d, want %dx%d", name, i, got[0], got[1], want[i][0], want[i][1])
+			}
+		}
+		for _, r := range reject {
+			for _, item := range arr {
+				b := item.([]byte)
+				w := uint32(b[0])<<24 | uint32(b[1])<<16 | uint32(b[2])<<8 | uint32(b[3])
+				h := uint32(b[4])<<24 | uint32(b[5])<<16 | uint32(b[6])<<8 | uint32(b[7])
+				if w == r[0] && h == r[1] {
+					t.Errorf("%s: scale-resolutions has foreign-aspect %dx%d", name, w, h)
+				}
+			}
 		}
 	}
-	// Entries 1920px wide or smaller make CoreDisplay pick a scaled default (1280x720 @ 1.0x
-	// or 960x540 @ 2.0x) over the native 1920x1080 @ 1.0x; none may be listed, so that no
-	// HiDPI backing size fits a 1920px-wide or smaller panel.
-	for _, p := range pairs {
-		if p[0] <= 1920 {
-			t.Errorf("scale-resolutions lists %dx%d, which would replace native 1.0x on FHD panels", p[0], p[1])
-		}
-	}
+	checkPanel("mac-panel 4:3", "2560x1920@440", "",
+		[][2]uint32{{2560, 1920}, {2400, 1800}, {2304, 1728}, {2240, 1680}, {2048, 1536}, {1920, 1440}, {1600, 1200}, {1440, 1080}, {1280, 960}},
+		[][2]uint32{{1280, 800}, {1920, 1080}, {1280, 720}})
+	checkPanel("identity 16:9", "",
+		"machine=MacBookAir10,1\npanel_width=1920\npanel_height=1080\npanel_ppi=160\n",
+		[][2]uint32{{1920, 1080}, {1600, 900}, {1440, 810}, {1280, 720}},
+		[][2]uint32{{1280, 800}, {2560, 1920}})
 
 	// Idempotent rewrite check (mtime must not change).
 	old := time.Now().Add(-time.Hour)

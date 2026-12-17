@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -347,6 +348,13 @@ func buildMacRegistry(dt *dtNode) *regNode {
 				}},
 				{"IOMFBRGBMultiPlaneSupportKey", vBool(true)},
 				{"IOMFBRGBSupportsCursorOnSCLregionKey", vBool(true)},
+				{"IOMFBMaxSrcPixels", vDict{
+					{"MaxSrcBufferWidth", vU32(16384)},
+					{"MaxSrcBufferHeight", vU32(16384)},
+					{"MaxSrcRectWidth", vU32(5120)},
+					{"MaxSrcRectTotal", vU32(5120 * 4096)},
+					{"IOMFBMaxCompressedSizeInBytes", vU32(0)},
+				}},
 				{"IOFBTransform", vU32(0)},
 				{"IOMFBUUID", vStr(displayUUID)},
 				{"DisplayContainerID", vStr(displayUUID)},
@@ -1954,9 +1962,128 @@ func ensureMacFramebufferPrefs(root string) error {
 	return nil
 }
 
+// macDisplayPanel returns the built-in panel the app boots macOS with: the mac-panel file
+// beside the root (written by Kernel.java: "WxH@PPI"), else the root's identity file, else
+// MacBookAir10,1's own 2560x1600 panel (the identity fwprep writes for it).
+func macDisplayPanel(root string) (w, h uint32) {
+	clean := filepath.Clean(root)
+	if b, err := os.ReadFile(filepath.Join(filepath.Dir(clean), "mac-panel")); err == nil {
+		var pw, ph, ppi uint32
+		if n, _ := fmt.Sscanf(strings.TrimSpace(string(b)), "%dx%d@%d", &pw, &ph, &ppi); n >= 2 && pw >= 320 && ph >= 320 {
+			return pw, ph
+		}
+	}
+	if b, err := os.ReadFile(filepath.Join(clean, "System/Library/Caches/idroid/identity")); err == nil {
+		var pw, ph uint32
+		for _, line := range strings.Split(string(b), "\n") {
+			kv := strings.SplitN(strings.TrimSpace(line), "=", 2)
+			if len(kv) != 2 {
+				continue
+			}
+			v, _ := strconv.ParseUint(strings.TrimSpace(kv[1]), 10, 32)
+			switch kv[0] {
+			case "panel_width":
+				pw = uint32(v)
+			case "panel_height":
+				ph = uint32(v)
+			}
+		}
+		if pw >= 320 && ph >= 320 {
+			return pw, ph
+		}
+	}
+	return 2560, 1600
+}
+
+// macScaleResolutions lists the backing (pixel) sizes for a panel's display override:
+// the panel's own pixel size down through smaller same-shape sizes, including the
+// half-size HiDPI mode and larger-text modes down to 1280x720 (the smallest source size
+// WindowServer keeps). WindowServer's mode list (GenerateModeListForDisplay) reads
+// scale-resolutions entries of 12 bytes, big-endian (width, height, 1): each accepted
+// backing adds both a 1.0x mode of that pixel size and its 2.0x HiDPI mode at half the
+// logical size. Entries wider or taller than the panel's native timing (or under
+// 1280x720) are dropped, so the list is tailored to the panel actually booted.
+func macScaleResolutions(w, h uint32) [][2]uint32 {
+	if w < h {
+		// Portrait panel: lay the same shapes out in its orientation.
+		var out [][2]uint32
+		for _, r := range macScaleResolutions(h, w) {
+			out = append(out, [2]uint32{r[1], r[0]})
+		}
+		return out
+	}
+	sameShape := func(sw, sh uint32) bool {
+		d := int64(w)*int64(sh) - int64(h)*int64(sw)
+		if d < 0 {
+			d = -d
+		}
+		return d*1000 <= 12*int64(h)*int64(sw) // within 1.2% of the aspect ratio
+	}
+	var candidates [][2]uint32
+	switch {
+	case sameShape(4, 3):
+		candidates = [][2]uint32{
+			{2560, 1920}, {2400, 1800}, {2304, 1728}, {2240, 1680}, {2048, 1536},
+			{1920, 1440}, {1600, 1200}, {1440, 1080}, {1280, 960},
+		}
+	case sameShape(16, 10):
+		candidates = [][2]uint32{
+			{3840, 2400}, {3200, 2000}, {2880, 1800}, {2560, 1600}, {2400, 1500}, {2240, 1400},
+			{2048, 1280}, {1920, 1200}, {1680, 1050}, {1600, 1000}, {1440, 900}, {1280, 800},
+		}
+	case sameShape(16, 9):
+		candidates = [][2]uint32{
+			{3840, 2160}, {3200, 1800}, {2880, 1620}, {2560, 1440}, {2400, 1350},
+			{2048, 1152}, {1920, 1080}, {1600, 900}, {1440, 810}, {1280, 720},
+		}
+	case sameShape(3, 2):
+		candidates = [][2]uint32{
+			{3000, 2000}, {2700, 1800}, {2400, 1600}, {2256, 1504}, {2160, 1440},
+			{1920, 1280}, {1800, 1200}, {1680, 1120}, {1536, 1024}, {1440, 960},
+		}
+	case sameShape(5, 4):
+		candidates = [][2]uint32{{2560, 2048}, {2400, 1920}, {1920, 1536}, {1600, 1280}, {1280, 1024}}
+	default:
+		// Other panels (ultrawide, MacBook Air 13.6", tall phone panels, ...): fractions of
+		// the panel's native pixels, rounded to even sizes so each 2.0x logical size is a
+		// whole number.
+		evenRound := func(v, mul, div uint32) uint32 {
+			n := (uint64(v)*uint64(mul) + uint64(div)/2) / uint64(div)
+			return uint32(n) &^ 1
+		}
+		factors := [][2]uint32{{1, 1}, {15, 16}, {7, 8}, {4, 5}, {3, 4}, {5, 8}, {9, 16}, {1, 2}}
+		if w*10 >= h*19 { // 19:9 and taller (phones)
+			factors = [][2]uint32{{1, 1}, {8, 9}, {4, 5}, {3, 4}, {2, 3}}
+		}
+		for _, f := range factors {
+			candidates = append(candidates, [2]uint32{evenRound(w, f[0], f[1]), evenRound(h, f[0], f[1])})
+		}
+	}
+	seen := map[[2]uint32]bool{}
+	out := make([][2]uint32, 0, len(candidates))
+	for _, r := range candidates {
+		if r[0] > w || r[1] > h || r[0] < 1280 || r[1] < 720 || r[0]%2 != 0 || r[1]%2 != 0 || seen[r] {
+			continue
+		}
+		if !sameShape(r[0], r[1]) {
+			continue
+		}
+		seen[r] = true
+		out = append(out, r)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i][0] != out[j][0] {
+			return out[i][0] > out[j][0]
+		}
+		return out[i][1] > out[j][1]
+	})
+	return out
+}
+
 // ensureMacDisplayOverride writes a display override plist matching IOMobileFramebufferShim's
-// Apple display ID (0x0610 / 0xA045) so CoreDisplay exposes 2.0x HiDPI modes for desktop
-// and phone-aspect panel geometries instead of restricting scaling to 1.0x.
+// Apple display ID (0x0610 / 0xA045) so CoreDisplay exposes 2.0x HiDPI modes and additional
+// resolutions for the panel the app actually boots, instead of only the native timing and
+// its half-size 2.0x mode.
 //
 // CoreDisplay picks as the default the mode whose logical width is closest to
 // target-default-ppmm / 2 points per millimetre across the panel's physical width
@@ -1969,30 +2096,30 @@ func ensureMacFramebufferPrefs(root string) error {
 // 1440x900@144 keep native 1.0x, 2560x1440@220 and 2560x1600@220 get 1280-point 2.0x, and
 // ~400 ppi phone panels get 2.0x as well.
 //
-// scale-resolutions lists only backing (pixel) sizes that are practical as 2.0x HiDPI:
-// desktop/tablet panels 2560px wide and up, and high-density phone panels. Nothing 1920px
-// wide or smaller may appear here: each entry also adds a 1.0x mode of that size, and on
-// 1920x1080@160 (1524pt target) a {1280, 720} entry would make 1280x720 @ 1.0x the default
-// (720p upscaled 1.5x).
+// scale-resolutions entries are 12 bytes: big-endian width, height, and 0x00000001. With
+// WindowServer's Apple Silicon mode list each such entry is a source timing that becomes
+// both a 1.0x mode and a 2.0x HiDPI mode (half the logical size, the entry's pixels as
+// backing store). 16-byte entries (width, height, 1, 0x00200000) carry the mirror-only
+// 0x00200000 mode flag and are left out by CoreGraphics and System Settings; 8-byte entries
+// are not turned into modes by this mode list at all. WindowServer keeps source timings
+// only up to the panel's native pixel size and at least 1280x720, and without the
+// framebuffer's IOMFBMaxSrcPixels property (kernel/iokit.cpp sync_display_timing) it clamps
+// them further to 1920x1200. Hence the list follows the booted panel's geometry and aspect.
 func ensureMacDisplayOverride(root string) error {
 	oldMask := syscall.Umask(0)
 	defer syscall.Umask(oldMask)
 
-	resolutions := [][2]uint32{
-		// 16:9 desktop
-		{3840, 2160}, {2880, 1620}, {2560, 1440},
-		// 16:10 laptop / tablet
-		{3840, 2400}, {2880, 1800}, {2560, 1600},
-		// 21:9 ultrawide
-		{3440, 1440}, {2560, 1080},
-		// Phone screens
-		{2560, 1200}, {2560, 1180}, {2560, 1152}, {2400, 1080}, {2340, 1080},
+	pw, ph := macDisplayPanel(root)
+	resolutions := macScaleResolutions(pw, ph)
+	if len(resolutions) == 0 {
+		resolutions = [][2]uint32{{pw, ph}}
 	}
 	scales := make([][]byte, 0, len(resolutions))
 	for _, r := range resolutions {
-		var entry [8]byte
+		var entry [12]byte
 		binary.BigEndian.PutUint32(entry[0:4], r[0])
 		binary.BigEndian.PutUint32(entry[4:8], r[1])
+		binary.BigEndian.PutUint32(entry[8:12], 1)
 		scales = append(scales, entry[:])
 	}
 
