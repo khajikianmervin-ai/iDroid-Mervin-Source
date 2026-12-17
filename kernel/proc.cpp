@@ -1173,7 +1173,71 @@ void shed_under_pressure() {
   }
 }
 
+// Bounds-checks a guest _posix_spawn_file_actions block ({int alloc, int count,
+// _psfa_action_t acts[count]}, 1040 bytes per action) and writes the clamped count.
+int validate_spawn_file_actions(uint64_t fa, uint64_t fa_size, int* count_out) {
+  constexpr uint64_t kHdr = 8;
+  constexpr uint64_t kAct = 1040;
+  constexpr int kMaxActs = 256;
+  *count_out = 0;
+  if (fa_size == 0) return 0;
+  if (fa_size < kHdr) return d::EINVAL_;
+  if (!fa || !vm::range_in_guest(fa, kHdr)) return d::EFAULT_;
+  int count = 0;
+  memcpy(&count, reinterpret_cast<const uint8_t*>(fa) + 4, 4);
+  const uint64_t max_acts = (fa_size - kHdr) / kAct;
+  if (count < 0 || static_cast<uint64_t>(count) > max_acts) return d::EINVAL_;
+  const int n = count < kMaxActs ? count : kMaxActs;
+  if (!vm::range_in_guest(fa, kHdr + static_cast<uint64_t>(n) * kAct)) return d::EFAULT_;
+  *count_out = n;
+  return 0;
+}
+
 }  // namespace
+
+int validate_spawn_attr(uint64_t attr, uint64_t attr_size) {
+  constexpr uint64_t kMinAttr = 16;
+  if (attr_size == 0) return 0;
+  if (attr_size < kMinAttr) return d::EINVAL_;
+  if (!attr || !vm::range_in_guest(attr, kMinAttr)) return d::EFAULT_;
+  return 0;
+}
+
+int resolve_spawn_path(const char* gpath, uint64_t fa, uint64_t fa_size,
+                       char* host_out, char* canonical_out) {
+  if (!gpath) return d::EFAULT_;
+  int fa_count = 0;
+  if (int e = validate_spawn_file_actions(fa, fa_size, &fa_count)) return e;
+
+  const char* base = nullptr;
+  char chdir_cwd[path::kMax];
+  for (int i = 0; i < fa_count; ++i) {
+    const uint8_t* act = reinterpret_cast<const uint8_t*>(fa) + 8 + static_cast<size_t>(i) * 1040;
+    int type = 0;
+    memcpy(&type, act, 4);
+    if (type == 6) {
+      // PSFA_FCHDIR is unimplemented; fail instead of resolving in the wrong directory.
+      ILOG(kMissing, "posix_spawn file action %d", type);
+      return d::ENOTSUP_;
+    }
+    if (type != 5) continue;  // PSFA_CHDIR
+    const char* raw_dir = reinterpret_cast<const char*>(act + 8);
+    const size_t len = strnlen(raw_dir, 1024);
+    if (len >= 1024) return d::ENAMETOOLONG_;
+    if (len == 0) return d::ENOENT_;
+    char dir[1024];
+    memcpy(dir, raw_dir, len);
+    dir[len] = 0;
+    char dir_host[path::kMax], next_cwd[path::kMax];
+    if (int e = path::resolve(dir, true, dir_host, next_cwd, base)) return e;
+    struct stat st;
+    if (stat(dir_host, &st) != 0) return d::err(errno);
+    if (!S_ISDIR(st.st_mode)) return d::ENOTDIR_;
+    memcpy(chdir_cwd, next_cwd, strlen(next_cwd) + 1);
+    base = chdir_cwd;
+  }
+  return path::resolve(gpath, true, host_out, canonical_out, base);
+}
 
 // A process that is killed (SIGKILL from another guest, from Android, a crash inside the
 // kernel) never gets to say so. Its parent finds out here: called from time to time in
@@ -1239,23 +1303,44 @@ bool poll_children() {
 // posix_spawn(pid_t* pid, const char* path, struct _posix_spawn_args_desc* adesc,
 //             char** argv, char** envp)
 trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
+  if (!a[1] || !vm::in_guest(a[1])) return trap::Sys::fail(d::EFAULT_);
+  if (a[2] && !vm::range_in_guest(a[2], 12 * sizeof(uint64_t))) return trap::Sys::fail(d::EFAULT_);
   char hpath[path::kMax], canonical[path::kMax];
   const char* gpath = reinterpret_cast<const char*>(a[1]);
+  uint64_t attr = 0, fa_size = 0, fa = 0, pa = 0;
+  short flags = 0;
+  uint32_t sigdefault = 0;
+  uint32_t sigmask = 0;
+  int32_t spawn_pgroup = 0;
+  if (a[2]) {
+    const uint64_t* desc = reinterpret_cast<const uint64_t*>(a[2]);
+    const uint64_t attr_size = desc[0];
+    attr = desc[1];
+    fa_size = desc[2];
+    fa = desc[3];
+    pa = desc[5];
+    if (int e = validate_spawn_attr(attr, attr_size)) return trap::Sys::fail(e);
+    if (attr_size != 0) {
+      // Darwin _posix_spawnattr: psa_flags (+0), psa_sigdefault (+4), psa_sigmask (+8), psa_pgroup (+12).
+      memcpy(&flags, reinterpret_cast<void*>(attr), 2);
+      memcpy(&sigdefault, reinterpret_cast<uint8_t*>(attr) + 4, 4);
+      memcpy(&sigmask, reinterpret_cast<uint8_t*>(attr) + 8, 4);
+      memcpy(&spawn_pgroup, reinterpret_cast<uint8_t*>(attr) + 12, 4);
+    }
+  }
   bool resolved = false;
   if (!may_fork()) {
     // Asked before the program is looked for, as XNU makes the process first. With SETEXEC
     // (psa_flags, as below) no process is made.
-    const uint64_t attr = a[2] ? reinterpret_cast<const uint64_t*>(a[2])[1] : 0;
-    short psa_flags = 0;
-    if (attr) memcpy(&psa_flags, reinterpret_cast<void*>(attr), 2);
-    if (!(psa_flags & 0x40)) {
+    if (!(flags & 0x40)) {
       // With Sileo support enabled, a container app such as a terminal may
       // posix_spawn a jailbreak binary under /var/jb (NewTerm's shell lives
       // there, and without this it surfaces as "Exec format error").
       // fork() itself stays denied for container apps, as apps probe for
       // that failure.
       bool jb_spawn = false;
-      if (g_sileo_enabled && path::resolve(gpath, true, hpath, canonical) == 0) {
+      if (g_sileo_enabled &&
+          resolve_spawn_path(gpath, fa, fa_size, hpath, canonical) == 0) {
         resolved = true;
         jb_spawn = !strncmp(canonical, "/var/jb/", 8) ||
                    !strncmp(canonical, "/private/var/jb/", 16);
@@ -1264,15 +1349,11 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     }
   }
   if (!resolved) {
-    if (int e = path::resolve(gpath, true, hpath, canonical)) return trap::Sys::fail(e);
+    if (int e = resolve_spawn_path(gpath, fa, fa_size, hpath, canonical))
+      return trap::Sys::fail(e);
   }
   if (access(hpath, X_OK) != 0) return trap::Sys::fail(d::err(errno));
 
-  short flags = 0;
-  uint64_t fa = 0, pa = 0;
-  uint32_t sigdefault = 0;
-  uint32_t sigmask = 0;
-  int32_t spawn_pgroup = 0;
   uint32_t persona[4] = {};
   bool have_persona = false;
   uint64_t spawn_coal[2] = {};
@@ -1280,9 +1361,6 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   char spawn_container[512] = {};
   if (a[2]) {
     const uint64_t* desc = reinterpret_cast<const uint64_t*>(a[2]);
-    uint64_t attr = desc[1];
-    fa = desc[3];
-    pa = desc[5];
     if (desc[8] >= 48 && desc[9] && vm::range_in_guest(desc[9], 48)) {
       // _posix_spawn_coalition_info: two 24-byte entries (resource, jetsam), psci_id at +0.
       const uint8_t* ci = reinterpret_cast<const uint8_t*>(desc[9]);
@@ -1335,13 +1413,6 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       ILOG(kLoad, "posix_spawn %s: persona id %u flags %#x uid %u gid %u", gpath, persona[0], persona[1],
            persona[2], persona[3]);
     }
-    if (attr) {
-      // Darwin _posix_spawnattr: psa_flags (+0), psa_sigdefault (+4), psa_sigmask (+8), psa_pgroup (+12).
-      memcpy(&flags, reinterpret_cast<void*>(attr), 2);
-      memcpy(&sigdefault, reinterpret_cast<uint8_t*>(attr) + 4, 4);
-      memcpy(&sigmask, reinterpret_cast<uint8_t*>(attr) + 8, 4);
-      memcpy(&spawn_pgroup, reinterpret_cast<uint8_t*>(attr) + 12, 4);
-    }
   }
   bool setexec = flags & 0x40;
   const bool want_setpgroup = (flags & 0x02) && !(flags & 0x400);
@@ -1373,22 +1444,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     }
   }
   char** argv = copy_strings(a[3]);
-  // A relative spawn with a CHDIR/FCHDIR file action resolves in the child's new cwd at
-  // exec_image, so keep the caller path here instead of using the parent cwd's resolution.
-  bool spawn_has_chdir = false;
-  if (fa && gpath[0] != '/') {
-    int count = 0;
-    memcpy(&count, reinterpret_cast<uint8_t*>(fa) + 4, 4);
-    for (int i = 0; i < count && i < 256; ++i) {
-      int type = 0;
-      memcpy(&type, reinterpret_cast<uint8_t*>(fa) + 8 + i * 1040, 4);
-      if (type == 5 || type == 6) {
-        spawn_has_chdir = true;
-        break;
-      }
-    }
-  }
-  const char* spawn_path = spawn_has_chdir ? gpath : canonical;
+  const char* spawn_path = canonical;
   const char* added[18];
   const int nadded = guest_env(spawn_path, added);
   char** envp = copy_strings(a[4], added, nadded);
@@ -1553,14 +1609,17 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     trap::reset_sync_after_fork();
     guest_signals_on_fork(current_thread());
     trap::necp_reset(trap::NecpReset::Spawn);
+  } else {
+    // Collapse any per-thread __pthread_chdir into the process cwd before PSFA_CHDIR runs.
+    path::fork_child();
+    set_cwd(path::process_cwd());
   }
   // File actions.
   bool keep[1025] = {};
-  if (fa) {
-    int count;
-    memcpy(&count, reinterpret_cast<uint8_t*>(fa) + 4, 4);
-    for (int i = 0; i < count && i < 256; ++i) {
-      const uint8_t* act = reinterpret_cast<const uint8_t*>(fa) + 8 + i * 1040;
+  int fa_count = 0;
+  if (validate_spawn_file_actions(fa, fa_size, &fa_count) == 0) {
+    for (int i = 0; i < fa_count; ++i) {
+      const uint8_t* act = reinterpret_cast<const uint8_t*>(fa) + 8 + static_cast<size_t>(i) * 1040;
       int type, fd;
       memcpy(&type, act, 4);
       memcpy(&fd, act + 4, 4);
@@ -1611,9 +1670,17 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
           break;
         }
         case 3: { int fl = fcntl(fd, F_GETFD); if (fl >= 0) fcntl(fd, F_SETFD, fl & ~FD_CLOEXEC); break; }
-        case 5:  // CHDIR
-          if (path::chdir(reinterpret_cast<const char*>(act + 8)) == 0) set_cwd(path::process_cwd());
+        case 5: {  // CHDIR
+          const char* raw_dir = reinterpret_cast<const char*>(act + 8);
+          const size_t len = strnlen(raw_dir, 1024);
+          if (len > 0 && len < 1024) {
+            char dir[1024];
+            memcpy(dir, raw_dir, len);
+            dir[len] = 0;
+            if (path::chdir(dir) == 0) set_cwd(path::process_cwd());
+          }
           break;
+        }
         default: ILOG(kMissing, "posix_spawn file action %d", type); break;
       }
     }
