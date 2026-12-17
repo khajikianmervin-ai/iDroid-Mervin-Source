@@ -2581,25 +2581,27 @@ bool info_of_pid(int32_t pid, Info* out) {
 
 // Task role of each PRIO_DARWIN_ROLE_* value, as XNU maps them.
 constexpr int32_t kRoleOfDarwinRole[] = {0 /*TASK_UNSPECIFIED*/, 1 /*FOREGROUND*/, 7 /*DEFAULT*/,
-                                         6 /*NONUI*/, 2 /*BACKGROUND*/, 5 /*THROTTLE*/, 8 /*DARWINBG*/};
+                                         6 /*NONUI*/, 2 /*BACKGROUND*/, 5 /*THROTTLE*/, 8 /*DARWINBG*/,
+                                         9 /*USER_INIT*/};
+constexpr int32_t kDarwinRoles = sizeof kRoleOfDarwinRole / sizeof kRoleOfDarwinRole[0];
 
 int32_t darwin_role_of_role(int32_t role) {
-  for (int32_t d = 0; d < 7; ++d)
+  for (int32_t d = 0; d < kDarwinRoles; ++d)
     if (kRoleOfDarwinRole[d] == role) return d;
   return 0;
 }
 
-bool may_set_role(const Proc& target) {
+bool may_access_role(const Proc& target) {
   const Cred& c = cred();
   return c.euid == 0 || c.ruid == 0 || c.euid == target.cred.euid || c.ruid == target.cred.euid;
 }
 
 trap::Sys set_darwin_role(int32_t pid, int32_t darwin_role) {
-  if (darwin_role < 0 || darwin_role > 6) return trap::Sys::fail(d::EINVAL_);
+  if (darwin_role < 0 || darwin_role >= kDarwinRoles) return trap::Sys::fail(d::EINVAL_);
   shm::Hold h(g->lock);
   Proc* p = pid ? by_pid(pid) : &self();
   if (!p || p->exited) return trap::Sys::fail(d::ESRCH_);
-  if (!may_set_role(*p)) return trap::Sys::fail(d::EPERM_);
+  if (!may_access_role(*p)) return trap::Sys::fail(d::EPERM_);
   p->task_role = kRoleOfDarwinRole[darwin_role];
   return trap::Sys::ok();
 }
@@ -2608,6 +2610,7 @@ trap::Sys get_darwin_role(int32_t pid) {
   shm::Hold h(g->lock);
   Proc* p = pid ? by_pid(pid) : &self();
   if (!p || p->exited) return trap::Sys::fail(d::ESRCH_);
+  if (!may_access_role(*p)) return trap::Sys::fail(d::EPERM_);
   return trap::Sys::ok(static_cast<uint64_t>(darwin_role_of_role(p->task_role)));
 }
 

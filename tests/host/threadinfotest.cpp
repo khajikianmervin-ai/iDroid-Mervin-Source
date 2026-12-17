@@ -150,6 +150,8 @@ int task_of_pid(int32_t) { return -1; }
 int32_t memorystatus_level() { return 0; }
 bool host_mem_available_bytes(uint64_t*) { return false; }
 int task_suspend_resume(int, bool) { return 0; }
+bool task_role_of_pid(int32_t, int32_t*) { return false; }
+bool set_task_role_of_pid(int32_t, int32_t) { return false; }
 bool crash_report(int, int, uint64_t, uint64_t, uint64_t, uint64_t) { return false; }
 int darwin_signal_to_linux(int s) { return s; }
 void note_exit(int) {}
@@ -171,6 +173,7 @@ bool region(uint64_t, Region*) { return false; }
 
 namespace identity {
 bool ios() { return true; }
+bool mac() { return false; }
 }  // namespace identity
 
 namespace iokit {
