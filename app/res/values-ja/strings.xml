@@ -119,6 +119,13 @@
     <string name="time_left">残り約 %1$s</string>
     <string name="notification_title_install">iOS ファームウェアを準備中</string>
     <string name="firmware_delete">ダウンロードを削除</string>
+    <string name="staging_clean">インストール中に残った一時ファイルを削除</string>
+    <string name="staging_title">%1$s のインストール中に残った一時ファイルを削除しますか？</string>
+    <string name="staging_detail">削除するのは展開済みの一時ファイルだけです。ダウンロードを再開するか、ローカルの IPSW をもう一度使用できます。インストール済みのシステムとそのデータは削除されません。</string>
+    <string name="staging_working">インストールの一時ファイルを削除中…</string>
+    <string name="staging_cleared">インストールの一時ファイルを削除しました。</string>
+    <string name="staging_changed">選択した端末またはそのインストール状況が変わったため、何も削除しませんでした。</string>
+    <string name="staging_failed">一部の一時ファイルが残っています。もう一度削除してください。</string>
 
 
     <string name="first_boot_title">初回起動</string>
