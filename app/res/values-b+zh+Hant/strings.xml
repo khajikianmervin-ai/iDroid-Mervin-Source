@@ -226,6 +226,11 @@
     <string name="settings_mac_touchscreen">原生觸屏</string>
     <string name="settings_mac_trackpad">觸控板</string>
     <string name="settings_mac_touch_external">macOS 顯示在外接螢幕上時，本機會作為觸控板。</string>
+    <string name="settings_mac_keyboard_button">懸浮鍵盤按鈕</string>
+    <string name="settings_mac_keyboard_button_detail">在右下角顯示 ⌨ 按鈕。若已啟用頂端快捷列的下拉把手，也可以從快捷列開啟鍵盤。若兩者都關閉，就必須回到設定重新啟用其中一項。</string>
+    <string name="settings_mac_top_handle">頂端快捷列下拉把手</string>
+    <string name="settings_mac_top_handle_detail">在選單列頂端中央顯示快捷列的下拉把手。若同時關閉把手和懸浮鍵盤按鈕，就必須回到設定重新啟用其中一項，才能開啟螢幕鍵盤。</string>
+    <string name="mac_bar_handle_desc">展開 Mac 控制列</string>
     <string name="settings_refresh">重新整理率</string>
     <string name="settings_refresh_auto">自動</string>
     <string name="settings_refresh_auto_detail">自動：按此螢幕的重新整理率繪製</string>
