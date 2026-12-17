@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
 
 #include "abi.h"
 
@@ -26,7 +27,16 @@ int main(void) {
   struct stat st;
   if (fstat(reader, &st)) return 1;
   REC("length", "%lld", (long long)st.st_size);
+  void *map = mmap(NULL, getpagesize(), PROT_READ, MAP_SHARED, reader, 0);
+  if (map == MAP_FAILED) return 1;
+  int retained = dup(reader);
+  if (retained < 0) return 1;
   close(reader);
+  attempt("mapped with duplicate", name, O_EXLOCK);
+  close(retained);
+  if (*(volatile char *)map != 'a') return 1;
+  attempt("mapped after last close", name, O_EXLOCK);
+  if (munmap(map, getpagesize())) return 1;
   int writer = open(name, O_RDWR | O_EXLOCK | O_NONBLOCK);
   if (writer < 0) return 1;
   attempt("reader during write", name, O_SHLOCK);

@@ -723,6 +723,69 @@ Sys do_stat(const char* host_path, bool follow, uint64_t out, const struct stat*
 
 int linux_prot(uint64_t p) { return static_cast<int>(p & 7); }
 
+// A Linux file mapping pins the description that owns flock, even after the
+// last close. XNU releases the open lock at last close (abi/openlock). Ask
+// the kernel about the actual description, including dup and fork aliases.
+bool mapped_flock(int fd) {
+  if (fd < 0) return false;
+  char path[64];
+  snprintf(path, sizeof path, "/proc/self/fdinfo/%d", fd);
+  int info = open(path, O_RDONLY | O_CLOEXEC);
+  if (info < 0) return false;
+  char buf[1024];
+  size_t keep = 0;
+  bool found = false;
+  for (;;) {
+    ssize_t n = read(info, buf + keep, sizeof buf - keep);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) break;
+    size_t len = keep + n;
+    if (std::string_view(buf, len).find(" FLOCK ") != std::string_view::npos) {
+      found = true;
+      break;
+    }
+    keep = len < 6 ? len : 6;
+    memmove(buf, buf + len - keep, keep);
+  }
+  close(info);
+  return found;
+}
+
+struct MapRequest {
+  void* addr;
+  size_t len;
+  int prot, flags, mode;
+  off_t offset;
+  char path[64];
+};
+
+// Share the mapping but not the file table. Closing a temporary reopen
+// in the caller would silently drop its POSIX locks. The parent is parked
+// until this child exits, and the clone uses only host syscalls.
+int map_reopened(void* arg) {
+  const auto& r = *static_cast<MapRequest*>(arg);
+  int fd = open(r.path, r.mode | O_NONBLOCK);
+  if (fd < 0) return errno;
+  return mmap(r.addr, r.len, r.prot, r.flags, fd, r.offset) == MAP_FAILED ? errno : 0;
+}
+
+void* map_file(void* addr, size_t len, int prot, int flags, int fd, off_t off) {
+  if (!mapped_flock(fd)) return mmap(addr, len, prot, flags, fd, off);
+  int status = fcntl(fd, F_GETFL);
+  if (status < 0) return MAP_FAILED;
+  MapRequest request{addr, len, prot, flags, status & O_ACCMODE, off, {}};
+  snprintf(request.path, sizeof request.path, "/proc/self/fd/%d", fd);
+  alignas(16) char stack[16384];
+  int pid = clone(map_reopened, stack + sizeof stack, CLONE_VM | CLONE_VFORK, &request);
+  if (pid < 0) return MAP_FAILED;
+  int result;
+  do result = waitpid(pid, &status, __WCLONE); while (result < 0 && errno == EINTR);
+  if (result < 0) return MAP_FAILED;
+  if (WIFEXITED(status) && !WEXITSTATUS(status)) return addr;  // always MAP_FIXED
+  errno = WIFEXITED(status) ? WEXITSTATUS(status) : EIO;
+  return MAP_FAILED;
+}
+
 Sys do_mmap(const uint64_t* a) {
   uint64_t addr = a[0], len = vm::round_up(a[1]);
   int prot = linux_prot(a[2]);
@@ -757,7 +820,7 @@ Sys do_mmap(const uint64_t* a) {
   // Sasquatch: SIGSEGV at 0x860). Mapped writable for the rewrite, which copies only the pages it
   // changes, then given the asked protection; only the file's own bytes are scanned.
   const bool code = !anon && !(flags & d::MAP_SHARED_) && (prot & PROT_EXEC);
-  void* r = mmap(reinterpret_cast<void*>(addr), len, code ? prot | PROT_WRITE : prot, lflags,
+  void* r = map_file(reinterpret_cast<void*>(addr), len, code ? prot | PROT_WRITE : prot, lflags,
                  anon ? -1 : fd, anon ? 0 : off);
   if (r == MAP_FAILED) {
     int e = errno;
