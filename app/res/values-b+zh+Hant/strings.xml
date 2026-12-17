@@ -275,6 +275,17 @@
     <string name="update_available">有新版本 %1$s</string>
     <string name="update_failed">檢查失敗：%1$s</string>
 
+    <string name="boot_preparing">正在準備 iOS · %1$d 秒</string>
+    <string name="boot_panel">等待面板連線 · %1$d 秒</string>
+    <string name="boot_frame">等待畫面出現 · %1$d 秒</string>
+    <string name="boot_home">等待桌面就緒訊號 · %1$d 秒</string>
+    <string name="boot_help">%1$s\n查看診斷資訊</string>
+    <string name="boot_wait">繼續等待</string>
+    <string name="boot_hide">隱藏提示</string>
+    <string name="boot_restart">重新啟動 iOS</string>
+    <string name="boot_confirm">首次啟動可能需要幾分鐘。強制重新啟動可能會導致未儲存的內容遺失。本次啟動的摘要會保留在裝置上，可在「啟動與顯示診斷」中查看。</string>
+    <string name="boot_previous">上次重新啟動前</string>
+
     <string name="diag_title">啟動與顯示診斷</string>
     <string name="diag_none">本次應用執行期間沒有本地啟動記錄。</string>
     <string name="diag_ended">已結束</string>
