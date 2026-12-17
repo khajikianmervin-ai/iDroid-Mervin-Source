@@ -3,61 +3,376 @@ From: eepytofu <100450669+eepytofu@users.noreply.github.com>
 Date: Thu, 17 Dec 2026 18:47:49 +0700
 Subject: [PATCH] Runtime: allow swizzled render-target textures
 
-Metal allows creating swizzled textures with RenderTarget usage (only
-ShaderWrite is rejected), which iOS apps such as QQMusic use for
-R8Unorm ShaderRead | RenderTarget textures. Previously own_checks
-refused any swizzled descriptor with RenderTarget usage, returning
-Refused(TextureSwizzleWithWrites) and leaving the texture unusable.
-
 Allow RenderTarget usage alongside a non-default swizzle in own_checks
-while keeping ShaderWrite (and TextureBuffer) refusals unchanged. When
-creating a sampled image view with a non-identity component mapping over
-an image whose actual VkImageCreateInfo::usage (made_usage) carries
-attachment or storage bits, chain VkImageViewUsageCreateInfo restricting
-the sampled view to SAMPLED | ATTACHMENT_FEEDBACK_LOOP_EXT intersected
-with made_usage so view overrides never exceed made_usage on in-place
-linear or surface-plane images. Record post-AFBC info.usage in
-Image::made_usage, pass swapchain.image_usage into Made::views for
-drawable textures, and guard the non-in-place framebuffer fetch fallback
-with !texture.swizzled() so [[color(n)]] never reads through a swizzled
-sampled view.
+while keeping ShaderWrite and TextureBuffer refusals unchanged. Narrow
+non-identity sampled views over attachment or storage images to SAMPLED |
+ATTACHMENT_FEEDBACK_LOOP_EXT intersected with made_usage, record post-AFBC
+info.usage in Image::made_usage, and pass swapchain.image_usage into
+Made::views for drawables.
+
+Keep Plan::sampled intact in Texture::view when made_usage omits SAMPLED so
+render-target-only linear views build their ShadowView, keep second elements
+and ShadowView swizzled for [[texture(n)]] reads, and allocate a lazy
+unswizzled view in a 4,096-slot FETCH_ELEMENTS tail for non-in-place
+[[color(n)]] fetches of swizzled targets.
 
 Upstream-Status: Pending
 Signed-off-by: eepytofu <100450669+eepytofu@users.noreply.github.com>
 ---
- .../src/render_encoder.rs                     |   1 +
- .../metal2vulkan-runtime/src/tests/labels.rs  |   1 +
- .../src/tests/sampled_view.rs                 | 434 +++++++++++++++++-
- .../src/tests/two_plane_targets.rs            |  10 +-
- crates/metal2vulkan-runtime/src/texture.rs    | 147 ++++--
- 5 files changed, 547 insertions(+), 46 deletions(-)
+ crates/metal2vulkan-runtime/README.md         |   8 +-
+ crates/metal2vulkan-runtime/src/arrays.rs     |  49 +-
+ crates/metal2vulkan-runtime/src/error.rs      |  11 +-
+ crates/metal2vulkan-runtime/src/floor.rs      |   4 +
+ crates/metal2vulkan-runtime/src/reaper.rs     |   8 +
+ .../src/render_encoder.rs                     |  10 +-
+ .../src/tests/feature_enables.rs              |   6 +-
+ .../metal2vulkan-runtime/src/tests/floor.rs   |  28 +-
+ .../metal2vulkan-runtime/src/tests/labels.rs  |   3 +
+ .../src/tests/sampled_view.rs                 | 442 +++++++++++++++++-
+ .../src/tests/two_plane_targets.rs            |   6 +-
+ crates/metal2vulkan-runtime/src/texture.rs    | 232 +++++++--
+ .../profiles/runtime-floor.json               |   8 +-
+ crates/metal2vulkan/src/pipeline/link.rs      |   9 +-
+ .../metal2vulkan/src/pipeline/link/tests.rs   |   8 +-
+ docs/REFUSALS.md                              |   2 +-
+ .../regen_device_profiles.py                  |   8 +-
+ 17 files changed, 749 insertions(+), 93 deletions(-)
 
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index 6ff5e455ffbd9820c66a66a0b06cf7b5159cca02..366782fa9421cdf445f8fab4c1f127836013a60a 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -8651,15 +8651,15 @@ indirect command reaches fewer vertex slots (Known gaps of indirect command buff
+ 
+ | Limit | Minimum | Used for |
+ |---|---|---|
+-| `maxPerStageDescriptorUpdateAfterBindSampledImages` | `196608` | the sampled-texture array with its second elements, and the read texture-buffer array |
+-| `maxDescriptorSetUpdateAfterBindSampledImages` | `196608` | the sampled-texture array with its second elements, and the read texture-buffer array |
++| `maxPerStageDescriptorUpdateAfterBindSampledImages` | `200704` | the sampled-texture array with its second and fetch elements, and the read texture-buffer array |
++| `maxDescriptorSetUpdateAfterBindSampledImages` | `200704` | the sampled-texture array with its second and fetch elements, and the read texture-buffer array |
+ | `maxPerStageDescriptorUpdateAfterBindStorageImages` | `196608` | the storage-texture array with its level elements, and the written texture-buffer array |
+ | `maxDescriptorSetUpdateAfterBindStorageImages` | `196608` | the storage-texture array with its level elements, and the written texture-buffer array |
+ | `maxPerStageDescriptorUpdateAfterBindSamplers` | `24000` | the three sampler arrays; the lab's least is 500,000 |
+ | `maxDescriptorSetUpdateAfterBindSamplers` | `24000` | the three sampler arrays; the lab's least is 500,000 |
+ | `maxSamplerAllocationCount` | `4000` | Vulkan's minimum: live samplers |
+-| `maxPerStageUpdateAfterBindResources` | `393217` | four texture and texture-buffer arrays plus the occupancy buffer (393216 with native null descriptors). Add `maxColorAttachments` for the fragment stage |
+-| `maxUpdateAfterBindDescriptorsInAllPools` | `417217` | seven arrays plus the occupancy buffer (417216 with native null descriptors) |
++| `maxPerStageUpdateAfterBindResources` | `397313` | four texture and texture-buffer arrays plus the occupancy buffer (397312 with native null descriptors). Add `maxColorAttachments` for the fragment stage |
++| `maxUpdateAfterBindDescriptorsInAllPools` | `421313` | seven arrays plus the occupancy buffer (421312 with native null descriptors) |
+ | `maxComputeWorkGroupInvocations` | `1024` | Metal's most threads per threadgroup |
+ | `maxComputeWorkGroupSize[0]` | `1024` | a threadgroup's width |
+ | `maxComputeWorkGroupSize[1]` | `1024` | a threadgroup's height |
+diff --git a/crates/metal2vulkan-runtime/src/arrays.rs b/crates/metal2vulkan-runtime/src/arrays.rs
+index 35bf66e914fe5fde00a22e2b600d3854b6d4c436..c90e662faad91ac6ce7fe228d6cb06dcb8cae616 100644
+--- a/crates/metal2vulkan-runtime/src/arrays.rs
++++ b/crates/metal2vulkan-runtime/src/arrays.rs
+@@ -74,8 +74,8 @@ use crate::counters::{Counters, Gauge, Metric, Part};
+ use crate::device::lock;
+ use crate::error::{Error, Limit, Refusal};
+ use crate::floor::{
+-    BelowFloor, Missing, LEVEL_ELEMENTS, LEVEL_RUN, SAMPLERS, SAMPLER_ARRAYS, SAMPLER_ELEMENTS,
+-    SAMPLER_VARIANTS, TEXTURES,
++    BelowFloor, Missing, FETCH_ELEMENTS, LEVEL_ELEMENTS, LEVEL_RUN, SAMPLERS, SAMPLER_ARRAYS,
++    SAMPLER_ELEMENTS, SAMPLER_VARIANTS, TEXTURES,
+ };
+ use crate::Device;
+ use ash::vk;
+@@ -105,8 +105,8 @@ pub(crate) const UNIFORM_TEXELS_BINDING: u32 = 5;
+ /// The binding of the storage texel-buffer array: the texture buffers shaders write.
+ pub(crate) const STORAGE_TEXELS_BINDING: u32 = 6;
+ 
+-/// The elements of the sampled-texture array: the textures' and their second elements'.
+-pub(crate) const SAMPLED_ELEMENTS: u32 = 2 * TEXTURES;
++/// The elements of the sampled-texture array: textures, second elements, and [`FETCH_ELEMENTS`].
++pub(crate) const SAMPLED_ELEMENTS: u32 = 2 * TEXTURES + FETCH_ELEMENTS;
+ 
+ /// The element list of an index's every element at its array's default.
+ const DEFAULTS: [(usize, Option<vk::Sampler>); SAMPLER_ARRAYS as usize] =
+@@ -256,6 +256,8 @@ pub(crate) struct Grants {
+     /// The first elements of the storage-texture array's runs of level elements no texture holds,
+     /// the lowest last.
+     runs: Vec<u32>,
++    /// Free fetch-tail elements past `2 * TEXTURES` for unswizzled attachment fetches.
++    fetches: Vec<u32>,
+ }
+ 
+ impl Grants {
+@@ -272,6 +274,7 @@ impl Grants {
+                 .step_by(LEVEL_RUN as usize)
+                 .rev()
+                 .collect(),
++            fetches: (2 * TEXTURES..SAMPLED_ELEMENTS).rev().collect(),
+         }
+     }
+ 
+@@ -1521,6 +1524,44 @@ impl Arrays {
+         counters.fall(Gauge::LevelElements);
+     }
+ 
++    /// Places an unswizzled fetch view in set 1's fetch tail, or `None` if all [`FETCH_ELEMENTS`]
++    /// are held. `# Safety`: `s.0` is non-null, live and of `dev`, in `s.1` while work reads it.
++    pub(crate) unsafe fn place_fetched(&self, dev: &ash::Device, s: Sampled) -> Option<u32> {
++        let mut grants = lock(&self.grants);
++        let el = grants.fetches.pop()?;
++        unsafe { self.write_fetched(dev, el, s) };
++        Some(el)
++    }
++
++    /// Frees `el` and writes it null. `# Safety`: `el` came from [`Arrays::place_fetched`] and is idle.
++    pub(crate) unsafe fn vacate_fetched(&self, dev: &ash::Device, el: u32) {
++        let mut grants = lock(&self.grants);
++        unsafe { self.write_fetched(dev, el, NULL_SAMPLED) };
++        grants.fetches.push(el);
++    }
++
++    unsafe fn write_fetched(&self, dev: &ash::Device, el: u32, (v, l): Sampled) {
++        let (v, l) = if v == vk::ImageView::null() {
++            (
++                self.null_sampled(),
++                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
++            )
++        } else {
++            (v, l)
++        };
++        let info = [vk::DescriptorImageInfo::default()
++            .image_view(v)
++            .image_layout(l)];
++        let w = write(
++            self.set,
++            SAMPLED_BINDING,
++            vk::DescriptorType::SAMPLED_IMAGE,
++            &info,
++        );
++        unsafe { dev.update_descriptor_sets(&[w.dst_array_element(el)], &[]) };
++        self.wrote();
++    }
++
+     /// Writes `views` at the storage-texture array's elements from `first`, in the general layout,
+     /// a null descriptor where a view is null.
+     ///
+diff --git a/crates/metal2vulkan-runtime/src/error.rs b/crates/metal2vulkan-runtime/src/error.rs
+index 77ac52f336d75efd604a4f66ad131509a297e9c3..b2727535ff7c63c90cbfe487a9d1ed03fd010485 100644
+--- a/crates/metal2vulkan-runtime/src/error.rs
++++ b/crates/metal2vulkan-runtime/src/error.rs
+@@ -711,8 +711,8 @@ pub enum Refusal {
+         /// The sample count asked for.
+         sample_count: u32,
+     },
+-    /// A texture with a swizzle other than each channel from itself and shader-write or
+-    /// render-target usage.
++    /// A texture with a swizzle other than each channel from itself and shader-write usage (or
++    /// render-target usage on a texture buffer).
+     ///
+     /// Basis: metal-measured (an Apple M3 Max, macOS 27.0.1: plain Metal asserts "Texture swizzling
+     /// is not compatable with MTLTextureUsageShaderWrite", where a swizzle of read usage alone is
+@@ -3436,9 +3436,10 @@ impl fmt::Display for Refusal {
+                 f,
+                 "a sample count of {sample_count} does not suit the texture's type"
+             ),
+-            Refusal::TextureSwizzleWithWrites => {
+-                f.write_str("a swizzled texture takes no shader-write or render-target usage")
+-            }
++            Refusal::TextureSwizzleWithWrites => f.write_str(
++                "a swizzled texture takes no shader-write usage (nor a texture buffer \
++                 render-target usage)",
++            ),
+             Refusal::ChromaPairs { pixel_format, rule } => write!(
+                 f,
+                 "a {pixel_format:?} texture breaks Metal's rule of the format: {rule:?}"
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index 6a7c9a59a2e7fa8a748ab1932883a1e6a30a2a45..2630237afa01cb303094d9594ec5ae3c45c213c5 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -418,6 +418,10 @@ pub(crate) const LEVEL_ELEMENTS: u32 = 65_536;
+ /// 32,768 texels a side, past any texture Metal makes (16,384, 15 levels); so 4,096 runs.
+ pub(crate) const LEVEL_RUN: u32 = 16;
+ 
++/// Tail elements past `2 * TEXTURES` in set 1's sampled-texture array for lazy unswizzled views
++/// used by non-in-place `[[color(n)]]` fetches of swizzled targets (`crate::arrays`).
++pub(crate) const FETCH_ELEMENTS: u32 = 4096;
++
+ /// The indices of each sampler array a resource ID reaches: 0, nil, and the consumer's grants, 1
+ /// to 3,999. 4000 is Vulkan's minimum `maxSamplerAllocationCount`, so every device can hold a
+ /// sampler at every index.
+diff --git a/crates/metal2vulkan-runtime/src/reaper.rs b/crates/metal2vulkan-runtime/src/reaper.rs
+index 6e187673a50c73c319645e84a8ad28519cfe7fd5..c30697b2402c81824ee983125ada922bf474cc81 100644
+--- a/crates/metal2vulkan-runtime/src/reaper.rs
++++ b/crates/metal2vulkan-runtime/src/reaper.rs
+@@ -103,6 +103,8 @@ pub(crate) enum Free {
+     LevelElements(u32),
+     /// A dropped texture's single-level storage views, which its run of level elements held.
+     LevelViews(Vec<vk::ImageView>),
++    /// A dropped swizzled target's fetch-tail element and unswizzled attachment-fetch view.
++    Fetched(u32, vk::ImageView),
+     /// A dropped texture's resolve image (`crate::texture`'s `Resolved`), its attachment view
+     /// and its memory of `bytes`, freed as a texture's are; the resolve images gauges fall with
+     /// it.
+@@ -338,6 +340,12 @@ pub(crate) fn free(core: &Core, object: Free) {
+                 }
+             }
+         }
++        // SAFETY: command buffers fetching through `el` held its texture until retirement; the
++        // fetch element is vacated before its view is destroyed.
++        Free::Fetched(el, view) => unsafe {
++            core.arrays.vacate_fetched(device, el);
++            device.destroy_image_view(view, None);
++        },
+         Free::Resolved {
+             view,
+             image,
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index e5a3b1785086c4b5e555802b652a57532177446b..eab566aaa71ba7cefe881721e6c31acb79e0c21b 100644
+index e5a3b1785086c4b5e555802b652a57532177446b..2303dec97195179566873aefbb23ae1f87a7c9db 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -5893,6 +5893,7 @@ impl RenderCommandEncoder {
-                 && target.stand_in.is_none()
-                 && target.ycbcr.is_none()
-                 && texture.attachment_reads()
-+                && !texture.swizzled()
-                 && texture.base() == [a.level, a.layer]
-                 && texture.second_resource_id().index != 0
-                 && (self.pass.targets())
+@@ -5912,6 +5912,9 @@ impl RenderCommandEncoder {
+                     return fetched();
+                 }
+             }
++            if texture.ensure_fetched_element()?.is_none() {
++                return fetched();
++            }
+             if !texture.looped() {
+                 found.shadow_reads.push(ShadowRead {
+                     texture: TextureObject::object(texture).clone(),
+@@ -7178,7 +7181,10 @@ impl RenderCommandEncoder {
+                 }
+                 FieldValue::FetchedColor(color) => (self.pass.colors.get(color as usize))
+                     .and_then(Option::as_ref)
+-                    .is_some_and(|target| second(&target.texture, word)),
++                    .is_some_and(|target| {
++                        let fetched = target.texture.fetched_element();
++                        target.texture.looped() && fetched != 0 && word == fetched
++                    }),
+                 _ => false,
+             }
+         })
+@@ -7451,7 +7457,7 @@ fn fill_push(
+                     true => IN_PLACE,
+                     false => (pass.colors.get(color as usize))
+                         .and_then(Option::as_ref)
+-                        .map_or(0, |target| target.texture.second_resource_id().index),
++                        .map_or(0, |target| target.texture.fetched_element()),
+                 };
+                 bytes[at..at + 4].copy_from_slice(&index.to_le_bytes());
+             }
+diff --git a/crates/metal2vulkan-runtime/src/tests/feature_enables.rs b/crates/metal2vulkan-runtime/src/tests/feature_enables.rs
+index 4ed6d11b9230c289f21746330f35594156c51e70..585d823505769b9f9a81ada4d8ae993ad56c232a 100644
+--- a/crates/metal2vulkan-runtime/src/tests/feature_enables.rs
++++ b/crates/metal2vulkan-runtime/src/tests/feature_enables.rs
+@@ -7,8 +7,8 @@
+ use super::floor::{at_the_floor, table};
+ use crate::floor::{
+     creation_extensions, decide, enable_set, shader_enables, shader_extension, vulkan_name,
+-    Capabilities, Queried, DEVICE_EXTENSIONS, ENABLED, LEVEL_ELEMENTS, SAMPLER_DESCRIPTORS,
+-    TEXTURES,
++    Capabilities, Queried, DEVICE_EXTENSIONS, ENABLED, FETCH_ELEMENTS, LEVEL_ELEMENTS,
++    SAMPLER_DESCRIPTORS, TEXTURES,
+ };
+ use ash::vk;
+ use metal2vulkan::device::{
+@@ -202,7 +202,7 @@ fn the_enable_set_is_the_union_of_creation_with_and_without_the_feedback_loop()
+     let descriptors = &mut device.vulkan12;
+     // The sampled array with its second elements and the uniform texel buffers, and the storage
+     // array with its level elements and the storage texel buffers.
+-    let images = 3 * TEXTURES + 2 * TEXTURES + LEVEL_ELEMENTS;
++    let images = 3 * TEXTURES + FETCH_ELEMENTS + 2 * TEXTURES + LEVEL_ELEMENTS;
+     // The fragment stage's attachments, or the compute stage's kernel storage buffers.
+     descriptors.max_per_stage_update_after_bind_resources =
+         images + (device.limits.max_color_attachments).max(KERNEL_BUFFER_BINDINGS);
+diff --git a/crates/metal2vulkan-runtime/src/tests/floor.rs b/crates/metal2vulkan-runtime/src/tests/floor.rs
+index c808ad78e1a586b9376396e8e894668983f03603..c726a8685f5012ca447f642f209700d9fda620e9 100644
+--- a/crates/metal2vulkan-runtime/src/tests/floor.rs
++++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
+@@ -135,14 +135,14 @@ pub(super) fn at_the_floor() -> Queried {
+             .timestamp_compute_and_graphics(true)
+             .standard_sample_locations(true),
+         vulkan12: vk::PhysicalDeviceVulkan12Properties::default()
+-            .max_per_stage_descriptor_update_after_bind_sampled_images(3 * 65_536)
+-            .max_descriptor_set_update_after_bind_sampled_images(3 * 65_536)
++            .max_per_stage_descriptor_update_after_bind_sampled_images(200_704)
++            .max_descriptor_set_update_after_bind_sampled_images(200_704)
+             .max_per_stage_descriptor_update_after_bind_storage_images(3 * 65_536)
+             .max_descriptor_set_update_after_bind_storage_images(3 * 65_536)
+             .max_per_stage_descriptor_update_after_bind_samplers(3 * 8000)
+             .max_descriptor_set_update_after_bind_samplers(3 * 8000)
+-            .max_per_stage_update_after_bind_resources(6 * 65_536 + 9)
+-            .max_update_after_bind_descriptors_in_all_pools(6 * 65_536 + 3 * 8000 + 1),
++            .max_per_stage_update_after_bind_resources(397_321)
++            .max_update_after_bind_descriptors_in_all_pools(421_313),
+         features,
+         extensions: DEVICE_EXTENSIONS
+             .iter()
+@@ -862,10 +862,10 @@ fn native_nulls_need_no_occupancy_descriptor() {
+         .extensions
+         .push(ash::ext::robustness2::NAME.to_owned());
+     device.features.robustness2.null_descriptor = vk::TRUE;
+-    device.vulkan12.max_per_stage_update_after_bind_resources = 393_224;
++    device.vulkan12.max_per_stage_update_after_bind_resources = 397_320;
+     device
+         .vulkan12
+-        .max_update_after_bind_descriptors_in_all_pools = 417_216;
++        .max_update_after_bind_descriptors_in_all_pools = 421_312;
+     decide(&device).expect("the native layout fits exactly");
+ }
+ 
+@@ -876,18 +876,18 @@ fn each_low_limit_is_named() {
+         (
+             |d| {
+                 d.vulkan12
+-                    .max_per_stage_descriptor_update_after_bind_sampled_images = 3 * 65_536 - 1
++                    .max_per_stage_descriptor_update_after_bind_sampled_images = 200_703
+             },
+             "maxPerStageDescriptorUpdateAfterBindSampledImages",
+-            3 * 65_536,
++            200_704,
+         ),
+         (
+             |d| {
+                 d.vulkan12
+-                    .max_descriptor_set_update_after_bind_sampled_images = 3 * 65_536 - 1
++                    .max_descriptor_set_update_after_bind_sampled_images = 200_703
+             },
+             "maxDescriptorSetUpdateAfterBindSampledImages",
+-            3 * 65_536,
++            200_704,
+         ),
+         (
+             |d| {
+@@ -924,14 +924,14 @@ fn each_low_limit_is_named() {
+             4000,
+         ),
+         (
+-            |d| d.vulkan12.max_per_stage_update_after_bind_resources = 6 * 65_536 + 8,
++            |d| d.vulkan12.max_per_stage_update_after_bind_resources = 397_320,
+             "maxPerStageUpdateAfterBindResources",
+-            6 * 65_536 + 9,
++            397_321,
+         ),
+         (
+-            |d| d.vulkan12.max_update_after_bind_descriptors_in_all_pools = 6 * 65_536 + 24_000,
++            |d| d.vulkan12.max_update_after_bind_descriptors_in_all_pools = 421_312,
+             "maxUpdateAfterBindDescriptorsInAllPools",
+-            6 * 65_536 + 24_001,
++            421_313,
+         ),
+         (
+             |d| d.limits.max_compute_work_group_invocations = 1023,
 diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
-index 0dbbbad9d4ed21100d159848355ed1a5c21b2fa7..277cfd08cfc255c5109c679023c15ebdc7e08b63 100644
+index 0dbbbad9d4ed21100d159848355ed1a5c21b2fa7..030b6121c4bee23985cf904ba5a4744cc5f662c9 100644
 --- a/crates/metal2vulkan-runtime/src/tests/labels.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
-@@ -1026,6 +1026,7 @@ labels! {
+@@ -1026,6 +1026,9 @@ labels! {
      SurfaceTogether = "surface_together",
      SurfaceViews = "surface_views",
      SwizzledKernels = "swizzled_kernels",
 +    SwizzledRenderTarget = "swizzled_render_target",
++    SwizzledRenderTargetFetch = "swizzled_render_target_fetch",
++    SwizzledRenderTargetShadowFetch = "swizzled_render_target_shadow_fetch",
      SynchronizeOverManaged = "synchronize_over_managed",
      TakeSplit = "take_split",
      TextureAccesses = "texture_accesses",
 diff --git a/crates/metal2vulkan-runtime/src/tests/sampled_view.rs b/crates/metal2vulkan-runtime/src/tests/sampled_view.rs
-index aae5e725d673d320ca653df20c90b1506e8d21b2..33ebfa349ade91b96cd45d9ceeb373267daee7e1 100644
+index aae5e725d673d320ca653df20c90b1506e8d21b2..18040032573e6bb070b42a85552ed1cb1ca1b755 100644
 --- a/crates/metal2vulkan-runtime/src/tests/sampled_view.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/sampled_view.rs
 @@ -15,9 +15,10 @@
@@ -65,7 +380,7 @@ index aae5e725d673d320ca653df20c90b1506e8d21b2..33ebfa349ade91b96cd45d9ceeb37326
  
  use super::listed_tests::profile;
 -use super::{checked, form};
-+use super::{checked, form, own_checks, sampled_view_usage, texel_shape};
++use super::{checked, form, own_checks, same_components, sampled_view_usage, texel_shape};
  use crate::{
 -    Error, Gap, PixelFormat, TextureDescriptor, TextureFormatCause, TextureType, TextureUsage,
 +    Error, Gap, PixelFormat, Refusal, TextureDescriptor, TextureFormatCause, TextureSwizzle,
@@ -73,454 +388,461 @@ index aae5e725d673d320ca653df20c90b1506e8d21b2..33ebfa349ade91b96cd45d9ceeb37326
  };
  use metal2vulkan::device::{Device, DeviceDescription, DeviceProfile};
  
-@@ -109,3 +110,432 @@ fn a_compressed_texture_with_render_target_usage_keeps_its_sampled_view() {
+@@ -109,3 +110,440 @@ fn a_compressed_texture_with_render_target_usage_keeps_its_sampled_view() {
          assert!(plan.attachment_word.is_none());
      }
  }
 +
-+/// Swizzled 2D textures allow render-target usage (attachment views use the identity swizzle while
-+/// sampled views carry the swizzle), while shader-write and unknown usages remain refused and
-+/// texture buffers keep their existing refusal.
++const fn swz([red, green, blue, alpha]: [TextureSwizzle; 4]) -> TextureSwizzleChannels {
++    TextureSwizzleChannels {
++        red,
++        green,
++        blue,
++        alpha,
++    }
++}
++
 +#[test]
 +fn swizzled_render_target_passes_own_checks_while_shader_write_stays_refused() {
-+    let swizzle = TextureSwizzleChannels {
-+        red: TextureSwizzle::Red,
-+        green: TextureSwizzle::Red,
-+        blue: TextureSwizzle::Red,
-+        alpha: TextureSwizzle::One,
++    use TextureSwizzle::{One, Red};
++    use TextureUsage as U;
++    let (sw, r, w) = (swz([Red, Red, Red, One]), U::SHADER_READ, U::SHADER_WRITE);
++    let (rt, b) = (U::RENDER_TARGET, U::BLOCK_WRITES_ONLY);
++    let mk = |ty, pf, h, u| {
++        let mut d = TextureDescriptor::new(ty, pf, 64, h);
++        (d.usage, d.swizzle) = (u, sw);
++        d
 +    };
-+
-+    for usage in [
-+        TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET,
-+        TextureUsage::RENDER_TARGET,
-+    ] {
-+        let mut d = TextureDescriptor::new(TextureType::Type2D, PixelFormat::R8Unorm, 66, 66);
-+        d.usage = usage;
-+        d.swizzle = swizzle;
-+        let (_, taken) = own_checks(&d).expect("swizzled render target");
-+        assert_eq!(taken, usage);
++    let r8 = |u| own_checks(&mk(TextureType::Type2D, PixelFormat::R8Unorm, 64, u)).map(|x| x.1);
++    let bad = |r: Result<TextureUsage, Error>| {
++        assert!(matches!(
++            r,
++            Err(Error::Refused(Refusal::TextureSwizzleWithWrites))
++        ));
++    };
++    for u in [r | rt, rt] {
++        assert_eq!(r8(u).unwrap(), u);
 +    }
-+
-+    for usage in [
-+        TextureUsage::SHADER_WRITE,
-+        TextureUsage::SHADER_READ | TextureUsage::SHADER_WRITE,
-+        TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET | TextureUsage::SHADER_WRITE,
-+        TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET | TextureUsage::BLOCK_WRITES_ONLY,
-+        TextureUsage::empty(),
-+    ] {
-+        let mut d = TextureDescriptor::new(TextureType::Type2D, PixelFormat::R8Unorm, 66, 66);
-+        d.usage = usage;
-+        d.swizzle = swizzle;
-+        assert!(
-+            matches!(
-+                own_checks(&d),
-+                Err(Error::Refused(Refusal::TextureSwizzleWithWrites))
-+            ),
-+            "{usage:?} should stay refused"
-+        );
++    for u in [w, r | w, r | rt | w, r | rt | b, U::empty()] {
++        bad(r8(u));
 +    }
-+
-+    // Texture buffers still refuse swizzled render-target and shader-write descriptors.
-+    for usage in [TextureUsage::RENDER_TARGET, TextureUsage::SHADER_WRITE] {
-+        let mut d = TextureDescriptor::new(TextureType::TextureBuffer, PixelFormat::R32Uint, 4, 1);
-+        d.usage = usage;
-+        d.swizzle = swizzle;
-+        assert!(
-+            matches!(
-+                texel_shape(&d),
-+                Err(Error::Refused(Refusal::TextureSwizzleWithWrites))
-+            ),
-+            "texture buffer {usage:?} should stay refused"
-+        );
++    for u in [rt, w] {
++        let tb = mk(TextureType::TextureBuffer, PixelFormat::R32Uint, 1, u);
++        bad(texel_shape(&tb));
 +    }
 +}
 +
-+/// A swizzled sampled view over an image with attachment or storage usage narrows its
-+/// `VkImageViewUsageCreateInfo` to `SAMPLED | ATTACHMENT_FEEDBACK_LOOP_EXT`, while identity
-+/// mappings and read-only images keep `own` untouched.
 +#[test]
-+fn swizzled_sampled_view_strips_attachment_and_storage_usages() {
-+    use ash::vk::{ComponentMapping, ComponentSwizzle as C, ImageUsageFlags as U};
-+
-+    let identity_default = ComponentMapping::default();
-+    let identity_explicit = ComponentMapping {
-+        r: C::R,
-+        g: C::G,
-+        b: C::B,
-+        a: C::A,
++fn sampled_view_usage_strips_restricted_bits_and_never_exceeds_made_usage() {
++    use ash::vk::{ComponentMapping as M, ComponentSwizzle as C, ImageUsageFlags as U};
++    let cm = |[r, g, b, a]: [C; 4]| M { r, g, b, a };
++    let i0 = M::default();
++    let (i1, sw) = (cm([C::R, C::G, C::B, C::A]), cm([C::R, C::R, C::R, C::ONE]));
++    let bad = U::COLOR_ATTACHMENT | U::DEPTH_STENCIL_ATTACHMENT | U::INPUT_ATTACHMENT | U::STORAGE;
++    let xf = U::TRANSFER_SRC | U::TRANSFER_DST;
++    let (ca, s) = (U::COLOR_ATTACHMENT, U::SAMPLED);
++    let (ro, ns) = (xf | s, xf | ca);
++    let (nl, af, rt) = (ro | ca, ro | U::STORAGE, ro | ca | U::INPUT_ATTACHMENT);
++    let fb = rt | U::ATTACHMENT_FEEDBACK_LOOP_EXT | U::STORAGE;
++    let (lp, sc) = (s | U::ATTACHMENT_FEEDBACK_LOOP_EXT, s | ca);
++    let chk = |m, o, c, w: Option<U>| {
++        assert_eq!(sampled_view_usage(m, o, c).map(U::as_raw), w.map(U::as_raw));
 +    };
-+    let swizzled = ComponentMapping {
-+        r: C::R,
-+        g: C::R,
-+        b: C::R,
-+        a: C::ONE,
-+    };
-+
-+    let rt_usage =
-+        U::TRANSFER_SRC | U::TRANSFER_DST | U::SAMPLED | U::COLOR_ATTACHMENT | U::INPUT_ATTACHMENT;
-+    assert_eq!(
-+        sampled_view_usage(rt_usage, None, identity_default).map(U::as_raw),
-+        None
-+    );
-+    assert_eq!(
-+        sampled_view_usage(rt_usage, None, identity_explicit).map(U::as_raw),
-+        None
-+    );
-+    assert_eq!(
-+        sampled_view_usage(rt_usage, None, swizzled).map(U::as_raw),
-+        Some(U::SAMPLED.as_raw())
-+    );
-+
-+    let feedback_usage = rt_usage | U::ATTACHMENT_FEEDBACK_LOOP_EXT | U::STORAGE;
-+    assert_eq!(
-+        sampled_view_usage(feedback_usage, None, swizzled).map(U::as_raw),
-+        Some((U::SAMPLED | U::ATTACHMENT_FEEDBACK_LOOP_EXT).as_raw())
-+    );
-+
-+    let read_only = U::TRANSFER_SRC | U::TRANSFER_DST | U::SAMPLED;
-+    assert_eq!(
-+        sampled_view_usage(read_only, None, swizzled).map(U::as_raw),
-+        None
-+    );
-+
-+    let own = Some(U::SAMPLED | U::COLOR_ATTACHMENT);
-+    assert_eq!(
-+        sampled_view_usage(feedback_usage, own, identity_default).map(U::as_raw),
-+        own.map(U::as_raw)
-+    );
-+    assert_eq!(
-+        sampled_view_usage(feedback_usage, own, swizzled).map(U::as_raw),
-+        Some(U::SAMPLED.as_raw())
-+    );
-+}
-+
-+/// `sampled_view_usage` intersects `own` with `made_usage` and never emits `SAMPLED` or
-+/// `ATTACHMENT_FEEDBACK_LOOP_EXT` missing from `made_usage` (such as on in-place linear buffer or
-+/// surface-plane images whose `made_usage` stripped feedback-loop or sampled bits, or optimal 2D
-+/// colour images where `avoid_optimal_color_afbc` added `STORAGE` to `made_usage`).
-+#[test]
-+fn sampled_view_usage_never_exceeds_made_usage() {
-+    use ash::vk::{ComponentMapping, ComponentSwizzle as C, ImageUsageFlags as U};
-+
-+    let identity = ComponentMapping::default();
-+    let swizzled = ComponentMapping {
-+        r: C::R,
-+        g: C::R,
-+        b: C::R,
-+        a: C::ONE,
-+    };
-+    let restricted =
-+        U::COLOR_ATTACHMENT | U::DEPTH_STENCIL_ATTACHMENT | U::INPUT_ATTACHMENT | U::STORAGE;
-+
-+    // `made_usage` lacks `ATTACHMENT_FEEDBACK_LOOP_EXT`, while `own` (derived from `Image::usage`)
-+    // still carries it.
-+    let made_no_loop = U::TRANSFER_SRC | U::TRANSFER_DST | U::SAMPLED | U::COLOR_ATTACHMENT;
-+    for own in [
-+        Some(U::SAMPLED | U::ATTACHMENT_FEEDBACK_LOOP_EXT),
-+        Some(U::SAMPLED | U::ATTACHMENT_FEEDBACK_LOOP_EXT | U::COLOR_ATTACHMENT),
-+    ] {
-+        assert_eq!(
-+            sampled_view_usage(made_no_loop, own, swizzled).map(U::as_raw),
-+            Some(U::SAMPLED.as_raw())
-+        );
++    for (m, c) in [(rt, i0), (rt, i1), (ro, sw), (af, i0)] {
++        chk(m, None, c, None);
 +    }
-+    assert_eq!(
-+        sampled_view_usage(
-+            made_no_loop,
-+            Some(U::SAMPLED | U::ATTACHMENT_FEEDBACK_LOOP_EXT),
-+            identity,
-+        )
-+        .map(U::as_raw),
-+        Some(U::SAMPLED.as_raw())
-+    );
-+
-+    // `made_usage` lacks `SAMPLED` (e.g. a render-target-only linear image), even when `own`
-+    // carries `SAMPLED` or `ATTACHMENT_FEEDBACK_LOOP_EXT`.
-+    let made_no_sampled = U::TRANSFER_SRC | U::TRANSFER_DST | U::COLOR_ATTACHMENT;
-+    for own in [
-+        None,
-+        Some(U::SAMPLED),
-+        Some(U::SAMPLED | U::ATTACHMENT_FEEDBACK_LOOP_EXT),
-+        Some(U::SAMPLED | U::COLOR_ATTACHMENT),
-+    ] {
-+        for (label, components) in [("identity", identity), ("swizzled", swizzled)] {
-+            assert_eq!(
-+                sampled_view_usage(made_no_sampled, own, components).map(U::as_raw),
-+                None,
-+                "own={:?} components={label}",
-+                own.map(U::as_raw)
-+            );
++    for m in [rt, af] {
++        chk(m, None, sw, Some(s));
++    }
++    for (m, o, c) in [(fb, sc, sw), (nl, lp, sw), (nl, lp | ca, sw), (nl, lp, i0)] {
++        chk(m, Some(o), c, Some(s));
++    }
++    chk(fb, None, sw, Some(lp));
++    chk(fb, Some(sc), i0, Some(sc));
++    for o in [None, Some(s), Some(lp), Some(sc)] {
++        for c in [i0, sw] {
++            chk(ns, o, c, None);
 +        }
 +    }
-+
-+    // `avoid_optimal_color_afbc` adds `STORAGE` to `made_usage` on a `ShaderRead` image: a swizzled
-+    // sampled view strips `STORAGE` while an identity view keeps `None`.
-+    let made_afbc = U::TRANSFER_SRC | U::TRANSFER_DST | U::SAMPLED | U::STORAGE;
-+    assert_eq!(
-+        sampled_view_usage(made_afbc, None, identity).map(U::as_raw),
-+        None
-+    );
-+    assert_eq!(
-+        sampled_view_usage(made_afbc, None, swizzled).map(U::as_raw),
-+        Some(U::SAMPLED.as_raw())
-+    );
-+
-+    // Subset and restriction invariants across all combinations.
-+    for made in [
-+        made_no_loop,
-+        made_no_sampled,
-+        made_afbc,
-+        made_no_loop | U::ATTACHMENT_FEEDBACK_LOOP_EXT | U::INPUT_ATTACHMENT,
-+    ] {
-+        for own in [
-+            None,
-+            Some(U::SAMPLED),
-+            Some(U::SAMPLED | U::ATTACHMENT_FEEDBACK_LOOP_EXT),
-+            Some(U::SAMPLED | U::COLOR_ATTACHMENT | U::ATTACHMENT_FEEDBACK_LOOP_EXT),
-+            Some(U::COLOR_ATTACHMENT),
-+        ] {
-+            for (is_swizzled, components) in [(false, identity), (true, swizzled)] {
-+                if let Some(view_usage) = sampled_view_usage(made, own, components) {
-+                    assert!(view_usage.contains(U::SAMPLED));
-+                    assert_eq!((view_usage & !made).as_raw(), 0);
-+                    if is_swizzled {
-+                        assert!(!view_usage.intersects(restricted));
-+                    }
++    for m in [nl, ns, af, fb] {
++        for o in [None, Some(s), Some(lp), Some(lp | sc), Some(ca)] {
++            for (is_sw, c) in [(false, i0), (true, sw)] {
++                if let Some(vu) = sampled_view_usage(m, o, c) {
++                    let ok_sw = !is_sw || !vu.intersects(bad);
++                    assert!(vu.contains(s) && (vu & !m).is_empty() && ok_sw);
 +                }
 +            }
 +        }
 +    }
 +}
 +
++#[test]
++fn render_target_only_linear_plan_and_swizzled_natural_components() {
++    use ash::vk::{ComponentSwizzle as C, ImageUsageFlags as U};
++    use PixelFormat::{A8Unorm as A8, R8Unorm as R8, RGBA8Unorm as RGBA};
++    use TextureSwizzle::{Alpha as A, Blue as B, Green as G, One, Red as R, Zero as Z};
++    let (_, samp) = profile("lavapipe");
++    let mk = |pf, u, sw| {
++        let mut d = TextureDescriptor::new(TextureType::Type2D, pf, 8, 8);
++        (d.usage, d.swizzle) = (u, sw);
++        form(&samp, &d, checked(&d).unwrap().1).unwrap()
++    };
++    let (rt, def) = (TextureUsage::RENDER_TARGET, TextureSwizzleChannels::DEFAULT);
++    let rw = TextureUsage::SHADER_READ | rt;
++    let lin = mk(RGBA, rt, def);
++    let lm = lin.linear_usage();
++    let sh = U::SAMPLED | U::TRANSFER_DST | U::STORAGE;
++    assert!(!lin.read && lin.sampled.is_some() && !lin.swizzled_sampled());
++    assert!(!lm.contains(U::SAMPLED) && lm.contains(U::COLOR_ATTACHMENT));
++    assert!(sampled_view_usage(lm, None, lin.sampled.unwrap().0).is_none());
++    assert!(sampled_view_usage(sh, None, lin.natural).is_none());
++
++    for sw in [def, swz([R, G, B, A])] {
++        for pf in [RGBA, R8, A8] {
++            let p = mk(pf, rw, sw);
++            assert!(!p.swizzled_sampled() && same_components(p.sampled.unwrap().0, p.natural));
++        }
++    }
++    let r8 = mk(R8, rw, swz([R, Z, Z, One]));
++    let rs = r8.sampled.unwrap().0;
++    assert!(r8.swizzled_sampled() && same_components(r8.natural, Default::default()));
++    assert!([rs.r, rs.g, rs.b, rs.a] == [C::R, C::ZERO, C::ZERO, C::ONE]);
++    let a8 = mk(A8, rw, swz([A, A, A, One]));
++    assert!(a8.swizzled_sampled());
++    let lp = U::SAMPLED | U::COLOR_ATTACHMENT | U::ATTACHMENT_FEEDBACK_LOOP_EXT | U::STORAGE;
++    if !same_components(a8.natural, Default::default()) {
++        let got = sampled_view_usage(lp, None, a8.natural).map(U::as_raw);
++        assert_eq!(
++            got,
++            Some((U::SAMPLED | U::ATTACHMENT_FEEDBACK_LOOP_EXT).as_raw())
++        );
++    }
++}
++
 +#[cfg(any(m2v_gpu, m2v_cpu_icd))]
 +mod on_device {
-+    use crate::tests::command::on_device::each_device;
-+    use crate::tests::draw::on_device::{
-+        descriptor, examples, pass, read, run, target, vertices, Buffers, CONSTEXPR, SIDE,
-+    };
++    use super::swz;
++    use crate::floor::{ATTACHMENT_READ_EXTENSIONS, TILE_IMAGE_EXTENSIONS};
++    use crate::tests::command::on_device::{each_device, each_device_with};
++    use crate::tests::draw::on_device::*;
 +    use crate::tests::labels::Label;
++    use crate::texture::TextureObject;
 +    use crate::{
-+        ClearColor, Error, IndexClass, MemoryClass, PixelFormat, PrimitiveType, ScissorRect,
-+        StorageMode, TextureDescriptor, TextureSwizzle, TextureSwizzleChannels, TextureType,
-+        TextureUsage,
++        Buffer, ClearColor, ColorAttachmentDescriptor, CommandQueue, Device, DeviceOptions, Error,
++        FunctionDescriptor, IndexClass, Library, LoadAction, MemoryClass, PixelFormat as Pf,
++        PrimitiveType, RenderCommandEncoder as Enc, RenderPassDescriptor, RenderPipelineDescriptor,
++        RenderPipelineState as Pipe, ScissorRect, StageSource, StorageMode, Texture,
++        TextureDescriptor, TextureSwizzle, TextureSwizzleChannels as Swz, TextureType,
++        TextureUsage as Usg,
 +    };
++    use metal2vulkan::metal::ColorWriteMask;
++    use metal2vulkan_devtools::{llvm_assemble_text, AssembleError};
++    use std::cell::Cell;
++    use Pf::{R8Unorm as R8, RGBA8Unorm as RGBA, RGBA8UnormSRGB as SRGB};
++    use TextureSwizzle::{Alpha as A, Blue as B, Green as G, One, Red as R, Zero as Z};
 +
-+    /// Rendering into a swizzled `R8Unorm` `ShaderRead | RenderTarget` texture stores texels
-+    /// unswizzled through its identity attachment view and reads them through its swizzle (and a
-+    /// swizzled view's combined swizzle) when sampled; swizzled and sRGB views of buffer-backed
-+    /// linear render targets also build and sample cleanly under their `made_usage`.
++    const DEF: Swz = Swz::DEFAULT;
++    type Pair = (Buffer, Buffer);
++    type Opt<'a> = Option<&'a Texture>;
++
++    struct Env<'a>(
++        &'a str,
++        &'a Device,
++        CommandQueue,
++        Buffers,
++        Pair,
++        Pair,
++        Pipe,
++        Cell<u32>,
++    );
++
++    impl<'a> Env<'a> {
++        fn new(name: &'a str, dev: &'a Device, lib: &Library) -> Self {
++            dev.grant_indices(IndexClass::Texture, 4096, 20).unwrap();
++            dev.grant_indices(IndexClass::Sampler, 1, 4).unwrap();
++            let c: fn(&_) -> _ = |_| Ok(vec![CONSTEXPR]);
++            let samp = dev.new_render_pipeline_state(&descriptor(lib, "sampled_fragment", RGBA), c);
++            let mut b = Buffers::new(dev);
++            let tri = vertices(dev, &mut b);
++            let xyz = b.of(dev, &floats(&[-1.0, -1.0, 3.0, -1.0, -1.0, 3.0].repeat(2)));
++            let full = (xyz, b.of(dev, &floats(&[0.0; 24])));
++            let (q, id) = (dev.new_command_queue(4).expect(name), Cell::new(4096));
++            Env(name, dev, q, b, tri, full, samp.expect(name), id)
++        }
++
++        fn ok<T>(&self, r: Result<T, Error>) -> T {
++            let _ = &self.3;
++            r.unwrap_or_else(|e| panic!("{}: {e}", self.0))
++        }
++
++        fn id(&self) -> Option<u32> {
++            let i = self.7.get();
++            self.7.set(i + 1);
++            Some(i)
++        }
++
++        fn tex(&self, pf: Pf, u: Usg, sw: Swz) -> Texture {
++            let mut d = TextureDescriptor::new(TextureType::Type2D, pf, SIDE, SIDE);
++            (d.usage, d.storage_mode, d.swizzle) = (u, StorageMode::Shared, sw);
++            self.ok(self.1.new_texture(&d, self.id()))
++        }
++
++        fn over(&self, b: &Buffer, pf: Pf, u: Usg, p: u64) -> Texture {
++            let mut d = TextureDescriptor::new(TextureType::Type2D, pf, SIDE, SIDE);
++            d.usage = u;
++            self.ok(b.new_texture(&d, self.id(), 0, p))
++        }
++
++        fn lin_buf(&self, pf: Pf, row: u64) -> (Buffer, u64) {
++            let al = self.ok(self.1.minimum_linear_texture_alignment(pf)).max(1);
++            let (p, at) = (row.next_multiple_of(al), 65_536u64);
++            let len = u64::from(SIDE) * p + at;
++            let blk = self.ok(self.1.take_block(MemoryClass::Shared, at + len));
++            (self.ok(self.1.new_buffer(blk.id, at, len, None)), p)
++        }
++
++        fn no_input(&self) -> Option<(Buffer, u64, Texture)> {
++            let f = &self.1.core().linear_inputs_refused;
++            f.store(true, std::sync::atomic::Ordering::Relaxed);
++            let (buf, p) = self.lin_buf(RGBA, u64::from(SIDE) * 4);
++            let mut d = TextureDescriptor::new(TextureType::Type2D, RGBA, SIDE, SIDE);
++            (d.usage, d.storage_mode) = (Usg::RENDER_TARGET, StorageMode::Shared);
++            let t = buf.new_texture_in_place(&d, self.id(), 0, p).ok()?;
++            Some((buf, p, t))
++        }
++
++        fn view(&self, t: &Texture, pf: Pf, sw: Swz) -> Texture {
++            let ty = TextureType::Type2D;
++            self.ok(t.new_texture_view_with_swizzle(pf, ty, 0..1, 0..1, sw, self.id()))
++        }
++
++        fn encode(&self, rp: &RenderPassDescriptor, f: impl FnOnce(&mut Enc)) {
++            let cb = self.2.command_buffer().expect("cb");
++            let mut e = self.ok(cb.render_command_encoder(rp));
++            f(&mut e);
++            e.end_encoding();
++            run(self.0, &cb);
++        }
++
++        fn set_pipe(&self, e: &mut Enc, p: &Pipe, pair: &Pair) {
++            self.ok(e.set_render_pipeline_state(p));
++            self.ok(e.set_vertex_buffer(Some(&pair.0), 0, 0));
++            self.ok(e.set_vertex_buffer(Some(&pair.1), 0, 1));
++        }
++
++        fn sample(&self, src: &Texture) -> Vec<u8> {
++            let out = target(self.1, RGBA, Usg::RENDER_TARGET);
++            self.encode(&pass(&out, None), |e| {
++                self.set_pipe(e, &self.6, &self.4);
++                self.ok(e.set_fragment_texture(Some(src), 0));
++                self.ok(e.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
++            });
++            read(&out, 4)
++        }
++
++        fn draw(&self, p: &Pipe, c0: &Texture, c1: Opt, t0: Opt, lp: bool) {
++            let b = self.1.counters().metrics();
++            let mut rp = pass(c0, None);
++            let n = if t0.is_some() { 1 } else { 2 };
++            rp.color_attachments[0].load_action = [LoadAction::Clear, LoadAction::Load][n & 1];
++            rp.color_attachments[0].clear_color = ClearColor::new(0.2353, 0.3922, 0.7059, 0.7843);
++            if let Some(s) = c1 {
++                rp.color_attachments[1] = pass(s, None).color_attachments[0].clone();
++            }
++            self.encode(&rp, |e| {
++                self.set_pipe(e, p, &self.5);
++                if let Some(t) = t0 {
++                    self.ok(e.set_fragment_texture(Some(t), 0));
++                }
++                for i in 0..n as u32 {
++                    self.ok(e.draw_primitives(PrimitiveType::Triangle, i * 3, 3, 1, 0));
++                }
++            });
++            let m = self.1.counters().metrics();
++            assert_eq!(m.attachment_in_place_reads - b.attachment_in_place_reads, 0);
++            let dl = m.attachment_loop_reads - b.attachment_loop_reads;
++            let dc = m.attachment_read_copies - b.attachment_read_copies;
++            assert_eq!((dl, dc), if lp { (n as u64, 0) } else { (0, 1) });
++        }
++    }
++
++    fn fetch_libs() -> Option<(Library, Library)> {
++        let v = examples()?;
++        let air = concat!(
++            "target datalayout = \"e-p:64:64-i1:8:8-i8:8-i16:16-i32:32-i64:64-v128:128:128\"\n",
++            "target triple = \"air64_v28-apple-macosx26.0.0\"\ndefine <4 x float> @fetch_add(<4 x float> %c) memory(none) {\n",
++            "  %o = fadd <4 x float> %c, <float 0.25, float 0.125, float 0.0, float 0.0>\n  ret <4 x float> %o\n}\n",
++            "!air.fragment = !{!0}\n!air.version = !{!5}\n!air.language_version = !{!6}\n!air.compile_options = !{!7}\n!0 = !{ptr @fetch_add, !1, !3}\n",
++            "!1 = !{!2}\n!2 = !{!\"air.render_target\", i32 0, i32 0, !\"air.arg_type_name\", !\"float4\"}\n!3 = !{!4}\n",
++            "!4 = !{i32 0, !\"air.render_target\", i32 0, !\"air.arg_type_name\", !\"float4\", !\"air.arg_name\", !\"c\"}\n",
++            "!5 = !{i32 2, i32 8, i32 0}\n!6 = !{!\"Metal\", i32 4, i32 0, i32 0}\n!7 = !{!\"air.compile.framebuffer_fetch_enable\"}",
++        );
++        match llvm_assemble_text(air) {
++            Ok(bc) => Some((v, Library::from_air(&bc).expect("fetch_add"))),
++            Err(AssembleError::Missing(w)) => {
++                eprintln!("SKIPPED: {w}");
++                None
++            }
++            Err(e) => panic!("fetch_add: {e:?}"),
++        }
++    }
++
++    fn two(mut d: RenderPipelineDescriptor) -> RenderPipelineDescriptor {
++        let mut s = ColorAttachmentDescriptor::new(RGBA);
++        s.write_mask = ColorWriteMask::NONE;
++        d.color_attachments[1] = Some(s);
++        d
++    }
++
++    fn fdesc(v: &Library, f: &Library, pf: Pf, c1: bool) -> RenderPipelineDescriptor {
++        let mut d = descriptor(v, "colored_fragment", pf);
++        let f = FunctionDescriptor::new(f.function("fetch_add").unwrap());
++        d.fragment = Some(StageSource::Function(f));
++        let d = if c1 { two(d) } else { d };
++        d
++    }
++
++    fn near(got: &[u8], want: &[u8]) {
++        let ok = |(&g, &w)| (i16::from(g) - i16::from(w)).abs() <= 1;
++        assert!(got.len() == want.len() && got.iter().zip(want).all(ok));
++    }
++
 +    #[test]
 +    fn every_device_renders_into_and_samples_a_swizzled_render_target() {
-+        let Some(library) = examples() else {
-+            return;
-+        };
-+        let r8_draw = descriptor(&library, "colored_fragment", PixelFormat::R8Unorm);
-+        let rgba_sample = descriptor(&library, "sampled_fragment", PixelFormat::RGBA8Unorm);
-+        each_device(Label::SwizzledRenderTarget, |name, _, device| {
-+            (device.grant_indices(IndexClass::Texture, 4096, 16))
-+                .unwrap_or_else(|error| panic!("{name}: {error}"));
-+            (device.grant_indices(IndexClass::Sampler, 1, 4))
-+                .unwrap_or_else(|error| panic!("{name}: {error}"));
-+            let draw_state = (device
-+                .new_render_pipeline_state(&r8_draw, crate::tests::no_constexpr_samplers))
-+            .unwrap_or_else(|error| panic!("{name}: {error}"));
-+            let sample_state = (device
-+                .new_render_pipeline_state(&rgba_sample, |_| Ok(vec![CONSTEXPR])))
-+            .unwrap_or_else(|error| panic!("{name}: {error}"));
++        let Some(lib) = examples() else { return };
++        let r8_d = descriptor(&lib, "colored_fragment", R8);
++        each_device(Label::SwizzledRenderTarget, |name, _, dev| {
++            let e = Env::new(name, &dev, &lib);
++            let (bc, rw) = (swz([R, R, R, One]), Usg::SHADER_READ | Usg::RENDER_TARGET);
++            let srt = e.tex(R8, rw, bc);
 +
-+            let broadcast = TextureSwizzleChannels {
-+                red: TextureSwizzle::Red,
-+                green: TextureSwizzle::Red,
-+                blue: TextureSwizzle::Red,
-+                alpha: TextureSwizzle::One,
-+            };
-+            let mut td =
-+                TextureDescriptor::new(TextureType::Type2D, PixelFormat::R8Unorm, SIDE, SIDE);
-+            td.usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
-+            td.storage_mode = StorageMode::Shared;
-+            td.swizzle = broadcast;
-+            let swizzled_rt = (device.new_texture(&td, Some(4096)))
-+                .unwrap_or_else(|error| panic!("{name}: {error}"));
-+
-+            let mut buffers = Buffers::new(&device);
-+            let (positions, colors) = vertices(&device, &mut buffers);
-+            let queue = device.new_command_queue(4).expect("a queue");
-+            let ok = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
-+
-+            // Clear red to 0.2 (51) while green/blue carry distinct values, then draw white (255)
-+            // over the top half (`0..SIDE / 2`): the attachment view uses identity components so
-+            // R8_UNORM stores 255 in the top half and 51 in the bottom half.
-+            let mut r8_pass = pass(&swizzled_rt, None);
-+            r8_pass.color_attachments[0].clear_color = ClearColor::new(0.2, 0.6, 0.8, 1.0);
-+            let cb = queue.command_buffer().expect("a command buffer");
-+            let mut enc = (cb.render_command_encoder(&r8_pass))
-+                .unwrap_or_else(|error| panic!("{name}: {error}"));
-+            ok(enc.set_render_pipeline_state(&draw_state));
-+            ok(enc.set_vertex_buffer(Some(&positions), 0, 0));
-+            ok(enc.set_vertex_buffer(Some(&colors), 0, 1));
-+            enc.set_scissor_rect(ScissorRect {
-+                x: 0,
-+                y: 0,
-+                width: u64::from(SIDE),
-+                height: u64::from(SIDE / 2),
++            let mut rp = pass(&srt, None);
++            rp.color_attachments[0].clear_color = ClearColor::new(0.2, 0.6, 0.8, 1.0);
++            let (w, h) = (u64::from(SIDE), u64::from(SIDE / 2));
++            e.encode(&rp, |enc| {
++                e.set_pipe(enc, &state(name, &dev, &r8_d), &e.4);
++                enc.set_scissor_rect(ScissorRect {
++                    x: 0,
++                    y: 0,
++                    width: w,
++                    height: h,
++                });
++                e.ok(enc.draw_primitives(PrimitiveType::Triangle, 6, 3, 1, 0));
 +            });
-+            ok(enc.draw_primitives(PrimitiveType::Triangle, 6, 3, 1, 0));
-+            enc.end_encoding();
-+            run(name, &cb);
 +
 +            let half = (SIDE * (SIDE / 2)) as usize;
-+            let want_r8 = [vec![255u8; half], vec![51u8; half]].concat();
-+            assert_eq!(
-+                read(&swizzled_rt, 1),
-+                want_r8,
-+                "{name}: unswizzled R8 bytes"
-+            );
++            let r8 = [vec![255u8; half], vec![51u8; half]].concat();
++            assert_eq!(read(&srt, 1), r8);
++            let exp = |f: fn(u8) -> [u8; 4]| r8.iter().flat_map(|&r| f(r)).collect::<Vec<_>>();
++            assert_eq!(e.sample(&srt), exp(|r| [r, r, r, 255]));
++            let v = e.view(&srt, R8, swz([Z, R, A, One]));
++            assert_eq!(e.sample(&v), exp(|r| [0, r, 255, 255]));
 +
-+            let sample_into = |source: &crate::Texture| {
-+                let out = target(
-+                    &device,
-+                    PixelFormat::RGBA8Unorm,
-+                    TextureUsage::RENDER_TARGET,
-+                );
-+                let cb = queue.command_buffer().expect("a command buffer");
-+                let mut enc = (cb.render_command_encoder(&pass(&out, None)))
-+                    .unwrap_or_else(|error| panic!("{name}: {error}"));
-+                ok(enc.set_render_pipeline_state(&sample_state));
-+                ok(enc.set_vertex_buffer(Some(&positions), 0, 0));
-+                ok(enc.set_vertex_buffer(Some(&colors), 0, 1));
-+                ok(enc.set_fragment_texture(Some(source), 0));
-+                ok(enc.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
-+                enc.end_encoding();
-+                run(name, &cb);
-+                read(&out, 4)
-+            };
++            let (buf, p) = e.lin_buf(RGBA, u64::from(SIDE) * 4);
++            let _rv = e.view(&e.over(&buf, RGBA, Usg::RENDER_TARGET, p), RGBA, bc);
++            let rw_rt = e.over(&buf, RGBA, rw, p);
++            let mut op = pass(&rw_rt, None);
++            op.color_attachments[0].clear_color = ClearColor::new(0.4, 0.2, 0.8, 1.0);
++            e.encode(&op, |_| {});
 +
-+            let want_sampled: Vec<u8> = want_r8.iter().flat_map(|&r| [r, r, r, 255]).collect();
-+            assert_eq!(
-+                sample_into(&swizzled_rt),
-+                want_sampled,
-+                "{name}: sampled through (R, R, R, 1)"
-+            );
-+
-+            // A swizzled view combines `[0, R, A, 1]` over `[R, R, R, 1]` into `[0, R, 1, 1]`.
-+            let view_swizzle = TextureSwizzleChannels {
-+                red: TextureSwizzle::Zero,
-+                green: TextureSwizzle::Red,
-+                blue: TextureSwizzle::Alpha,
-+                alpha: TextureSwizzle::One,
-+            };
-+            let swizzled_view = (swizzled_rt.new_texture_view_with_swizzle(
-+                PixelFormat::R8Unorm,
-+                TextureType::Type2D,
-+                0..1,
-+                0..1,
-+                view_swizzle,
-+                Some(4097),
-+            ))
-+            .unwrap_or_else(|error| panic!("{name}: swizzled view: {error}"));
-+            let want_view: Vec<u8> = want_r8.iter().flat_map(|&r| [0, r, 255, 255]).collect();
-+            assert_eq!(
-+                sample_into(&swizzled_view),
-+                want_view,
-+                "{name}: sampled through combined view swizzle"
-+            );
-+
-+            // Buffer-backed linear render targets (`laid_over` where linear tiling fits) also build
-+            // swizzled and sRGB views without exceeding `made_usage`.
-+            let row = u64::from(SIDE) * 4;
-+            let pitch_align = (device.minimum_linear_texture_alignment(PixelFormat::RGBA8Unorm))
-+                .unwrap_or_else(|error| panic!("{name}: {error}"));
-+            let pitch = row.next_multiple_of(pitch_align);
-+            let at = 65_536u64;
-+            let len = u64::from(SIDE) * pitch;
-+            let block = (device.take_block(MemoryClass::Shared, at + len))
-+                .unwrap_or_else(|error| panic!("{name}: {error}"));
-+            let buf = (device.new_buffer(block.id, at, len, None))
-+                .unwrap_or_else(|error| panic!("{name}: {error}"));
-+
-+            let mut over_rt =
-+                TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, SIDE, SIDE);
-+            over_rt.usage = TextureUsage::RENDER_TARGET;
-+            let rt_tex = (buf.new_texture(&over_rt, Some(4098), 0, pitch))
-+                .unwrap_or_else(|error| panic!("{name}: {error}"));
-+            let _rt_view = (rt_tex.new_texture_view_with_swizzle(
-+                PixelFormat::RGBA8Unorm,
-+                TextureType::Type2D,
-+                0..1,
-+                0..1,
-+                broadcast,
-+                Some(4099),
-+            ))
-+            .unwrap_or_else(|error| panic!("{name}: over RT swizzled view: {error}"));
-+
-+            over_rt.usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
-+            let read_rt = (buf.new_texture(&over_rt, Some(4100), 0, pitch))
-+                .unwrap_or_else(|error| panic!("{name}: {error}"));
-+            let mut over_pass = pass(&read_rt, None);
-+            over_pass.color_attachments[0].clear_color = ClearColor::new(0.4, 0.2, 0.8, 1.0);
-+            let cb = queue.command_buffer().expect("a command buffer");
-+            let enc = (cb.render_command_encoder(&over_pass))
-+                .unwrap_or_else(|error| panic!("{name}: {error}"));
-+            enc.end_encoding();
-+            run(name, &cb);
-+
-+            let read_rt_view = (read_rt.new_texture_view_with_swizzle(
-+                PixelFormat::RGBA8Unorm,
-+                TextureType::Type2D,
-+                0..1,
-+                0..1,
-+                broadcast,
-+                Some(4101),
-+            ))
-+            .unwrap_or_else(|error| panic!("{name}: over ShaderRead|RT swizzled view: {error}"));
-+            let _srgb_rt_view = (read_rt.new_texture_view_with_swizzle(
-+                PixelFormat::RGBA8UnormSRGB,
-+                TextureType::Type2D,
-+                0..1,
-+                0..1,
-+                broadcast,
-+                Some(4102),
-+            ))
-+            .unwrap_or_else(|error| {
-+                panic!("{name}: over ShaderRead|RT swizzled sRGB view: {error}")
-+            });
-+            let _identity_srgb_rt_view = (read_rt.new_texture_view_with_swizzle(
-+                PixelFormat::RGBA8UnormSRGB,
-+                TextureType::Type2D,
-+                0..1,
-+                0..1,
-+                TextureSwizzleChannels::DEFAULT,
-+                Some(4103),
-+            ))
-+            .unwrap_or_else(|error| {
-+                panic!("{name}: over ShaderRead|RT identity sRGB view: {error}")
-+            });
-+            let want_over: Vec<u8> = [102u8, 102, 102, 255].repeat((SIDE * SIDE) as usize);
-+            assert_eq!(
-+                sample_into(&read_rt_view),
-+                want_over,
-+                "{name}: over ShaderRead|RT sampled through swizzled view"
-+            );
-+
-+            println!("{name}: swizzled R8Unorm render target rendered and sampled");
++            let rw_v = e.view(&rw_rt, RGBA, bc);
++            let (_sv, _iv) = (e.view(&rw_rt, SRGB, bc), e.view(&rw_rt, SRGB, DEF));
++            let w = [102u8, 102, 102, 255].repeat((SIDE * SIDE) as usize);
++            assert_eq!(e.sample(&rw_v), w);
 +        });
++    }
++
++    fn check_swizzled_color0_fetch(v: &Library, f: &Library, name: &str, dev: &Device, lp: bool) {
++        let e = Env::new(name, dev, v);
++        let Some((buf, p, ni)) = e.no_input() else {
++            return;
++        };
++        assert!(ni.copied_over().is_none() && !ni.takes_input() && ni.attachment_reads());
++        let w4 = &[188u8, 164, 180, 200][..];
++        if !lp {
++            let iv = e.view(&ni, RGBA, DEF);
++            assert!(iv.attachment_reads());
++            let s0 = state(name, dev, &fdesc(v, f, RGBA, false));
++            e.draw(&s0, &iv, None, None, false);
++            let (ptr, w) = (buf.contents().expect("Shared").as_ptr(), SIDE as usize);
++            for y in 0..w {
++                let row = unsafe { std::slice::from_raw_parts(ptr.add(y * p as usize), w * 4) };
++                near(row, &w4.repeat(w));
++            }
++        }
++
++        let rf = state(name, dev, &fdesc(v, f, RGBA, true));
++        let r8f = state(name, dev, &fdesc(v, f, R8, true));
++        let own = state(name, dev, &two(descriptor(v, "own_pixel_fragment", RGBA)));
++        let (px, w1) = ((SIDE * SIDE) as usize, &[188u8][..]);
++        let rw = Usg::SHADER_READ | Usg::RENDER_TARGET;
++        for (pf, ch, av, raw, spx) in [
++            (RGBA, [B, G, R, One], false, w4, [180, 164, 188, 255]),
++            (RGBA, [G, B, R, One], true, w4, [164, 180, 188, 255]),
++            (R8, [R, R, R, One], false, w1, [188, 188, 188, 255]),
++            (R8, [R, Z, Z, One], true, w1, [188, 0, 0, 255]),
++        ] {
++            let sw = swz(ch);
++            let bk = e.tex(pf, rw, if av { DEF } else { sw });
++            let tg = if av { e.view(&bk, pf, sw) } else { bk.clone() };
++            let p = if pf == RGBA { &rf } else { &r8f };
++            e.draw(p, &tg, Some(&ni), None, lp);
++            near(&read(&bk, raw.len()), &raw.repeat(px));
++            near(&e.sample(&tg), &spx.repeat(px));
++            if pf == RGBA {
++                e.draw(&own, &tg, Some(&ni), Some(&tg), lp);
++                near(&read(&bk, 4), &spx.repeat(px));
++            }
++        }
++    }
++
++    fn without(without: &'static [&'static std::ffi::CStr]) -> DeviceOptions {
++        DeviceOptions {
++            without,
++            ..Default::default()
++        }
++    }
++
++    #[test]
++    fn swizzled_render_target_and_view_fetch_unswizzled_attachment() {
++        let Some((v, f)) = fetch_libs() else { return };
++        each_device_with(
++            Label::SwizzledRenderTargetFetch,
++            || without(TILE_IMAGE_EXTENSIONS),
++            |n, _, d| {
++                assert!(!d.core().tile_image_color_read);
++                check_swizzled_color0_fetch(&v, &f, n, &d, d.core().feedback_loop);
++            },
++        );
++    }
++
++    #[test]
++    fn swizzled_and_linear_render_targets_and_views_fetch_through_shadow() {
++        let Some((v, f)) = fetch_libs() else { return };
++        each_device_with(
++            Label::SwizzledRenderTargetShadowFetch,
++            || without(ATTACHMENT_READ_EXTENSIONS),
++            |n, _, d| {
++                assert!(!d.core().feedback_loop);
++                check_swizzled_color0_fetch(&v, &f, n, &d, false);
++            },
++        );
 +    }
 +}
 diff --git a/crates/metal2vulkan-runtime/src/tests/two_plane_targets.rs b/crates/metal2vulkan-runtime/src/tests/two_plane_targets.rs
-index 740199c44615c96627b96c54ac0f49c6eb033948..2390b7d69b73f5c009f95d58cf58fcdc5cab6150 100644
+index 740199c44615c96627b96c54ac0f49c6eb033948..ff78ea5604cece5faf538acc734136777b724239 100644
 --- a/crates/metal2vulkan-runtime/src/tests/two_plane_targets.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/two_plane_targets.rs
-@@ -365,7 +365,8 @@ mod on_device {
+@@ -365,7 +365,7 @@ mod on_device {
      /// A texture of the format is 2D, and one that shaders read is unswizzled, at its make and in
      /// the heap's answer: a function's read takes its alpha from the plane at a 2D image's sites
      /// into the alpha lane. A 2D array is the format's gap; a swizzled one that shaders read is
 -    /// `TwoPlaneGap::Swizzle`; a swizzled render target is Metal's own refusal, before the plane's.
-+    /// `TwoPlaneGap::Swizzle` (including alongside render-target usage); shader-write usage with a
-+    /// swizzle is Metal's own refusal, before the plane's.
++    /// `TwoPlaneGap::Swizzle` (with render-target usage too); shader-write with swizzle is Metal's refusal.
      #[test]
      fn every_device_refuses_a_read_two_plane_texture_of_another_type_or_swizzle() {
          use crate::{Gap, Refusal, TwoPlaneGap};
-@@ -396,10 +397,15 @@ mod on_device {
+@@ -396,10 +396,12 @@ mod on_device {
              let cause = TwoPlaneGap::Swizzle;
              refused(&d, Gap::TwoPlaneUse { cause });
              d.usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
@@ -530,38 +852,104 @@ index 740199c44615c96627b96c54ac0f49c6eb033948..2390b7d69b73f5c009f95d58cf58fcdc
              let metal = Refusal::TextureSwizzleWithWrites;
              let ours = matches!(&made, Err(crate::Error::Refused(r)) if *r == metal);
 -            assert!(ours, "{name}: a swizzled render target: made {made:?}");
-+            assert!(
-+                ours,
-+                "{name}: a swizzled shader-write texture: made {made:?}"
-+            );
++            assert!(ours, "{name}: swizzled shader-write: {made:?}");
              println!("{name}: a read two-plane texture of another type or swizzle is refused");
          });
      }
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..4bed084e9855bb60db88c541f7248324482c1aad 100644
+index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..287fdc80896e9cc4a9eb8bdf571576ddd75415ff 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -724,8 +724,9 @@ pub(crate) struct Image {
-     format: vk::Format,
-     usage: vk::ImageUsageFlags,
-     view_formats: Vec<vk::Format>,
--    /// The usage the image was made with, which its views of its own format take: where `usage`
--    /// is its plan's, a linear image in place over a buffer was made with its plan's linear usage.
-+    /// The usage the image was made with (`VkImageCreateInfo::usage`, or the swapchain's or
-+    /// surface's), which its views of its own format take when no `VkImageViewUsageCreateInfo`
-+    /// overrides it.
-     made_usage: vk::ImageUsageFlags,
-     /// The image is cube-compatible ([`Plan`]'s `cube`), so a cube view takes six of its layers.
-     cube: bool,
-@@ -834,6 +835,7 @@ struct Resolved {
-     image: vk::Image,
-     backing: Backing,
-     bytes: u64,
-+    usage: vk::ImageUsageFlags,
-     view: vk::ImageView,
+@@ -439,6 +439,7 @@ struct ShadowView {
+     range: vk::ImageSubresourceRange,
+     /// Made at the first draw that reads through it, and freed with the texture.
+     view: Mutex<Option<vk::ImageView>>,
++    fetch: Option<UnswizzledFetch>,
  }
  
-@@ -1368,20 +1370,21 @@ impl Image {
+ impl ShadowView {
+@@ -453,15 +454,79 @@ impl ShadowView {
+         range: impl FnOnce(vk::ImageAspectFlags) -> vk::ImageSubresourceRange,
+     ) -> Option<ShadowView> {
+         let (components, aspect) = plan.sampled?;
+-        (image.shadowing.is_some() && index.is_some()).then(|| ShadowView {
++        index?;
++        let can_read = image.attachment_reads && (image.looped() || image.shadowing.is_some());
++        let fetch = (plan.swizzled_sampled() && can_read).then(|| UnswizzledFetch {
++            natural: plan.natural,
++            element: std::sync::atomic::AtomicU32::new(0),
++            placed: Mutex::new(None),
++        });
++        (image.shadowing.is_some() || fetch.is_some()).then(|| ShadowView {
+             view_type,
+             components,
+             range: range(aspect),
+             view: Mutex::new(None),
++            fetch,
+         })
+     }
+ }
+ 
++/// Lazy unswizzled sampled view and [`FETCH_ELEMENTS`](crate::floor::FETCH_ELEMENTS) slot for
++/// non-in-place `[[color(n)]]` fetches of a swizzled render target.
++struct UnswizzledFetch {
++    natural: vk::ComponentMapping,
++    element: std::sync::atomic::AtomicU32,
++    placed: Mutex<Option<(u32, vk::ImageView)>>,
++}
++
++impl UnswizzledFetch {
++    fn ensure(&self, at: &ShadowView, inner: &TextureInner) -> Result<Option<u32>, Error> {
++        use std::sync::atomic::Ordering::{Acquire, Release};
++        let el = self.element.load(Acquire);
++        if el != 0 {
++            return Ok(Some(el));
++        }
++        let (core, img) = (&inner.core, inner.imaged());
++        let looped = vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
++        let (vk_img, usage, layout) = if img.looped() {
++            (img.image, img.made_usage, looped)
++        } else {
++            let Some((s, su)) = img.shadow()? else {
++                return Ok(None);
++            };
++            (s, su, core.home(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL))
++        };
++        if !usage.contains(vk::ImageUsageFlags::SAMPLED) {
++            return Ok(None);
++        }
++        let mut placed = lock(&self.placed);
++        if let Some((el, _)) = *placed {
++            return Ok(Some(el));
++        }
++        let role = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT;
++        let vu = sampled_view_usage(usage, inner.views_usage.map(|u| u & role), self.natural);
++        // SAFETY: `vk_img` is live and bound with `usage` holding `SAMPLED` and `at.range`.
++        let view = unsafe {
++            image_view(
++                core,
++                vk_img,
++                at.view_type,
++                inner.format,
++                self.natural,
++                at.range,
++                vu,
++            )
++        }?;
++        let Some(el) = (unsafe { core.arrays.place_fetched(&core.device, (view, layout)) }) else {
++            unsafe { core.device.destroy_image_view(view, None) };
++            return Ok(None);
++        };
++        *placed = Some((el, view));
++        self.element.store(el, Release);
++        Ok(Some(el))
++    }
++}
++
+ /// An image view of one level and layers of a texture's image, for render passes: its texture's
+ /// list holds it ([`AttachmentViews`]), and so does each command buffer not yet retired whose pass
+ /// rendered into it, from that pass's begin (`crate::kept::ByKind::attachment_views`). A hold is
+@@ -1368,20 +1433,21 @@ impl Image {
      /// shadow.
      ///
      /// Err: [`Error::Vulkan`] where the image cannot be made or bound; [`Error::Quiesced`].
@@ -587,7 +975,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..4bed084e9855bb60db88c541f7248324
          core.counters.rise(Gauge::Shadows);
          core.counters.rise_by(Gauge::ShadowBytes, bytes);
          let made = Arc::new(Image {
-@@ -1400,7 +1403,7 @@ impl Image {
+@@ -1400,7 +1466,7 @@ impl Image {
              format: plan.image_format(),
              usage: plan.usage,
              view_formats: plan.view_formats.clone(),
@@ -596,7 +984,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..4bed084e9855bb60db88c541f7248324
              cube: plan.cube,
              stand_ins: None,
              first: vk::ImageLayout::UNDEFINED,
-@@ -1415,7 +1418,7 @@ impl Image {
+@@ -1415,7 +1481,7 @@ impl Image {
          });
          core.work.home(core, &made)?;
          *shadow = Some(made);
@@ -605,7 +993,32 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..4bed084e9855bb60db88c541f7248324
      }
  }
  
-@@ -2111,8 +2114,8 @@ impl Device {
+@@ -1562,6 +1628,12 @@ impl Drop for TextureInner {
+         if let Some(view) = shadow {
+             core.pool.release(core, Free::ShadowView(view));
+         }
++        let fetched = (self.shadow.as_mut())
++            .and_then(|s| s.fetch.as_mut())
++            .and_then(|f| f.placed.get_mut().unwrap_or_else(|e| e.into_inner()).take());
++        if let Some((el, v)) = fetched {
++            core.pool.release(core, Free::Fetched(el, v));
++        }
+         // Its run's elements go null before its views go.
+         let levels = (self.levels.get_mut())
+             .unwrap_or_else(std::sync::PoisonError::into_inner)
+@@ -2090,7 +2162,10 @@ impl Device {
+             return Err(Error::Refused(Refusal::DrawableDescriptor));
+         }
+         let core = self.core();
+-        let plan = form(core.translator.profile(), &d, usage)?;
++        let mut plan = form(core.translator.profile(), &d, usage)?;
++        if !plan.read {
++            plan.sampled = None;
++        }
+         if plan.format != swapchain.image_format {
+             return Err(Error::Refused(Refusal::DrawableFormat {
+                 pixel_format: d.pixel_format,
+@@ -2111,8 +2186,8 @@ impl Device {
          // checked against the format (`VUID-VkSwapchainCreateInfoKHR-imageFormat-01778`).
          let mut made = Made::default();
          // SAFETY: the image is the device's and bound (the caller's contract), of the plan's
@@ -616,7 +1029,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..4bed084e9855bb60db88c541f7248324
          if views.is_err() {
              // SAFETY: nothing else holds the views; `made` holds no image.
              unsafe { made.destroy(core) };
-@@ -2470,7 +2473,8 @@ impl Device {
+@@ -2470,7 +2545,8 @@ impl Device {
              // SAFETY: as above.
              made = unsafe { make(core, &d, &shape, &plan, Bind::Pooled) };
          }
@@ -626,7 +1039,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..4bed084e9855bb60db88c541f7248324
          // The import's range the image's memory is: its bytes from its place.
          let imported = acquired.map(|(buffer, offset)| Imported {
              buffer,
-@@ -2592,10 +2596,7 @@ impl Device {
+@@ -2592,10 +2668,7 @@ impl Device {
                  (false, _) => plan.image_usage(),
              },
              view_formats: plan.view_formats.clone(),
@@ -638,16 +1051,49 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..4bed084e9855bb60db88c541f7248324
              cube: plan.cube,
              stand_ins: None,
              first,
-@@ -3996,13 +3997,13 @@ fn usage_taken(d: &TextureDescriptor) -> TextureUsage {
+@@ -2854,6 +2927,7 @@ pub(crate) struct Plan {
+     /// ([`Plan::reads_attachments`]); `plan` drops it from a colour render target whose draws
+     /// read no attachment through it.
+     sampled: Option<(vk::ComponentMapping, vk::ImageAspectFlags)>,
++    natural: vk::ComponentMapping,
+     /// Whether shaders read the texture: its sampled view is its sampled-texture element. A
+     /// colour render target not read has the view for its second element alone, and its element
+     /// stays the null one, which a slot that binds it reads as Metal's nil texture.
+@@ -3014,6 +3088,10 @@ impl Plan {
+             && self.aspects == vk::ImageAspectFlags::COLOR
+     }
+ 
++    fn swizzled_sampled(&self) -> bool {
++        (self.sampled).is_some_and(|(c, _)| !same_components(c, self.natural))
++    }
++
+     /// Whether the device makes the shadow of an image of the plan over `shape`: its image format
+     /// query of an optimal image of the plan's format, flags and view formats, with the shadow's
+     /// usage.
+@@ -3091,6 +3169,7 @@ impl Plan {
+             format,
+             usage,
+             sampled: sampled.then_some((components, vk::ImageAspectFlags::COLOR)),
++            natural: components,
+             read: self.read,
+             storage: false,
+             alias: None,
+@@ -3234,6 +3313,7 @@ impl Plan {
+             usage,
+             samples,
+             sampled,
++            natural: _,
+             read,
+             storage,
+             alias,
+@@ -3996,13 +4076,11 @@ fn usage_taken(d: &TextureDescriptor) -> TextureUsage {
      }
  }
  
 -/// The checks a texture's own descriptor takes, Metal's: [`checked`]'s, and a swizzle only of
 -/// read usage. With the shape and the usage taken.
 +/// The checks a texture's own descriptor takes: [`checked`]'s, and no shader-write usage with a
-+/// swizzle. Render-target usage is allowed alongside a swizzle: attachment views use the identity
-+/// swizzle so render passes store texels unswizzled while sampled reads apply the swizzle. With
-+/// the shape and the usage taken.
++/// swizzle (render targets store unswizzled through identity attachment views).
  fn own_checks(d: &TextureDescriptor) -> Result<(Shape, TextureUsage), Error> {
      let (shape, usage) = checked(d)?;
 -    if d.swizzle != TextureSwizzleChannels::DEFAULT
@@ -657,60 +1103,81 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..4bed084e9855bb60db88c541f7248324
          return Err(Error::Refused(Refusal::TextureSwizzleWithWrites));
      }
      Ok((shape, usage))
-@@ -4856,6 +4857,45 @@ fn storage_view_type(view_type: vk::ImageViewType) -> vk::ImageViewType {
+@@ -4742,13 +4820,13 @@ fn form(
+         vk::ImageAspectFlags::COLOR
+     };
+     let unit = copy_unit(pf, format, metal_aspects, block.size, d.sample_count);
++    let natural: vk::ComponentMapping = mapping.components.into();
+     // A colour render target has a sampled view where shaders read it or a draw may read it as an
+     // attachment of its own pass; `plan` gives an image the sampled usage for the second.
+     let color_target = image_usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT);
+     let sampled = match read || color_target {
+         true => Some((
+-            components(mapping.components.into(), d.swizzle)
+-                .ok_or_else(|| gap(TextureFormatCause::Swizzle))?,
++            components(natural, d.swizzle).ok_or_else(|| gap(TextureFormatCause::Swizzle))?,
+             view_aspect,
+         )),
+         false => None,
+@@ -4758,6 +4836,7 @@ fn form(
+         usage: image_usage,
+         samples,
+         sampled,
++        natural,
+         read,
+         storage,
+         alias: None,
+@@ -4856,6 +4935,43 @@ fn storage_view_type(view_type: vk::ImageViewType) -> vk::ImageViewType {
      }
  }
  
-+/// Whether `components` maps every channel to itself (`IDENTITY` or its own channel).
-+fn is_identity_components(components: vk::ComponentMapping) -> bool {
++fn same_components(a: vk::ComponentMapping, b: vk::ComponentMapping) -> bool {
 +    use vk::ComponentSwizzle as C;
-+    matches!(components.r, C::IDENTITY | C::R)
-+        && matches!(components.g, C::IDENTITY | C::G)
-+        && matches!(components.b, C::IDENTITY | C::B)
-+        && matches!(components.a, C::IDENTITY | C::A)
++    let n = |c, own| if c == C::IDENTITY { own } else { c };
++    n(a.r, C::R) == n(b.r, C::R)
++        && n(a.g, C::G) == n(b.g, C::G)
++        && n(a.b, C::B) == n(b.b, C::B)
++        && n(a.a, C::A) == n(b.a, C::A)
 +}
 +
-+/// The `VkImageViewUsageCreateInfo` override for a sampled view of an image created with
-+/// `made_usage`: intersects `own` with `made_usage` so a view override never names a bit missing
-+/// from `VkImageCreateInfo::usage`, and when `components` is non-identity over an effective usage
-+/// with attachment or storage bits, narrows the view's usage to
-+/// `SAMPLED | ATTACHMENT_FEEDBACK_LOOP_EXT`.
++/// `VkImageViewUsageCreateInfo` override for a sampled view of an image with `made_usage`:
++/// intersects `own` with `made_usage` and narrows non-identity `components` over attachment or
++/// storage usage to `SAMPLED | ATTACHMENT_FEEDBACK_LOOP_EXT` (returns `None` without `SAMPLED`,
++/// which callers also gate sampled view creation on).
 +fn sampled_view_usage(
 +    made_usage: vk::ImageUsageFlags,
 +    own: Option<vk::ImageUsageFlags>,
 +    components: vk::ComponentMapping,
 +) -> Option<vk::ImageUsageFlags> {
-+    if !made_usage.contains(vk::ImageUsageFlags::SAMPLED) {
++    use vk::ImageUsageFlags as U;
++    if !made_usage.contains(U::SAMPLED) {
 +        return None;
 +    }
-+    let restricted = vk::ImageUsageFlags::COLOR_ATTACHMENT
-+        | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
-+        | vk::ImageUsageFlags::INPUT_ATTACHMENT
-+        | vk::ImageUsageFlags::STORAGE;
++    let bad = U::COLOR_ATTACHMENT
++        | U::DEPTH_STENCIL_ATTACHMENT
++        | U::TRANSIENT_ATTACHMENT
++        | U::INPUT_ATTACHMENT
++        | U::STORAGE;
 +    let own = own.map(|own| own & made_usage);
-+    let effective = own.unwrap_or(made_usage);
-+    let sampled_only = effective
-+        & (vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT);
-+    if !is_identity_components(components) && effective.intersects(restricted) {
-+        sampled_only
-+            .contains(vk::ImageUsageFlags::SAMPLED)
-+            .then_some(sampled_only)
++    let eff = own.unwrap_or(made_usage);
++    let samp = eff & (U::SAMPLED | U::ATTACHMENT_FEEDBACK_LOOP_EXT);
++    if !same_components(components, Default::default()) && eff.intersects(bad) {
++        samp.contains(U::SAMPLED).then_some(samp)
 +    } else {
-+        own.filter(|own| own.contains(vk::ImageUsageFlags::SAMPLED))
++        own.filter(|own| own.contains(U::SAMPLED))
 +    }
 +}
 +
  /// An image view of `range` of `image`, of `view_type` and `format`, with `components`, and with
  /// `usage` where its format is another than the image's (`VkImageViewUsageCreateInfo`: the image's
  /// usage that the format's features hold), else the image's. Timed in
-@@ -4914,12 +4954,13 @@ fn whole(aspects: vk::ImageAspectFlags) -> vk::ImageSubresourceRange {
+@@ -4914,12 +5030,12 @@ fn whole(aspects: vk::ImageAspectFlags) -> vk::ImageSubresourceRange {
      }
  }
  
 -/// The image, its memory and the memory's bytes, and its views (the sampled view and the storage
 -/// view).
-+/// The image, its memory and the memory's bytes, the usage it was made with, and its views (the
-+/// sampled view and the storage view).
++/// The image, its memory, bytes, `made_usage`, and views (sampled and storage).
  type Objects = (
      vk::Image,
      Backing,
@@ -719,7 +1186,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..4bed084e9855bb60db88c541f7248324
      Option<vk::ImageView>,
      Option<vk::ImageView>,
  );
-@@ -5028,7 +5069,7 @@ fn second_plane(
+@@ -5028,7 +5144,7 @@ fn second_plane(
      size_within(shape.extent, shape.layers, &properties)?;
      // SAFETY: the device is live, and its image format query makes the plan's image over the
      // shape.
@@ -728,7 +1195,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..4bed084e9855bb60db88c541f7248324
          unsafe { make(core, d, shape, plan, bind) }.map_err(|unmade| unmade.error(d))?;
      core.counters.rise(Gauge::Textures);
      let plane = Arc::new(Image {
-@@ -5047,7 +5088,7 @@ fn second_plane(
+@@ -5047,7 +5163,7 @@ fn second_plane(
          format,
          usage: plan.usage,
          view_formats: Vec::new(),
@@ -737,7 +1204,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..4bed084e9855bb60db88c541f7248324
          cube: false,
          stand_ins: None,
          first: vk::ImageLayout::UNDEFINED,
-@@ -6064,7 +6105,7 @@ impl Made {
+@@ -6064,7 +6180,7 @@ impl Made {
          // SAFETY: the image is bound, of the plan's format, and has `info`'s usage.
          let usage = info.usage;
          let (sampled, storage) = unsafe { self.views(core, image, shape, plan, usage) }?;
@@ -746,43 +1213,39 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..4bed084e9855bb60db88c541f7248324
      }
  
      /// Makes `image`'s views of `plan`: its sampled view, where it has one and the image's
-@@ -6094,9 +6135,15 @@ impl Made {
+@@ -6094,9 +6210,12 @@ impl Made {
              Ok::<_, Error>(view)
          };
          let sampled = match plan.sampled {
 -            Some((components, aspect)) if usage.contains(vk::ImageUsageFlags::SAMPLED) => Some(
 -                view(shape.view_type, (plan.format, own), components, aspect)?,
 -            ),
-+            Some((components, aspect)) if usage.contains(vk::ImageUsageFlags::SAMPLED) => {
-+                let sampled_usage = sampled_view_usage(usage, own, components);
-+                Some(view(
-+                    shape.view_type,
-+                    (plan.format, sampled_usage),
-+                    components,
-+                    aspect,
-+                )?)
-+            }
++            Some((c, aspect)) if usage.contains(vk::ImageUsageFlags::SAMPLED) => Some(view(
++                shape.view_type,
++                (plan.format, sampled_view_usage(usage, own, c)),
++                c,
++                aspect,
++            )?),
              _ => None,
          };
          // A texture written through its storage alias has no storage view here: its alias's views
-@@ -7300,7 +7347,9 @@ impl Texture {
-                 alias.format == image.format || image.view_formats.contains(&alias.format)
-             })
-             .filter(|_| image.usage.contains(vk::ImageUsageFlags::STORAGE));
--        if !usable.contains(vk::ImageUsageFlags::SAMPLED) {
-+        if !usable.contains(vk::ImageUsageFlags::SAMPLED)
-+            || !image.made_usage.contains(vk::ImageUsageFlags::SAMPLED)
-+        {
-             plan.sampled = None;
-         }
-         if reached(d.pixel_format, usage) != index.is_some() {
-@@ -7316,14 +7365,23 @@ impl Texture {
+@@ -6970,8 +7089,8 @@ impl Texture {
+     /// view's descriptor holds `swizzle` as given, which is what Metal's `swizzle` answers of the
+     /// view, and its resource ID the `TextureWord` of the combined one; a view made without a
+     /// swizzle ([`Texture::new_texture_view`]) holds this texture's, and reads as it does. Metal
+-    /// takes the call whatever the texture's usage (its own descriptor refuses a swizzle
+-    /// with shader-write or render-target usage), and so does this.
++    /// takes the call whatever the texture's usage (a texture's own descriptor refuses a swizzle
++    /// with shader-write usage), and so does this.
+     ///
+     /// Apple defines the swizzle for sampling and reading. The view's sampled element (`sample`,
+     /// and `read` of an `access::read` texture) takes the combined swizzle. Its storage element
+@@ -7316,14 +7435,18 @@ impl Texture {
              base_array_layer: base[1],
              layer_count: shape.layers,
          };
 -        let image = inner.imaged().image;
-+        let made_usage = image.made_usage;
-+        let image = image.image;
++        let (made_usage, image) = (image.made_usage, image.image);
          let make = |(components, aspect, role): (_, _, vk::ImageUsageFlags)| {
              let stored = role == vk::ImageUsageFlags::STORAGE;
              let view_type = match stored {
@@ -790,19 +1253,26 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..4bed084e9855bb60db88c541f7248324
                  false => shape.view_type,
              };
 -            let (format, usage) = (plan.format, views_usage.map(|usage| usage & role));
-+            let usage = match stored {
-+                true => views_usage.map(|usage| usage & role),
-+                false => sampled_view_usage(
-+                    made_usage,
-+                    views_usage.map(|usage| usage & role),
-+                    components,
-+                ),
++            let own = views_usage.map(|usage| usage & role);
++            let (format, usage) = match stored {
++                true => (plan.format, own),
++                false => (plan.format, sampled_view_usage(made_usage, own, components)),
 +            };
-+            let format = plan.format;
              // SAFETY: the image is bound, lists the view's format, has the view's usage, and holds
              // the range: the texture's levels and layers hold the view's.
              unsafe {
-@@ -7355,6 +7413,7 @@ impl Texture {
+@@ -7340,7 +7463,9 @@ impl Texture {
+         };
+         let sampled_role =
+             vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT;
+-        let sampled = (plan.sampled).map(|(components, aspect)| (components, aspect, sampled_role));
++        let sampled = (plan.sampled)
++            .filter(|_| made_usage.contains(vk::ImageUsageFlags::SAMPLED))
++            .map(|(components, aspect)| (components, aspect, sampled_role));
+         let storage = plan.storage.then_some((
+             vk::ComponentMapping::default(),
+             vk::ImageAspectFlags::COLOR,
+@@ -7355,6 +7480,7 @@ impl Texture {
              .filter(|_| own_plane && plan.read);
          let plane = planes.zip(plan.second_of(&d).and_then(|second| second.sampled));
          let plane_view = |(plane, (components, aspect)): (&Arc<Image>, _)| {
@@ -810,7 +1280,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..4bed084e9855bb60db88c541f7248324
              // SAFETY: the plane is bound, of its format, with the sampled usage where shaders read
              // the texture, and holds the texture's levels and layers, the view's among them.
              let view = unsafe {
-@@ -7365,7 +7424,7 @@ impl Texture {
+@@ -7365,7 +7491,7 @@ impl Texture {
                      plane.format,
                      components,
                      range(aspect),
@@ -819,7 +1289,36 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..4bed084e9855bb60db88c541f7248324
                  )
              };
              view.map(|view| (view, plane.home))
-@@ -8076,12 +8135,13 @@ pub(crate) trait TextureObject {
+@@ -8066,6 +8192,28 @@ pub(crate) trait TextureObject {
+         }
+     }
+ 
++    fn fetched_element(&self) -> u32 {
++        match self.object().shadow.as_ref().and_then(|s| s.fetch.as_ref()) {
++            Some(f) => f.element.load(std::sync::atomic::Ordering::Acquire),
++            None => self.second_resource_id().index,
++        }
++    }
++
++    fn ensure_fetched_element(&self) -> Result<Option<u32>, Error> {
++        let obj = self.object();
++        match obj
++            .shadow
++            .as_ref()
++            .and_then(|s| Some((s, s.fetch.as_ref()?)))
++        {
++            Some((at, f)) => f.ensure(at, obj),
++            None => {
++                let s = self.second_resource_id().index;
++                Ok((s != 0).then_some(s))
++            }
++        }
++    }
++
+     /// Its image's shadow, and its own view of it at its second element, each made where it has
+     /// none yet (`crate::shadow`): what a draw reads an attachment through on a device without
+     /// the attachment feedback loop. The element is written where the texture still owns its
+@@ -8076,12 +8224,13 @@ pub(crate) trait TextureObject {
          let (Some(at), Some(index)) = (&self.object().shadow, self.object().index) else {
              return Ok(None);
          };
@@ -834,7 +1333,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..4bed084e9855bb60db88c541f7248324
              // SAFETY: the shadow is bound, of the image's format, levels and layers, which hold
              // the sampled view's range, and of the sampled usage.
              let made = unsafe {
-@@ -8092,7 +8152,7 @@ pub(crate) trait TextureObject {
+@@ -8092,7 +8241,7 @@ pub(crate) trait TextureObject {
                      self.object().format,
                      at.components,
                      at.range,
@@ -843,61 +1342,25 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..4bed084e9855bb60db88c541f7248324
                  )
              }?;
              *view = Some(made);
-@@ -8314,12 +8374,12 @@ pub(crate) trait TextureObject {
-         }
-         let core = &object.core;
-         let mut kept = lock(&resolving.image);
--        let (view, image) = match &*kept {
--            Some(made) => (made.view, made.image),
-+        let (view, image, view_usage) = match &*kept {
-+            Some(made) => (made.view, made.image, made.usage),
+@@ -8319,7 +8468,7 @@ pub(crate) trait TextureObject {
              None => {
                  // SAFETY: the device is live, and the texture's plan checked the image's usage
                  // against its image format query for the shape (`Plan::resolves`).
 -                let (image, backing, bytes, _, _) =
-+                let (image, backing, bytes, usage, _, _) =
++                let (image, backing, bytes, ..) =
                      unsafe { make(core, d, shape, plan, Bind::Pooled) }
                          .map_err(|unmade| unmade.error(d))?;
                  core.counters.rise(Gauge::ResolveImages);
-@@ -8329,6 +8389,7 @@ pub(crate) trait TextureObject {
-                     image,
-                     backing,
-                     bytes,
-+                    usage,
-                     view: vk::ImageView::null(),
-                 };
-                 let range = vk::ImageSubresourceRange {
-@@ -8345,7 +8406,7 @@ pub(crate) trait TextureObject {
-                 made.view =
-                     unsafe { image_view(core, image, kind, plan.format, identity, range, None) }?;
-                 let made = kept.insert(made);
--                (made.view, made.image)
-+                (made.view, made.image, made.usage)
-             }
-         };
-         let attachment = Attachment {
-@@ -8365,7 +8426,7 @@ pub(crate) trait TextureObject {
-             word: None,
-             samples: vk::SampleCountFlags::TYPE_1,
-             linear: false,
--            view_usage: plan.image_usage(),
-+            view_usage,
-         };
-         let texel = u64::from(unit.bytes);
-         let copy = ResolveCopy {
-@@ -8417,8 +8478,9 @@ pub(crate) trait TextureObject {
+@@ -8417,7 +8566,7 @@ pub(crate) trait TextureObject {
              }));
          }
          // SAFETY: the device is live, and the plan was checked against its image format query.
 -        let (image, backing, bytes, _, _) = unsafe { make(core, &d, &shape, &plan, Bind::Pooled) }
--            .map_err(|unmade| unmade.error(&d))?;
-+        let (image, backing, bytes, _, _, _) =
-+            unsafe { make(core, &d, &shape, &plan, Bind::Pooled) }
-+                .map_err(|unmade| unmade.error(&d))?;
++        let (image, backing, bytes, ..) = unsafe { make(core, &d, &shape, &plan, Bind::Pooled) }
+             .map_err(|unmade| unmade.error(&d))?;
          core.counters.rise(Gauge::PlaneStandIns);
          core.counters.rise_by(Gauge::PlaneStandInBytes, bytes);
-         let mut stand_in = StandIn {
-@@ -9865,6 +9927,7 @@ impl Buffer {
+@@ -9865,6 +10014,7 @@ impl Buffer {
          let mapped = (plan.second_of(d).and_then(|second| second.sampled)).filter(|_| read);
          let element = match (mapped, image.sampled) {
              (Some((components, aspect)), Some(_)) => {
@@ -905,7 +1368,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..4bed084e9855bb60db88c541f7248324
                  // SAFETY: the alpha plane's image is bound, of its format, of one level and
                  // layer, with the sampled usage.
                  let view = unsafe {
-@@ -9875,7 +9938,7 @@ impl Buffer {
+@@ -9875,7 +10025,7 @@ impl Buffer {
                          image.format,
                          components,
                          whole(aspect),
@@ -914,3 +1377,103 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..4bed084e9855bb60db88c541f7248324
                      )
                  }?;
                  Some(view)
+diff --git a/crates/metal2vulkan-validation/profiles/runtime-floor.json b/crates/metal2vulkan-validation/profiles/runtime-floor.json
+index 513f21313c3937d94b5cfc064b52aa8a840d6cee..670cd0c43968efe03ef56189423208e7982c9a27 100644
+--- a/crates/metal2vulkan-validation/profiles/runtime-floor.json
++++ b/crates/metal2vulkan-validation/profiles/runtime-floor.json
+@@ -1206,14 +1206,14 @@
+           }
+         },
+         "VkPhysicalDeviceVulkan12Properties": {
+-          "maxPerStageDescriptorUpdateAfterBindSampledImages": 196608,
+-          "maxDescriptorSetUpdateAfterBindSampledImages": 196608,
++          "maxPerStageDescriptorUpdateAfterBindSampledImages": 200704,
++          "maxDescriptorSetUpdateAfterBindSampledImages": 200704,
+           "maxPerStageDescriptorUpdateAfterBindStorageImages": 196608,
+           "maxDescriptorSetUpdateAfterBindStorageImages": 196608,
+           "maxPerStageDescriptorUpdateAfterBindSamplers": 24000,
+           "maxDescriptorSetUpdateAfterBindSamplers": 24000,
+-          "maxPerStageUpdateAfterBindResources": 393225,
+-          "maxUpdateAfterBindDescriptorsInAllPools": 417217
++          "maxPerStageUpdateAfterBindResources": 397321,
++          "maxUpdateAfterBindDescriptorsInAllPools": 421313
+         }
+       }
+     },
+diff --git a/crates/metal2vulkan/src/pipeline/link.rs b/crates/metal2vulkan/src/pipeline/link.rs
+index 9c4bafa2a55256f1ba01b57495163c66ad2f35a8..475315ae9f4a63178dd1f5da650b371a80ceef39 100644
+--- a/crates/metal2vulkan/src/pipeline/link.rs
++++ b/crates/metal2vulkan/src/pipeline/link.rs
+@@ -948,11 +948,14 @@ fn layout(
+ pub(crate) const IDENTITY_TEXTURES: u32 = 65_536;
+ const _: () = assert!(IDENTITY_TEXTURES.is_power_of_two());
+ 
++/// Tail elements past `2 * IDENTITY_TEXTURES` for lazy unswizzled attachment-fetch views.
++pub(crate) const IDENTITY_FETCH_ELEMENTS: u32 = 4096;
++
+ /// The sampled images of a layout with the second-plane array, sets 1 and 2
+ /// ([`DeviceProfile::second_planes`](crate::device::DeviceProfile::second_planes)): the
+-/// sampled-image array's textures and second elements, the uniform texel buffers, which count as
+-/// sampled images, and the second planes, [`IDENTITY_TEXTURES`] each.
+-pub(crate) const SECOND_PLANE_SAMPLED_IMAGES: u32 = 4 * IDENTITY_TEXTURES;
++/// sampled-image array's textures, second elements and fetch tail, the uniform texel buffers,
++/// which count as sampled images, and the second planes.
++pub(crate) const SECOND_PLANE_SAMPLED_IMAGES: u32 = 4 * IDENTITY_TEXTURES + IDENTITY_FETCH_ELEMENTS;
+ 
+ /// Set 1's storage images: the storage-image array's textures and the level elements past them, and
+ /// the storage texel buffers, which count as storage images, [`IDENTITY_TEXTURES`] each.
+diff --git a/crates/metal2vulkan/src/pipeline/link/tests.rs b/crates/metal2vulkan/src/pipeline/link/tests.rs
+index 02f9c99fb8184d4714ebb1a21019a3804d57d5fe..82f4042ec79e3fc5f368e62bbc2045a139c7a7bd 100644
+--- a/crates/metal2vulkan/src/pipeline/link/tests.rs
++++ b/crates/metal2vulkan/src/pipeline/link/tests.rs
+@@ -1278,10 +1278,10 @@ fn second_plane_budgets_include_the_occupancy_buffer_without_native_nulls() {
+             .profile()
+             .second_planes()
+     };
+-    assert!(fits(458_752, 482_752, true));
+-    assert!(!fits(458_752, 482_753, false));
+-    assert!(!fits(458_753, 482_752, false));
+-    assert!(fits(458_753, 482_753, false));
++    assert!(fits(462_848, 486_848, true));
++    assert!(!fits(462_848, 486_849, false));
++    assert!(!fits(462_849, 486_848, false));
++    assert!(fits(462_849, 486_849, false));
+ }
+ 
+ // ---- Stage-interface locations ----
+diff --git a/docs/REFUSALS.md b/docs/REFUSALS.md
+index 2eeb8f608219f5b8c89c6c4cb71b9069f63806e0..49070d39c1681409cd5e3cb5ca7ab25ad133a319 100644
+--- a/docs/REFUSALS.md
++++ b/docs/REFUSALS.md
+@@ -267,7 +267,7 @@ Columns:
+ | `TextureArrayLength` | A texture with an array length of 0, or other than 1 of a type that is not an array | every device (a public call's own check of its arguments) | `metal-measured`: an Apple M3 Max, macOS 27.0.1: plain Metal asserts "MTLTextureDescriptor has arrayLength of zero", where an array length of 2 is made | 3: `crates/metal2vulkan-runtime/src/texture.rs (shape, 2 sites)`, `crates/metal2vulkan-runtime/src/texture.rs (texel_shape)` | `-` |
+ | `TextureLevelCount` | A texture with a mipmap level count of 0, more than its full chain's, or more than 1 of a multisample or 1D type | every device (a public call's own check of its arguments) | `metal-measured`: an Apple M3 Max, macOS 27.0.1: plain Metal asserts "requests 5 mipmap levels, but the dimensions (8, 8, 1) can only support a maxiumum of 4 levels", and the same for 0 | 2: `crates/metal2vulkan-runtime/src/texture.rs (shape)`, `crates/metal2vulkan-runtime/src/texture.rs (texel_shape)` | `-` |
+ | `TextureSampleCount` | A texture with a sample count of 0, or other than 1 of a type that is not multisample | every device (a public call's own check of its arguments) | `metal-measured`: an Apple M3 Max, macOS 27.0.1: plain Metal asserts "has sampleCount set but is using a type that does not allow sampleCount" for 0 and for 2 of a 2D texture | 2: `crates/metal2vulkan-runtime/src/texture.rs (shape)`, `crates/metal2vulkan-runtime/src/texture.rs (texel_shape)` | `-` |
+-| `TextureSwizzleWithWrites` | A texture with a swizzle other than each channel from itself and shader-write or render-target usage | every device (a public call's own check of its arguments) | `metal-measured`: an Apple M3 Max, macOS 27.0.1: plain Metal asserts "Texture swizzling is not compatable with MTLTextureUsageShaderWrite", where a swizzle of read usage alone is made | 2: `crates/metal2vulkan-runtime/src/texture.rs (own_checks)`, `crates/metal2vulkan-runtime/src/texture.rs (texel_shape)` | `-` |
++| `TextureSwizzleWithWrites` | A texture with a swizzle other than each channel from itself and shader-write usage (or render-target usage on a texture buffer) | every device (a public call's own check of its arguments) | `metal-measured`: an Apple M3 Max, macOS 27.0.1: plain Metal asserts "Texture swizzling is not compatable with MTLTextureUsageShaderWrite", where a swizzle of read usage alone is made | 2: `crates/metal2vulkan-runtime/src/texture.rs (own_checks)`, `crates/metal2vulkan-runtime/src/texture.rs (texel_shape)` | `-` |
+ | `TextureBytesPrivate` | `Texture::replace_region` or `Texture::get_bytes` of a Private or Memoryless texture | every device (a public call's own check of its arguments) | `metal-documented`: Apple's documentation of `MTLStorageModePrivate`: "The resource is accessible only to the GPU." | 2: `crates/metal2vulkan-runtime/src/texture.rs (copy)`, `crates/metal2vulkan-runtime/src/texture.rs (named_host)` | `-` |
+ | `MemorylessView` | A view of a texture of `Memoryless` storage (`Texture::new_texture_view`, `Texture::new_texture_view_with_swizzle`) | every device (a public call's own check of its arguments) | `metal-measured`: an Apple M3 Max, macOS 27.0.1, `probes/memoryless_uses.m`: every view of a memoryless texture is nil | 1: `crates/metal2vulkan-runtime/src/texture.rs (view)` | `-` |
+ | `TextureRegion` | `Texture::replace_region`, `Texture::get_bytes` or a blit copy (`BlitCommandEncoder::copy_from_texture`) of a level or slice past the texture's,... | every device (a public call's own check of its arguments) | `ours`: no texel of the texture is there to copy | 1: `crates/metal2vulkan-runtime/src/texture.rs (place)` | `-` |
+diff --git a/scripts/regen-device-profiles/regen_device_profiles.py b/scripts/regen-device-profiles/regen_device_profiles.py
+index 85188f81b633952963b94229a0f2cb9c80bdceb3..2d45f2a9fe0b852a72942aba7c2c79f3a2ba652a 100755
+--- a/scripts/regen-device-profiles/regen_device_profiles.py
++++ b/scripts/regen-device-profiles/regen_device_profiles.py
+@@ -153,14 +153,14 @@ RUNTIME_FLOOR = {
+             "maxFragmentOutputAttachments": 8,
+         }},
+         "VkPhysicalDeviceVulkan12Properties": {
+-            "maxPerStageDescriptorUpdateAfterBindSampledImages": 196608,
+-            "maxDescriptorSetUpdateAfterBindSampledImages": 196608,
++            "maxPerStageDescriptorUpdateAfterBindSampledImages": 200704,
++            "maxDescriptorSetUpdateAfterBindSampledImages": 200704,
+             "maxPerStageDescriptorUpdateAfterBindStorageImages": 196608,
+             "maxDescriptorSetUpdateAfterBindStorageImages": 196608,
+             "maxPerStageDescriptorUpdateAfterBindSamplers": 24000,
+             "maxDescriptorSetUpdateAfterBindSamplers": 24000,
+-            "maxPerStageUpdateAfterBindResources": 393225,
+-            "maxUpdateAfterBindDescriptorsInAllPools": 417217,
++            "maxPerStageUpdateAfterBindResources": 397321,
++            "maxUpdateAfterBindDescriptorsInAllPools": 421313,
+         },
+     },
+ }
