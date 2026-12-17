@@ -586,7 +586,7 @@ int app_bundle_denies(const char* host_path, uint32_t euid, uint32_t egid, bool 
   parent[length] = 0;
   if (stat(parent, &st) != 0) return 0;
   apply_guest_mode(st, parent, -1);
-  const int shift = st.st_uid == euid ? 6 : st.st_gid == egid ? 3 : 0;
+  const int shift = st.st_uid == euid ? 6 : guest_in_group(euid, egid, st.st_gid) ? 3 : 0;
   return ((st.st_mode >> shift) & 3) == 3 ? 0 : EACCES_;  // write and search
 }
 
@@ -626,6 +626,34 @@ int set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool fo
   // A file system without extended attributes keeps no owner, as it keeps no flags.
   if (r != 0 && errno != ENOTSUP && errno != EOPNOTSUPP) return err(errno);
   return 0;
+}
+
+// A macOS folder the admin group owns where nothing recorded otherwise: /Applications and
+// /Applications/Utilities are root:admin 0775, so Finder lets an administrator install apps there.
+static bool is_macos_admin_dir(const char* host_path, int fd) {
+  if (!g_macos_ssv) return false;
+  char buf[4096];
+  if (!host_path || strncmp(host_path, "/proc/self/fd/", 14) == 0) {
+    char link[64];
+    if (!host_path) path::format_proc_self_fd(link, sizeof link, fd);
+    ssize_t n = readlink(host_path ? host_path : link, buf, sizeof buf - 1);
+    if (n <= 0) return false;
+    buf[n] = 0;
+    host_path = buf;
+  }
+  const size_t rl = path::root_len();
+  if (rl <= 1 || strncmp(host_path, path::root(), rl) != 0) return false;
+  const char* rel = host_path + rl;
+  size_t n = strlen(rel);
+  while (n > 1 && rel[n - 1] == '/') --n;
+  auto is = [&](const char* name) { return n == strlen(name) && strncmp(rel, name, n) == 0; };
+  return is("/Applications") || is("/Applications/Utilities");
+}
+
+bool guest_in_group(uint32_t uid, uint32_t egid, uint32_t gid) {
+  if (gid == egid) return true;
+  if (!g_macos_ssv || uid != 501) return false;
+  return gid == 20 || gid == 12 || gid == 61 || gid == 80;  // staff, everyone, localaccounts, admin
 }
 
 void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool follow,
@@ -669,6 +697,7 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
       st.st_gid = own[1];
     } else {
       st.st_uid = st.st_gid = default_owner(host_path, fd);
+      if (st.st_uid == 0 && S_ISDIR(st.st_mode) && is_macos_admin_dir(host_path, fd)) st.st_gid = 80;
     }
   }
   if (!need_mode || S_ISLNK(st.st_mode)) return;

@@ -102,6 +102,10 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
 // cannot: Linux gives a link no user xattrs, and answers EPERM).
 uint32_t default_owner(const char* host_path, int fd = -1);
 int set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool follow = true, bool is_new = false);
+// Whether a caller acting as uid with effective group egid is a member of gid. ikernel keeps
+// no supplementary groups; on a macOS guest the user (501) is in the groups its directory
+// gives it (`id`): staff, everyone, localaccounts and admin, so it may install in /Applications.
+bool guest_in_group(uint32_t uid, uint32_t egid, uint32_t gid);
 // Whether mobile may not remove, rename or replace the entry at host_path, which is in an
 // installed app's directory: EACCES_ where the guest's owner and mode of its parent forbid it,
 // else 0 (also outside those directories, and, with `existing`, where there is no such entry).

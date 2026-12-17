@@ -918,7 +918,7 @@ int hold_file(int fd) {
 bool guest_may_write(const struct stat& st, const proc::Cred& cr) {
   if (cr.euid == 0) return true;
   if (st.st_uid == cr.euid) return (st.st_mode & 0200) != 0;
-  if (st.st_gid == cr.egid) return (st.st_mode & 0020) != 0;
+  if (d::guest_in_group(cr.euid, cr.egid, st.st_gid)) return (st.st_mode & 0020) != 0;
   return (st.st_mode & 0002) != 0;
 }
 
@@ -2217,16 +2217,25 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = Sys::ok(static_cast<uint64_t>(k));
       return true;
     }
-    case B_mkdir: case B_mkdirat: {
-      bool isat = n == B_mkdirat;
+    case B_mkdir: case B_mkdirat: case B_mkdir_extended: {
+      // mkdir_extended(path, uid, gid, mode, xsecurity): Finder's copy helper makes each folder
+      // with it. KAUTH_UID_NONE/KAUTH_GID_NONE (or -1) leave the creator's; ACLs are not kept.
+      bool isat = n == B_mkdirat, ext = n == B_mkdir_extended;
       if ((e = at(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, a[isat ? 1 : 0], false, hp))) { *out = Sys::fail(e); return true; }
       if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
       VolumePlaces places(hp);  // checked and made with no attach placing a volume between
       if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
-      uint32_t want = static_cast<uint32_t>(a[isat ? 2 : 1]) & 07777;
+      uint32_t want = static_cast<uint32_t>(a[ext ? 3 : isat ? 2 : 1]) & 07777;
+      if (ext && static_cast<int32_t>(a[3]) == -1) want = 0777;
       if (mkdir(hp, want | 0700) != 0) { *out = Sys::fail(d::err(errno)); return true; }
       if ((want & 0700) != 0700) d::set_guest_mode(hp, -1, want);
-      d::set_owner(hp, -1, proc::cred().euid, proc::cred().egid, true, true);
+      uint32_t uid = proc::cred().euid, gid = proc::cred().egid;
+      if (ext && proc::cred().euid == 0) {
+        auto given = [](uint64_t v) { uint32_t x = static_cast<uint32_t>(v); return x != 0xffffffffu && x != proc::kAuthIdNone; };
+        if (given(a[1])) uid = static_cast<uint32_t>(a[1]);
+        if (given(a[2])) gid = static_cast<uint32_t>(a[2]);
+      }
+      d::set_owner(hp, -1, uid, gid, true, true);
       *out = Sys::ok();
       return true;
     }
