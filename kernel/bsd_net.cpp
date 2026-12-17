@@ -1520,6 +1520,12 @@ bool inet_udp(int fd) {
   return getsockopt(fd, SOL_SOCKET, SO_TYPE, &v, &n) == 0 && v == SOCK_DGRAM;
 }
 
+// A stale probe describes the name only until the next bind. Keep the probe
+// and unlink together with respect to binders and other closers across fork.
+shm::Lock& lo_lock() {
+  return *static_cast<shm::Lock*>(proc::shared_slot("loopback", sizeof(shm::Lock)));
+}
+
 // A name left by a socket that is gone: nothing answers a connect to it.
 bool lo_stale(const sockaddr_un& un, socklen_t len) {
   int probe = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
@@ -1559,6 +1565,7 @@ int lo_convert(int fd, uint32_t port) {
       p = 49152 + r % 16384;
     }
     if (!lo_name(p, &un, &len, dir)) { error = errno; break; }
+    shm::Hold hold(lo_lock());
     if (bind(s, reinterpret_cast<sockaddr*>(&un), len) == 0) { bound = p; break; }
     if ((error = errno) != EADDRINUSE) break;
     if (lo_stale(un, len) && unlink(un.sun_path) == 0 && bind(s, reinterpret_cast<sockaddr*>(&un), len) == 0) {
@@ -4013,7 +4020,9 @@ void net_lo_closed(int port) {
   LoDir dir;
   sockaddr_un un{};
   socklen_t len = 0;
-  if (port >= 0 && lo_name(static_cast<uint32_t>(port), &un, &len, dir) && lo_stale(un, len)) unlink(un.sun_path);
+  if (port < 0 || !lo_name(static_cast<uint32_t>(port), &un, &len, dir)) return;
+  shm::Hold hold(lo_lock());
+  if (lo_stale(un, len)) unlink(un.sun_path);
 }
 
 // Active host IPv4 DNS servers published by NetworkLink (up to 4 network-byte-order uint32_t

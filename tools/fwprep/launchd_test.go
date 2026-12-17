@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -169,9 +170,10 @@ func TestJobRepruneOldRoot(t *testing.T) {
 		if name == "" {
 			name = "unstamped"
 		}
-		t.Run(name, func(t *testing.T) { repruneRoot(t, stamp, false) })
+		t.Run(name, func(t *testing.T) { repruneRoot(t, stamp, false, false) })
 	}
-	t.Run("fresh", func(t *testing.T) { repruneRoot(t, "", true) })
+	t.Run("fresh", func(t *testing.T) { repruneRoot(t, "", true, false) })
+	t.Run("broken-staged-app", func(t *testing.T) { repruneRoot(t, "p1-2-v14\n", false, true) })
 }
 
 // pruneLaunchdCache alone, as a failure after it would leave the cache: iDroid's jobs are in it.
@@ -242,7 +244,7 @@ func TestPruneRejectsIncompleteFirstBackup(t *testing.T) {
 	}
 }
 
-func repruneRoot(t *testing.T, stamp string, fresh bool) {
+func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 	root := t.TempDir()
 	xpc := filepath.Join(root, "System/Library/xpc")
 	db := filepath.Join(root, "private/var/db/com.apple.xpc.launchd")
@@ -326,9 +328,24 @@ func repruneRoot(t *testing.T, stamp string, fresh bool) {
 			t.Fatal(err)
 		}
 	}
-	if err := jobCmd([]string{"-root", root}); err != nil {
-		t.Fatal(err)
+	stagedApp := filepath.Join(root, "private/var/staged_system_apps/Broken.app")
+	if brokenApp {
+		if err := os.MkdirAll(stagedApp, 0o755); err != nil {
+			t.Fatal(err)
+		}
 	}
+	checkJob := func() {
+		t.Helper()
+		err := jobCmd([]string{"-root", root})
+		if brokenApp {
+			if err == nil || !strings.Contains(err.Error(), "Broken.app") || !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("lost staging error: %v", err)
+			}
+		} else if err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkJob()
 	if backup, err := os.ReadFile(cache + ".orig"); err != nil || !bytes.Equal(backup, originalBytes) {
 		t.Fatalf("firmware backup changed: %v", err)
 	}
@@ -398,9 +415,7 @@ func repruneRoot(t *testing.T, stamp string, fresh bool) {
 			t.Fatal(err)
 		}
 	}
-	if err := jobCmd([]string{"-root", root}); err != nil {
-		t.Fatal(err)
-	}
+	checkJob()
 	for _, path := range paths {
 		after, err := os.Stat(path)
 		if err != nil {
@@ -409,6 +424,73 @@ func repruneRoot(t *testing.T, stamp string, fresh bool) {
 		if !os.SameFile(before[path], after) || !before[path].ModTime().Equal(after.ModTime()) {
 			t.Errorf("重复启动时重写了 %s", path)
 		}
+	}
+	if brokenApp {
+		if err := writePlist(filepath.Join(stagedApp, "Info.plist"), map[string]any{"CFBundleIdentifier": "com.example.broken"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := jobCmd([]string{"-root", root}); err != nil {
+			t.Fatalf("retry after repairing app: %v", err)
+		}
+		bundles := filepath.Join(root, "private/var/containers/Bundle/Application")
+		dir := existingBundleContainers(bundles)["com.example.broken"]
+		if dir == "" {
+			t.Fatal("repaired app was not staged")
+		}
+		if _, err := os.Stat(filepath.Join(dir, "Broken.app/Info.plist")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Lstat(stagedApp); !os.IsNotExist(err) {
+			t.Fatalf("repaired app left in staging: %v", err)
+		}
+	}
+}
+
+func TestJobStagingAndMigrationErrors(t *testing.T) {
+	for _, step := range []string{"overrides", "cache"} {
+		t.Run(step, func(t *testing.T) {
+			root := t.TempDir()
+			xpc := filepath.Join(root, "System/Library/xpc")
+			disabled := filepath.Join(root, "private/var/db/com.apple.xpc.launchd/disabled.plist")
+			for _, dir := range []string{xpc, filepath.Join(root, "private/var/staged_system_apps/Broken.app")} {
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cache := filepath.Join(xpc, "launchd.plist")
+			if err := writePlist(cache, map[string]any{"LaunchDaemons": map[string]any{}}); err != nil {
+				t.Fatal(err)
+			}
+			want := "disabled.plist"
+			if step == "overrides" {
+				// A directory is an invalid override file even when the test runs as root.
+				if err := os.MkdirAll(disabled, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				want = "unmarshal launchd.plist"
+				if err := os.WriteFile(cache, []byte("not a plist"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			err := jobCmd([]string{"-root", root})
+			if err == nil || !strings.Contains(err.Error(), "Broken.app") || !strings.Contains(err.Error(), want) {
+				t.Fatalf("lost staging or %s error: %v", step, err)
+			}
+			if !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("lost wrapped staging error: %v", err)
+			}
+			for _, path := range []string{cache + ".orig", filepath.Join(xpc, ".launchd.pruned")} {
+				if _, err := os.Lstat(path); !os.IsNotExist(err) {
+					t.Errorf("cache advanced after %s failure: %s, %v", step, path, err)
+				}
+			}
+			if step == "cache" {
+				if _, err := os.Stat(disabled); err != nil {
+					t.Fatalf("overrides were not written before pruning: %v", err)
+				}
+			}
+		})
 	}
 }
 
@@ -2161,7 +2243,7 @@ func TestEnsureMacDNSJob(t *testing.T) {
 				"Label":            "com.apple.mDNSResponder.reloaded",
 				"ProgramArguments": []any{"/usr/sbin/mDNSResponder"},
 				"MachServices": map[string]any{
-					"com.apple.dnssd.service":        true,
+					"com.apple.dnssd.service":         true,
 					"com.apple.mDNSResponder.control": true,
 				},
 			},

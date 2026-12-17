@@ -898,6 +898,9 @@ Sys do_stat(const char* host_path, bool follow, uint64_t out, const struct stat*
   d::apply_guest_mode(st, host_path, -1, follow);
   d::stat_from_linux(st, gp<d::stat64_>(out));
   gp<d::stat64_>(out)->flags = d::get_guest_flags(host_path, -1, follow);
+  if (int64_t sec, nsec; (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) &&
+                         d::get_guest_crtime(host_path, -1, follow, &sec, &nsec))
+    gp<d::stat64_>(out)->birthtime = {sec, nsec};
   if (int32_t dev = volume_dev(host_path); dev >= 0) gp<d::stat64_>(out)->dev = dev;
   return Sys::ok();
 }
@@ -2367,7 +2370,11 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       d::apply_guest_mode(st, hp, fd);
       d::stat_from_linux(st, gp<d::stat64_>(a[1]));
       gp<d::stat64_>(a[1])->flags = d::get_guest_flags(hp, fd);
+      // Only regular files and directories keep a creation time (darwin.h set_guest_crtime):
+      // nothing is looked up for a pipe's, a socket's or a terminal's.
       if (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) {
+        if (int64_t sec, nsec; d::get_guest_crtime(hp, fd, true, &sec, &nsec))
+          gp<d::stat64_>(a[1])->birthtime = {sec, nsec};
         int32_t dev = hp ? volume_dev(hp) : volume_dev(fd);
         if (dev >= 0) gp<d::stat64_>(a[1])->dev = dev;
       }
