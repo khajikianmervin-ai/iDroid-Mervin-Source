@@ -309,6 +309,16 @@
     <string name="update_failed">確認できませんでした：%1$s</string>
 
     <string name="diag_title">起動と表示の診断</string>
+    <string name="boot_preparing">iOS を準備中 · %1$d 秒</string>
+    <string name="boot_panel">パネルの接続を待機中 · %1$d 秒</string>
+    <string name="boot_frame">最初のフレームの表示を待機中 · %1$d 秒</string>
+    <string name="boot_home">ホーム画面の準備完了信号を待機中 · %1$d 秒</string>
+    <string name="boot_help">%1$s\n診断情報を表示</string>
+    <string name="boot_wait">このまま待つ</string>
+    <string name="boot_hide">ヒントを非表示</string>
+    <string name="boot_restart">iOS を再起動</string>
+    <string name="boot_confirm">初回起動には数分かかることがあります。強制的に再起動すると、未保存の作業が失われる可能性があります。今回の起動の概要は端末内に保存され、「起動と表示の診断」で確認できます。</string>
+    <string name="boot_previous">前回の再起動直前の状態</string>
     <string name="diag_none">このアプリセッションでのローカル起動記録はありません。</string>
     <string name="diag_ended">終了</string>
     <string name="diag_host">空きメモリ  %1$d / %2$d MiB\nAndroid サーマル状態  %3$s</string>
