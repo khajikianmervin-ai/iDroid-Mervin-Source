@@ -133,6 +133,13 @@
     <string name="ipa_pick">安裝 IPA</string>
     <string name="ipa_pick_detail">從安卓本地選擇 .ipa 或 .tipa 檔案並安裝到 %1$s</string>
     <string name="share_install">iDroid 助手</string>
+    <string name="folder_title">共用 Android 資料夾</string>
+    <string name="folder_detail">選擇要讓 iOS App 以唯讀方式存取的資料夾，再透過 iDroid 助手連線。已下載的副本會保留在 iOS 中。</string>
+    <string name="folder_selected">正在共用 %1$s。停止共用後，已下載的副本仍會保留在 iOS 中。</string>
+    <string name="folder_choose">選擇資料夾</string>
+    <string name="folder_stop">停止共用</string>
+    <string name="folder_ready">已取得資料夾的存取權。請在 iOS 中開啟 iDroid 助手並連線。</string>
+    <string name="folder_failed">無法保留此資料夾的讀取權限</string>
     <string name="share_detail">管理 iOS 助手，用於分享安裝 IPA、TIPA 和傳遞剪貼簿文字</string>
     <string name="share_detail_pad">管理 iPad 助手，用於分享安裝 IPA、TIPA 檔案</string>
     <string name="helper_install_pad">在 iPad 中安裝 iDroid 助手，以便從分享選單安裝 IPA、TIPA 檔案？</string>
