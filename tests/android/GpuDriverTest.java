@@ -21,10 +21,11 @@ public class GpuDriverTest {
         checkAttempt(phone.get(0), Gpu.Driver.TURNIP, false, false, Gpu.Probe.YES);
         checkAttempt(phone.get(1), Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES);
         checkAttempt(phone.get(2), Gpu.Driver.PANVK, false, false, Gpu.Probe.EXPERIMENTAL);
-        checkAttempt(phone.get(3), Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS);
-        checkAttempt(phone.get(4), Gpu.Driver.TURNIP, true, false, Gpu.Probe.SERVICES);
-        checkAttempt(phone.get(5), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.SERVICES);
-        checkAttempt(phone.get(6), Gpu.Driver.PANVK, true, false, Gpu.Probe.EXPERIMENTAL);
+        checkAttempt(phone.get(3), Gpu.Driver.TURNIP, false, true, Gpu.Probe.YES);
+        checkAttempt(phone.get(4), Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS);
+        checkAttempt(phone.get(5), Gpu.Driver.TURNIP, true, false, Gpu.Probe.SERVICES);
+        checkAttempt(phone.get(6), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.SERVICES);
+        checkAttempt(phone.get(7), Gpu.Driver.PANVK, true, false, Gpu.Probe.EXPERIMENTAL);
         // A package without the shim retains the wallpaper and camera path.
         List<Gpu.Attempt> bare = Gpu.attempts(Device.PHONE, system, false, false);
         if (bare.size() != 2) throw new AssertionError("unexpected attempt without shim");
@@ -33,7 +34,7 @@ public class GpuDriverTest {
                 Gpu.Driver.SYSTEM, false, false, Gpu.Probe.APPS);
         // Drawing on the CPU is a developer's: no attempt that leaves iOS to it otherwise.
         List<Gpu.Attempt> gpuOnly = Gpu.attempts(Device.PHONE, bundled, true, false, false);
-        if (gpuOnly.size() != 5) throw new AssertionError("attempts without CPU drawing");
+        if (gpuOnly.size() != 6) throw new AssertionError("attempts without CPU drawing");
         for (Gpu.Attempt a : gpuOnly)
             if (a.probe.cpuRendering()) throw new AssertionError(a.name() + " draws on the CPU");
         if (Gpu.attempts(Device.PHONE, bundled, true, false, true).size() != phone.size())
@@ -59,6 +60,10 @@ public class GpuDriverTest {
         Gpu.promoteRemembered(panvkSmall, Arrays.asList("panvk", "current", "small"), "current");
         checkAttempt(panvkSmall.get(0), Gpu.Driver.PANVK, true, false, Gpu.Probe.EXPERIMENTAL);
         checkAttempt(panvkSmall.get(1), Gpu.Driver.PANVK, false, false, Gpu.Probe.EXPERIMENTAL);
+
+        List<Gpu.Attempt> turnipAdapt = Gpu.attempts(Device.PHONE, bundled, true, false);
+        Gpu.promoteRemembered(turnipAdapt, Arrays.asList("turnip", "current", "adapt"), "current");
+        checkAttempt(turnipAdapt.get(0), Gpu.Driver.TURNIP, false, true, Gpu.Probe.YES);
 
         List<Gpu.Attempt> systemAdapt = Gpu.attempts(Device.PHONE, system, true, false);
         Gpu.promoteRemembered(systemAdapt, Arrays.asList("system", "current", "adapt"), "current");

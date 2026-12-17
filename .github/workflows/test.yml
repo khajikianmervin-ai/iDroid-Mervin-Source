@@ -203,6 +203,7 @@ jobs:
             app/src/dev/idroid/panel/FirmwareStaging.java tests/host/FirmwareStagingTest.java \
             app/src/dev/idroid/panel/AppCrashes.java tests/android/AppCrashesTest.java \
             app/src/dev/idroid/panel/GpuCacheKey.java tests/android/GpuCacheKeyTest.java \
+            app/src/dev/idroid/panel/GpuLogRetention.java tests/android/GpuLogRetentionTest.java \
             app/src/dev/idroid/panel/BootWait.java tests/android/BootWaitTest.java \
             app/src/dev/idroid/panel/BootStats.java tests/android/BootStatsTest.java \
             app/src/dev/idroid/panel/CameraYuv.java tests/android/CameraYuvTest.java \
@@ -218,7 +219,7 @@ jobs:
                      InstallJobsTest MotionAxesTest BundleAssetsTest FirmwareRangeTest PanelOutboxTest VolumeKeysTest \
                      OrientationLockSyncTest IosFileTreeTest FirmwareStagingTest AppCrashesTest \
                      BootStatsTest GpuCacheKeyTest BootWaitTest CameraYuvTest ExitSummaryTest HapticDetectorTest NetworkReportTest \
-                     UpdateSiteTest UpdateFeedTest NetworkSummaryTest MacKeyMapCharTest; do
+                     UpdateSiteTest UpdateFeedTest NetworkSummaryTest MacKeyMapCharTest GpuLogRetentionTest; do
             java -cp build/host/java-classes "dev.idroid.panel.$cls"
           done
           ANDROID_JAR="$(ls "$ANDROID_HOME"/platforms/android-*/android.jar | sort -V | tail -1)"

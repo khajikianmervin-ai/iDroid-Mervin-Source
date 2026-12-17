@@ -29,13 +29,23 @@ import java.util.zip.ZipOutputStream;
 final class LogShare {
     private static final long LOG_TAIL = 16L << 20, LOGCAT_TAIL = 4L << 20, CRASH_TAIL = 1L << 20;
     private static final int CRASH_REPORTS = 30;
-    private static final String[] LOGS = {"ikernel.log", "gpu-host.log", "gpu-probe.log", "fwprep.log", "fwprep-job.log", "fwprep-registry.log"};
+    private static final String[] LOGS = {"ikernel.log", "gpu-host.log", "gpu-host.previous.log", "gpu-probe.log", "fwprep.log", "fwprep-job.log", "fwprep-registry.log"};
     private static final String[] SETTINGS = {"ikernel.args", "ikernel.run", "gpu-host.args"};
     private static final String[] CRASH_DIRS = {
         "root/private/var/mobile/Library/Logs/CrashReporter", "root/private/var/root/Library/Logs/CrashReporter",
     };
 
     private LogShare() {}
+
+    /** Preserve the GPU host's last run before Gpu.start truncates its active log. */
+    static void beforeGpuStart(File home) {
+        try {
+            GpuLogRetention.preserveTail(home, "gpu-host.log", "gpu-host.previous.log", LOG_TAIL);
+        } catch (IOException e) {
+            // A log-copy failure must never prevent the GPU host from starting.
+            android.util.Log.w("iDroid", "cannot preserve the previous GPU host log", e);
+        }
+    }
 
     /** Writes the archive (on a thread of the caller's: it reads megabytes) and returns it. */
     static File collect(Context c) throws IOException {

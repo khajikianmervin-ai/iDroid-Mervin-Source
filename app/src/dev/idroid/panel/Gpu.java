@@ -180,6 +180,10 @@ final class Gpu {
             invalidateStaleCache(c, dir, host, bundleDst);
             // Inspect the previous boot's log before clearing it (preferTurnip).
             List<Attempt> order = attempts(c, home, device);
+            // Keep the last host log before this boot replaces it. A host can start
+            // successfully and then exit while iOS is running; the next launch must not
+            // erase the evidence needed to diagnose that failure.
+            LogShare.beforeGpuStart(home);
             log.delete();
             boolean prepDone = false;
             if (beforeOptions != null && needsIdentityPanel(device, display)) {
@@ -390,8 +394,12 @@ final class Gpu {
             Probe mode = driver == Driver.PANVK ? Probe.EXPERIMENTAL : Probe.YES;
             order.add(new Attempt(driver, false, false, appsOnly ? Probe.APPS : mode));
         }
-        // Try the system driver with the adapter before settling for a services-only
-        // phone boot. The small floor cannot promise the iOS compositor's blends.
+        // Turnip can expose Vulkan 1.1 on older Adreno devices. Try its Vulkan 1.3
+        // adapter at the full floor before falling back to the system driver's small floor.
+        if (shim && device == Device.PHONE && drivers.contains(Driver.TURNIP))
+            order.add(new Attempt(Driver.TURNIP, false, true, appsOnly ? Probe.APPS : Probe.YES));
+        // The system driver may also need the adapter, but its small floor cannot promise
+        // the iOS compositor's blends, so it is apps-only.
         if (shim && device == Device.PHONE)
             order.add(new Attempt(Driver.SYSTEM, true, true, Probe.APPS));
         for (Driver driver : drivers) {
