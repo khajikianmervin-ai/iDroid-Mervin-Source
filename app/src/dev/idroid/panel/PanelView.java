@@ -1505,7 +1505,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     /** iOS is there with its Home Screen (or should be by now). Holds lock. */
     private boolean up(long now) {
         if (mac) return connected && (DisplayLink.frames() + linkFrames > 0 || now - connectedAt >= readyAtLatest);
-        return connected && (ready || now - connectedAt >= readyAtLatest);
+        return BootWait.panelReady(connected, ready, bootShown, now - connectedAt, readyAtLatest);
     }
 
     /** iosShown without moving anything on. Holds lock. */

@@ -623,14 +623,10 @@ final class Kernel {
     enum End { HALT, RESTART, UNKNOWN }
 
     static End takeEnd(File marker, int status) {
-        try {
-            String how = new String(java.nio.file.Files.readAllBytes(marker.toPath()),
-                    java.nio.charset.StandardCharsets.US_ASCII).trim();
+        String how = BootWait.rebootRequest(marker);
+        if (how != null) {
             marker.delete();
-            if ("halt".equals(how)) return End.HALT;
-            if ("restart".equals(how)) return End.RESTART;
-        } catch (IOException ignored) {
-            // launchd also reports the request in its exit status.
+            return "halt".equals(how) ? End.HALT : End.RESTART;
         }
         if (status == HALT_STATUS) return End.HALT;
         if (status == RESTART_STATUS) return End.RESTART;
@@ -705,6 +701,7 @@ final class Kernel {
     private static void watchReattached(Context app, File marker, int boot) {
         final long[] identity = findInitialIkernelIdentity();
         Thread t = new Thread(() -> {
+            BootWait.PanelLoss loss = new BootWait.PanelLoss();
             while (true) {
                 android.os.SystemClock.sleep(1000);
                 synchronized (bootLock) {
@@ -712,7 +709,7 @@ final class Kernel {
                 }
                 if (identity != null) {
                     if (initialIkernelAlive((int) identity[0], identity[1])) continue;
-                } else if (panelAnswers(app)) {
+                } else if (!loss.ended(panelAnswers(app), android.os.SystemClock.elapsedRealtime(), marker)) {
                     continue;
                 }
                 guestEnded(app, null, marker, boot);
