@@ -944,7 +944,7 @@ void test_boost_tid_serialized_with_scan() {
       if (tid == 104 && active_perf && !raced_scan_attempted) {
         raced_scan_attempted = true;
         g->allowed = {0, 1, 2, 3, 4};
-        active_perf->apply_placement();
+        std::thread([] { active_perf->apply_placement(); }).join();
       }
       return rc;
     };
@@ -1030,6 +1030,10 @@ void test_boost_tid_serialized_with_scan() {
 
     GpuPerf perf(&SayLocked::say, seams);
     perf.init();
+    perf.apply_placement();
+    check(joined(shared.affinities[101]) == "4,5,6" &&
+              joined(shared.affinities[104]) == "4,5,6",
+          "initial scan pins both frame workers before concurrent churn");
     const std::vector<int> stages[] = {
         {0, 1, 2, 3, 4, 5, 6},
         {0, 1, 2, 3, 4},
