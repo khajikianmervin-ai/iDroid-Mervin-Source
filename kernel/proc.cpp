@@ -1181,6 +1181,19 @@ void shed_under_pressure() {
 // tells the guest, which reaps them), ends their tasks and posts SIGCHLD for each of them.
 // Returns whether this process has children that run.
 bool poll_children() {
+  // Fast path: one waitid(P_ALL) checks whether any child has exited without taking
+  // g->lock or issuing O(children) waitid(P_PID) syscalls on every g->events wake.
+  siginfo_t any{};
+  const int r = waitid(P_ALL, 0, &any, WEXITED | WNOHANG | WNOWAIT);
+  if (r != 0 && errno == ECHILD) {
+    if (self().pid == 1) shed_under_pressure();
+    return false;
+  }
+  if (r == 0 && any.si_pid == 0) {
+    if (self().pid == 1) shed_under_pressure();
+    return true;
+  }
+
   struct Child { int slot; pid_t host; int32_t pid; };
   static thread_local Child kids[kMaxProcs];
   int n = 0;

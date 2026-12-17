@@ -83,6 +83,9 @@ struct ParsedSig {
   uint64_t slice_offset;
   uint8_t cdhash[20];
   bool has_cdhash;
+  uint32_t cd_off;     // byte offset of chosen SHA-256 CodeDirectory within superblob
+  uint32_t cd_len;     // byte length of chosen SHA-256 CodeDirectory within superblob
+  bool cd_pending;     // true when cdhash is deferred until ensure_cdhash()
   uint8_t* superblob;  // CS_SuperBlob (0xfade0cc0) for CS_OPS_BLOB
   uint32_t superblob_len;
   uint8_t* ents;       // XML entitlements blob, with its header
@@ -102,6 +105,27 @@ inline void free_parsed_sig(ParsedSig* s) {
   s->superblob_len = 0;
   s->ents_len = 0;
   s->der_len = 0;
+  s->cd_off = 0;
+  s->cd_len = 0;
+  s->cd_pending = false;
+}
+
+// Computes the SHA-256 CDHash lazily when parse_macho_signature() was called with
+// eager_cdhash=false. Returns whether s->cdhash holds a valid 20-byte digest.
+inline bool ensure_cdhash(ParsedSig* s) {
+  if (!s) return false;
+  if (s->has_cdhash) return true;
+  if (!s->cd_pending || !s->superblob || s->cd_off > s->superblob_len ||
+      s->cd_len > s->superblob_len - s->cd_off) {
+    s->cd_pending = false;
+    return false;
+  }
+  uint8_t digest[32];
+  sha256(s->superblob + s->cd_off, s->cd_len, digest);
+  memcpy(s->cdhash, digest, 20);
+  s->has_cdhash = true;
+  s->cd_pending = false;
+  return true;
 }
 
 inline void copy_bounded_cstr(char* dst, size_t cap, const uint8_t* src, size_t max_len) {
@@ -122,7 +146,10 @@ inline void replace_blob(uint8_t** dst, uint32_t* dst_len, const uint8_t* src, u
 }
 
 // Reads the signature of a (thin or fat) arm64e Mach-O from `fd`.
-inline bool parse_macho_signature(int fd, ParsedSig* s) {
+// When eager_cdhash is false, SHA-256 hashing of the CodeDirectory is deferred until
+// ensure_cdhash(s) is called (avoiding expensive hashing when callers only need
+// entitlements, identity, or team ID).
+inline bool parse_macho_signature(int fd, ParsedSig* s, bool eager_cdhash = true) {
   uint8_t h[32];
   uint64_t base = 0;
   bool ok = false;
@@ -185,11 +212,19 @@ inline bool parse_macho_signature(int fd, ParsedSig* s) {
                   }
                   ok = true;
                 }
-                if (htype == 2 && (!s->has_cdhash || !best_sha256)) {
-                  uint8_t digest[32];
-                  sha256(b, blen, digest);
-                  memcpy(s->cdhash, digest, 20);
-                  s->has_cdhash = true;
+                if (htype == 2 && !best_sha256) {
+                  if (!eager_cdhash && s->superblob && boff <= s->superblob_len &&
+                      blen <= s->superblob_len - boff) {
+                    s->cd_off = boff;
+                    s->cd_len = blen;
+                    s->cd_pending = true;
+                  } else {
+                    uint8_t digest[32];
+                    sha256(b, blen, digest);
+                    memcpy(s->cdhash, digest, 20);
+                    s->has_cdhash = true;
+                    s->cd_pending = false;
+                  }
                   best_sha256 = true;
                 }
               } else if (magic == 0xfade7171) {

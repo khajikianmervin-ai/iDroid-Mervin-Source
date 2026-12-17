@@ -276,6 +276,41 @@ int main() {
     cp::free_parsed_sig(&sig_dup);
   }
 
+  // 6. Lazy CDHash defers SHA-256 until ensure_cdhash() and matches eager result.
+  {
+    auto cd_sha1 = build_codedir(0x20400, 1, "com.example.lazy", true, "LAZYTEAM", true);
+    auto cd_sha256 = build_codedir(0x20400, 2, "com.example.lazy", true, "LAZYTEAM", true);
+    auto sb = build_superblob({{0, cd_sha1}, {0x1000, cd_sha256}});
+    int fd = make_memfd(build_thin_macho(sb));
+    cp::ParsedSig sig{};
+    check(fd >= 0 && cp::parse_macho_signature(fd, &sig, /*eager_cdhash=*/false),
+          "lazy parse succeeds");
+    if (fd >= 0) close(fd);
+    check(strcmp(sig.ident, "com.example.lazy") == 0 && strcmp(sig.team, "LAZYTEAM") == 0,
+          "lazy parse extracts ident and team without hashing");
+    check(!sig.has_cdhash && sig.cd_pending, "lazy parse defers cdhash computation");
+    uint8_t want_sha[32];
+    cp::sha256(cd_sha256.data(), cd_sha256.size(), want_sha);
+    check(cp::ensure_cdhash(&sig) && sig.has_cdhash && !sig.cd_pending &&
+              memcmp(sig.cdhash, want_sha, 20) == 0,
+          "ensure_cdhash computes matching alternate SHA-256 CodeDirectory digest");
+    check(cp::ensure_cdhash(&sig) && memcmp(sig.cdhash, want_sha, 20) == 0,
+          "ensure_cdhash is idempotent on repeat calls");
+    cp::free_parsed_sig(&sig);
+
+    // SHA-1-only CodeDirectory has no SHA-256 CDHash.
+    auto sb_sha1 = build_superblob({{0, cd_sha1}});
+    fd = make_memfd(build_thin_macho(sb_sha1));
+    cp::ParsedSig sig_no_sha256{};
+    check(fd >= 0 && cp::parse_macho_signature(fd, &sig_no_sha256, /*eager_cdhash=*/false),
+          "SHA-1-only lazy parse succeeds");
+    if (fd >= 0) close(fd);
+    check(!sig_no_sha256.has_cdhash && !sig_no_sha256.cd_pending &&
+              !cp::ensure_cdhash(&sig_no_sha256),
+          "ensure_cdhash returns false when no SHA-256 CodeDirectory exists");
+    cp::free_parsed_sig(&sig_no_sha256);
+  }
+
   printf("codesigntest: %s\n", failures == 0 ? "PASS" : "FAIL");
   return failures == 0 ? 0 : 1;
 }

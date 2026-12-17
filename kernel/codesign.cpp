@@ -95,11 +95,11 @@ Sig* find(uint32_t h, const char* guest_path, const FileId& file) {
 
 // The signature of the executable at guest_path, or, given img, of the file a process
 // started from it runs (which may since have been replaced at that path).
-const Sig* sig_of(const char* guest_path, const proc::ExecImage* img = nullptr) {
+Sig* sig_of(const char* guest_path, const proc::ExecImage* img = nullptr) {
   const uint32_t h = path_hash(guest_path);
   const FileId ran = img ? FileId{img->dev, img->ino, img->size, img->mtime_ns} : FileId{};
   if (ran.ino)
-    if (const Sig* c = find(h, guest_path, ran)) return c;
+    if (Sig* c = find(h, guest_path, ran)) return c;
   char hp[path::kMax];
   const bool resolved = path::resolve(guest_path, true, hp) == 0;
   struct stat st;
@@ -114,7 +114,7 @@ const Sig* sig_of(const char* guest_path, const proc::ExecImage* img = nullptr) 
            guest_path, img->host_pid);
   }
   if (fd < 0) {
-    if (const Sig* c = find(h, guest_path, now)) return c;
+    if (Sig* c = find(h, guest_path, now)) return c;
     if (resolved) fd = open(hp, O_RDONLY | O_CLOEXEC);
     if (fd >= 0 && fstat(fd, &st) == 0) now = file_id(st);
   }
@@ -127,7 +127,7 @@ const Sig* sig_of(const char* guest_path, const proc::ExecImage* img = nullptr) 
   snprintf(s.path, sizeof s.path, "%s", guest_path);
   s.file = now;
   if (fd >= 0) {
-    codesign_parse::parse_macho_signature(fd, &s);
+    codesign_parse::parse_macho_signature(fd, &s, /*eager_cdhash=*/false);
     close(fd);
   }
   return &s;
@@ -210,8 +210,8 @@ Sys csops(Ctx&, const uint64_t* a) {
     case 5: {  // CDHASH
       if (usize < 20) return Sys::fail(d::ERANGE_);
       std::lock_guard<std::mutex> lock(g_sig_mu);
-      const Sig* s = sig_of(gpath, &img);
-      if (s->has_cdhash) memcpy(reinterpret_cast<void*>(uaddr), s->cdhash, 20);
+      Sig* s = sig_of(gpath, &img);
+      if (codesign_parse::ensure_cdhash(s)) memcpy(reinterpret_cast<void*>(uaddr), s->cdhash, 20);
       else memset(reinterpret_cast<void*>(uaddr), 0, 20);
       return Sys::ok();
     }
