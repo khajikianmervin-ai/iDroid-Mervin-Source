@@ -1238,6 +1238,10 @@ int resolve_spawn_path(const char* gpath, uint64_t fa, uint64_t fa_size,
     const uint8_t* act = actions.data() + i * 1040;
     int type = 0;
     memcpy(&type, act, 4);
+    if (type == 0) {  // PSFA_OPEN: path occupies 1024 bytes starting at offset 14
+      if (strnlen(reinterpret_cast<const char*>(act + 14), 1024) >= 1024) return d::ENAMETOOLONG_;
+      continue;
+    }
     if (type == 6) {
       // PSFA_FCHDIR is unimplemented; fail instead of resolving in the wrong directory.
       ILOG(kMissing, "posix_spawn file action %d", type);
@@ -1674,17 +1678,23 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
         memcpy(&oflag, act + 8, 4);
         memcpy(&mode, act + 12, 2);
         char hp[path::kMax];
-        const char* gpth = reinterpret_cast<const char*>(act + 14);
-        if (path::resolve(gpth, !(oflag & (d::O_NOFOLLOW_ | d::O_SYMLINK_)), hp) == 0) {
-          int lflags = d::open_flags_to_linux(oflag, hp);
-          if (path::has_nofollow_prefix(gpth)) lflags |= O_NOFOLLOW;
-          int nfd = trap::spawn_open(hp, lflags, mode);
-          if (nfd >= 0 && nfd != fd) {
-            if (trap::replace_guest_slot(nfd, fd, 0) >= 0) {
-              if (setexec) kevent::fd_gone(fd);
-              trap::net_fd_closed(fd);
+        const char* raw_open = reinterpret_cast<const char*>(act + 14);
+        const size_t open_len = strnlen(raw_open, 1024);
+        if (open_len < 1024) {
+          char gpth[1024];
+          memcpy(gpth, raw_open, open_len);
+          gpth[open_len] = 0;
+          if (path::resolve(gpth, !(oflag & (d::O_NOFOLLOW_ | d::O_SYMLINK_)), hp) == 0) {
+            int lflags = d::open_flags_to_linux(oflag, hp);
+            if (path::has_nofollow_prefix(gpth)) lflags |= O_NOFOLLOW;
+            int nfd = trap::spawn_open(hp, lflags, mode);
+            if (nfd >= 0 && nfd != fd) {
+              if (trap::replace_guest_slot(nfd, fd, 0) >= 0) {
+                if (setexec) kevent::fd_gone(fd);
+                trap::net_fd_closed(fd);
+              }
+              close(nfd);
             }
-            close(nfd);
           }
         }
         break;
@@ -1715,6 +1725,8 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       default: ILOG(kMissing, "posix_spawn file action %d", type); break;
     }
   }
+  // exec_image() does not return, so release the host heap snapshot before entering it.
+  std::vector<uint8_t>().swap(fa_actions);
   if (flags & 0x4000) {  // CLOEXEC_DEFAULT: descriptors no action named are closed
     for (int fd = 0; fd < 1024; ++fd)
       if (!keep[fd] && fd != kLogFd) {

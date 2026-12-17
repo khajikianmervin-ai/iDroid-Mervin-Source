@@ -419,6 +419,15 @@ int main() {
       }
       check("unterminated CHDIR path returns ENAMETOOLONG",
             proc::resolve_spawn_path("./Demo", fa_addr, 8 + 1040, hpath, spath) == darwin::ENAMETOOLONG_);
+      set_hdr(1);
+      {
+        uint8_t* act = fa_bytes + 8;
+        int type = 0;
+        memcpy(act, &type, 4);
+        memset(act + 14, 'a', 1026);
+      }
+      check("unterminated OPEN path returns ENAMETOOLONG",
+            proc::resolve_spawn_path("./Demo", fa_addr, 8 + 1040, hpath, spath) == darwin::ENAMETOOLONG_);
 
       munmap(fa_mem, fa_map_len);
     }
