@@ -120,6 +120,8 @@
 
     <!-- Settings, about, licenses, updates (upstream 0.2+). -->
     <string name="settings_title">설정</string>
+    <string name="settings_search_hint">설정 검색</string>
+    <string name="settings_search_empty">검색 결과가 없습니다</string>
     <string name="settings_version">버전 %1$s</string>
     <string name="settings_update">업데이트 확인</string>
     <string name="settings_feedback">문제 신고</string>
@@ -220,6 +222,11 @@
     <string name="settings_beta">베타 빌드</string>
     <string name="settings_beta_detail">코드가 바뀔 때마다 만들어지는 최신 빌드도 안내받기</string>
     <string name="settings_beta_note">베타 빌드는 테스트 없이 게시됩니다. 이 옵션을 꺼도 다음 릴리스까지는 설치된 베타가 그대로 유지됩니다. Android는 새 버전 위에 이전 버전을 설치하지 않습니다.</string>
+    <string name="settings_appearance">화면 모양</string>
+    <string name="settings_theme">테마</string>
+    <string name="theme_system">시스템 설정 따르기</string>
+    <string name="theme_light">라이트 모드</string>
+    <string name="theme_dark">다크 모드</string>
     <string name="settings_device">기기</string>
     <string name="settings_device_current">지금 실행 중</string>
     <string name="settings_device_switch">%1$s(으)로 전환할까요?</string>
