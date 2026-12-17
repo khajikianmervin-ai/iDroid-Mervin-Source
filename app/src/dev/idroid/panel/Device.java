@@ -144,6 +144,18 @@ enum Device {
         return new File(home, "root/sbin/launchd").exists();
     }
 
+    /**
+     * The system and its version, as Settings names the device: the installed root's own, from
+     * the identity fwprep wrote, as the app may have moved on to a newer one since.
+     */
+    String systemVersion(Context c) {
+        File home = subdirectory == null ? c.getFilesDir() : new File(c.getFilesDir(), subdirectory);
+        if (installed(c))
+            for (String line : Kernel.lines(new File(home, "root/System/Library/Caches/idroid/identity")))
+                if (line.startsWith("os_version=") && line.length() > 11) return system + " " + line.substring(11);
+        return system + " " + version;
+    }
+
     /** Resolve the same physical panel for the settings preview and both guest renderers. */
     static PhoneDisplay phoneDisplay(Context c, int points, int quality) {
         android.hardware.display.DisplayManager dm = c.getSystemService(android.hardware.display.DisplayManager.class);

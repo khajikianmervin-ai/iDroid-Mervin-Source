@@ -204,6 +204,7 @@ public final class SetupActivity extends Activity {
         // 解包已经占用空间，返回向导时直接显示进度，不再要求第二份安装空间。
         shownCleaning = DownloadService.cleaning();
         if (DownloadService.running() && !shownCleaning) step = Step.FIRMWARE;
+        if (!DownloadService.running()) FirmwareDownload.clearLeftovers(this);  // before the space is looked at
         // No firmware is fetched for a device iOS would not start on: a guide opened at the
         // firmware's step (Settings, after a system is deleted) has the GPU answer first,
         // and comes back here where it can draw.
