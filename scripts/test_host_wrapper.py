@@ -32,6 +32,7 @@ EXPECTED_HOST_ORDER = [
     "fileporttest",
     "sensorstest",
     "msgtest",
+    "psettest",
     "memobjtest",
     "identitytest",
     "iokittest",
