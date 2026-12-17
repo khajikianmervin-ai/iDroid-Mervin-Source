@@ -215,6 +215,11 @@ final class GuestFiles {
             java.util.List<String> command = new java.util.ArrayList<>(
                     java.util.Arrays.asList(fwprep.getPath(), "job", "-root", root.getPath()));
             if (packages) command.add("-packages");
+            if (Device.current(c) == Device.MAC) {
+                android.content.SharedPreferences prefs =
+                        c.getSharedPreferences(MacFeatures.PREFS, Context.MODE_PRIVATE);
+                command.addAll(MacFeatures.offArgs(name -> prefs.getBoolean(name, true)));
+            }
             Process p = new ProcessBuilder(command)
                     .redirectErrorStream(true)
                     .redirectOutput(new File(root.getParentFile(), "fwprep-job.log"))

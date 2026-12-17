@@ -1536,7 +1536,7 @@ func clearMacIconIndexes(root string) error {
 	return errors.Join(failures...)
 }
 
-func refreshMacCachePatches(root string) error {
+func refreshMacCachePatches(root string, off macFeatureOff) error {
 	if !isMac(root) {
 		return nil
 	}
@@ -1565,7 +1565,7 @@ func refreshMacCachePatches(root string) error {
 	// mac-4 already has the data repairs. The icon-only upgrade need not
 	// rewrite preferences or rebuild the launchd directories a second time.
 	if string(previous) != "mac-4\n" {
-		if err := repairMacOSData(root); err != nil {
+		if err := repairMacOSData(root, off); err != nil {
 			return err
 		}
 	}

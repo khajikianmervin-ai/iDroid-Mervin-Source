@@ -563,7 +563,7 @@ func TestMacIconIndexUpgrade(t *testing.T) {
 	write(icons+"store.index", []byte("stale"))
 	write(icons+"__cache_info__", []byte("kept"))
 	write(store, []byte("kept"))
-	if err := refreshMacCachePatches(root); err != nil {
+	if err := refreshMacCachePatches(root, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(root, icons+"store.index")); err != nil {
@@ -582,14 +582,14 @@ func TestMacIconIndexUpgrade(t *testing.T) {
 	le.PutUint64(header[0x110:], 0x1000)
 	le.PutUint32(header[0x1000+(macNativeGlyphAddr&0xfff):], 0x5280001A)
 	write(cache, header)
-	if err := refreshMacCachePatches(root); err != nil {
+	if err := refreshMacCachePatches(root, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(root, icons+"store.index")); !os.IsNotExist(err) {
 		t.Fatalf("stale index still present: %v", err)
 	}
 	write(icons+"store.index", []byte("kept"))
-	if err := refreshMacCachePatches(root); err != nil {
+	if err := refreshMacCachePatches(root, nil); err != nil {
 		t.Fatal(err)
 	}
 	for _, rel := range []string{icons + "store.index", icons + "__cache_info__", store} {

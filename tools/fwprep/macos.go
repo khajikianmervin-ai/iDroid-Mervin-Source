@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -575,8 +576,6 @@ var macDisabledDaemons = map[string]bool{
 	"com.apple.osanalytics.osanalyticshelper":    true,
 	"com.apple.systemstats.daily":                true,
 	"com.apple.systemstats.analysis":             true,
-	"com.apple.softwareupdated":                  true,
-	"com.apple.mobileassetd":                     true,
 	"com.apple.wifid":                            true,
 	"com.apple.wifiFirmwareLoader":               true,
 	"com.apple.bluetoothd":                       true,
@@ -639,7 +638,6 @@ var macDisabledDaemons = map[string]bool{
 	"com.apple.symptomsd-diag":                   true,
 	"com.apple.spindump":                         true,
 	"com.apple.SubmitDiagInfo":                   true,
-	"com.apple.suhelperd":                        true,
 	"com.apple.dasd":                             true,
 	"com.apple.coreduetd":                        true,
 	"com.apple.biomed":                           true,
@@ -703,8 +701,6 @@ var macDisabledAgents = map[string]bool{
 	"com.apple.visualintelligenced":                          true,
 	"com.apple.callintelligenced":                            true,
 	"com.apple.campo":                                        true,
-	"com.apple.SoftwareUpdateNotificationManager":            true,
-	"com.apple.softwareupdate_notify_agent":                  true,
 	"com.apple.sharingd":                                     true,
 	"com.apple.cloudd":                                       true,
 	"com.apple.bird":                                         true,
@@ -778,6 +774,68 @@ var macDisabledAgents = map[string]bool{
 	"com.apple.accessibility.axassetsd":                      true,
 }
 
+// macOS features that iDroid Settings can turn off. Their names are the same as in
+// app/src/dev/idroid/panel/MacFeatures.java; `fwprep job -mac-feature-off NAME` prunes a
+// feature's jobs with the disabled lists. While a feature is on its jobs stay on demand.
+var macFeatures = map[string]macFeature{
+	"software-update": {
+		daemons: map[string]bool{
+			"com.apple.softwareupdated": true,
+			"com.apple.mobileassetd":    true,
+			"com.apple.suhelperd":       true,
+		},
+		agents: map[string]bool{
+			"com.apple.SoftwareUpdateNotificationManager": true,
+			"com.apple.softwareupdate_notify_agent":       true,
+		},
+	},
+}
+
+type macFeature struct {
+	daemons map[string]bool
+	agents  map[string]bool
+}
+
+// macFeatureOff is the set of features turned off in iDroid Settings.
+type macFeatureOff map[string]bool
+
+func (off macFeatureOff) disables(label string) bool {
+	if label == "" {
+		return false
+	}
+	for name, feature := range macFeatures {
+		if off[name] && (feature.daemons[label] || feature.agents[label]) {
+			return true
+		}
+	}
+	return false
+}
+
+// macFeatureOffFlag collects the repeatable -mac-feature-off NAME flag.
+type macFeatureOffFlag struct{ off macFeatureOff }
+
+func (f *macFeatureOffFlag) String() string {
+	var names []string
+	for name, on := range f.off {
+		if on {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	return strings.Join(names, ",")
+}
+
+func (f *macFeatureOffFlag) Set(name string) error {
+	if _, ok := macFeatures[name]; !ok {
+		return fmt.Errorf("unknown macOS feature %q", name)
+	}
+	if f.off == nil {
+		f.off = macFeatureOff{}
+	}
+	f.off[name] = true
+	return nil
+}
+
 func macJobProgram(job map[string]any) string {
 	if p, ok := job["Program"].(string); ok && p != "" {
 		return p
@@ -790,15 +848,31 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
-const macLaunchdPruneVersion = "mac-8\n"
+const macLaunchdPruneVersion = "mac-10\n"
+
+// macLaunchdPruneStamp marks which feature settings produced the pruned cache, so turning
+// a feature off or back on re-prunes on the next boot.
+func macLaunchdPruneStamp(off macFeatureOff) string {
+	var names []string
+	for name, on := range off {
+		if on {
+			names = append(names, name)
+		}
+	}
+	if len(names) == 0 {
+		return macLaunchdPruneVersion
+	}
+	sort.Strings(names)
+	return strings.TrimSuffix(macLaunchdPruneVersion, "\n") + " -" + strings.Join(names, " -") + "\n"
+}
 
 // applyMacLaunchdPruning prunes System launchd jobs, removes legacy desktop backdrop
 // helper artifacts on upgrade, and writes the prune version stamp only once all writes succeed.
-func applyMacLaunchdPruning(root string) error {
+func applyMacLaunchdPruning(root string, off macFeatureOff) error {
 	oldMask := syscall.Umask(0)
 	defer syscall.Umask(oldMask)
 
-	if err := pruneMacLaunchd(root); err != nil {
+	if err := pruneMacLaunchd(root, off); err != nil {
 		return err
 	}
 	if err := disableMacBluetoothAudioPlugin(root); err != nil {
@@ -811,7 +885,7 @@ func applyMacLaunchdPruning(root string) error {
 		return err
 	}
 	stampPath := filepath.Join(root, "System/Library/xpc/.launchd.pruned")
-	if err := writeFileAtomic(stampPath, []byte(macLaunchdPruneVersion)); err != nil {
+	if err := writeFileAtomic(stampPath, []byte(macLaunchdPruneStamp(off))); err != nil {
 		return err
 	}
 	return os.Chmod(stampPath, 0o444)
@@ -946,7 +1020,7 @@ func disableMacBluetoothAudioPlugin(root string) error {
 
 // refreshMacLaunchd re-runs macOS launchd pruning on an existing root when the offline
 // pruning rules change, without re-scanning the dyld shared cache.
-func refreshMacLaunchd(root string) error {
+func refreshMacLaunchd(root string, off macFeatureOff) error {
 	cachePath := filepath.Join(root, "System/Library/xpc/launchd.plist")
 	if _, err := os.Stat(cachePath); err != nil {
 		if os.IsNotExist(err) {
@@ -955,10 +1029,11 @@ func refreshMacLaunchd(root string) error {
 		return err
 	}
 	stampPath := filepath.Join(root, "System/Library/xpc/.launchd.pruned")
-	if b, err := os.ReadFile(stampPath); err == nil && string(b) == macLaunchdPruneVersion {
+	want := macLaunchdPruneStamp(off)
+	if b, err := os.ReadFile(stampPath); err == nil && string(b) == want {
 		return nil
 	}
-	return applyMacLaunchdPruning(root)
+	return applyMacLaunchdPruning(root, off)
 }
 
 // ensureMacDNSJob registers dev.idroid.dns in macOS's launchd cache and LaunchDaemons
@@ -1073,7 +1148,7 @@ func ensureMacDNSJob(root string) error {
 
 // pruneMacLaunchd trims hardware- and cloud-only Apple daemons from the offline system
 // image's launchd cache and LaunchDaemons/LaunchAgents directories so boot stays responsive.
-func pruneMacLaunchd(root string) error {
+func pruneMacLaunchd(root string, off macFeatureOff) error {
 	cachePath := filepath.Join(root, "System/Library/xpc/launchd.plist")
 	origPath := cachePath + ".orig"
 	if _, err := os.Stat(origPath); os.IsNotExist(err) {
@@ -1108,11 +1183,12 @@ func pruneMacLaunchd(root string) error {
 			}
 			prog := macJobProgram(job)
 			if isAgent {
-				if macDisabledAgents[label] || macDisabledAgents[baseLabel] {
+				if macDisabledAgents[label] || macDisabledAgents[baseLabel] ||
+					off.disables(label) || off.disables(baseLabel) {
 					delete(lds, key)
 					continue
 				}
-			} else if macDisabledDaemons[label] {
+			} else if macDisabledDaemons[label] || off.disables(label) || off.disables(baseLabel) {
 				delete(lds, key)
 				continue
 			}
@@ -1212,13 +1288,13 @@ func pruneMacLaunchd(root string) error {
 		}
 	}
 
-	if err := pruneMacLaunchDir(root, "System/Library/LaunchAgents", macCoreAgents, true); err != nil {
+	if err := pruneMacLaunchDir(root, "System/Library/LaunchAgents", macCoreAgents, true, off); err != nil {
 		return err
 	}
-	if err := pruneMacLaunchDir(root, "Library/Apple/System/Library/LaunchDaemons", macCoreDaemons, false); err != nil {
+	if err := pruneMacLaunchDir(root, "Library/Apple/System/Library/LaunchDaemons", macCoreDaemons, false, off); err != nil {
 		return err
 	}
-	if err := pruneMacLaunchDir(root, "Library/Apple/System/Library/LaunchAgents", macCoreAgents, false); err != nil {
+	if err := pruneMacLaunchDir(root, "Library/Apple/System/Library/LaunchAgents", macCoreAgents, false, off); err != nil {
 		return err
 	}
 	return nil
@@ -1226,7 +1302,7 @@ func pruneMacLaunchd(root string) error {
 
 // pruneMacLaunchDir backs up relDir to relDir.orig on first run and rewrites it
 // without disabled jobs and without auto-start keys on non-core jobs.
-func pruneMacLaunchDir(root, relDir string, core map[string]bool, reabsorbDisabled bool) error {
+func pruneMacLaunchDir(root, relDir string, core map[string]bool, reabsorbDisabled bool, off macFeatureOff) error {
 	dir := filepath.Join(root, relDir)
 	orig := dir + ".orig"
 	if _, err := os.Stat(orig); os.IsNotExist(err) {
@@ -1271,7 +1347,7 @@ func pruneMacLaunchDir(root, relDir string, core map[string]bool, reabsorbDisabl
 			continue
 		}
 		baseLabel := strings.TrimSuffix(e.Name(), ".plist")
-		if macDisabledDaemons[baseLabel] || macDisabledAgents[baseLabel] {
+		if macDisabledDaemons[baseLabel] || macDisabledAgents[baseLabel] || off.disables(baseLabel) {
 			continue
 		}
 		var job map[string]any
@@ -1279,7 +1355,7 @@ func pruneMacLaunchDir(root, relDir string, core map[string]bool, reabsorbDisabl
 			continue
 		}
 		label, _ := job["Label"].(string)
-		if macDisabledDaemons[label] || macDisabledAgents[label] {
+		if macDisabledDaemons[label] || macDisabledAgents[label] || off.disables(label) {
 			continue
 		}
 		if prog := macJobProgram(job); prog != "" {
@@ -2271,7 +2347,7 @@ func prepareMacOSData(root string) error {
 
 	// 6. Prune unavailable hardware/cloud Apple daemons and user LaunchAgents offline,
 	// and seal System backing files.
-	if err := applyMacLaunchdPruning(root); err != nil {
+	if err := applyMacLaunchdPruning(root, nil); err != nil {
 		return err
 	}
 	return sealMacSystemFiles(root)
@@ -2280,7 +2356,7 @@ func prepareMacOSData(root string) error {
 // repairMacOSData upgrades an existing macOS root prepared by an older fwprep in place
 // (restoring Data directory permissions clobbered by Android's umask 0077, ensuring
 // /.resolve/33, writing shallow-framebuffer preferences, and pruning LaunchAgents).
-func repairMacOSData(root string) error {
+func repairMacOSData(root string, off macFeatureOff) error {
 	oldMask := syscall.Umask(0)
 	defer syscall.Umask(oldMask)
 
@@ -2370,7 +2446,7 @@ func repairMacOSData(root string) error {
 	_ = os.Remove(filepath.Join(root, "Library/LaunchDaemons/com.apple.postfixsetup.plist"))
 
 	if _, err := os.Stat(filepath.Join(root, "System/Library/xpc/launchd.plist")); err == nil {
-		if err := applyMacLaunchdPruning(root); err != nil {
+		if err := applyMacLaunchdPruning(root, off); err != nil {
 			return err
 		}
 	}

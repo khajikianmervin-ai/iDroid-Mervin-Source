@@ -827,6 +827,10 @@ public final class SettingsActivity extends Activity {
         }
         if (current == Device.MAC) {
             MacDesktop.Config macCfg = MacDesktopPrefs.load(this);
+            indexSetting(R.string.mac_feature_software_update,
+                    "software update command line tools xcode install suhelperd softwareupdated "
+                            + "软件更新 命令行工具 安装 更新",
+                    Page.DEVICE, R.drawable.ic_ui_home_device, grey);
             boolean macSetupVisible = !macCfg.setupDone || showDesktopSetup;
             indexSetting(R.string.mac_desktop_title,
                     "external display monitor desktop scrcpy 外接显示器 桌面 电脑", Page.MAC_DESKTOP,
@@ -1259,6 +1263,19 @@ public final class SettingsActivity extends Activity {
                         BatteryLink.setWatchOnCharger(this, checked);
                         button.post(this::render);
                     });
+        }
+        if (current == Device.MAC) {
+            LinearLayout macGroup = group(getString(R.string.mac_features_heading));
+            android.content.SharedPreferences macPrefs = getSharedPreferences(MacFeatures.PREFS, MODE_PRIVATE);
+            boolean updateOn = macPrefs.getBoolean(MacFeatures.SOFTWARE_UPDATE, true);
+            ui.switchRow(macGroup, getString(R.string.mac_feature_software_update),
+                    getString(updateOn ? R.string.mac_feature_software_update_on
+                            : R.string.mac_feature_software_update_off),
+                    updateOn, (button, checked) -> {
+                        macPrefs.edit().putBoolean(MacFeatures.SOFTWARE_UPDATE, checked).apply();
+                        button.post(this::render);
+                    });
+            ui.footer(macGroup, getString(R.string.mac_features_footer));
         }
         g = group(getString(R.string.settings_advanced));
         String customSerial = Kernel.serial(this);
