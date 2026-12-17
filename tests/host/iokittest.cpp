@@ -847,6 +847,77 @@ static void test_aks_ref_key_dispatch() {
          call_method(aks_conn, 43, {0}, ec_create.data(), ec_create.size(), 256).ret, kUnsupported);
 }
 
+// The directory main() made for this run: tmpfile() would look for Android's, which the
+// Linux machine that runs this static binary does not have.
+static const char* g_scratch;
+
+// io_connect_method with a struct in and room for `room` bytes out, with the log taken: the
+// request's body must not be in it, and a reply never exceeds the room.
+static int32_t acm_call(uint64_t conn, const std::string& command, uint32_t room,
+                        std::string& reply, std::string& logged) {
+  std::string rq_data;
+  put32(rq_data, 0);  // selector
+  put32(rq_data, 0);  // no scalars
+  put32(rq_data, static_cast<uint32_t>(command.size()));
+  rq_data += command;
+  while (rq_data.size() & 3) rq_data.push_back(0);
+  rq_data.append(16, 0);  // no out-of-line input
+  put32(rq_data, room);
+  put32(rq_data, 0);      // no scalar output
+  rq_data.append(16, 0);  // no out-of-line output
+  mig::Request rq{};
+  rq.id = 2865;
+  rq.kobj_data = conn;
+  rq.data = rq.body = reinterpret_cast<const uint8_t*>(rq_data.data());
+  rq.data_size = static_cast<uint32_t>(rq_data.size());
+  rq.size = 24 + rq.data_size;
+  mig::ReplySpec out;
+  char name[path::kMax];
+  snprintf(name, sizeof name, "%s/log.XXXXXX", g_scratch);
+  const int capture_fd = mkstemp(name);
+  FILE* capture = capture_fd < 0 ? nullptr : fdopen(capture_fd, "w+");
+  if (!capture) return 0x7fffffff;
+  unlink(name);
+  const int saved_fd = dup(kLogFd);
+  const uint32_t saved_mask = g_log_mask;
+  dup2(fileno(capture), kLogFd);
+  g_log_mask = static_cast<uint32_t>(Log::kMissing);
+  const bool served = iokit::serve(mig::Kobj::kIoConnect, rq, out);
+  g_log_mask = saved_mask;
+  dup2(saved_fd, kLogFd);
+  close(saved_fd);
+  logged.clear();
+  rewind(capture);
+  char buf[512];
+  for (size_t n; (n = fread(buf, 1, sizeof buf, capture)) > 0;) logged.append(buf, n);
+  fclose(capture);
+  reply.assign(out.payload.begin(), out.payload.end());
+  return served ? out.ret : 0x7fffffff;
+}
+
+static void test_credential_manager() {
+  std::string match, type;
+  putCStr(match, "<dict><key>IOProviderClass</key><string>AppleCredentialManager</string></dict>");
+  put32(type, 0);
+  const uint64_t node = ask_port(2802, mig::Kobj::kIoIterator, ask_port(2804, mig::Kobj::kIoObject, 0, match));
+  const uint64_t conn = ask_port(2862, mig::Kobj::kIoObject, node, type);
+  if (node == ~0ull || conn == ~0ull) {
+    expect("open the credential manager", 0, 1);
+    return;
+  }
+  std::string reply, logged;
+  auto command = [](uint8_t id) { return std::string("DRCS") + static_cast<char>(id) + std::string("\0\0\x02", 3); };
+  expect("add credential", acm_call(conn, command(0x05) + "SECRETMARKER", 0, reply, logged), 0);
+  expect("its command id is logged", logged.find("ACM command 0x5") != std::string::npos, 1);
+  expect("its body is not", logged.find("53 45 43 52 45 54") != std::string::npos ||
+                                logged.find("SECRET") != std::string::npos, 0);
+  for (uint8_t id : {0x19, 0x29}) {
+    expect("no room for a value", acm_call(conn, command(id), 2, reply, logged),
+           static_cast<int32_t>(0xe00002db));  // kIOReturnNoSpace
+    expect("room for a value", acm_call(conn, command(id), 4, reply, logged), 0);
+  }
+}
+
 // Threads that look services up and open them all at once, from the process's first call on, which
 // loads the registry: each gets its own iterator and its own connection, to the service it asked for.
 static constexpr int kThreads = 8, kRounds = 4000;
@@ -1088,6 +1159,11 @@ int main() {
       {"props", Val::dictOf({})},
       {"children", Val::arrOf({})},
   });
+  // Where the credential manager's service is published.
+  Val resources = Val::dictOf({
+      {"name", Val("IOResources")}, {"class", Val("IOResources")}, {"id", Val(12)}, {"planes", Val(1)},
+      {"chain", Val::arrOf({Val("IOResources"), Val("IOService")})},
+  });
   Val rootVal = Val::dictOf({
       {"name", Val("Root")},
       {"class", Val("IORegistryEntry")},
@@ -1095,7 +1171,7 @@ int main() {
       {"id", Val(1)},
       {"planes", Val(3)},
       {"props", Val::dictOf({})},
-      {"children", Val::arrOf({service, hid_node("pointer", 3, 1, 2), hid_node("touchscreen", 4, 0xD, 4), fb, camera, powerSource, platform, dtRoot, surfaceRoot, keystore})},
+      {"children", Val::arrOf({service, hid_node("pointer", 3, 1, 2), hid_node("touchscreen", 4, 0xD, 4), fb, camera, powerSource, platform, dtRoot, surfaceRoot, keystore, resources})},
   });
   std::string registry = std::string("\xd3\x00\x00\x00", 4);
   encode(rootVal, true, registry);
@@ -1136,6 +1212,9 @@ int main() {
   for (pthread_t t : threads) pthread_join(t, nullptr);
   expect("threads at once: matches of another's iterator", g_wrong_match.load(), 0);
   expect("threads at once: connections to another's service", g_wrong_connection.load(), 0);
+
+  g_scratch = root;
+  test_credential_manager();
 
   expect("camera without GPU", ask(2860, 0, cameraClass), notFound);
   test_surface_copyout();

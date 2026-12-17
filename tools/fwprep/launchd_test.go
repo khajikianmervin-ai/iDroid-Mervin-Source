@@ -164,9 +164,9 @@ func TestDNSJob(t *testing.T) {
 // and Find My services, v17 bookassetd, v18 the Wallet and Screen Time widgets' data
 // services, v19 dmd, v20 homed, v21 biomed and spotlight.IndexAgent, and v22 searchd
 // and rapportd. v23 kept lskdd. v24 still pruned weatherd's background events.
-// v25 disabled accessoryd.
+// v25 disabled accessoryd. v26 still pruned the RunAtLoad of remindd and mobiletimerd (#740).
 func TestJobRepruneOldRoot(t *testing.T) {
-	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", "p1-2-v16\n", "p1-2-v17\n", "p1-2-v18\n", "p1-2-v19\n", "p1-2-v20\n", "p1-2-v21\n", "p1-2-v22\n", "p1-2-v23\n", "p1-2-v24\n", "p1-2-v25\n", ""} {
+	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", "p1-2-v16\n", "p1-2-v17\n", "p1-2-v18\n", "p1-2-v19\n", "p1-2-v20\n", "p1-2-v21\n", "p1-2-v22\n", "p1-2-v23\n", "p1-2-v24\n", "p1-2-v25\n", "p1-2-v26\n", ""} {
 		name := strings.TrimSpace(stamp)
 		if name == "" {
 			name = "unstamped"
@@ -293,6 +293,12 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 			"RunAtLoad": true, "KeepAlive": true, "LaunchEvents": map[string]any{}}
 		overrides[label] = true
 	}
+	alertDaemons := []string{"com.apple.remindd", "com.apple.mobiletimerd"}
+	for _, label := range alertDaemons {
+		original[jobKey(label)] = map[string]any{
+			"Label": label, "MachServices": map[string]any{label + ".example": true},
+			"RunAtLoad": true, "KeepAlive": true, "LaunchEvents": map[string]any{}}
+	}
 	const fairplay = "com.apple.fairplayd.A2"
 	original[jobKey(fairplay)] = map[string]any{
 		"Label": fairplay, "MachServices": map[string]any{"com.apple.fairplayd.versioned": true}}
@@ -368,6 +374,13 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 		want := map[string]any{"Label": label, "MachServices": map[string]any{label + ".example": true}}
 		if got := jobs[jobKey(label)]; !reflect.DeepEqual(got, want) {
 			t.Errorf("%s job = %#v, want its Mach services only on demand", label, got)
+		}
+	}
+	for _, label := range alertDaemons {
+		want := map[string]any{"Label": label, "MachServices": map[string]any{label + ".example": true},
+			"RunAtLoad": true}
+		if got := jobs[jobKey(label)]; !reflect.DeepEqual(got, want) {
+			t.Errorf("%s job = %#v, want its RunAtLoad and Mach services, no KeepAlive or LaunchEvents", label, got)
 		}
 	}
 	if jobs[installerJobKey] == nil {
@@ -2970,5 +2983,29 @@ func TestPruneMacSystemLibraryTreeState(t *testing.T) {
 	}
 	if st := diskDoc["XPCService"].(map[string]any)["ServiceType"]; st != "User" {
 		t.Errorf("on-disk Info.plist ServiceType = %v, want User", st)
+	}
+}
+
+// Reminders' and Clock's daemons keep their RunAtLoad on a phone or an iPad (issue #740), so an alert set
+// before a reboot fires without the app being opened; KeepAlive and LaunchEvents still go, and
+// any other daemon (and a watch) is fully on demand. liveactivitiesd stays enabled and on demand.
+func TestAlertDaemonsStartWithTheSystem(t *testing.T) {
+	for _, watch := range []bool{false, true} {
+		for _, label := range []string{"com.apple.remindd", "com.apple.mobiletimerd", "com.apple.liveactivitiesd", "org.example.other"} {
+			job := map[string]any{"Label": label, "MachServices": map[string]any{"x": true},
+				"RunAtLoad": true, "KeepAlive": true, "LaunchEvents": map[string]any{}}
+			jobs := map[string]any{label: job}
+			pruneLaunchdDocFor(map[string]any{"LaunchDaemons": jobs}, watch)
+			want := !watch && (label == "com.apple.remindd" || label == "com.apple.mobiletimerd")
+			if jobs[label] == nil || (job["RunAtLoad"] == true) != want || job["KeepAlive"] != nil ||
+				job["LaunchEvents"] != nil || job["MachServices"] == nil {
+				t.Errorf("watch=%t %s: %#v, want RunAtLoad %t", watch, label, job, want)
+			}
+		}
+	}
+	for _, l := range launchdDisabledLabels {
+		if l == "com.apple.liveactivitiesd" || l == "com.apple.remindd" || l == "com.apple.mobiletimerd" {
+			t.Errorf("%s is disabled", l)
+		}
 	}
 }

@@ -643,6 +643,19 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = Sys::ok(0);
       return true;
     }
+    case B_coalition_policy_set: {
+      // (cid, flavor, value): a coalition's Darwin-background policy. XNU asks the calling
+      // task's com.apple.private.coalition-policy before it looks the coalition up.
+      char value[16];
+      if (!trap::entitlement(g_exe_path, "com.apple.private.coalition-policy", value, sizeof value)) {
+        *out = Sys::fail(d::EPERM_);
+        return true;
+      }
+      int e = proc::coalition_policy_set(static_cast<uint64_t>(a[0]), static_cast<uint32_t>(a[1]),
+                                         static_cast<uint32_t>(a[2]));
+      *out = e ? Sys::fail(d::err(e)) : Sys::ok(0);
+      return true;
+    }
     case B_persona:
       *out = persona_call(a);
       return true;

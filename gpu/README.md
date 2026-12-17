@@ -507,6 +507,44 @@ can read through an address outside its bindings declares the block with
 and also invalidates the block on completion. Declaring a heap alone costs no cache
 maintenance. Bound buffers and textures still name their own ranges.
 
+For coherence diagnostics, enable the library's timeline with
+`gpu-host --env REIMS_VGPU_TRACE=/absolute/writable/path` alongside the host's
+other arguments. It writes `rtmetrics` at commits and completions, at most once
+every 50 ms. The host's `--trace` flag enables its command-buffer log; it does not
+enable this library timeline. Each `rtmetrics` event appends seven cumulative
+values after its original 18 values: flush nanoseconds, invalidate
+nanoseconds, flush calls, flushed bytes, invalidate calls, invalidated bytes and
+failed calls. The counts line also exports `rt-shared-flush-ns` and
+`rt-shared-invalidate-ns`. Difference samples from the same runtime device to measure
+an interval. The times are wall-clock durations inside the Vulkan calls, including
+driver waits; they do not measure CPU work or locks around the calls.
+These two count exports are enabled in ordinary builds: each reims metrics fold
+processes two more cumulative values and adds their positive rises to the counts.
+They reuse runtime timings already collected and add no clock reads or Vulkan
+calls. With the library timeline enabled, each `rtmetrics` event also serializes
+the seven extra values.
+
+A diagnostic library built with `--features reims-vgpu-vulkan/coherence-trace` also
+writes `m2v-coherence` stderr records before and after each settle. `at_ns` uses
+the runtime host clock; `id` pairs that settle's records across threads and `point`
+names its site. `raw_ranges/raw_bytes` describe source declarations, including repetitions;
+`atom_ranges/atom_bytes` describe them after non-coherent atom alignment; and
+`union_ranges/union_bytes` describe the mapped ranges submitted to Vulkan. The
+after record includes `flush_ns/invalidate_ns` and per-call failure flags. Empty
+settles report zeros. Provenance survives intermediate unions and duplicate
+elimination. With this feature off, the runtime carries no provenance fields or
+extra range traversal; this does not remove the two ordinary reims count exports.
+The diagnostic feature adds storage and synchronous log I/O, so use it to inspect
+range amplification and overlap, then measure performance with it off.
+
+The detailed records cover settles only. Flush-only calls before submissions,
+staging uploads and zero-source initialization contribute to the cumulative
+metrics without a matching detailed record. The device-wide metrics include
+runtime-owned Shared-pool allocations as well as imported memory. On Adreno 830,
+nonzero coherence calls may therefore come from a cached non-coherent Shared
+pool even when direct non-coherent imports are unavailable. Check the selected
+memory properties and per-point counters before attributing that cost to imports.
+
 `logicOp` and `dualSrcBlend` are optional too in iDroid's metal2vulkan profile. A driver
 without them (Mali-G720 and Immortalis-G925 report neither) is above the floor where it meets
 the rest of it: the translator still takes `Copy` and `NoOp` without a logic operation, and

@@ -4,6 +4,7 @@
 #include "iokit.h"
 
 #include <sys/mman.h>
+#include <sys/random.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
@@ -30,6 +31,7 @@
 #include <vector>
 
 #include "aks.h"
+#include "acm.h"
 #include "battery.h"
 #include "commpage.h"
 #include "gpu.h"
@@ -523,6 +525,42 @@ int add_node(const Value& v, int parent) {
     }
   if (g_nodes[idx].name == "device-tree" && g_dt_root < 0) g_dt_root = idx;
   return idx;
+}
+
+// The Apple Credential Manager, the kext that holds the authentication contexts (what
+// LocalAuthentication, coreauthd and Settings' passcode screens create and ask). Its client
+// library (ACMKernelControl: IOServiceMatching("AppleCredentialManager"), IOServiceOpen type
+// 0, then one struct method, selector 0, a command in and its answer out) finds no such
+// service here: ACMContextCreate fails with -5, and Photos' Recently Deleted then asks for a
+// passcode that was never set. The service is published so the library gets its connection;
+// each command's id is logged (--log missing).
+void add_credential_manager() {
+  int parent = -1;
+  uint64_t top = 0;
+  for (size_t i = 0; i < g_nodes.size(); ++i) {
+    if (g_nodes[i].cls == "AppleCredentialManager") return;
+    if (parent < 0 && g_nodes[i].cls == "IOResources") parent = static_cast<int>(i);
+    if (g_nodes[i].id > top) top = g_nodes[i].id;
+  }
+  if (parent < 0) return;
+  auto str = [](const char* s) {
+    Value v;
+    v.t = Value::kString;
+    v.s = s;
+    return v;
+  };
+  Node n;
+  n.name = n.cls = "AppleCredentialManager";
+  n.chain = {"AppleCredentialManager", "IOService", "IORegistryEntry", "OSObject"};
+  n.id = top + 1;
+  n.planes = 1;
+  n.props.t = Value::kDict;
+  n.props.dict = {{"IOClass", str("AppleCredentialManager")},
+                  {"IOProviderClass", str("IOResources")},
+                  {"IOUserClientClass", str("AppleCredentialManagerUserClient")}};
+  n.parent = parent;
+  g_nodes[parent].children.push_back(static_cast<int>(g_nodes.size()));
+  g_nodes.push_back(std::move(n));
 }
 
 void add_virtual_services() {
@@ -1052,6 +1090,7 @@ void load() {
   configure_platform();
   size_disk();
   add_virtual_services();
+  add_credential_manager();
   for (size_t i = 0; i < g_nodes.size() && g_battery < 0; ++i)
     if (conforms(g_nodes[i], "IOPMPowerSource")) g_battery = static_cast<int>(i);
   add_network_stack();
@@ -3689,8 +3728,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
                                (cls == "IOSurfaceRoot" && selector == 58));
       // Exclude sensitive AppleKeyStore key/plaintext payloads from the raw 120-byte body hex
       // dump so keychain secrets never enter diagnostic logs.
-      const bool redact_body = cls == "AppleKeyStore" &&
-                               (selector == 10 || selector == 11 || selector == 43);
+      // A request to the credential manager can carry a credential: its own branch below logs
+      // the command's id, and the body stays out of the log.
+      const bool redact_body = (cls == "AppleKeyStore" &&
+                                (selector == 10 || selector == 11 || selector == 43)) ||
+                               cls == "AppleCredentialManager";
       if (log_on(Log::kMissing) && !gpu_call && !frame_call) {
         if (!redact_body) {
           char hex[400] = {};
@@ -4123,6 +4165,79 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             }
           }
         } else if (selector > 1) {
+          out.ret = kIOReturnUnsupported;
+          return true;
+        }
+      } else if (cls == "AppleCredentialManager") {
+        // ACMKernelControl's one method: a command ('DRCS' magic, command id at +4, version
+        // 2 at +7, payload from +8) in, its answer out.
+        // The command's id only: what follows it can carry a credential.
+        ILOG(kMissing, "ACM command %#x, selector %u: %zu bytes in, %u out",
+             inband.size() > 4 ? static_cast<uint8_t>(inband[4]) : 0, selector, inband.size(), inband_out);
+        if (selector == 2 && scalar_out >= 1) {
+          // The library's read of the kext's log level (updateLogLevelFromKext): 0.
+          oscal[0] = 0;
+        } else if (selector == 0 && inband.size() >= 8 && !memcmp(inband.data(), "DRCS", 4) &&
+                   (static_cast<uint8_t>(inband[4]) == 0x24 || static_cast<uint8_t>(inband[4]) == 0x34)) {
+          // ACMContextCreate (0x24; 0x34 with the flags): a 21-byte answer, as the library
+          // reads it: the new context's 16-byte identifier, a flag byte, and 4 bytes it keeps
+          // in the context. Identifiers are only names: the kext's contexts hold no secret
+          // here (no passcode is set, and nothing is verified against one).
+          if (inband_out < 21) { out.ret = kIOReturnBadArgument; return true; }
+          inband_out = 21;
+          obytes.assign(21, 0);
+          if (getrandom(obytes.data(), 16, 0) != 16) { out.ret = kIOReturnNoResources; return true; }
+        } else if (selector == 0 && inband.size() >= 8 && !memcmp(inband.data(), "DRCS", 4)) {
+          // The commands of the client library (ACMLib's LibCall_*, by the id at +4; the
+          // library's own code says which reply it reads). No passcode is set, so no
+          // credential is held and no variable has a value.
+          //   0x02 ContextDelete(id), 0x05 ContextAddCredentialWithScope, 0x06 and 0x09
+          //   RemoveCredentialsBy..., no output: done;
+          //   0x19 GetEnvironmentVariable(id u32) -> its value, raw: 4 bytes, 0;
+          //   0x29 ContextGetData(id, type, ...) -> the data, raw: 4 bytes, 0;
+          //   0x33 SEPControl -> a length (u32) and that many bytes (below);
+          //   0x13 ContextGetExternalForm(id), no output: the external form is the
+          //   identifier itself, which the library copies once the call succeeds;
+          //   0x03 ContextVerifyPolicy(id, policy, ...) -> whether it is satisfied (u32)
+          //   and the requirement that would satisfy it (acm.h).
+          switch (static_cast<uint8_t>(inband[4])) {
+            case 0x02: case 0x05: case 0x06: case 0x09: case 0x13:
+              inband_out = 0;
+              break;
+            case 0x19: case 0x29:
+              if (inband_out < 4) { out.ret = kIOReturnNoSpace; return true; }
+              inband_out = 4;
+              obytes.assign(4, 0);
+              break;
+            case 0x03: {
+              if (!acm::device_owner_policy(inband.data(), inband.size())) {
+                out.ret = kIOReturnUnsupported;
+                return true;
+              }
+              if (inband_out < sizeof acm::kUnsatisfiedPasscode) { out.ret = kIOReturnNoSpace; return true; }
+              inband_out = sizeof acm::kUnsatisfiedPasscode;
+              obytes.assign(inband_out, 0);
+              memcpy(obytes.data(), acm::kUnsatisfiedPasscode, inband_out);
+              break;
+            }
+            case 0x33: {
+              // SEPControl (acm.h): a length (u32) and that many bytes, all zero.
+              uint32_t length = 0;
+              if (!acm::sep_control(inband.data(), inband.size(), length)) {
+                out.ret = kIOReturnBadArgument;
+                return true;
+              }
+              if (inband_out < 4 + length) { out.ret = kIOReturnNoSpace; return true; }
+              inband_out = 4 + length;
+              obytes.assign(inband_out, 0);
+              memcpy(obytes.data(), &length, 4);
+              break;
+            }
+            default:
+              out.ret = kIOReturnUnsupported;
+              return true;
+          }
+        } else {
           out.ret = kIOReturnUnsupported;
           return true;
         }

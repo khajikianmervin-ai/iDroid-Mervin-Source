@@ -48,3 +48,5 @@ Runtime-import-host-memory-non-coherently-on-PanVK-t.patch
 air-take-an-inline-constexpr-sampler-as-a-static-sam.patch
 link-pull-vertices-in-the-shader-when-a-binding-s-st.patch
 Wake-command-buffer-waiters-at-their-requested-miles.patch
+Runtime-share-barriers-and-merge-adjacent-same-value.patch
+Trace-coherence-range-amplification-behind-a-diagnos.patch
