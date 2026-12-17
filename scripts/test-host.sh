@@ -88,6 +88,7 @@ HOST_TESTS="
   clipboardrestoretest
   coalitionpolicytest
   systemeventtest
+  disablethreadsignaltest
 "
 
 have_prebuilt_tests() {
@@ -144,14 +145,15 @@ spawn() {
 OBJ="$(mktemp -d)"
 trap 'rm -rf "$OBJ"' EXIT
 if [ -x "$CXX" ]; then
-  # Compile each shared kernel source once in parallel, then build all host tests in parallel.
+  # Compile every kernel source once in parallel, then build all host tests in parallel.
+  # main.cpp holds the binary's own main() and stays out (a test brings its own).
   # --gc-sections: each test calls into the kernel's own files and drops what it does not use.
   KFLAGS="--target=aarch64-linux-android33 -std=gnu++20 -O2 -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections -pthread"
-  for k in bsd_aio bsd_fd bsd_fs bsd_lock bsd_net commpage counter cred darwin fileport hostlink \
-           identity iokit iosurface ipc kevent log memobj mig path proc scaler sem sensors shm signals \
-           torch vm wifi; do
+  for src in kernel/*.cpp kernel/entry.S; do
+    k="$(basename "$src")"
+    [ "$k" = main.cpp ] && continue
     # shellcheck disable=SC2086
-    spawn "$CXX" $KFLAGS -c "kernel/$k.cpp" -o "$OBJ/$k.o"
+    spawn "$CXX" $KFLAGS -c "$src" -o "$OBJ/${k%.cpp}.o"
   done
   wait_pool
   link_test() {
@@ -218,6 +220,13 @@ if [ -x "$CXX" ]; then
   link_test clipboardrestoretest tests/host/clipboardrestoretest.cpp
   link_test coalitionpolicytest tests/host/coalitionpolicytest.cpp "$OBJ/proc.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/commpage.o"
   link_test systemeventtest tests/host/systemeventtest.cpp
+  # The kernel's own dispatch and delivery run here, so this test links the whole kernel.
+  DSSOBJ=""
+  for o in "$OBJ"/*.o; do
+    DSSOBJ="$DSSOBJ $o"
+  done
+  # shellcheck disable=SC2086
+  link_test disablethreadsignaltest tests/host/disablethreadsignaltest.cpp $DSSOBJ
   wait_pool
   rm -rf "$OBJ"
 elif [ "$1" = build ] || [ "$TARGET" != local ]; then
@@ -435,21 +444,31 @@ if [ "$TARGET" = local ] && [ ! -x build/host/systemeventtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/systemeventtest.cpp -o build/host/systemeventtest
 fi
-# Exercise the native Linux workqueue and its guest upcall, with no firmware.
-if [ "$TARGET" = local ] && [ ! -x build/host/workqtest ]; then
-  WQOBJ="$OBJ/workq"
-  mkdir -p "$WQOBJ"
-  wq_objs=""
-  for src in tests/host/workqtest.cpp kernel/entry.S kernel/*.cpp; do
-    [ "$src" = kernel/main.cpp ] && continue
-    o="$WQOBJ/$(basename "$src").o"
-    wq_objs="$wq_objs $o"
-    spawn "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -fno-stack-protector -c "$src" -o "$o"
+# Builds a test together with the kernel's own files, for tests whose production paths run here.
+build_kernel_test() {
+  name="$1"
+  src="$2"
+  KOBJ="$OBJ/full-$name"
+  mkdir -p "$KOBJ"
+  objs=""
+  for s in "tests/host/$src" kernel/entry.S kernel/*.cpp; do
+    [ "$s" = kernel/main.cpp ] && continue
+    o="$KOBJ/$(basename "$s").o"
+    objs="$objs $o"
+    spawn "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -fno-stack-protector -c "$s" -o "$o"
   done
   wait_pool
   # shellcheck disable=SC2086
-  "${CXX_HOST:-c++}" -static $wq_objs -o build/host/workqtest
-  rm -rf "$WQOBJ"
+  "${CXX_HOST:-c++}" -static $objs -o "build/host/$name"
+  rm -rf "$KOBJ"
+}
+# disablethreadsignaltest runs the kernel's own delivery on real threads, so it links the kernel.
+if [ "$TARGET" = local ] && [ ! -x build/host/disablethreadsignaltest ]; then
+  build_kernel_test disablethreadsignaltest disablethreadsignaltest.cpp
+fi
+# Exercise the native Linux workqueue and its guest upcall, with no firmware.
+if [ "$TARGET" = local ] && [ ! -x build/host/workqtest ]; then
+  build_kernel_test workqtest workqtest.cpp
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/pacgatest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \

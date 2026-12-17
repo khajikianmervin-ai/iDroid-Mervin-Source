@@ -2874,6 +2874,10 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     }
     case B___sigwait:
       return Sys::ok();
+    case B___disable_threadsignal:
+      // The thread takes no signal from here on; the argument is not looked at, as XNU does.
+      guest_disable_threadsignal_stop(c.th);
+      return Sys::ok();
     case B_kill: return proc::kill(c, a);
     case B___pthread_kill:
       ILOG(kMissing, "%s(%llu, %llu)", bsd_name(n), (unsigned long long)a[0], (unsigned long long)a[1]);

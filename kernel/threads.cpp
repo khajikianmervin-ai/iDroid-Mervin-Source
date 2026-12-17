@@ -5,6 +5,7 @@
 #include <linux/futex.h>
 #include <pthread.h>
 #include <semaphore.h>
+#include <signal.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -469,8 +470,16 @@ void park_until_request(Worker* w) {
     w->next_idle = g_idle;
     g_idle = w;
   }
+  // A parked worker takes no guest signal: while it is parked it holds every deliverable signal, so
+  // Linux cannot choose it for a signal handed onward from a thread that takes none -- one that
+  // landed here would be stranded until a work request arrives while a peer waits in sigsuspend.
+  // This runs unconditionally: a worker this early has no ThreadHost yet, and asking current_thread()
+  // for one on an ordinary pthread stack rounds sp down into a guard page.
+  sigset_t saved_mask{};
+  block_deliverable_signals_on_host(&saved_mask);
   while (!w->wake.load(std::memory_order_acquire))
     futex(&w->wake, FUTEX_WAIT_PRIVATE, 0);
+  pthread_sigmask(SIG_SETMASK, &saved_mask, nullptr);
   t_constrained_worker = w->constrained;
 }
 

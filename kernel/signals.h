@@ -1,11 +1,49 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <pthread.h>
+#include <signal.h>
 #include <ucontext.h>
 
+// The process-wide pending Darwin signal bits (signals.cpp): a signal meant for the process, or
+// one landing on a thread that took __disable_threadsignal, stands here for a thread to take.
+extern "C" uint32_t g_pending_guest_sigs;
+// What a signal carried when it was handed onward from a thread that takes no more signals
+// (signals.cpp): a signal re-sent with kill() arrives as a self-sent SI_USER, so the original
+// siginfo and sender stay here once for the thread that receives it to read.
+extern siginfo_t g_pending_siginfo[32];
+extern int32_t g_pending_sender_pid[32];
+// What a signal handed onward carries, taken once by the thread it arrives on. The sender check
+// (SI_USER from getpid()) keeps a signal a child really sent from taking this slot.
+struct ForwardedSig {
+  siginfo_t info{};
+  int32_t sender_pid = 0;
+  std::atomic<bool> valid{false};
+};
+extern ForwardedSig g_forwarded[32];
+
 namespace idroid {
+
+// Darwin POSIX signals that ikernel safely maps to Linux signals for guest delivery/masking.
+// Fault signals (SIGILL/SIGTRAP/SIGFPE/SIGBUS/SIGSEGV/SIGSYS), uncatchable signals
+// (SIGKILL/SIGSTOP), and ikernel internal signals (kDumpSignal/kSuspendSignal) are excluded.
+constexpr int kDeliverableDarwinSigs[] = {
+    1 /*SIGHUP*/,  2 /*SIGINT*/,   3 /*SIGQUIT*/,  6 /*SIGABRT*/,  13 /*SIGPIPE*/,
+    14 /*SIGALRM*/, 15 /*SIGTERM*/, 16 /*SIGURG*/,  18 /*SIGTSTP*/, 19 /*SIGCONT*/,
+    20 /*SIGCHLD*/, 21 /*SIGTTIN*/, 22 /*SIGTTOU*/, 23 /*SIGIO*/,   24 /*SIGXCPU*/,
+    25 /*SIGXFSZ*/, 26 /*SIGVTALRM*/, 27 /*SIGPROF*/, 28 /*SIGWINCH*/, 30 /*SIGUSR1*/,
+    31 /*SIGUSR2*/,
+};
+
+// Every signal a guest can catch and ikernel maps: the mask a thread that took
+// __disable_threadsignal blocks on the host, whatever its own mask asks for.
+inline uint32_t all_deliverable_darwin_mask() {
+  uint32_t m = 0;
+  for (int dsig : kDeliverableDarwinSigs) m |= 1u << (dsig - 1);
+  return m;
+}
 
 // At the base of every guest thread's 256 KiB-aligned alternate signal stack.
 // [base, base + kAltStackOffset) sits below sigaltstack so signals can never overwrite
@@ -42,7 +80,8 @@ struct ThreadHost {
   uint32_t sigsuspend_temp_mask;
   uint8_t has_sigsuspend_restore;
   uint8_t on_altstack;
-  uint8_t _sig_pad[2];
+  uint8_t signals_off;  // __disable_threadsignal: no signal is delivered to this thread
+  uint8_t _sig_pad[1];
   uint64_t altstack_sp;
   uint64_t altstack_size;
   int32_t altstack_flags;
@@ -140,6 +179,47 @@ void guest_signals_set_mask(ThreadHost* th, uint32_t dmask);
 void guest_signals_reset_default(uint32_t dmask);
 void guest_signals_on_fork(ThreadHost* th);
 void guest_signals_on_exec(ThreadHost* th);
+
+// Hold every signal a guest can catch on the calling host thread; `saved` receives the mask the
+// call replaced. A thread that must not be chosen for a guest signal -- one that took
+// __disable_threadsignal, or a parked workqueue worker -- holds them while it cannot take one, so
+// Linux gives such a signal to another thread of the process instead of stranding it here.
+void block_deliverable_signals_on_host(sigset_t* saved = nullptr);
+void restore_host_sigmask(const sigset_t& saved);
+
+
+// __disable_threadsignal (syscall 331) on the calling thread: from then on no signal is delivered
+// to it. XNU marks the thread's mask invalid (UT_NO_SIGMASK, "exited thread; invalid sigmask") and
+// skips its delivery; a signal aimed at the process goes to another thread of it instead, so what
+// was pending for this thread stands for the process here rather than being stranded on a thread
+// that takes no more signals. Returns the bits it held, which guest_disable_threadsignal_stop hands
+// onward under their own signal numbers. Kept inline here so tests/host can run it.
+inline uint32_t guest_disable_threadsignal(ThreadHost* th) {
+  if (!th) return 0;
+  const uint32_t held = __atomic_exchange_n(&th->pending_sigs, 0, __ATOMIC_ACQ_REL);
+  __atomic_store_n(&th->signals_off, 1, __ATOMIC_RELEASE);
+  return held;
+}
+inline bool guest_signals_off(const ThreadHost* th) { return th != nullptr && th->signals_off != 0; }
+// The whole transition in one operation: it blocks every deliverable signal on this thread before
+// the state change publishes itself, then hands what it held onward under the signal's own number,
+// so Linux picks another thread of the process for it -- one sleeping in sigsuspend with that
+// signal unblocked, or blocked in read -- and holds it for the process where none can take it.
+void guest_disable_threadsignal_stop(ThreadHost* th);
+// Whether a guest signal that landed on a thread is that thread's to take. A thread that took
+// __disable_threadsignal takes none, so the signal stands for the process for a peer to take.
+inline bool guest_signal_takes(ThreadHost* th) { return !guest_signals_off(th); }
+// The signal state a block starts a thread with: nothing pending for it, no saved sigsuspend
+// halves, no signal frame on an alternate stack, and it takes signals. thread_prepare runs this on
+// the block it hands out, so a block used before by a thread that took the call starts clear.
+inline void guest_thread_signals_reset(ThreadHost* th) {
+  th->pending_sigs = 0;
+  th->sigsuspend_restore_mask = 0;
+  th->sigsuspend_temp_mask = 0;
+  th->has_sigsuspend_restore = 0;
+  th->on_altstack = 0;
+  th->signals_off = 0;
+}
 
 // pthread_create for every thread of the kernel's: it starts with kDumpSignal blocked (a
 // thread that will run guest code takes it in thread_prepare).
