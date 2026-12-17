@@ -500,7 +500,7 @@ void exit_with_fileport() {
 }
 
 // Run in a separate arena so the initial process really can exit first.
-void initial_exit() {
+void initial_exit(bool kill_parent) {
   pid_t initial = ::fork();
   check(initial >= 0, "standalone fork");
   if (!initial) {
@@ -515,15 +515,39 @@ void initial_exit() {
     if (!sibling.host) {
       p::g_self = sibling.slot; ipc::become_task(sibling.task);
       byte(go[0], false);
+      pid_t original = getpid();
       pid_t host = ::fork();
       check(host >= 0, "standalone grandchild");
       if (!host) {
         p::g_self = grand.slot; ipc::become_task(grand.task);
+        alarm(8);
+        if (kill_parent) {
+          while (getppid() == original) usleep(1000);
+          // Keep a process watcher alive across collection and our exit.
+          Child target = child(false, false);
+          auto q = idroid::kevent::kqueue_create();
+          struct Event {
+            uint64_t id;
+            int16_t filter;
+            uint16_t flags;
+            uint32_t fflags;
+            int64_t data;
+            uint64_t udata, ext[2];
+          } watch{static_cast<uint64_t>(target.pid), -5, 0x41, 0x84000000u}, out{};
+          uint64_t args[] = {q.v0, reinterpret_cast<uint64_t>(&watch), 1,
+                             reinterpret_cast<uint64_t>(&out), 1, 0, 0, 0};
+          idroid::trap::Ctx ctx{};
+          check(!q.err && !idroid::kevent::kevent(ctx, 369, args).err && !out.data, "orphan exit watch");
+          byte(target.go, true); close(target.go);
+          int status;
+          check(!wait_guest(target.pid, 0, &status).err && status == (17 << 8), "orphan collected target");
+        }
         p::on_exit(23 << 8);
         _exit(23);
       }
       grand.host = host;
       { shm::Hold lock(p::g->lock); p::g->procs[grand.slot].host_pid = host; }
+      if (kill_parent) raise(SIGKILL);
       host_ended(grand);
       // Do not consume the grandchild's guest wait status before exiting.
       exit_with_fileport();
@@ -568,7 +592,7 @@ void initial_exit() {
         shm::wait(&p::g->events, seq, 100000000);
         seq = p::g->events.load();
       }
-      check(final_status == (31 << 8) && ipc::pid_of_task(sibling.task) == -1,
+      check((kill_parent || final_status == (31 << 8)) && ipc::pid_of_task(sibling.task) == -1,
             "sibling status and dead name after initial exit");
       p::unwatch_exit(watch);
       check(!p::event_state(grand.pid, &execs, &forks, &exited, &final_status, &grand_watch) &&
@@ -611,7 +635,9 @@ void initial_exit() {
   // The outer test process is a subreaper and inherits the watcher.
   bool watched = false, watcher = false, descendant = false;
   for (int i = 0; i < 3; ++i) {
-    check(waitpid(-1, &st, 0) > 0 && WIFEXITED(st), "surviving sibling exited");
+    check(waitpid(-1, &st, 0) > 0, "surviving sibling exited");
+    if (kill_parent && WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL) { watched = true; continue; }
+    check(WIFEXITED(st), "unexpected sibling signal");
     descendant |= WEXITSTATUS(st) == 23;
     watched |= WEXITSTATUS(st) == 31;
     watcher |= WEXITSTATUS(st) == 0;
@@ -1173,7 +1199,7 @@ int main(int argc, char** argv) {
     puts("ok blocking wildcard and specific waits across publication");
   }
   if (!strcmp(group, "all") || !strcmp(group, "exit")) {
-    initial_exit();
+    initial_exit(false); initial_exit(true);
     guest_abort();
     silent_termination();
     for (int i = 0; i < 8; ++i) killed_after_exit_report();

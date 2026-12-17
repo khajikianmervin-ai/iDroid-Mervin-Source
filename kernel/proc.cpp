@@ -122,6 +122,8 @@ struct Proc {
   bool cleanup_pending;  // collected, invisible to lookup, slot reserved until task_destroy returns
   bool suspended_spawn;  // distinguish image startup from setpgid-only publication
   bool auto_collect;              // adopted orphan or abandoned spawn, never a guest wait target
+  bool readers_stopped;          // local kevent users can no longer read shared watches
+  bool defer_release;            // teardown began before host death was confirmed
   bool exit_ready;               // on_exit can hand off to a surviving process
   bool exit_reported;             // on_exit ran; host death is confirmed separately by the parent
   int32_t pid;
@@ -253,6 +255,25 @@ void retire(Proc& p) {
   p.used = false;
 }
 
+// Under the process lock. A detached process can drop its task before
+// its kevent thread stops. Retain its watches and reserve the slot until
+// both teardown and the last local reader have finished, in either order.
+void release_slot(Proc& p) {
+  if (!p.cleanup_pending || !p.task_gone || p.defer_release) return;
+  p.used = false;
+  for (auto** link = &g->watches; *link;) {
+    ExitWatch* w = *link;
+    if (w->owner == p.pid) {
+      *link = w->next;
+      shm::free(w);
+      continue;
+    }
+    if (w->target == p.pid) w->status = p.status;
+    link = &w->next;
+  }
+  p.cleanup_pending = false;
+}
+
 void finish_cleanup(int slot, int task, int32_t pid) {
   if (g_self != 0) {
     shm::Hold h(g->lock);
@@ -277,19 +298,7 @@ void finish_cleanup(int slot, int task, int32_t pid) {
   Proc& p = g->procs[slot];
   if (p.pid != pid) return;
   p.task_gone = true;
-  if (!p.cleanup_pending) return;  // observed but still waitable
-  p.used = false;
-  for (auto** link = &g->watches; *link;) {
-    ExitWatch* w = *link;
-    if (w->owner == p.pid) {
-      *link = w->next;
-      shm::free(w);
-      continue;
-    }
-    if (w->target == p.pid) w->status = p.status;
-    link = &w->next;
-  }
-  p.cleanup_pending = false;
+  release_slot(p);
 }
 
 // Release a reservation when fork failed before there was a host child.
@@ -1146,12 +1155,32 @@ void on_exit(int status) {
       }
       detached = initial.exited;
       if (detached) {
+        // A surviving parent killed by the host never sets exit_ready.
+        // Linux has already reparented its descendants by the time they
+        // can observe that loss. Never trust an unpublished host PID.
+        Proc& recorded = g->procs[p.parent_slot];
+        bool reparented = g_self != 0 && recorded.host_pid > 0 &&
+                          recorded.pid == p.ppid && ::getppid() != recorded.host_pid;
+        if (reparented && p.parent_slot != 0) {
+          // Reparenting also proves that the old parent's readers have
+          // stopped. A living grandparent still owns the host wait.
+          recorded.readers_stopped = true;
+          recorded.defer_release = false;
+          const Proc& grandparent = g->procs[recorded.parent_slot];
+          if (recorded.used && (!grandparent.used || grandparent.pid != recorded.ppid ||
+                                grandparent.exited || grandparent.exit_ready)) {
+            recorded.exited = true;
+            retire(recorded);
+          }
+        }
         for (int k = 1; k < kMaxProcs; ++k) {
           Proc& child = g->procs[k];
           if (child.used && child.exit_ready) {
             const Proc& parent = g->procs[child.parent_slot];
-            if (!parent.used || parent.pid != child.ppid || parent.exited || parent.exit_ready) {
+            if ((k == g_self && reparented) || !parent.used || parent.pid != child.ppid ||
+                parent.exited || parent.exit_ready) {
               child.exited = true;
+              child.defer_release = !child.readers_stopped;
               retire(child);
             }
           }
@@ -1168,6 +1197,16 @@ void on_exit(int status) {
   // Fileport and other teardown callbacks can take process-local locks.
   // Finish them before parking siblings that may still own those locks.
   shm::quiesce_others();
+  if (g && g_self != 0) {
+    shm::Hold h(g->lock);
+    Proc& p = self();
+    p.readers_stopped = true;
+    if (p.defer_release) {
+      p.defer_release = false;
+      release_slot(p);
+      shm::wake_all(&g->events);
+    }
+  }
 }
 
 // Host memory pressure as the guest's memorystatus level (kern.memorystatus_level,
