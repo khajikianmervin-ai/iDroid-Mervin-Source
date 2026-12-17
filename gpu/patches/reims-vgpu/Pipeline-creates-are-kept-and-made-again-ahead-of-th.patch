@@ -1,0 +1,770 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: gru <109289031+sillygru@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 16:56:28 +0000
+Subject: [PATCH] Pipeline creates are kept and made again ahead of their use
+
+A GPU cache wipe (an app update) leaves every iOS screen to stutter at its first open until its
+pipelines compile again, which takes hours of use. With REIMS_VGPU_PRECOMPILE naming a
+directory, the host now keeps each render and compute create the guest makes: the wire message
+with its seqno, object id and library ids zeroed, and each library's content key, named by the
+SHA-256 of those bytes. Each library made under a key keeps its bytes there once, by key.
+
+A `force` file there makes a thread of the host's make every kept create again, one at a time,
+at nice 10, only while the compile pool has nothing queued or running, through the host's own
+steps (prepare_library_bytes, make_library, finish_library, prepare_pipeline, compile_refusing)
+in context 0xffffff, which no guest process is given. Every 32 creates and at the end it drops
+that context: the store's lowerings and the driver's cache stay warm, and the libraries go into
+the released-library cache. `stop` ends it early, `progress` says how far it got, and a create
+that ended the process while being made is quarantined at the next start.
+
+Signed-off-by: gru <109289031+sillygru@users.noreply.github.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/reims-vgpu-vulkan/src/os.rs            |   8 +
+ crates/reims-vgpu/src/graphics.rs             | 159 +++++++-
+ crates/reims-vgpu/src/graphics/compile.rs     |   6 +
+ .../reims-vgpu/src/graphics/decode/library.rs |   5 +
+ crates/reims-vgpu/src/graphics/decode/mod.rs  |   7 +
+ .../src/graphics/decode/pipeline_key.rs       |  47 ++-
+ crates/reims-vgpu/src/graphics/precompile.rs  | 367 ++++++++++++++++++
+ 7 files changed, 593 insertions(+), 6 deletions(-)
+ create mode 100644 crates/reims-vgpu/src/graphics/precompile.rs
+
+diff --git a/crates/reims-vgpu-vulkan/src/os.rs b/crates/reims-vgpu-vulkan/src/os.rs
+index 1bd32e2ae79f348b58f20016c0d310d7b0ba7e5f..5c18c27f10b760f1170b5d75e31abcaf26f80ca3 100644
+--- a/crates/reims-vgpu-vulkan/src/os.rs
++++ b/crates/reims-vgpu-vulkan/src/os.rs
+@@ -87,6 +87,14 @@ pub fn ask_wake_slice() {}
+ /// no request for a thread's CPU slice.
+ #[cfg(not(any(target_os = "linux", target_os = "android")))]
+ pub fn keep_kernel_slice() {}
++/// The calling thread yields to the others: a background thread's nice value 10, on Linux.
++pub fn lower_this_thread() {
++    #[cfg(any(target_os = "linux", target_os = "android"))]
++    // SAFETY: PRIO_PROCESS with pid 0 targets the calling thread.
++    unsafe {
++        libc::setpriority(libc::PRIO_PROCESS as _, 0, 10);
++    }
++}
+ /// Each live thread of the process, its OS ID, name and CPU time, read at a host's ask for the
+ /// pacing line (`crate::pacing`): from `/proc/self/task` on Linux, with the Mach thread info calls
+ /// on macOS, and from a ToolHelp snapshot with `GetThreadTimes` on Windows
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index ff25047239e98a3f27a1e5f423202bd6b555d5a0..fd4788049b32fa51a628f00d73c5d878da85855b 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -61,6 +61,7 @@ use std::collections::HashMap;
+ use std::marker::PhantomData;
+ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+ use std::sync::{Arc, OnceLock, Weak};
++use std::time::{Duration, Instant};
+ 
+ use metal2vulkan_runtime::host_time;
+ use parking_lot::lock_api::ArcRwLockReadGuard;
+@@ -209,6 +210,7 @@ mod gather;
+ mod guest_drivers;
+ #[cfg(any(any(target_os = "linux", target_os = "android"), windows))]
+ mod nvidia;
++mod precompile;
+ mod present;
+ mod read;
+ mod rt_window;
+@@ -1483,6 +1485,7 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
+                     create_waits::CreateWaits::new(Box::new(move || clock.clock().now_mono()))
+                 },
+             });
++            GraphicsControl::start_precompile(&control);
+             let cursors: Vec<Arc<HostCursor>> = (0..count)
+                 .map(|display| {
+                     let (glyph, show, moved) = display_cursor(&config.callbacks, display);
+@@ -5155,15 +5158,162 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+         let what = job.what().to_owned();
+         let me = Arc::clone(self);
+         let poster = poster.clone();
++        let kept = precompile::on().then(|| message.to_vec());
+         if let Err(compile) = self.pool.submit_described(
+             of,
+             what,
+-            Box::new(move || me.compile(job, ticket, poster, false)),
++            Box::new(move || {
++                me.compile(job, ticket, poster, false);
++                if let Some(message) = kept {
++                    me.keep_for_precompile(&message);
++                }
++            }),
+         ) {
+             compile();
+         }
+     }
+ 
++    /// Keeps pipeline create `message` for the precompile replay, its libraries by key.
++    fn keep_for_precompile(&self, message: &[u8]) {
++        if let Some((form, libraries)) = self.decoder().precompile_form(message) {
++            precompile::note_pipeline(&form, &libraries);
++        }
++    }
++
++    /// Starts the thread that waits for the app's `force` and replays the kept creates
++    /// ([`Self::precompile`]), where the host keeps them.
++    fn start_precompile(control: &Arc<Self>) {
++        if !precompile::on() {
++            return;
++        }
++        let weak = Arc::downgrade(control);
++        let _ = std::thread::Builder::new()
++            .name("reims-vgpu.precompile".into())
++            .spawn(move || {
++                reims_vgpu_vulkan::pacing::name_this_thread();
++                reims_vgpu_vulkan::os::lower_this_thread();
++                precompile::progress("idle", 0, 0, 0);
++                loop {
++                    std::thread::sleep(Duration::from_secs(2));
++                    if weak.strong_count() == 0 {
++                        return;
++                    }
++                    if let Some(precompile::Request::Force) = precompile::take_request() {
++                        Self::precompile(&weak);
++                    }
++                }
++            });
++    }
++
++    /// Makes every kept create again, one at a time, in the context no guest process has, while
++    /// no compile of the guest's waits; then lets go of what it made. What stays is the store's
++    /// lowerings and the driver's cache.
++    fn precompile(weak: &Weak<Self>) {
++        const BATCH: usize = 32;
++        let entries = precompile::entries();
++        let total = entries.len();
++        log::warn!(target: "reims_vgpu::graphics", "precompile: {total} entries");
++        let started = Instant::now();
++        let (mut done, mut made, mut skipped, mut last) = (0, 0, 0, Instant::now());
++        let mut libraries: HashMap<decode::LibraryKey, u64> = HashMap::new();
++        let mut next_id: u64 = 1;
++        let base = u64::from(precompile::CONTEXT) << RGFX_CONTEXT_OBJ_ID_SHIFT;
++        let mut stopped = false;
++        precompile::progress("running", 0, total, 0);
++        for kept in &entries {
++            if matches!(precompile::take_request(), Some(precompile::Request::Stop)) {
++                stopped = true;
++                break;
++            }
++            let Some(me) = weak.upgrade() else { return };
++            while me.pool.busy() {
++                std::thread::sleep(Duration::from_millis(50));
++            }
++            precompile::making(Some(&kept.hash));
++            let ok = entry::run(|_| {
++                let decoder = me.decoders.sender(Some(precompile::CONTEXT), Sinks::default());
++                me.precompile_one(&decoder, kept, &mut libraries, base, &mut next_id)
++            });
++            precompile::making(None);
++            if let Ok(true) = ok {
++                made += 1;
++            } else {
++                skipped += 1;
++                precompile::remove(&kept.hash);
++            }
++            done += 1;
++            if done % BATCH == 0 {
++                me.precompile_let_go();
++                libraries.clear();
++            }
++            if last.elapsed() >= Duration::from_secs(1) {
++                precompile::progress("running", done, total, skipped);
++                last = Instant::now();
++            }
++        }
++        if let Some(me) = weak.upgrade() {
++            me.precompile_let_go();
++        }
++        precompile::progress(if stopped { "stopped" } else { "done" }, done, total, skipped);
++        log::warn!(
++            target: "reims_vgpu::graphics",
++            "precompile: {done} of {total} done in {:.1} s: {made} made, {skipped} skipped{}",
++            started.elapsed().as_secs_f64(),
++            if stopped { ", stopped" } else { "" }
++        );
++        precompile::prune_now();
++    }
++
++    /// Lets go of everything the replay made: its pipelines, and its libraries into the cache.
++    fn precompile_let_go(&self) {
++        entry::run(|_| {
++            let decoder = self.decoders.sender(Some(precompile::CONTEXT), Sinks::default());
++            decoder.drop_context(&self.device, precompile::CONTEXT);
++        });
++    }
++
++    /// One kept create, made as its guest made it: its libraries from their kept bytes, then the
++    /// pipeline. Whether the platform made it.
++    fn precompile_one(
++        &self,
++        decoder: &GraphicsDecoder<P>,
++        entry: &precompile::Entry,
++        libraries: &mut HashMap<decode::LibraryKey, u64>,
++        base: u64,
++        next_id: &mut u64,
++    ) -> Result<bool, String> {
++        let mut take_id = || {
++            *next_id += 1;
++            base | (*next_id & ((1 << RGFX_CONTEXT_OBJ_ID_SHIFT) - 1))
++        };
++        for (_, key) in &entry.libraries {
++            if libraries.contains_key(key) {
++                continue;
++            }
++            let bytes = precompile::blob(key).ok_or("no bytes kept")?;
++            let id = take_id();
++            let job = decoder.prepare_library_bytes(id, bytes, Some(*key));
++            let made = refusing(|| make_library::<P>(&self.device, &job)).map_err(|r| r.to_string())?;
++            let status = {
++                let _carried = self.reset_gate.read();
++                decoder.finish_library(made)
++            };
++            if status != RGFX_STATUS_OK {
++                return Err(format!("library refused ({status})"));
++            }
++            libraries.insert(*key, id);
++        }
++        let ids = entry.libraries.iter().map(|(at, key)| (*at, libraries[key]));
++        let message = decode::precompile_message(&entry.form, take_id(), ids).ok_or("malformed")?;
++        let job = decoder.prepare_pipeline(&message).map_err(|e| format!("{e:?}"))?;
++        let (compiled, _) = stage::making(|| compile_refusing::<P>(&self.device, job));
++        let _ = compiled.finish(0);
++        let ok = compiled.is_made();
++        let _carried = self.reset_gate.read();
++        decoder.finish_pipeline_if(compiled, None, || true);
++        Ok(ok)
++    }
++
+     /// Compiles a prepared pipeline create, pending under `ticket`, under a library
+     /// entry, with no lock held, and settles it ([`Self::settle`]).
+     ///
+@@ -5937,7 +6087,12 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+         entry::run(|_| {
+             let (obj_id, seqno) = (job.obj_id, job.seqno);
+             let made = match refusing(|| make_library::<P>(&self.device, &job)) {
+-                Ok(made) => made,
++                Ok(made) => {
++                    if let (None, Some(key)) = (made.refusal(), made.key()) {
++                        precompile::note_library(key, &job.bytes);
++                    }
++                    made
++                }
+                 Err(raise) => MadeLibrary::refused(job, raise.to_string()),
+             };
+             let reason = made.refusal().map(str::to_owned);
+diff --git a/crates/reims-vgpu/src/graphics/compile.rs b/crates/reims-vgpu/src/graphics/compile.rs
+index 19678a730487d98cc8816717c87224efe2fd47ee..675eafdbe9882c836fef34b74aed5a13d30cef23 100644
+--- a/crates/reims-vgpu/src/graphics/compile.rs
++++ b/crates/reims-vgpu/src/graphics/compile.rs
+@@ -589,6 +589,12 @@ impl CompilePool {
+         self.threads.max(1)
+     }
+ 
++    /// Whether any compile is queued or running.
++    pub(crate) fn busy(&self) -> bool {
++        let state = self.shared.state.lock();
++        state.waiting() > 0 || !state.running.is_empty() || state.prepasses_running > 0
++    }
++
+     /// Hands `job`, the compile of `of`, to the threads, or gives it back where the pool has
+     /// none.
+     pub(crate) fn submit(&self, of: CompileOf, job: CompileJob) -> Result<(), CompileJob> {
+diff --git a/crates/reims-vgpu/src/graphics/decode/library.rs b/crates/reims-vgpu/src/graphics/decode/library.rs
+index c4e80f7103b03fbfd8d4b467f1a63e2350594f24..5b18af1ea1aa61b7d1dcfa9645bedb3681a5be86 100644
+--- a/crates/reims-vgpu/src/graphics/decode/library.rs
++++ b/crates/reims-vgpu/src/graphics/decode/library.rs
+@@ -438,6 +438,11 @@ pub(crate) struct MadeLibrary<P: Platform> {
+ }
+ 
+ impl<P: Platform> MadeLibrary<P> {
++    /// The key the library is kept under, where the host vouches for one.
++    pub(crate) fn key(&self) -> Option<LibraryKey> {
++        self.key.map(|(key, _)| key)
++    }
++
+     /// A make that raised or was refused, for `reason`: no library.
+     pub(crate) fn refused(job: LibraryJob<P>, reason: impl Into<String>) -> Self {
+         MadeLibrary {
+diff --git a/crates/reims-vgpu/src/graphics/decode/mod.rs b/crates/reims-vgpu/src/graphics/decode/mod.rs
+index 9b849975334f3bf7476a7bf2a8ecd76fbae19981..be6b60cfbcdd2ed22c23d5a4fda46218bf80220e 100644
+--- a/crates/reims-vgpu/src/graphics/decode/mod.rs
++++ b/crates/reims-vgpu/src/graphics/decode/mod.rs
+@@ -277,6 +277,7 @@ use library::{Libraries, LibraryRef};
+ pub(crate) use library::{LibraryJob, LibraryStart, MadeLibrary, complete, make_library};
+ use managed::{STORAGE_MODE_MANAGED, storage_mode};
+ pub(crate) use pipeline_key::PipelineKey;
++pub(crate) use pipeline_key::{precompile_form, precompile_message};
+ use sequencer::Sequencer;
+ pub(crate) use sequencer::Ticket;
+ #[cfg(test)]
+@@ -6895,6 +6896,12 @@ impl<P: Platform> GraphicsDecoder<P> {
+         pipeline_key::pipeline_key(message, |id| libraries.key_of(id))
+     }
+ 
++    /// [`precompile_form`] of `message`, its libraries by the keys the device holds them under.
++    pub(crate) fn precompile_form(&self, message: &[u8]) -> Option<(Vec<u8>, Vec<(u32, LibraryKey)>)> {
++        let libraries = self.shared.libraries.lock();
++        precompile_form(message, |id| libraries.key_of(id))
++    }
++
+     /// The key of the function `name`, specialised by `constants`, of library `library`
+     /// ([`describe::function_key`]): by the content key the device holds the library under,
+     /// where it holds one.
+diff --git a/crates/reims-vgpu/src/graphics/decode/pipeline_key.rs b/crates/reims-vgpu/src/graphics/decode/pipeline_key.rs
+index 5b3e1ea419a71d8550f4765b09b707ce4af25498..405d10789515dedfba6de55242bc685d7fc9f5a4 100644
+--- a/crates/reims-vgpu/src/graphics/decode/pipeline_key.rs
++++ b/crates/reims-vgpu/src/graphics/decode/pipeline_key.rs
+@@ -47,7 +47,7 @@ pub(crate) fn pipeline_key(
+ ) -> Option<PipelineKey> {
+     let header = read::<RgfxMsgHeader>(message)?;
+     let message = message.get(..usize::try_from(header.size).ok()?)?;
+-    let ids = library_ids(message)?;
++    let ids = library_ids(message, true)?;
+     let mut zeroed = message.to_vec();
+     zeroed[SEQNO_AT..SEQNO_AT + 8].fill(0);
+     zeroed[OBJ_ID_AT..OBJ_ID_AT + 8].fill(0);
+@@ -66,18 +66,57 @@ pub(crate) fn pipeline_key(
+     Some(hasher.finalize().into())
+ }
+ 
++/// A render or compute create as the precompile store keeps it ([`crate::graphics::precompile`]):
++/// the message with its `seqno`, `obj_id` and library ids zeroed, and each library id's offset
++/// with the content key of the library it named. `None` where any library has no key.
++pub(crate) fn precompile_form(
++    message: &[u8],
++    library_key: impl Fn(u64) -> Option<LibraryKey>,
++) -> Option<(Vec<u8>, Vec<(u32, LibraryKey)>)> {
++    let header = read::<RgfxMsgHeader>(message)?;
++    let message = message.get(..usize::try_from(header.size).ok()?)?;
++    let mut zeroed = message.to_vec();
++    zeroed[SEQNO_AT..SEQNO_AT + 8].fill(0);
++    zeroed[OBJ_ID_AT..OBJ_ID_AT + 8].fill(0);
++    let mut libraries = Vec::new();
++    for at in library_ids(message, false)? {
++        let id = u64::from_le_bytes(message.get(at..at + 8)?.try_into().ok()?);
++        if id != 0 {
++            libraries.push((u32::try_from(at).ok()?, library_key(id)?));
++            zeroed[at..at + 8].fill(0);
++        }
++    }
++    Some((zeroed, libraries))
++}
++
++/// `form` ([`precompile_form`]) as a create of object `obj_id`, its library ids `ids`, in the
++/// order of its offsets. `None` where an offset lies outside it.
++pub(crate) fn precompile_message(
++    form: &[u8],
++    obj_id: u64,
++    ids: impl IntoIterator<Item = (u32, u64)>,
++) -> Option<Vec<u8>> {
++    let mut message = form.to_vec();
++    message.get_mut(OBJ_ID_AT..OBJ_ID_AT + 8)?.copy_from_slice(&obj_id.to_le_bytes());
++    for (at, id) in ids {
++        let at = usize::try_from(at).ok()?;
++        message.get_mut(at..at + 8)?.copy_from_slice(&id.to_le_bytes());
++    }
++    Some(message)
++}
++
+ /// The byte offsets of the library ids a keyed create names, in the key's order: a compute
+ /// create's function library, then each linked function's; a render create's vertex and
+ /// fragment libraries, then each vertex linked function's and each fragment linked function's.
+ /// `None` where the create does not ask for a key, links dynamic libraries, or a run of linked
+ /// functions does not lie inside it.
+-fn library_ids(message: &[u8]) -> Option<Vec<usize>> {
++fn library_ids(message: &[u8], keyed: bool) -> Option<Vec<usize>> {
+     let header = read::<RgfxMsgHeader>(message)?;
+     let mut ids = Vec::new();
+     match header.r#type {
+         RGFX_CMD_COMPUTE_PIPELINE_CREATE => {
+             let m = read::<RgfxComputePipelineCreate>(message)?;
+-            if m.flags & RGFX_COMPUTE_PIPELINE_ANSWER_KEY == 0 || m.library_count != 0 {
++            if (keyed && m.flags & RGFX_COMPUTE_PIPELINE_ANSWER_KEY == 0) || m.library_count != 0 {
+                 return None;
+             }
+             ids.push(offset_of!(
+@@ -88,7 +127,7 @@ fn library_ids(message: &[u8]) -> Option<Vec<usize>> {
+         }
+         RGFX_CMD_RENDER_PIPELINE_CREATE => {
+             let m = read::<RgfxRenderPipelineCreate>(message)?;
+-            if m.flags & RGFX_RENDER_PIPELINE_ANSWER_KEY == 0 {
++            if keyed && m.flags & RGFX_RENDER_PIPELINE_ANSWER_KEY == 0 {
+                 return None;
+             }
+             ids.push(offset_of!(RgfxRenderPipelineCreate, vertex_library_obj_id));
+diff --git a/crates/reims-vgpu/src/graphics/precompile.rs b/crates/reims-vgpu/src/graphics/precompile.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..98f2ac59847059f933976abc9511360eb88e43dd
+--- /dev/null
++++ b/crates/reims-vgpu/src/graphics/precompile.rs
+@@ -0,0 +1,367 @@
++//! Pipelines compiled ahead of their first use. With `REIMS_VGPU_PRECOMPILE` naming a directory,
++//! each render or compute create the guest makes is kept there as an entry (the create with its
++//! ids zeroed and its libraries' content keys) and each library's bytes once, by key. A `force`
++//! file there makes the host make every entry again in the background
++//! (`GraphicsControl::precompile`), so the store and the driver's cache are warm before the guest
++//! asks; `stop` ends that early. `progress` says how far it got.
++//!
++//! An entry is `MAGIC`, the form's length (u32), the form, the library count (u32), each library's
++//! offset (u32) and key, then the first time it was seen (u64, milliseconds since the host
++//! started), which its name, the SHA-256 of the bytes before it, leaves out.
++
++use std::collections::{HashMap, HashSet};
++use std::fs;
++use std::path::{Path, PathBuf};
++use std::sync::mpsc::{Sender, channel};
++use std::sync::{Mutex, OnceLock};
++use std::time::{Duration, Instant, SystemTime};
++
++use reims_vgpu_graphics::wire::RGFX_CONTEXT_OBJ_ID_SHIFT;
++use sha2::{Digest, Sha256};
++
++use super::decode::LibraryKey;
++
++pub(crate) const ENV_VAR: &str = "REIMS_VGPU_PRECOMPILE";
++
++/// The context the replay's objects live in, which no guest process is given.
++pub(crate) const CONTEXT: u32 = (1 << (64 - RGFX_CONTEXT_OBJ_ID_SHIFT)) - 1;
++
++const MAGIC: &[u8; 8] = b"RVGPC001";
++const CAP_BYTES: u64 = 128 << 20;
++const KEEP_BYTES: u64 = 96 << 20;
++const UNUSED_BLOB_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
++
++pub(crate) type Hash = [u8; 32];
++
++pub(crate) struct Entry {
++    pub(crate) hash: Hash,
++    pub(crate) form: Vec<u8>,
++    pub(crate) libraries: Vec<(u32, LibraryKey)>,
++    first_seen: u64,
++}
++
++pub(crate) enum Request {
++    Force,
++    Stop,
++}
++
++enum Write {
++    Blob(LibraryKey, Vec<u8>),
++    Entry(Hash, Vec<u8>),
++    Touch(Hash),
++}
++
++struct Store {
++    dir: PathBuf,
++    started: Instant,
++    known: HashSet<Hash>,
++    quarantined: HashSet<Hash>,
++    seen: Mutex<HashSet<Hash>>,
++    blobs: Mutex<HashSet<LibraryKey>>,
++    writes: Sender<Write>,
++}
++
++static STORE: OnceLock<Option<Store>> = OnceLock::new();
++
++fn store() -> Option<&'static Store> {
++    STORE.get_or_init(|| open(PathBuf::from(std::env::var_os(ENV_VAR)?))).as_ref()
++}
++
++/// Whether the host keeps entries.
++pub(crate) fn on() -> bool {
++    store().is_some()
++}
++
++fn open(dir: PathBuf) -> Option<Store> {
++    fs::create_dir_all(dir.join("entries")).ok()?;
++    fs::create_dir_all(dir.join("blobs")).ok()?;
++    let mut quarantined: HashSet<Hash> = fs::read_to_string(dir.join("quarantine"))
++        .unwrap_or_default()
++        .lines()
++        .filter_map(unhex)
++        .collect();
++    // A replay that ended the process inside an entry left its name: never make it again.
++    if let Some(hash) = fs::read_to_string(dir.join("current")).ok().as_deref().and_then(unhex) {
++        quarantined.insert(hash);
++        let _ = fs::remove_file(entry_path(&dir, &hash));
++        let list: String = quarantined.iter().map(|h| hex(h) + "\n").collect();
++        let _ = write_whole(&dir.join("quarantine"), list.as_bytes());
++        let _ = fs::remove_file(dir.join("current"));
++        log::warn!(target: "reims_vgpu::graphics", "precompile: entry {} ended the host, quarantined", hex(&hash));
++    }
++    let known = names(&dir.join("entries"));
++    let blobs = names(&dir.join("blobs"));
++    let (writes, queue) = channel::<Write>();
++    let at = dir.clone();
++    std::thread::Builder::new()
++        .name("reims-vgpu.precompile-w".into())
++        .spawn(move || {
++            prune(&at);
++            for write in queue {
++                let _ = match write {
++                    Write::Blob(key, bytes) => write_whole(&at.join("blobs").join(hex(&key)), &bytes),
++                    Write::Entry(hash, bytes) => write_whole(&entry_path(&at, &hash), &bytes),
++                    Write::Touch(hash) => fs::File::options()
++                        .append(true)
++                        .open(entry_path(&at, &hash))
++                        .and_then(|f| f.set_modified(SystemTime::now())),
++                };
++            }
++        })
++        .ok()?;
++    Some(Store {
++        dir,
++        started: Instant::now(),
++        known,
++        quarantined,
++        seen: Mutex::default(),
++        blobs: Mutex::new(blobs),
++        writes,
++    })
++}
++
++/// Keeps the bytes of the library made under `key`, once.
++pub(crate) fn note_library(key: LibraryKey, bytes: &[u8]) {
++    let Some(store) = store() else { return };
++    if store.blobs.lock().unwrap_or_else(|p| p.into_inner()).insert(key) {
++        let _ = store.writes.send(Write::Blob(key, bytes.to_vec()));
++    }
++}
++
++/// Keeps a create's form and libraries ([`super::decode::precompile_form`]).
++pub(crate) fn note_pipeline(form: &[u8], libraries: &[(u32, LibraryKey)]) {
++    let Some(store) = store() else { return };
++    let mut bytes = Vec::with_capacity(form.len() + 48 + libraries.len() * 36);
++    bytes.extend_from_slice(MAGIC);
++    bytes.extend_from_slice(&(form.len() as u32).to_le_bytes());
++    bytes.extend_from_slice(form);
++    bytes.extend_from_slice(&(libraries.len() as u32).to_le_bytes());
++    for (at, key) in libraries {
++        bytes.extend_from_slice(&at.to_le_bytes());
++        bytes.extend_from_slice(key);
++    }
++    let hash: Hash = Sha256::digest(&bytes).into();
++    if store.quarantined.contains(&hash)
++        || !store.seen.lock().unwrap_or_else(|p| p.into_inner()).insert(hash)
++    {
++        return;
++    }
++    if store.known.contains(&hash) {
++        let _ = store.writes.send(Write::Touch(hash));
++        return;
++    }
++    let ms = store.started.elapsed().as_millis() as u64;
++    bytes.extend_from_slice(&ms.to_le_bytes());
++    let _ = store.writes.send(Write::Entry(hash, bytes));
++}
++
++/// Every entry kept, the first seen first.
++pub(crate) fn entries() -> Vec<Entry> {
++    let Some(store) = store() else { return Vec::new() };
++    let mut out: Vec<Entry> = names(&store.dir.join("entries"))
++        .into_iter()
++        .filter(|h| !store.quarantined.contains(h))
++        .filter_map(|h| parse(h, &fs::read(entry_path(&store.dir, &h)).ok()?))
++        .collect();
++    out.sort_by_key(|e| e.first_seen);
++    out
++}
++
++fn parse(hash: Hash, bytes: &[u8]) -> Option<Entry> {
++    let body = bytes.get(..bytes.len().checked_sub(8)?)?;
++    if body.get(..8)? != MAGIC || <Hash>::from(Sha256::digest(body)) != hash {
++        return None;
++    }
++    let u32_at = |at: usize| Some(u32::from_le_bytes(body.get(at..at + 4)?.try_into().ok()?));
++    let form_len = u32_at(8)? as usize;
++    let form = body.get(12..12 + form_len)?.to_vec();
++    let mut at = 12 + form_len;
++    let count = u32_at(at)? as usize;
++    at += 4;
++    let mut libraries = Vec::with_capacity(count);
++    for _ in 0..count {
++        libraries.push((u32_at(at)?, body.get(at + 4..at + 36)?.try_into().ok()?));
++        at += 36;
++    }
++    if at != body.len() {
++        return None;
++    }
++    let first_seen = u64::from_le_bytes(bytes[body.len()..].try_into().ok()?);
++    Some(Entry { hash, form, libraries, first_seen })
++}
++
++pub(crate) fn blob(key: &LibraryKey) -> Option<Vec<u8>> {
++    fs::read(store()?.dir.join("blobs").join(hex(key))).ok()
++}
++
++/// Marks `hash` as being made, or nothing (`None`) as being made.
++pub(crate) fn making(hash: Option<&Hash>) {
++    let Some(store) = store() else { return };
++    let path = store.dir.join("current");
++    let _ = match hash {
++        Some(hash) => write_whole(&path, hex(hash).as_bytes()),
++        None => fs::remove_file(path),
++    };
++}
++
++pub(crate) fn remove(hash: &Hash) {
++    if let Some(store) = store() {
++        let _ = fs::remove_file(entry_path(&store.dir, hash));
++    }
++}
++
++/// The app's `force` or `stop`, taken.
++pub(crate) fn take_request() -> Option<Request> {
++    let dir = &store()?.dir;
++    if fs::remove_file(dir.join("stop")).is_ok() {
++        return Some(Request::Stop);
++    }
++    fs::remove_file(dir.join("force")).ok().map(|_| Request::Force)
++}
++
++pub(crate) fn progress(state: &str, done: usize, total: usize, skipped: usize) {
++    if let Some(store) = store() {
++        let line = format!("{state} {done} {total} {skipped}\n");
++        let _ = write_whole(&store.dir.join("progress"), line.as_bytes());
++    }
++}
++
++pub(crate) fn prune_now() {
++    if let Some(store) = store() {
++        prune(&store.dir);
++    }
++}
++
++/// Removes blobs no entry names that were not used for a week, then the least recently used
++/// entries while the directory holds more than [`CAP_BYTES`], down to [`KEEP_BYTES`].
++fn prune(dir: &Path) {
++    let mut entries: Vec<(Hash, u64, SystemTime, Vec<LibraryKey>)> = names(&dir.join("entries"))
++        .into_iter()
++        .filter_map(|h| {
++            let path = entry_path(dir, &h);
++            let meta = fs::metadata(&path).ok()?;
++            let Some(entry) = fs::read(&path).ok().and_then(|b| parse(h, &b)) else {
++                let _ = fs::remove_file(&path);
++                return None;
++            };
++            let keys = entry.libraries.iter().map(|(_, k)| *k).collect();
++            Some((h, meta.len(), meta.modified().ok()?, keys))
++        })
++        .collect();
++    let mut blob_sizes: HashMap<LibraryKey, (u64, SystemTime)> = HashMap::new();
++    for key in names(&dir.join("blobs")) {
++        if let Ok(meta) = fs::metadata(dir.join("blobs").join(hex(&key))) {
++            blob_sizes.insert(key, (meta.len(), meta.modified().unwrap_or(SystemTime::UNIX_EPOCH)));
++        }
++    }
++    let mut uses: HashMap<LibraryKey, usize> = HashMap::new();
++    for (_, _, _, keys) in &entries {
++        for key in keys.iter().collect::<HashSet<_>>() {
++            *uses.entry(*key).or_default() += 1;
++        }
++    }
++    let now = SystemTime::now();
++    let mut total: u64 = entries.iter().map(|e| e.1).sum();
++    for (key, (size, modified)) in &blob_sizes {
++        let old = now.duration_since(*modified).is_ok_and(|age| age > UNUSED_BLOB_AGE);
++        if uses.contains_key(key) || !old {
++            total += size;
++        } else {
++            let _ = fs::remove_file(dir.join("blobs").join(hex(key)));
++        }
++    }
++    if total <= CAP_BYTES {
++        return;
++    }
++    entries.sort_by_key(|e| e.2);
++    for (hash, size, _, keys) in entries {
++        if total <= KEEP_BYTES {
++            break;
++        }
++        let _ = fs::remove_file(entry_path(dir, &hash));
++        total -= size;
++        for key in keys.into_iter().collect::<HashSet<_>>() {
++            let left = uses.get_mut(&key).map(|n| {
++                *n -= 1;
++                *n
++            });
++            if left == Some(0) {
++                let _ = fs::remove_file(dir.join("blobs").join(hex(&key)));
++                total -= blob_sizes.get(&key).map_or(0, |b| b.0);
++            }
++        }
++    }
++}
++
++fn entry_path(dir: &Path, hash: &Hash) -> PathBuf {
++    dir.join("entries").join(hex(hash))
++}
++
++fn names(dir: &Path) -> HashSet<Hash> {
++    fs::read_dir(dir)
++        .into_iter()
++        .flatten()
++        .filter_map(|e| unhex(e.ok()?.file_name().to_str()?))
++        .collect()
++}
++
++fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
++    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
++    fs::write(&tmp, bytes)?;
++    fs::rename(&tmp, path)
++}
++
++fn hex(bytes: &[u8]) -> String {
++    bytes.iter().map(|b| format!("{b:02x}")).collect()
++}
++
++fn unhex(text: &str) -> Option<Hash> {
++    let text = text.trim();
++    if text.len() != 64 {
++        return None;
++    }
++    let mut out = [0; 32];
++    for (i, byte) in out.iter_mut().enumerate() {
++        *byte = u8::from_str_radix(text.get(i * 2..i * 2 + 2)?, 16).ok()?;
++    }
++    Some(out)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn an_entry_reads_back_and_its_name_leaves_the_time_out() {
++        let libraries: Vec<(u32, LibraryKey)> = vec![(24, [7; 32]), (32, [9; 32])];
++        let mut body = MAGIC.to_vec();
++        body.extend_from_slice(&3u32.to_le_bytes());
++        body.extend_from_slice(&[1, 2, 3]);
++        body.extend_from_slice(&2u32.to_le_bytes());
++        for (at, key) in &libraries {
++            body.extend_from_slice(&at.to_le_bytes());
++            body.extend_from_slice(key);
++        }
++        let hash: Hash = Sha256::digest(&body).into();
++        let mut bytes = body.clone();
++        bytes.extend_from_slice(&42u64.to_le_bytes());
++        let entry = parse(hash, &bytes).expect("an entry");
++        assert_eq!(entry.form, [1, 2, 3]);
++        assert_eq!(entry.libraries, libraries);
++        assert_eq!(entry.first_seen, 42);
++        bytes[9] ^= 1;
++        assert!(parse(hash, &bytes).is_none());
++    }
++
++    #[test]
++    fn hex_round_trips() {
++        let hash = [0xab; 32];
++        assert_eq!(unhex(&hex(&hash)), Some(hash));
++        assert_eq!(unhex("xyz"), None);
++    }
++
++    #[test]
++    fn the_replay_context_is_the_last_one() {
++        assert_eq!(CONTEXT, 0x00ff_ffff);
++    }
++}
