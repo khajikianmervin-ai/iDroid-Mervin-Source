@@ -453,7 +453,8 @@ const char* g_fwprep = nullptr;
   // Where: the mount point asked for (made, or an empty folder), or /Volumes/NAME, NAME 1, ...
   // All under the list's lock (lock_list). A place is listed (a boot removes it if this is cut
   // short), then taken in the mount table, which makes it read-only (no guest writes into an
-  // empty mount point from then on), and only then does the volume's folder move there:
+  // empty mount point from then on) but not yet seen as mounted (pending: no getfsstat, hdiutil
+  // info or attach of the same image finds it), and only then does the volume's folder move there:
   // rename(2) replaces an empty folder, and refuses one that is not, or anything else. Nothing
   // can fail after the move, so a mount point given is never lost: a failure before it leaves
   // the folder as it was.
@@ -496,14 +497,16 @@ const char* g_fwprep = nullptr;
     // Typed apfs, as every other volume here, whatever the image's file system: with "hfs",
     // LaunchServices refuses its apps ("executable is missing", lsregister -10813: Finder
     // shows them crossed out), and Finder takes no volume whose getattrlist says HFS+.
+    // Reserved (pending): read-only from here, but not seen as mounted until it is there.
     if (trap::add_volume(canonical, from.c_str(), name.c_str(), kVolumeFlags | (browse ? 0 : kDontBrowse), img_guest,
-                         st.st_dev, st.st_ino, size, free) < 0) {
+                         st.st_dev, st.st_ino, size, free, true) < 0) {
       update_list(list, nullptr, target_host, true);
       failure = "too many disk images attached";
       failure_code = d::EBUSY_;
       break;
     }
     if (rename(staging, target_host) == 0) {
+      trap::publish_volume(canonical);
       snprintf(target_guest, sizeof target_guest, "%s", canonical);
       placed = true;
     } else {
@@ -532,9 +535,9 @@ const char* g_fwprep = nullptr;
   char host[path::kMax];
   if (path::resolve(on, false, host) != 0) return d::EINVAL_;
   // All under the list's lock (lock_list): what is mounted at `on`, whether it is busy, its
-  // leaving the mount table and its mount point, and the list changed to match. No attach
+  // leaving its mount point and the mount table, and the list changed to match. No attach
   // takes the mount point in the middle, and nothing opened while this waited for the lock
-  // is missed. Then its files are deleted. Into a hidden folder of /Volumes beside it (the
+  // is missed. Then its files are deleted: in a hidden folder of /Volumes beside it (the
   // guest's root: a system's deletion takes it too), which the next boot removes if this is
   // cut short (the guest powered off).
   int list = lock_list();
@@ -549,28 +552,31 @@ const char* g_fwprep = nullptr;
     logf("ikernel: disk image volume %s busy: not detached", on);
     return d::EBUSY_;
   }
-  if (!trap::remove_volume(on)) {
-    unlock_list(list);
-    return d::EINVAL_;
-  }
+  // Its folder moves away first, while the mount table still makes it read-only: no guest
+  // write or rename lands in it in the meantime to be deleted with it. A folder that cannot
+  // move stays mounted.
   static std::atomic<unsigned> detaches;
   char gone[path::kMax];
   snprintf(gone, sizeof gone, "%s", host);
-  if (char* slash = strrchr(gone, '/')) {
-    snprintf(slash + 1, sizeof gone - static_cast<size_t>(slash + 1 - gone), "%s%d-%u", kDetachPrefix,
-             static_cast<int>(getpid()), detaches.fetch_add(1, std::memory_order_relaxed));
+  char* slash = strrchr(gone, '/');
+  if (!slash) {
+    unlock_list(list);
+    return d::EINVAL_;
   }
+  snprintf(slash + 1, sizeof gone - static_cast<size_t>(slash + 1 - gone), "%s%d-%u", kDetachPrefix,
+           static_cast<int>(getpid()), detaches.fetch_add(1, std::memory_order_relaxed));
+  if (rename(host, gone) != 0) {
+    int e = errno;
+    unlock_list(list);
+    logf("ikernel: disk image volume %s: cannot move it away (%s): not detached", on, strerror(e));
+    return d::EIO_;
+  }
+  trap::remove_volume(on);
   // A record left (the list could not be written) is harmless: a boot removes only a folder
   // that still carries the record's token (kMarkAttr), and this one is gone.
-  if (strcmp(gone, host) != 0 && rename(host, gone) == 0) {
-    update_list(list, nullptr, host, true);
-    unlock_list(list);
-    remove_tree(gone);
-  } else {
-    remove_tree(host);  // in place: no attach takes the mount point until it is gone
-    update_list(list, nullptr, host, true);
-    unlock_list(list);
-  }
+  update_list(list, nullptr, host, true);
+  unlock_list(list);
+  remove_tree(gone);
   logf("ikernel: disk image volume %s detached", on);
   return 0;
 }

@@ -87,6 +87,7 @@ const Mount kMacMounts[] = {
 constexpr int kMaxVolumes = 8;
 struct Volume {
   bool used;
+  bool pending;  // reserved by an attach still moving its folder in: read-only, not yet listed
   char on[diskimage::kMountPointMax], from[diskimage::kSourceMax], name[256];  // mount point, f_mntfromname, the volume's own name
   char image[1024];                    // the image's guest path
   uint32_t flags;
@@ -131,7 +132,7 @@ const Mount* active_mounts(int* count) {
     for (; n < nfixed; ++n) t_mounts[n] = fixed[n];
     shm::Hold h(g_volumes->lock);
     for (const Volume& v : g_volumes->v) {
-      if (!v.used || n >= kMaxMounts || nv >= kMaxVolumes) continue;
+      if (!v.used || v.pending || n >= kMaxMounts || nv >= kMaxVolumes) continue;
       VolumeCopy& c = t_volumes[nv++];
       memcpy(c.on, v.on, sizeof c.on);
       memcpy(c.from, v.from, sizeof c.from);
@@ -900,7 +901,7 @@ void init_ino_cache() {
 }
 
 int add_volume(const char* on, const char* from, const char* name, uint32_t flags, const char* image,
-               uint64_t image_dev, uint64_t image_ino, uint64_t size, uint64_t free) {
+               uint64_t image_dev, uint64_t image_ino, uint64_t size, uint64_t free, bool pending) {
   if (!g_volumes || strlen(on) >= sizeof Volume::on || strlen(from) >= sizeof Volume::from) return -1;
   int32_t fsid = -1;
   {
@@ -920,6 +921,7 @@ int add_volume(const char* on, const char* from, const char* name, uint32_t flag
       v.fsid = 0x1000010 + i;
       v.image_dev = image_dev;
       v.image_ino = image_ino;
+      v.pending = pending;
       v.used = true;
       g_volumes->count.fetch_add(1, std::memory_order_acq_rel);
       fsid = v.fsid;
@@ -928,6 +930,18 @@ int add_volume(const char* on, const char* from, const char* name, uint32_t flag
     if (fsid >= 0) g_volumes->gen.fetch_add(1, std::memory_order_acq_rel);
   }
   return fsid;
+}
+
+bool publish_volume(const char* on) {
+  if (!g_volumes) return false;
+  shm::Hold h(g_volumes->lock);
+  for (Volume& v : g_volumes->v) {
+    if (!v.used || !v.pending || strcmp(v.on, on) != 0) continue;
+    v.pending = false;
+    g_volumes->gen.fetch_add(1, std::memory_order_acq_rel);
+    return true;
+  }
+  return false;
 }
 
 bool remove_volume(const char* on) {
@@ -947,7 +961,7 @@ bool volume_of_image(uint64_t image_dev, uint64_t image_ino, char* on, size_t ca
   if (!g_volumes) return false;
   shm::Hold h(g_volumes->lock);
   for (const Volume& v : g_volumes->v) {
-    if (!v.used || v.image_dev != image_dev || v.image_ino != image_ino) continue;
+    if (!v.used || v.pending || v.image_dev != image_dev || v.image_ino != image_ino) continue;
     snprintf(on, cap, "%s", v.on);
     return true;
   }
@@ -958,7 +972,7 @@ bool is_volume(const char* on) {
   if (!g_volumes) return false;
   shm::Hold h(g_volumes->lock);
   for (const Volume& v : g_volumes->v)
-    if (v.used && strcmp(v.on, on) == 0) return true;
+    if (v.used && !v.pending && strcmp(v.on, on) == 0) return true;
   return false;
 }
 
@@ -967,7 +981,7 @@ int list_volumes(AttachedVolume* out, int cap) {
   int n = 0;
   shm::Hold h(g_volumes->lock);
   for (const Volume& v : g_volumes->v) {
-    if (!v.used || n >= cap) continue;
+    if (!v.used || v.pending || n >= cap) continue;
     AttachedVolume& a = out[n++];
     snprintf(a.on, sizeof a.on, "%s", v.on);
     snprintf(a.image, sizeof a.image, "%s", v.image);

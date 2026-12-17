@@ -15,7 +15,10 @@
 // - an eject checks whether the volume is busy once it holds the list's lock: a file opened
 //   while it waited keeps the volume attached;
 // - an attach that fails leaves the mount point it was given as it was, empty or with a file
-//   written into it (a fake fwprep unpacks the image).
+//   written into it (a fake fwprep unpacks the image); the slot it reserves first is read-only
+//   but seen by no query until the volume is there;
+// - an eject moves the volume's folder away while it is still read-only, and a folder that
+//   cannot move stays mounted, read-only, with its files.
 //   scripts/test-host.sh
 #include <dirent.h>
 #include <fcntl.h>
@@ -37,6 +40,7 @@
 #include <thread>
 #include <vector>
 
+#include "../../kernel/darwin.h"
 #include "../../kernel/diskimage.h"
 #include "../../kernel/path.h"
 #include "../../kernel/proc.h"
@@ -353,6 +357,51 @@ static std::string fake_fwprep(const std::string& top) {
 
 // An attach given an empty mount point that fails (the list cannot be written, the mount table
 // is full) leaves that folder as it was; one that succeeds takes its place, marked and listed.
+// A reserved (pending) slot: read-only, but not mounted for any query until published.
+static void test_pending_slot(const std::string& top) {
+  std::string place = top + "/root/Volumes/Pending";
+  check(trap::add_volume("/Volumes/Pending", "idroid-dmg:P", "P", 0x1, "/Users/u/P.dmg", 7, 77, 1 << 20, 0, true) >= 0,
+        "a slot is reserved");
+  char on[256];
+  std::vector<trap::AttachedVolume> vols(16);
+  int n = trap::list_volumes(vols.data(), 16);
+  bool listed = false;
+  for (int i = 0; i < n; ++i) listed |= strcmp(vols[i].on, "/Volumes/Pending") == 0;
+  check(!trap::is_volume("/Volumes/Pending") && !trap::volume_of_image(7, 77, on, sizeof on) && !listed,
+        "a reserved slot is seen by no query");
+  check(darwin::is_read_only_host_path((place + "/new").c_str()), "a reserved slot's place is read-only");
+  check(trap::publish_volume("/Volumes/Pending") && trap::is_volume("/Volumes/Pending") &&
+            trap::volume_of_image(7, 77, on, sizeof on),
+        "once published, it is mounted");
+  trap::remove_volume("/Volumes/Pending");
+  check(!darwin::is_read_only_host_path((place + "/new").c_str()), "a cancelled slot's place is writable again");
+}
+
+// An eject whose folder cannot move away (its hidden folder's places all taken) leaves it
+// mounted and read-only with its files: nothing is unprotected while it stays.
+static void test_eject_cannot_move(const std::string& top) {
+  std::string volumes = top + "/root/Volumes", vol = volumes + "/Stuck";
+  make_tree(vol);
+  if (trap::add_volume("/Volumes/Stuck", "idroid-dmg:S", "S", 0x1, "/Users/u/S.dmg", 1, 8, 1 << 20, 0) < 0)
+    fatal("add_volume Stuck");
+  std::vector<std::string> blockers;
+  for (int i = 0; i < 1000; ++i) {
+    std::string b = volumes + "/.idroid-detach-" + std::to_string(getpid()) + "-" + std::to_string(i);
+    mkdir(b.c_str(), 0755);
+    put_file(b + "/x", 1);
+    blockers.push_back(b);
+  }
+  int e = diskimage::detach("/Volumes/Stuck", true);
+  check(e == 5 && trap::is_volume("/Volumes/Stuck") && exists(vol + "/readme"),
+        "an eject that cannot move the folder away leaves the volume mounted");
+  check(darwin::is_read_only_host_path((vol + "/readme").c_str()), "and still read-only");
+  for (const std::string& b : blockers) {
+    unlink((b + "/x").c_str());
+    rmdir(b.c_str());
+  }
+  check(diskimage::detach("/Volumes/Stuck", true) == 0 && !exists(vol), "then it ejects");
+}
+
 static void test_attach_mount_point(const std::string& top) {
   std::string root = top + "/root", volumes = root + "/Volumes", mp = volumes + "/MP";
   static std::string fwprep;
@@ -475,6 +524,8 @@ int main() {
   test_list_write_fails(top);
   test_busy_after_lock(top);
   test_attach_mount_point(top);
+  test_pending_slot(top);
+  test_eject_cannot_move(top);
   std::string rm = std::string("rm -rf '") + top + "'";
   if (system(rm.c_str()) != 0) {}
 
