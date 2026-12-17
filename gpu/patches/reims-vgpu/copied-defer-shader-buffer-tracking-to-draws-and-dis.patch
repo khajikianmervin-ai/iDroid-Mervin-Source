@@ -1,0 +1,1128 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: khang <pk.duykhang@gmail.com>
+Date: Thu, 17 Dec 2026 21:06:34 +0700
+Subject: [PATCH] copied: defer shader buffer tracking to draws and dispatches
+
+Defer Used registration for bound copied shader buffers from bind time to draw,
+dispatch, and indirect execution time in render and compute encoders. Filter
+bound slots by the active pipeline masks so overwritten, undrawn, and unused
+copied buffer bindings avoid unnecessary copy_in and merge_back syncs, and skip
+duplicate Used registration across repeated draws or dispatches with unchanged
+bindings.
+
+Upstream-Status: Pending
+Signed-off-by: khang <pk.duykhang@gmail.com>
+---
+ .../src/rt_platform/compute.rs                | 297 +++++++++-
+ .../src/rt_platform/copied.rs                 |   8 +
+ .../src/rt_platform/render.rs                 | 515 ++++++++++++++----
+ 3 files changed, 706 insertions(+), 114 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/compute.rs b/crates/reims-vgpu-vulkan/src/rt_platform/compute.rs
+index b7d002db9af11973c673323f3441304440d6d596..109a9931781d3d5cf0329fd8187b61510489b1f1 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/compute.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/compute.rs
+@@ -94,7 +94,7 @@ use super::diag::{FunctionName, Use};
+ use super::fault::{EncoderKind, EncoderNames, Naming};
+ use super::stage::{StageKey, skipped, unfilled_at_dispatch};
+ use super::unbuilt::{Unbuilt, naming_functions, refuse};
+-use super::{RtObj, RtPlatform};
++use super::{RtBuffer, RtObj, RtPlatform};
+ 
+ /// An index, a length or a size past rt's 32 bits.
+ const WIDE: Stop = Stop::Metal("an index, a length or a size past 32 bits");
+@@ -152,6 +152,84 @@ struct Open {
+     /// What its commands name, for a lost device's lines (`super::fault`'s docs, "The command
+     /// buffers in flight"), which join its command buffer's as it ends or goes.
+     naming: Naming,
++    /// Bound copied buffers per slot (`0..31`) and active pipeline slot masks so `Used` is updated
++    /// only when a dispatch actually consumes them.
++    copied_buffers: CopiedComputeBuffers,
++}
++
++/// Tracks copied buffers bound to compute buffer slots (`0..31`), deferring `Used` registration
++/// until dispatch time, filtering by the active pipeline's used and writable masks, and skipping
++/// duplicate updates across repeated dispatches with unchanged bindings.
++#[derive(Default)]
++struct CopiedComputeBuffers {
++    slots: [Option<RtObj<RtBuffer>>; 31],
++    bound: u32,
++    read_mask: u32,
++    write_mask: u32,
++    noted_reads: u32,
++    noted_writes: u32,
++}
++
++impl CopiedComputeBuffers {
++    fn bind(&mut self, index: u32, buffer: Option<&RtObj<RtBuffer>>) {
++        let Some(slot) = self.slots.get_mut(index as usize) else {
++            return;
++        };
++        let bit = 1u32 << index;
++        let Some(buffer) = buffer.filter(|b| b.copied().is_some()) else {
++            *slot = None;
++            self.bound &= !bit;
++            self.noted_reads &= !bit;
++            self.noted_writes &= !bit;
++            return;
++        };
++        if slot.as_ref().is_none_or(|old| old.id() != buffer.id()) {
++            *slot = Some(buffer.clone_ref());
++            self.bound |= bit;
++            self.noted_reads &= !bit;
++            self.noted_writes &= !bit;
++        }
++    }
++
++    fn set_pipeline(&mut self, state: Option<&rt::ComputePipelineState>) {
++        match state {
++            Some(state) => {
++                let (used, writable) = state.buffer_masks();
++                self.read_mask = used;
++                self.write_mask = writable;
++            }
++            None => {
++                self.read_mask = 0;
++                self.write_mask = 0;
++            }
++        }
++    }
++
++    fn note_dispatch(&mut self, used: &Used) {
++        let mut writes = self.bound & self.write_mask & !self.noted_writes;
++        if writes != 0 {
++            self.noted_writes |= writes;
++            self.noted_reads |= writes;
++            while writes != 0 {
++                let index = writes.trailing_zeros() as usize;
++                writes &= writes - 1;
++                if let Some(Some(buffer)) = self.slots.get(index) {
++                    used.buffer(buffer);
++                }
++            }
++        }
++        let mut reads = self.bound & self.read_mask & !self.noted_reads;
++        if reads != 0 {
++            self.noted_reads |= reads;
++            while reads != 0 {
++                let index = reads.trailing_zeros() as usize;
++                reads &= reads - 1;
++                if let Some(Some(buffer)) = self.slots.get(index) {
++                    used.buffer_read(buffer);
++                }
++            }
++        }
++    }
+ }
+ 
+ impl RtComputeEncoder {
+@@ -171,6 +249,7 @@ impl RtComputeEncoder {
+                 pipeline: None,
+                 kernel: None,
+                 naming: Naming::new(kept.encoded(), names),
++                copied_buffers: CopiedComputeBuffers::default(),
+             }),
+             mark,
+             kept,
+@@ -199,6 +278,7 @@ impl RtComputeEncoder {
+             rt: encoder,
+             pipeline,
+             kernel,
++            copied_buffers,
+             ..
+         } = open;
+         let Some(e) = encoder.as_mut() else {
+@@ -284,8 +364,9 @@ impl RtComputeEncoder {
+                 let at = slots(range, &[buffers.len(), offsets.len(), strides.len()])?;
+                 let binds = buffers.iter().zip(offsets).zip(strides).zip(at);
+                 for (((buffer, &offset), &stride), index) in binds {
+-                    let buffer = buffer.map(|b| b.rt());
+-                    e.set_buffer_with_attribute_stride(buffer, offset, stride, index)?;
++                    let rt_buf = buffer.map(|b| b.rt());
++                    e.set_buffer_with_attribute_stride(rt_buf, offset, stride, index)?;
++                    copied_buffers.bind(index, *buffer);
+                 }
+             }
+             ComputeCmd::SetBuffers {
+@@ -296,17 +377,20 @@ impl RtComputeEncoder {
+                 let at = slots(range, &[buffers.len(), offsets.len()])?;
+                 for ((buffer, &offset), index) in buffers.iter().zip(offsets).zip(at) {
+                     e.set_buffer(buffer.map(|b| b.rt()), offset, index)?;
++                    copied_buffers.bind(index, *buffer);
+                 }
+             }
+             ComputeCmd::SetComputePipelineState { state } => {
+                 let Some(state) = state else {
+                     *pipeline = None;
+                     *kernel = None;
++                    copied_buffers.set_pipeline(None);
+                     return Ok(());
+                 };
+                 e.set_compute_pipeline_state(state.rt())?;
+                 let id = state.id();
+                 if *pipeline != Some(id) {
++                    copied_buffers.set_pipeline(Some(state.rt()));
+                     self.kept.keep(id, || Box::new(state.clone_ref()));
+                     *pipeline = Some(id);
+                     *kernel = state.kernel().cloned();
+@@ -374,7 +458,9 @@ impl RtComputeEncoder {
+                 buffer_index,
+             } => {
+                 let table = function_table.map(|t| t.rt());
+-                e.set_visible_function_table(table, small(buffer_index)?)?;
++                let index = small(buffer_index)?;
++                e.set_visible_function_table(table, index)?;
++                copied_buffers.bind(index, None);
+             }
+             ComputeCmd::SetVisibleFunctionTables {
+                 function_tables,
+@@ -383,6 +469,7 @@ impl RtComputeEncoder {
+                 let at = slots(range, &[function_tables.len()])?;
+                 for (table, index) in function_tables.iter().zip(at) {
+                     e.set_visible_function_table(table.map(|t| t.rt()), index)?;
++                    copied_buffers.bind(index, None);
+                 }
+             }
+             ComputeCmd::UpdateFence { fence } => e.update_fence(fence)?,
+@@ -515,10 +602,6 @@ fn note_copies(used: &Used, cmd: &ComputeCmd<'_, RtPlatform>) {
+             indirect_buffer: buffer,
+             ..
+         } => used.buffer_read(buffer),
+-        ComputeCmd::SetBuffers { buffers, .. }
+-        | ComputeCmd::SetBuffersAttributeStrides { buffers, .. } => {
+-            buffers.iter().flatten().for_each(|b| used.buffer(b));
+-        }
+         ComputeCmd::UseHeaps { heaps } => heaps.iter().flatten().for_each(|h| used.heap(h)),
+         ComputeCmd::UseResources { resources, usage } => {
+             resources
+@@ -579,6 +662,9 @@ impl RtObj<RtComputeEncoder> {
+             note_names(names, &cmd);
+         }
+         let stopped = self.command(&mut open, cmd).err();
++        if stopped.is_none() && dispatch && super::copied::any() {
++            open.copied_buffers.note_dispatch(self.kept.copies());
++        }
+         let functions = match (&stopped, &open.kernel) {
+             (Some(Stop::Rt(_) | Stop::Unbuilt(_)), Some(kernel)) if dispatch => {
+                 vec![("kernel", kernel.clone())]
+@@ -1557,4 +1643,199 @@ mod tests {
+         let in_heap = barriers_between(&placed(0), &placed(0x100));
+         assert_eq!(in_heap, apart + 1);
+     }
++
++    /// Allocates a page-aligned host buffer imported as a `Kind::Merges` copied `RtBuffer`.
++    fn make_copied_compute_buffer(
++        device: &RtObj<crate::rt_platform::RtDevice>,
++        min_bytes: usize,
++    ) -> Result<(RtObj<RtBuffer>, *mut u8), &'static str> {
++        use crate::core::host::HostPtr;
++        use crate::core::num::ToUsize as _;
++        use std::alloc::{Layout, alloc_zeroed, dealloc};
++        use std::ptr::NonNull;
++
++        let page = device.facts().page_size.to_usize().max(4096);
++        let len = min_bytes.max(page);
++        let layout = Layout::from_size_align(len, page).map_err(|_| "buffer layout")?;
++        // SAFETY: `len` is nonzero and `page`-aligned.
++        let raw_ptr = unsafe { alloc_zeroed(layout) };
++        let non_null = NonNull::new(raw_ptr).ok_or("buffer allocation")?;
++        let memory = HostPtr::from_ptr(raw_ptr);
++        let release = Box::new(move || {
++            // SAFETY: `memory` came from `alloc_zeroed(layout)` and is freed once when the copy
++            // drops.
++            unsafe { dealloc(memory.as_ptr(), layout) }
++        });
++        // SAFETY: `raw_ptr` stays mapped and writable until `release` runs after the copy drops.
++        let block = unsafe {
++            super::super::copied::import(
++                device.rt(),
++                (non_null, len as u64),
++                super::super::copied::Kind::Merges,
++                release,
++            )
++        }
++        .map_err(|_| "copied import failed")?;
++        let _fresh = super::super::copied::Fresh(block.id);
++        let rt_buf = device
++            .rt()
++            .new_buffer(block.id, 0, len as u64, None)
++            .map_err(|_| "rt new_buffer failed")?;
++        let copied_arc = super::super::copied::of(block.id).ok_or("no copied record")?;
++        let buffer = super::super::buffer::buffer_of(
++            device,
++            rt_buf,
++            0,
++            (false, Some(copied_arc), None),
++            None,
++        );
++        Ok((buffer, raw_ptr))
++    }
++
++    /// Compute buffer binds defer `Used` registration until dispatch, filter by the kernel's
++    /// used and writable slot masks, skip overwritten/unused slots, and skip `merge_back` for
++    /// read-only compute inputs on Vulkan.
++    #[test]
++    fn copied_compute_buffers_defer_and_skip_unused_and_overwritten_slots_on_vulkan()
++    -> Result<(), &'static str> {
++        let platform = RtPlatform::new();
++        let device = platform.system_default_device().ok_or("no Vulkan device")?;
++        let queue = device.new_command_queue().ok_or("no command queue")?;
++        let on = OnFault::Return;
++
++        let library = device
++            .new_library(ADD)
++            .map_err(|_| "library raised")?
++            .map_err(|_| "library failed")?
++            .ok_or("no library")?;
++        let function = library
++            .new_function(on, "add_one")
++            .map_err(|_| "function raised")?
++            .ok_or("no function")?;
++        let add = device
++            .new_compute_pipeline_state_for_function(Some(&function))
++            .map_err(|_| "pipeline failed")?
++            .ok_or("no compute state")?;
++        assert_eq!(add.rt().buffer_masks(), (0b11, 0b01));
++
++        // 1. Unit-level tracker check: overwritten slot, read-only input, writable output, and
++        //    unused slot.
++        let (unit_over, _) = make_copied_compute_buffer(&device, 4096)?;
++        let (unit_out, _) = make_copied_compute_buffer(&device, 4096)?;
++        let (unit_in, _) = make_copied_compute_buffer(&device, 4096)?;
++        let (unit_unused, _) = make_copied_compute_buffer(&device, 4096)?;
++        let used = Used::default();
++        let mut tracked = CopiedComputeBuffers::default();
++        tracked.bind(0, Some(&unit_over));
++        tracked.bind(0, Some(&unit_out));
++        tracked.bind(1, Some(&unit_in));
++        tracked.bind(2, Some(&unit_unused));
++        assert_eq!(used.recorded_state(&unit_over), None);
++        assert_eq!(used.recorded_state(&unit_out), None);
++        tracked.set_pipeline(Some(add.rt()));
++        tracked.note_dispatch(&used);
++        tracked.note_dispatch(&used);
++        assert_eq!(used.recorded_state(&unit_over), None);
++        assert_eq!(used.recorded_state(&unit_out), Some((false, true)));
++        assert_eq!(used.recorded_state(&unit_in), Some((true, false)));
++        assert_eq!(used.recorded_state(&unit_unused), None);
++
++        // 2. End-to-end Vulkan dispatch check: GPU writes into copied writable slot 0 (`out`),
++        //    reads copied read-only slot 1 (`input`), and skips overwritten/unused slots.
++        let (overwritten, over_host) = make_copied_compute_buffer(&device, 4096)?;
++        let (out, out_host) = make_copied_compute_buffer(&device, 4096)?;
++        let (input, in_host) = make_copied_compute_buffer(&device, 4096)?;
++        let (unused, unused_host) = make_copied_compute_buffer(&device, 4096)?;
++        let in_words: [u32; 4] = [10, 20, 30, 40];
++        // SAFETY: host pointers hold >= 16 writable bytes.
++        unsafe {
++            over_host.copy_from_nonoverlapping(0xdead_0001u32.to_le_bytes().as_ptr(), 4);
++            unused_host.copy_from_nonoverlapping(0xdead_0002u32.to_le_bytes().as_ptr(), 4);
++            in_host.copy_from_nonoverlapping(in_words.as_ptr().cast::<u8>(), 16);
++        }
++        let status = run(
++            &queue,
++            None,
++            vec![
++                ComputeCmd::SetComputePipelineState { state: Some(&add) },
++                ComputeCmd::SetBuffers {
++                    buffers: &[Some(&overwritten)],
++                    offsets: &[0],
++                    range: NsRange::new(0, 1),
++                },
++                ComputeCmd::SetBuffers {
++                    buffers: &[Some(&out), Some(&input), Some(&unused)],
++                    offsets: &[0, 0, 0],
++                    range: NsRange::new(0, 3),
++                },
++                ComputeCmd::DispatchThreads {
++                    threads_per_grid: MtlSize::new(4, 1, 1),
++                    threads_per_threadgroup: MtlSize::new(4, 1, 1),
++                },
++            ],
++        );
++        assert_eq!(status, CommandBufferStatus::COMPLETED);
++        let mut out_words = [0u32; 4];
++        // SAFETY: `out_host` is live and holds at least 16 bytes after completion merge_back.
++        unsafe {
++            out_words
++                .as_mut_ptr()
++                .cast::<u8>()
++                .copy_from_nonoverlapping(out_host, 16);
++        }
++        assert_eq!(
++            out_words,
++            [11, 21, 31, 41],
++            "writable copied compute slot must merge GPU shader writes back to host memory"
++        );
++
++        let mut got = [0u8; 4];
++        // SAFETY: `overwritten` and `unused` are live with >= 4 bytes in `contents()`.
++        unsafe {
++            got.as_mut_ptr()
++                .copy_from_nonoverlapping(overwritten.contents().as_ptr::<u8>(), 4);
++            assert_eq!(got, [0; 4], "overwritten compute slot must skip copy_in");
++            got.as_mut_ptr()
++                .copy_from_nonoverlapping(unused.contents().as_ptr::<u8>(), 4);
++            assert_eq!(got, [0; 4], "unused compute slot must skip copy_in");
++        }
++
++        // Mutate the copy of read-only slot 1 and verify another read-only dispatch does not
++        // merge that GPU-side byte back to host memory.
++        super::super::copied::before_cpu_write_of_buffer(&input);
++        let gpu_sentinel = 0x5566_7788u32.to_le_bytes();
++        // SAFETY: `input` is idle and mapped.
++        unsafe {
++            input
++                .contents()
++                .as_ptr::<u8>()
++                .copy_from_nonoverlapping(gpu_sentinel.as_ptr(), 4);
++        }
++        let status2 = run(
++            &queue,
++            None,
++            vec![
++                ComputeCmd::SetComputePipelineState { state: Some(&add) },
++                ComputeCmd::SetBuffers {
++                    buffers: &[Some(&out), Some(&input)],
++                    offsets: &[0, 0],
++                    range: NsRange::new(0, 2),
++                },
++                ComputeCmd::DispatchThreads {
++                    threads_per_grid: MtlSize::new(4, 1, 1),
++                    threads_per_threadgroup: MtlSize::new(4, 1, 1),
++                },
++            ],
++        );
++        assert_eq!(status2, CommandBufferStatus::COMPLETED);
++        let mut seen_host = [0u8; 4];
++        // SAFETY: `in_host` is live and readable.
++        unsafe { seen_host.as_mut_ptr().copy_from_nonoverlapping(in_host, 4) };
++        assert_eq!(
++            seen_host,
++            10u32.to_le_bytes(),
++            "read-only compute buffer must skip merge_back"
++        );
++        Ok(())
++    }
+ }
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+index 442f06152b9d545025296b9c45ed9b0b55cb4a07..21b83dbd338aefc187804e896c74d043d64ed4b0 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+@@ -1281,6 +1281,14 @@ impl Used {
+     pub(super) fn take(&self) -> Vec<CopyUse> {
+         std::mem::take(&mut *self.0.lock())
+     }
++
++    #[cfg(test)]
++    pub(super) fn recorded_state(&self, buffer: &super::RtBuffer) -> Option<(bool, bool)> {
++        let copied = buffer.copied()?;
++        let guard = self.0.lock();
++        let entry = guard.iter().find(|u| Arc::ptr_eq(&u.copied, copied))?;
++        Some((!entry.reads.is_empty(), !entry.writes.is_empty()))
++    }
+ }
+ 
+ /// Demotes each copy's `writes` to read-only where `rt` proved this command buffer never writes
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/render.rs b/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
+index 4a100cdbd4672982c92783370a7ad64f96bab5e6..ac7e99b26241ea69c5335ec7fc42941a21e7fac7 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
+@@ -190,64 +190,144 @@ struct Open {
+     /// What its pass and commands name, for a lost device's lines (`super::fault`'s docs, "The
+     /// command buffers in flight"), which join its command buffer's as it ends or goes.
+     naming: Naming,
+-    /// Currently bound copied buffers per stage (`0..31`) and the active pipeline's writable
+-    /// buffer slot masks, so read-only shader buffers avoid unnecessary `merge_back` syncs.
++    /// Currently bound copied buffers per stage (`0..31`), the active pipeline's used and
++    /// writable slot masks, and which bound slots have already been recorded into `Used`.
+     copied_buffers: CopiedBuffers,
+ }
+ 
+-/// Tracks copied buffers bound to vertex/fragment buffer slots (`0..31`) so draws only mark
+-/// slots writable when the active render pipeline can actually write them.
++/// Tracks copied buffers bound to vertex/fragment buffer slots (`0..31`) so `Used` registration is
++/// deferred until a draw or indirect execution actually consumes them, skipping overwritten,
++/// undrawn, and unused pipeline slots as well as repeated draws with unchanged bindings.
+ #[derive(Default)]
+ struct CopiedBuffers {
+     vertex: [Option<RtObj<RtBuffer>>; 31],
+     fragment: [Option<RtObj<RtBuffer>>; 31],
++    bound: (u32, u32),
++    read_masks: (u32, u32),
+     write_masks: (u32, u32),
++    noted_reads: (u32, u32),
++    noted_writes: (u32, u32),
+ }
+ 
+ impl CopiedBuffers {
+-    /// Record each bind as rt accepts it. A refused bind leaves the previous
+-    /// buffer in the slot, including when a multi-buffer bind stops part way.
+-    fn bind(
++    /// Records a single slot bind after rt accepts it, clearing any cached `Used` marks when the
++    /// slot's buffer identity changes. A refused bind leaves the previous buffer in the slot,
++    /// including when a multi-buffer bind stops part way.
++    fn bind_slot(
+         slots: &mut [Option<RtObj<RtBuffer>>; 31],
++        bound: &mut u32,
++        noted_reads: &mut u32,
++        noted_writes: &mut u32,
+         index: u32,
+         buffer: Option<&RtObj<RtBuffer>>,
+-        used: &Used,
+     ) {
+         let Some(slot) = slots.get_mut(index as usize) else {
+             return;
+         };
++        let bit = 1u32 << index;
+         let Some(buffer) = buffer.filter(|b| b.copied().is_some()) else {
+             *slot = None;
++            *bound &= !bit;
++            *noted_reads &= !bit;
++            *noted_writes &= !bit;
+             return;
+         };
+-        // A batch can change the offset on every draw. Its first bind already
+-        // covered the whole buffer, including the bytes preceding the offset.
+         if slot.as_ref().is_none_or(|old| old.id() != buffer.id()) {
+-            used.buffer_read(buffer);
+             *slot = Some(buffer.clone_ref());
++            *bound |= bit;
++            *noted_reads &= !bit;
++            *noted_writes &= !bit;
+         }
+     }
+ 
+-    fn note_draw_writes(&self, used: &Used) {
+-        for (slots, mut mask) in [
+-            (&self.vertex, self.write_masks.0),
+-            (&self.fragment, self.write_masks.1),
+-        ] {
+-            while mask != 0 {
+-                let index = mask.trailing_zeros() as usize;
+-                mask &= mask - 1;
+-                if let Some(Some(buffer)) = slots.get(index) {
+-                    used.buffer(buffer);
+-                }
++    fn bind_vertex(&mut self, index: u32, buffer: Option<&RtObj<RtBuffer>>) {
++        Self::bind_slot(
++            &mut self.vertex,
++            &mut self.bound.0,
++            &mut self.noted_reads.0,
++            &mut self.noted_writes.0,
++            index,
++            buffer,
++        );
++    }
++
++    fn bind_fragment(&mut self, index: u32, buffer: Option<&RtObj<RtBuffer>>) {
++        Self::bind_slot(
++            &mut self.fragment,
++            &mut self.bound.1,
++            &mut self.noted_reads.1,
++            &mut self.noted_writes.1,
++            index,
++            buffer,
++        );
++    }
++
++    fn set_pipeline(&mut self, state: Option<&rt::RenderPipelineState>) {
++        match state {
++            Some(state) => {
++                self.read_masks = state.used_buffer_masks();
++                self.write_masks = state.writable_buffer_masks();
++            }
++            None => {
++                self.read_masks = (0, 0);
++                self.write_masks = (0, 0);
+             }
+         }
+     }
+ 
+-    /// Conservatively marks all currently bound copied buffers writable (e.g. for indirect
+-    /// command buffer executions that may switch pipelines internally).
+-    fn note_all_writes(&self, used: &Used) {
+-        for b in self.vertex.iter().chain(self.fragment.iter()).flatten() {
+-            used.buffer(b);
++    fn note_draw(&mut self, used: &Used) {
++        self.note_masks(used, self.read_masks, self.write_masks);
++    }
++
++    /// Conservatively marks all currently bound copied buffers read and writable (e.g. for
++    /// indirect command buffer executions that may access any bound slot).
++    fn note_all(&mut self, used: &Used) {
++        self.note_masks(used, (u32::MAX, u32::MAX), (u32::MAX, u32::MAX));
++    }
++
++    fn note_masks(&mut self, used: &Used, read_masks: (u32, u32), write_masks: (u32, u32)) {
++        let stages = [
++            (
++                &self.vertex,
++                self.bound.0,
++                read_masks.0,
++                write_masks.0,
++                &mut self.noted_reads.0,
++                &mut self.noted_writes.0,
++            ),
++            (
++                &self.fragment,
++                self.bound.1,
++                read_masks.1,
++                write_masks.1,
++                &mut self.noted_reads.1,
++                &mut self.noted_writes.1,
++            ),
++        ];
++        for (slots, bound, r_mask, w_mask, noted_r, noted_w) in stages {
++            let mut writes = bound & w_mask & !*noted_w;
++            if writes != 0 {
++                *noted_w |= writes;
++                *noted_r |= writes;
++                while writes != 0 {
++                    let index = writes.trailing_zeros() as usize;
++                    writes &= writes - 1;
++                    if let Some(Some(buffer)) = slots.get(index) {
++                        used.buffer(buffer);
++                    }
++                }
++            }
++            let mut reads = bound & r_mask & !*noted_r;
++            if reads != 0 {
++                *noted_r |= reads;
++                while reads != 0 {
++                    let index = reads.trailing_zeros() as usize;
++                    reads &= reads - 1;
++                    if let Some(Some(buffer)) = slots.get(index) {
++                        used.buffer_read(buffer);
++                    }
++                }
++            }
+         }
+     }
+ }
+@@ -742,15 +822,14 @@ impl RtRenderEncoder {
+             RenderCmd::SetRenderPipelineState { pipeline_state } => {
+                 let Some(state) = pipeline_state else {
+                     *pipeline = None;
+-                    copied_buffers.write_masks = (0, 0);
++                    copied_buffers.set_pipeline(None);
+                     seen.state = None;
+                     return Ok(());
+                 };
+                 e.set_render_pipeline_state(state.rt())?;
+                 let id = state.id();
+                 if *pipeline != Some(id) {
+-                    // The first copied buffer may be created after the pipeline was set.
+-                    copied_buffers.write_masks = state.rt().writable_buffer_masks();
++                    copied_buffers.set_pipeline(Some(state.rt()));
+                     self.kept.keep(id, || Box::new(state.clone_ref()));
+                     *pipeline = Some(id);
+                     seen.state = Some(state.clone_ref());
+@@ -784,12 +863,7 @@ impl RtRenderEncoder {
+             } => {
+                 let index = small(index)?;
+                 e.set_vertex_buffer(buffer.map(|b| b.rt()), offset, index)?;
+-                CopiedBuffers::bind(
+-                    &mut copied_buffers.vertex,
+-                    index,
+-                    buffer,
+-                    self.kept.copies(),
+-                );
++                copied_buffers.bind_vertex(index, buffer);
+             }
+             RenderCmd::SetFragmentBuffer {
+                 buffer,
+@@ -798,12 +872,7 @@ impl RtRenderEncoder {
+             } => {
+                 let index = small(index)?;
+                 e.set_fragment_buffer(buffer.map(|b| b.rt()), offset, index)?;
+-                CopiedBuffers::bind(
+-                    &mut copied_buffers.fragment,
+-                    index,
+-                    buffer,
+-                    self.kept.copies(),
+-                );
++                copied_buffers.bind_fragment(index, buffer);
+             }
+             RenderCmd::SetVertexBufferOffset { offset, index } => {
+                 e.set_vertex_buffer_offset(offset, small(index)?)?;
+@@ -824,12 +893,7 @@ impl RtRenderEncoder {
+                 let at = slots(range, &[buffers.len(), offsets.len()])?;
+                 for ((buffer, &offset), index) in buffers.iter().zip(offsets).zip(at) {
+                     e.set_vertex_buffer(buffer.map(|b| b.rt()), offset, index)?;
+-                    CopiedBuffers::bind(
+-                        &mut copied_buffers.vertex,
+-                        index,
+-                        *buffer,
+-                        self.kept.copies(),
+-                    );
++                    copied_buffers.bind_vertex(index, *buffer);
+                 }
+             }
+             RenderCmd::SetVertexBuffersAttributeStrides {
+@@ -847,12 +911,7 @@ impl RtRenderEncoder {
+                         stride,
+                         index,
+                     )?;
+-                    CopiedBuffers::bind(
+-                        &mut copied_buffers.vertex,
+-                        index,
+-                        *buffer,
+-                        self.kept.copies(),
+-                    );
++                    copied_buffers.bind_vertex(index, *buffer);
+                 }
+             }
+             RenderCmd::SetFragmentBuffers {
+@@ -863,12 +922,7 @@ impl RtRenderEncoder {
+                 let at = slots(range, &[buffers.len(), offsets.len()])?;
+                 for ((buffer, &offset), index) in buffers.iter().zip(offsets).zip(at) {
+                     e.set_fragment_buffer(buffer.map(|b| b.rt()), offset, index)?;
+-                    CopiedBuffers::bind(
+-                        &mut copied_buffers.fragment,
+-                        index,
+-                        *buffer,
+-                        self.kept.copies(),
+-                    );
++                    copied_buffers.bind_fragment(index, *buffer);
+                 }
+             }
+             RenderCmd::SetFragmentTexture { texture, index } => {
+@@ -1213,64 +1267,82 @@ fn scissor(r: MtlScissorRect) -> rt::ScissorRect {
+     }
+ }
+ 
++/// What bound copied buffer slots a `RenderCmd` exercises if accepted by `rt`.
++#[derive(Clone, Copy)]
++enum CopySlotNote {
++    None,
++    Draw,
++    All,
++}
++
+ /// A shader binding reads the entire buffer, including bytes below its offset.
+-/// A draw adds writes for the active pipeline's writable slots. Indirect command
+-/// buffers can change pipelines, so all their bound slots may be written. The
+-/// index, indirect and tessellation factor buffers are only read. Texture
+-/// bindings go through [`Kept::used`], pass attachments through
+-/// [`super::PassFields::note_copies`].
+-fn note_copies(copied_buffers: &CopiedBuffers, used: &Used, cmd: &RenderCmd<'_, RtPlatform>) {
+-    if !super::copied::any() {
+-        return;
+-    }
+-    match cmd {
++/// Notes non-slot copies `cmd` uses in `used` ([`Used`]): index, indirect, patch and tessellation
++/// buffers, plus declared heaps and resources, and returns which bound shader buffer slots must
++/// be marked once `rt` accepts `cmd`. Texture bindings go through [`Kept::used`], pass
++/// attachments through [`super::PassFields::note_copies`].
++fn note_copies(used: &Used, cmd: &RenderCmd<'_, RtPlatform>) -> CopySlotNote {
++    let any = super::copied::any();
++    let slot_note = match cmd {
+         RenderCmd::DrawIndexedPatchesIndirect {
+             patch_index_buffer,
+             control_point_index_buffer,
+             indirect_buffer,
+             ..
+         } => {
+-            patch_index_buffer.iter().for_each(|b| used.buffer_read(b));
+-            used.buffer_read(control_point_index_buffer);
+-            used.buffer_read(indirect_buffer);
+-            copied_buffers.note_draw_writes(used);
++            if any {
++                patch_index_buffer.iter().for_each(|b| used.buffer_read(b));
++                used.buffer_read(control_point_index_buffer);
++                used.buffer_read(indirect_buffer);
++            }
++            CopySlotNote::Draw
+         }
+         RenderCmd::DrawIndexedPatches {
+             patch_index_buffer,
+             control_point_index_buffer,
+             ..
+         } => {
+-            patch_index_buffer.iter().for_each(|b| used.buffer_read(b));
+-            used.buffer_read(control_point_index_buffer);
+-            copied_buffers.note_draw_writes(used);
++            if any {
++                patch_index_buffer.iter().for_each(|b| used.buffer_read(b));
++                used.buffer_read(control_point_index_buffer);
++            }
++            CopySlotNote::Draw
+         }
+         RenderCmd::DrawIndexedPrimitivesIndirect {
+             index_buffer,
+             indirect_buffer,
+             ..
+         } => {
+-            used.buffer_read(index_buffer);
+-            used.buffer_read(indirect_buffer);
+-            copied_buffers.note_draw_writes(used);
++            if any {
++                used.buffer_read(index_buffer);
++                used.buffer_read(indirect_buffer);
++            }
++            CopySlotNote::Draw
+         }
+         RenderCmd::DrawPatchesIndirect {
+             patch_index_buffer,
+             indirect_buffer,
+             ..
+         } => {
+-            patch_index_buffer.iter().for_each(|b| used.buffer_read(b));
+-            used.buffer_read(indirect_buffer);
+-            copied_buffers.note_draw_writes(used);
++            if any {
++                patch_index_buffer.iter().for_each(|b| used.buffer_read(b));
++                used.buffer_read(indirect_buffer);
++            }
++            CopySlotNote::Draw
+         }
+         RenderCmd::DrawPatches {
+             patch_index_buffer: buffer,
+             ..
+         } => {
+-            buffer.iter().for_each(|b| used.buffer_read(b));
+-            copied_buffers.note_draw_writes(used);
++            if any {
++                buffer.iter().for_each(|b| used.buffer_read(b));
++            }
++            CopySlotNote::Draw
+         }
+         RenderCmd::SetTessellationFactorBuffer { buffer, .. } => {
+-            buffer.iter().for_each(|b| used.buffer_read(b));
++            if any {
++                buffer.iter().for_each(|b| used.buffer_read(b));
++            }
++            CopySlotNote::None
+         }
+         RenderCmd::DrawIndexedPrimitives {
+             index_buffer: buffer,
+@@ -1288,41 +1360,48 @@ fn note_copies(copied_buffers: &CopiedBuffers, used: &Used, cmd: &RenderCmd<'_,
+             indirect_buffer: buffer,
+             ..
+         } => {
+-            used.buffer_read(buffer);
+-            copied_buffers.note_draw_writes(used);
++            if any {
++                used.buffer_read(buffer);
++            }
++            CopySlotNote::Draw
+         }
+         RenderCmd::ExecuteCommandsIndirect {
+             indirect_range_buffer: buffer,
+             ..
+         } => {
+-            used.buffer_read(buffer);
+-            copied_buffers.note_all_writes(used);
+-        }
+-        RenderCmd::ExecuteCommandsInBuffer { .. } => {
+-            copied_buffers.note_all_writes(used);
++            if any {
++                used.buffer_read(buffer);
++            }
++            CopySlotNote::All
+         }
++        RenderCmd::ExecuteCommandsInBuffer { .. } => CopySlotNote::All,
+         RenderCmd::DrawPrimitives { .. }
+         | RenderCmd::DrawPrimitivesInstances { .. }
+         | RenderCmd::DrawPrimitivesBase { .. }
+         | RenderCmd::DrawMeshThreadgroups { .. }
+         | RenderCmd::DrawMeshThreadgroupsIndirect { .. }
+-        | RenderCmd::DrawMeshThreads { .. } => {
+-            copied_buffers.note_draw_writes(used);
+-        }
++        | RenderCmd::DrawMeshThreads { .. } => CopySlotNote::Draw,
+         RenderCmd::UseHeaps { heaps } | RenderCmd::UseHeapsStages { heaps, .. } => {
+-            heaps.iter().flatten().for_each(|h| used.heap(h));
++            if any {
++                heaps.iter().flatten().for_each(|h| used.heap(h));
++            }
++            CopySlotNote::None
+         }
+         RenderCmd::UseResources { resources, usage }
+         | RenderCmd::UseResourcesStages {
+             resources, usage, ..
+         } => {
+-            resources
+-                .iter()
+-                .flatten()
+-                .for_each(|r| used.resource(r, *usage));
++            if any {
++                resources
++                    .iter()
++                    .flatten()
++                    .for_each(|r| used.resource(r, *usage));
++            }
++            CopySlotNote::None
+         }
+-        _ => {}
+-    }
++        _ => CopySlotNote::None,
++    };
++    if any { slot_note } else { CopySlotNote::None }
+ }
+ 
+ /// Notes in `names` what `cmd` names (`super::fault`'s docs, "The command buffers in flight"): the
+@@ -1424,8 +1503,7 @@ impl RtObj<RtRenderEncoder> {
+                     .set_vertex_buffer(buffer, draw.offset, index)
+                     .map_err(Stop::from)?;
+                 if has_copies {
+-                    CopiedBuffers::bind(&mut copied_buffers.vertex, index, draw.buffer, used);
+-                    copied_buffers.note_draw_writes(used);
++                    copied_buffers.bind_vertex(index, draw.buffer);
+                 }
+                 Ok(())
+             });
+@@ -1456,6 +1534,9 @@ impl RtObj<RtRenderEncoder> {
+                 // The draw was refused: so is the run, whatever the rest answer.
+                 return Some(encode_each(self, on, &draws[i + 1..]).map(|_| Encoded::REFUSED));
+             }
++            if has_copies {
++                copied_buffers.note_draw(used);
++            }
+         }
+         Some(Ok(Encoded::RECORDED))
+     }
+@@ -1472,12 +1553,19 @@ impl RenderEncoder<RtPlatform> for RtObj<RtRenderEncoder> {
+             let ending = matches!(cmd, RenderCmd::EndEncoding);
+             let held = self.open.lock();
+             let mut open = held.borrow_mut();
+-            note_copies(&open.copied_buffers, self.kept.copies(), &cmd);
++            let slot_note = note_copies(self.kept.copies(), &cmd);
+             if let Some(names) = open.naming.names() {
+                 note_names(names, &cmd);
+             }
+             let refused = (self.command(&mut open, cmd).err())
+                 .map(|stop| (self.refusal(&open.seen, &cmd, &stop), stop));
++            if refused.is_none() {
++                match slot_note {
++                    CopySlotNote::None => {}
++                    CopySlotNote::Draw => open.copied_buffers.note_draw(self.kept.copies()),
++                    CopySlotNote::All => open.copied_buffers.note_all(self.kept.copies()),
++                }
++            }
+             if ending && let Some(e) = open.rt.take() {
+                 e.end_encoding();
+                 self.mark.end();
+@@ -2687,6 +2775,221 @@ mod tests {
+         Ok(())
+     }
+ 
++    /// Allocates a page-aligned host buffer imported as a `Kind::Merges` copied `RtBuffer`,
++    /// returning the buffer, its raw host pointer and a cleanup handle.
++    fn make_copied_merges_buffer(
++        device: &RtObj<RtDevice>,
++        min_bytes: usize,
++    ) -> Result<(RtObj<RtBuffer>, *mut u8), &'static str> {
++        use crate::core::host::HostPtr;
++        use crate::core::num::ToUsize as _;
++        use std::alloc::{Layout, alloc_zeroed, dealloc};
++        use std::ptr::NonNull;
++
++        let page = device.facts().page_size.to_usize().max(4096);
++        let len = min_bytes.max(page);
++        let layout = Layout::from_size_align(len, page).map_err(|_| "buffer layout")?;
++        // SAFETY: `len` is nonzero and `page`-aligned.
++        let raw_ptr = unsafe { alloc_zeroed(layout) };
++        let non_null = NonNull::new(raw_ptr).ok_or("buffer allocation")?;
++        let memory = HostPtr::from_ptr(raw_ptr);
++        let release = Box::new(move || {
++            // SAFETY: `memory` came from `alloc_zeroed(layout)` and is freed once when the copy
++            // drops.
++            unsafe { dealloc(memory.as_ptr(), layout) }
++        });
++        // SAFETY: `raw_ptr` stays mapped and writable until `release` runs after the copy drops.
++        let block = unsafe {
++            super::super::copied::import(
++                device.rt(),
++                (non_null, len as u64),
++                super::super::copied::Kind::Merges,
++                release,
++            )
++        }
++        .map_err(|_| "copied import failed")?;
++        let _fresh = super::super::copied::Fresh(block.id);
++        let rt_buf = device
++            .rt()
++            .new_buffer(block.id, 0, len as u64, None)
++            .map_err(|_| "rt new_buffer failed")?;
++        let copied_arc = super::super::copied::of(block.id).ok_or("no copied record")?;
++        let buffer = super::super::buffer::buffer_of(
++            device,
++            rt_buf,
++            0,
++            (false, Some(copied_arc), None),
++            None,
++        );
++        Ok((buffer, raw_ptr))
++    }
++
++    /// `CopiedBuffers` defers `Used` recording until draw/execution time, ignores overwritten and
++    /// unused pipeline slots, upgrades read-only slots when switching pipelines without rebinding,
++    /// and marks all bound slots writable on indirect command buffer execution.
++    #[test]
++    fn copied_buffers_defer_until_draw_and_filter_unused_slots() -> Result<(), &'static str> {
++        let platform = RtPlatform::new();
++        let device = platform.system_default_device().ok_or("no Vulkan device")?;
++        let plain = vdesc_state(&device, &function(&device, COLOR, "render_color"));
++        let writing = vdesc_state(&device, &function(&device, ARGWRITE, "render_argwrite"));
++        let (buf_a, _) = make_copied_merges_buffer(&device, 4096)?;
++        let (buf_b, _) = make_copied_merges_buffer(&device, 4096)?;
++        let (buf_c, _) = make_copied_merges_buffer(&device, 4096)?;
++
++        let used = Used::default();
++        let mut tracked = CopiedBuffers::default();
++        tracked.bind_vertex(0, Some(&buf_a));
++        tracked.bind_vertex(0, Some(&buf_b));
++        tracked.bind_fragment(5, Some(&buf_c));
++        assert_eq!(used.recorded_state(&buf_a), None);
++        assert_eq!(used.recorded_state(&buf_b), None);
++        assert_eq!(used.recorded_state(&buf_c), None);
++
++        tracked.set_pipeline(Some(plain.rt()));
++        tracked.note_draw(&used);
++        tracked.note_draw(&used);
++        assert_eq!(
++            used.recorded_state(&buf_a),
++            None,
++            "overwritten buffer must never be recorded"
++        );
++        assert_eq!(
++            used.recorded_state(&buf_b),
++            Some((true, false)),
++            "read-only pipeline slot must record read-only use"
++        );
++        assert_eq!(
++            used.recorded_state(&buf_c),
++            None,
++            "unused fragment slot must be ignored"
++        );
++
++        tracked.set_pipeline(Some(writing.rt()));
++        tracked.note_draw(&used);
++        assert_eq!(
++            used.recorded_state(&buf_b),
++            Some((true, true)),
++            "switching to writable pipeline without rebinding must upgrade slot 0"
++        );
++        // `render_argwrite` sets `writes_unbound`, so its masks are `(u32::MAX, u32::MAX)` and
++        // switching to it marks bound fragment slot 5 writable as well.
++        assert_eq!(
++            used.recorded_state(&buf_c),
++            Some((false, true)),
++            "unbound-write pipeline must conservatively mark bound fragment slot 5"
++        );
++
++        tracked.note_all(&used);
++        assert_eq!(used.recorded_state(&buf_a), None);
++
++        // On an encoder with a read-only pipeline, indirect execution conservatively marks all
++        // bound copied slots writable, whereas bindings overwritten or never drawn stay unrecorded.
++        let used2 = Used::default();
++        let mut tracked2 = CopiedBuffers::default();
++        tracked2.set_pipeline(Some(plain.rt()));
++        tracked2.bind_fragment(5, Some(&buf_c));
++        assert_eq!(used2.recorded_state(&buf_c), None);
++        tracked2.note_all(&used2);
++        assert_eq!(used2.recorded_state(&buf_c), Some((false, true)));
++        Ok(())
++    }
++
++    /// Overwritten bindings and unused pipeline slots bound alongside a real Vulkan draw skip
++    /// `copy_in` entirely while the drawn vertex buffer renders normally.
++    #[test]
++    fn deferred_overwritten_and_unused_copied_slots_skip_sync_on_vulkan() -> Result<(), &'static str>
++    {
++        let platform = RtPlatform::new();
++        let device = platform.system_default_device().ok_or("no Vulkan device")?;
++        let queue = device.new_command_queue().ok_or("no command queue")?;
++        let on = OnFault::Return;
++
++        let (overwritten, overwritten_host) = make_copied_merges_buffer(&device, 4096)?;
++        let (unused, unused_host) = make_copied_merges_buffer(&device, 4096)?;
++        // SAFETY: both host buffers have at least 4 writable bytes.
++        unsafe {
++            overwritten_host.copy_from_nonoverlapping(0xaaaa_bbbbu32.to_le_bytes().as_ptr(), 4);
++            unused_host.copy_from_nonoverlapping(0xcccc_ddddu32.to_le_bytes().as_ptr(), 4);
++        }
++
++        let plain = vdesc_state(&device, &function(&device, COLOR, "render_color"));
++        let green = [0, 255, 0, 255];
++        let verts = triangle(&device);
++        let target = device
++            .new_texture(
++                on,
++                &platform.texture_descriptor(&TextureDesc {
++                    width: 4,
++                    height: 4,
++                    usage: 5,
++                    ..TextureDesc::default()
++                }),
++            )
++            .map_err(|_| "texture creation raised")?
++            .ok_or("no render target")?;
++        let pass_obj = pass(&target, 2);
++        let cmd = queue
++            .command_buffer(on)
++            .map_err(|_| "cb raised")?
++            .ok_or("no cb")?;
++        assert_eq!(
++            run(
++                &cmd,
++                &pass_obj,
++                vec![
++                    RenderCmd::SetRenderPipelineState {
++                        pipeline_state: Some(&plain),
++                    },
++                    RenderCmd::SetVertexBuffer {
++                        buffer: Some(&overwritten),
++                        offset: 0,
++                        index: 0,
++                    },
++                    RenderCmd::SetVertexBuffer {
++                        buffer: Some(&verts),
++                        offset: 0,
++                        index: 0,
++                    },
++                    RenderCmd::SetFragmentBuffer {
++                        buffer: Some(&unused),
++                        offset: 0,
++                        index: 5,
++                    },
++                    RenderCmd::DrawPrimitives {
++                        primitive_type: TRIANGLE,
++                        vertex_start: 0,
++                        vertex_count: 3,
++                    },
++                ],
++            ),
++            CommandBufferStatus::COMPLETED
++        );
++        let mut pixels = [0u8; 64];
++        target.read_pixels(&mut pixels, 16);
++        assert_eq!(pixels, std::array::from_fn(|i| green[i % 4]));
++
++        let mut copy_word = [0u8; 4];
++        // SAFETY: `overwritten` and `unused` are live with >= 4 bytes in `contents()`.
++        unsafe {
++            copy_word
++                .as_mut_ptr()
++                .copy_from_nonoverlapping(overwritten.contents().as_ptr::<u8>(), 4);
++            assert_eq!(
++                copy_word, [0; 4],
++                "overwritten vertex buffer must not be copied into GPU memory"
++            );
++            copy_word
++                .as_mut_ptr()
++                .copy_from_nonoverlapping(unused.contents().as_ptr::<u8>(), 4);
++            assert_eq!(
++                copy_word, [0; 4],
++                "unused fragment buffer slot must not be copied into GPU memory"
++            );
++        }
++        Ok(())
++    }
++
+     /// A run of `encoding` holds the encoder: the run's own commands go through and draw, and a
+     /// command another thread sends meanwhile waits for the run to end, then goes through.
+     #[test]
