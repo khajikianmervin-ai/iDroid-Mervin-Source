@@ -1,0 +1,340 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: khang <pk.duykhang@gmail.com>
+Date: Thu, 17 Dec 2026 21:56:57 +0700
+Subject: [PATCH] Runtime: clear sRGB/UNORM twin shadows directly for endpoint
+ colors
+
+When a render pass clears a color attachment view whose Vulkan format is
+an 8-bit sRGB/UNORM twin of the base image's shadow format (e.g.
+B8G8R8A8_UNORM <-> B8G8R8A8_SRGB or R8G8B8A8_UNORM <-> R8G8B8A8_SRGB),
+and every sRGB-encoded channel is at a clamped endpoint (<= 0.0 or >= 1.0,
+with finite linear alpha), Vulkan encodes the exact same 8-bit bytes on
+both formats. Allow vkCmdClearColorImage on the shadow directly instead
+of beginning the pass early and copying the whole attachment.
+
+Intermediate RGB values in (0.0, 1.0) and any NaN channel (including
+alpha on 4-channel twins) keep the copy path so driver-dependent
+quantization rounding or NaN behavior never drifts from hardware
+LoadOp::CLEAR.
+
+Upstream-Status: Pending
+Signed-off-by: khang <pk.duykhang@gmail.com>
+---
+ .../src/render_encoder.rs                     | 220 +++++++++++++++++-
+ crates/metal2vulkan-runtime/src/shadow.rs     |   6 +-
+ .../src/tests/view_loop_reads.rs              |  15 +-
+ 3 files changed, 225 insertions(+), 16 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index e5a3b1785086c4b5e555802b652a57532177446b..1d1ae42a6a82cb70c7aae35fc4329c4ad7a488cc 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -325,9 +325,9 @@ struct Shadowed {
+     /// The bytes of a texel.
+     texel: u64,
+     held: Held,
+-    /// The colour the pass cleared the rendered level and layer to, where the shadow is of the
+-    /// attachment's format, so that a clear of the shadow with it writes the texels the pass's
+-    /// clear wrote (`crate::shadow`); `None` elsewhere.
++    /// The colour the pass cleared the rendered level and layer to, where clearing the shadow with
++    /// it writes the exact texels the pass's clear wrote (`crate::shadow`, same format or an
++    /// equivalent 8-bit sRGB/UNORM twin endpoint clear); `None` elsewhere.
+     cleared: Option<vk::ClearColorValue>,
+     /// The pass resolves into the image: each end of its rendering may write it other than as
+     /// its attachment.
+@@ -3544,7 +3544,11 @@ impl RenderCommandEncoder {
+                         .find(|t| t.texture.hazard_id() == hazard)
+                         .expect("an attachment a draw reads is one of its pass's");
+                     let a = &target.attachment;
+-                    let same = texture.shadow_format() == Some(a.format);
++                    let cleared = target.clear_color().filter(|color| {
++                        texture.shadow_format().is_some_and(|shadow_format| {
++                            shadow_clear_equivalent(shadow_format, a.format, color)
++                        })
++                    });
+                     let resolved = self.pass.resolving
+                         && (self.pass.resolves()).any(|r| r.attachment.image == a.image);
+                     let trackable = texture.shadow_trackable() && !resolved;
+@@ -3566,7 +3570,7 @@ impl RenderCommandEncoder {
+                         home: a.home,
+                         texel: target.texture.texel_bytes(),
+                         held,
+-                        cleared: target.clear_color().filter(|_| same),
++                        cleared,
+                         resolved,
+                         trackable,
+                     });
+@@ -6708,7 +6712,11 @@ impl RenderCommandEncoder {
+             building.unseen.memory();
+             return;
+         }
+-        let resolves = pass.resolving.then(|| pass.resolves()).into_iter().flatten();
++        let resolves = pass
++            .resolving
++            .then(|| pass.resolves())
++            .into_iter()
++            .flatten();
+         for texture in (pass.targets().map(|t| &t.texture)).chain(resolves.map(|r| &r.texture)) {
+             match texture.bytes_alone() {
+                 Some(placed) => building.unseen.texture(texture.hazard_id(), placed),
+@@ -7699,3 +7707,203 @@ pub(crate) fn viewport_pixels(v: &Viewport, extent: [u32; 2]) -> [[u32; 2]; 2] {
+         axis(v.origin_y, v.height, extent[1]),
+     ]
+ }
++
++/// Number of leading sRGB-encoded channels when `a` and `b` are 8-bit sRGB/UNORM twins with
++/// identical channel layout; `None` for any other pair.
++fn srgb_unorm_twin_channels(a: vk::Format, b: vk::Format) -> Option<usize> {
++    use vk::Format as F;
++    match (a, b) {
++        (F::R8G8B8A8_UNORM, F::R8G8B8A8_SRGB)
++        | (F::R8G8B8A8_SRGB, F::R8G8B8A8_UNORM)
++        | (F::B8G8R8A8_UNORM, F::B8G8R8A8_SRGB)
++        | (F::B8G8R8A8_SRGB, F::B8G8R8A8_UNORM)
++        | (F::A8B8G8R8_UNORM_PACK32, F::A8B8G8R8_SRGB_PACK32)
++        | (F::A8B8G8R8_SRGB_PACK32, F::A8B8G8R8_UNORM_PACK32) => Some(3),
++        (F::R8G8_UNORM, F::R8G8_SRGB) | (F::R8G8_SRGB, F::R8G8_UNORM) => Some(2),
++        (F::R8_UNORM, F::R8_SRGB) | (F::R8_SRGB, F::R8_UNORM) => Some(1),
++        _ => None,
++    }
++}
++
++/// Whether `vkCmdClearColorImage` with `color` on a shadow of `shadow_format` writes the exact
++/// same bytes as clearing an attachment of `attachment_format` with `color`.
++///
++/// Same-format clears are always equivalent. For 8-bit sRGB/UNORM twins, Vulkan guarantees exact
++/// bit-identical encoding at the clamped endpoints (`<= 0.0` -> `0x00`, `>= 1.0` -> `0xFF`) for
++/// every sRGB-encoded channel while keeping alpha linear in both formats (rejecting `NaN` in
++/// alpha on 4-channel twins). Intermediate values in `(0.0, 1.0)` and `NaN` stay on the copy path
++/// to avoid driver-dependent 1-LSB rounding drift at quantization boundaries.
++fn shadow_clear_equivalent(
++    shadow_format: vk::Format,
++    attachment_format: vk::Format,
++    color: &vk::ClearColorValue,
++) -> bool {
++    if shadow_format == attachment_format {
++        return true;
++    }
++    let Some(srgb_channels) = srgb_unorm_twin_channels(shadow_format, attachment_format) else {
++        return false;
++    };
++    // SAFETY: `srgb_unorm_twin_channels` matches only 8-bit normalized float-cleared formats, for
++    // which `pass::clear_color` initializes `color.float32`.
++    let rgba = unsafe { color.float32 };
++    rgba[..srgb_channels].iter().all(|&c| c <= 0.0 || c >= 1.0)
++        && (srgb_channels < 3 || !rgba[3].is_nan())
++}
++
++#[cfg(test)]
++mod shadow_clear_twin_tests {
++    use super::*;
++
++    fn rgba(v: [f32; 4]) -> vk::ClearColorValue {
++        vk::ClearColorValue { float32: v }
++    }
++
++    #[test]
++    fn same_format_always_equivalent() {
++        let mid = rgba([0.25, 0.5, 0.75, 0.5]);
++        assert!(shadow_clear_equivalent(
++            vk::Format::B8G8R8A8_SRGB,
++            vk::Format::B8G8R8A8_SRGB,
++            &mid,
++        ));
++        assert!(shadow_clear_equivalent(
++            vk::Format::R8G8B8A8_UNORM,
++            vk::Format::R8G8B8A8_UNORM,
++            &mid,
++        ));
++    }
++
++    #[test]
++    fn srgb_unorm_twins_accept_endpoints_with_any_valid_linear_alpha() {
++        let rgba_pairs = [
++            (vk::Format::R8G8B8A8_UNORM, vk::Format::R8G8B8A8_SRGB),
++            (vk::Format::R8G8B8A8_SRGB, vk::Format::R8G8B8A8_UNORM),
++            (vk::Format::B8G8R8A8_UNORM, vk::Format::B8G8R8A8_SRGB),
++            (vk::Format::B8G8R8A8_SRGB, vk::Format::B8G8R8A8_UNORM),
++            (
++                vk::Format::A8B8G8R8_UNORM_PACK32,
++                vk::Format::A8B8G8R8_SRGB_PACK32,
++            ),
++            (
++                vk::Format::A8B8G8R8_SRGB_PACK32,
++                vk::Format::A8B8G8R8_UNORM_PACK32,
++            ),
++        ];
++        for (a, b) in rgba_pairs {
++            for clear in [
++                [0.0, 0.0, 0.0, 0.0],
++                [-0.0, 0.0, 0.0, -0.0],
++                [0.0, 0.0, 0.0, 1.0],
++                [1.0, 1.0, 1.0, 1.0],
++                [1.0, 0.0, 1.0, 0.37],
++                [-0.5, 1.5, 0.0, 0.5],
++                [0.0, 1.0, 0.0, -0.25],
++                [1.0, 1.0, 0.0, 1.75],
++                [f32::NEG_INFINITY, f32::INFINITY, 0.0, 1.0],
++                [0.0, 1.0, 0.0, f32::INFINITY],
++                [0.0, 1.0, 0.0, f32::NEG_INFINITY],
++            ] {
++                assert!(
++                    shadow_clear_equivalent(a, b, &rgba(clear)),
++                    "expected equivalent for {}/{} clear={clear:?}",
++                    a.as_raw(),
++                    b.as_raw(),
++                );
++            }
++        }
++
++        for (a, b) in [
++            (vk::Format::R8G8_UNORM, vk::Format::R8G8_SRGB),
++            (vk::Format::R8G8_SRGB, vk::Format::R8G8_UNORM),
++        ] {
++            for clear in [
++                [0.0, 0.0, 0.5, 0.5],
++                [1.0, 0.0, 0.25, f32::NAN],
++                [-0.0, 1.5, 0.0, 0.0],
++            ] {
++                assert!(
++                    shadow_clear_equivalent(a, b, &rgba(clear)),
++                    "expected R8G8 equivalent for {}/{} clear={clear:?}",
++                    a.as_raw(),
++                    b.as_raw(),
++                );
++            }
++        }
++
++        for (a, b) in [
++            (vk::Format::R8_UNORM, vk::Format::R8_SRGB),
++            (vk::Format::R8_SRGB, vk::Format::R8_UNORM),
++        ] {
++            for clear in [
++                [0.0, 0.5, 0.5, 0.5],
++                [1.0, 0.25, 0.75, f32::NAN],
++                [-0.25, 0.0, 0.0, 0.0],
++            ] {
++                assert!(
++                    shadow_clear_equivalent(a, b, &rgba(clear)),
++                    "expected R8 equivalent for {}/{} clear={clear:?}",
++                    a.as_raw(),
++                    b.as_raw(),
++                );
++            }
++        }
++    }
++
++    #[test]
++    fn srgb_unorm_twins_reject_intermediate_rgb_and_nan() {
++        for clear in [
++            [0.5, 0.0, 0.0, 1.0],
++            [0.0, 0.003_130_8, 0.0, 1.0],
++            [0.0, 0.0, 0.214_041_14, 1.0],
++            [f32::NAN, 0.0, 0.0, 1.0],
++            [0.0, f32::NAN, 0.0, 1.0],
++            [0.0, 0.0, f32::NAN, 1.0],
++            [0.0, 0.0, 0.0, f32::NAN],
++        ] {
++            assert!(!shadow_clear_equivalent(
++                vk::Format::B8G8R8A8_UNORM,
++                vk::Format::B8G8R8A8_SRGB,
++                &rgba(clear),
++            ));
++            assert!(!shadow_clear_equivalent(
++                vk::Format::B8G8R8A8_SRGB,
++                vk::Format::B8G8R8A8_UNORM,
++                &rgba(clear),
++            ));
++        }
++
++        for clear in [
++            [0.5, 0.0, 0.0, 1.0],
++            [0.0, 0.5, 0.0, 1.0],
++            [0.0, f32::NAN, 0.0, 1.0],
++        ] {
++            assert!(!shadow_clear_equivalent(
++                vk::Format::R8G8_UNORM,
++                vk::Format::R8G8_SRGB,
++                &rgba(clear),
++            ));
++        }
++        for clear in [[0.5, 0.0, 0.0, 1.0], [f32::NAN, 0.0, 0.0, 1.0]] {
++            assert!(!shadow_clear_equivalent(
++                vk::Format::R8_UNORM,
++                vk::Format::R8_SRGB,
++                &rgba(clear),
++            ));
++        }
++    }
++
++    #[test]
++    fn non_twin_formats_rejected() {
++        let zero = rgba([0.0, 0.0, 0.0, 0.0]);
++        for (a, b) in [
++            (vk::Format::R8G8B8A8_UNORM, vk::Format::B8G8R8A8_SRGB),
++            (vk::Format::R8G8_UNORM, vk::Format::R8G8B8A8_SRGB),
++            (vk::Format::R8_UNORM, vk::Format::R8G8_SRGB),
++            (vk::Format::R8G8B8A8_UNORM, vk::Format::R8G8B8A8_SNORM),
++            (vk::Format::B8G8R8A8_SRGB, vk::Format::R32_UINT),
++        ] {
++            assert!(!shadow_clear_equivalent(a, b, &zero));
++        }
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/shadow.rs b/crates/metal2vulkan-runtime/src/shadow.rs
+index da5f194f5e077414e904b4349ea6722a48fde49b..d80df6932999495b31aa04564aff1ae3ab2fb03c 100644
+--- a/crates/metal2vulkan-runtime/src/shadow.rs
++++ b/crates/metal2vulkan-runtime/src/shadow.rs
+@@ -34,9 +34,9 @@
+ //! Where the pass cleared the attachment and the draw is the pass's first, the rendered level and
+ //! layer holds only the clear colour inside Metal's render area: where every read of that level
+ //! and layer lies in it alone and inside that area, the shadow's is cleared to the same colour
+-//! (the pass's clear value, the shadow of the attachment's format) in place of the copy, and the
+-//! rest of what the draw reads is copied. A draw of the pass recorded before, of any pipeline,
+-//! leaves the copy.
++//! (the pass's clear value, where the shadow matches its format or is an equivalent
++//! 8-bit sRGB/UNORM twin endpoint clear) in place of the copy, and the rest of what the draw
++//! reads is copied. A draw of the pass recorded before, of any pipeline, leaves the copy.
+ //!
+ //! A slot the fragment function reads only at its own pixel (`StageModule::own_pixel_textures`)
+ //! reads the rectangle of the draw's scissor, a pixel wider each way for its helper invocations,
+diff --git a/crates/metal2vulkan-runtime/src/tests/view_loop_reads.rs b/crates/metal2vulkan-runtime/src/tests/view_loop_reads.rs
+index 6a8e6ad09533297177559c99583efc2fedd78e3b..e727a9f8affd393f59ea4b720229a075222a3db0 100644
+--- a/crates/metal2vulkan-runtime/src/tests/view_loop_reads.rs
++++ b/crates/metal2vulkan-runtime/src/tests/view_loop_reads.rs
+@@ -14,9 +14,10 @@
+ //! read plus green. Both reading draws read through the loop where the device has it
+ //! (`Metrics::attachment_loop_reads` grows by 2, nothing copied), else in place
+ //! (`Metrics::attachment_in_place_reads` grows by 2, nothing copied), else through the shadow,
+-//! whose image keeps the texture's format: the view's clear colour does not stand for the
+-//! shadow's first copy, so each reading draw copies (`Metrics::attachment_read_copies` grows by
+-//! 2), and every texel is blue plus green. The Khronos
++//! whose image keeps the texture's format: clearing the `RGBA8Unorm_sRGB` view to black writes the
++//! exact same zero RGB / opaque alpha bytes as clearing the `RGBA8Unorm` shadow directly, so only
++//! the draw after the barrier copies (`Metrics::attachment_read_copies` grows by 1), and every
++//! texel is blue plus green. The Khronos
+ //! validation layer, under which every device test runs, reports an attachment view in the
+ //! feedback layout made without the sampled usage.
+ //!
+@@ -48,9 +49,9 @@ mod on_device {
+     /// reading the view at its own pixel, then blue over it, then, after a memory barrier, each
+     /// pixel read plus green. Both reading draws read through the feedback loop
+     /// (`Metrics::attachment_loop_reads` grows by 2, nothing copied) or through the shadow, which
+-    /// keeps the `RGBA8Unorm` format: the pass's clear of the `RGBA8Unorm_sRGB` view cannot stand
+-    /// for the shadow's first copy, so each reading draw copies into it
+-    /// (`Metrics::attachment_read_copies` grows by 2); a device without the loop takes the shadow.
++    /// keeps the `RGBA8Unorm` format: the black clear clears the shadow directly, so only the draw
++    /// after the barrier copies into it (`Metrics::attachment_read_copies` grows by 1); a device
++    /// without the loop takes the shadow.
+     /// Every texel is then blue plus green. Each device prints which.
+     #[test]
+     fn every_device_reads_its_attachment_through_a_view_of_another_format() {
+@@ -119,7 +120,7 @@ mod on_device {
+             let form = match (loop_reads, in_place, copies) {
+                 (2, 0, 0) => "the feedback loop",
+                 (0, 2, 0) => "its input attachment",
+-                (0, 0, 2) => "its shadow",
++                (0, 0, 1) => "its shadow",
+                 counts => panic!("{name}: loop, in-place reads and copies {counts:?}"),
+             };
+             assert_eq!(
