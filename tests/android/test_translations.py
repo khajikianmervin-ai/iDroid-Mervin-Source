@@ -127,6 +127,21 @@ class TranslationTest(unittest.TestCase):
                 self.write_plurals("values-ru", *forms, (quantity, text))
                 self.check(error="files")
 
+    def test_formatted_plural_rejects_unrecognized_percent_sequences(self):
+        self.write_plurals("values", ("one", "One file"), ("other", "%d files"))
+        for text in ("%q files", "100%"):
+            with self.subTest(text=text):
+                self.write_plurals("values-ru", ("one", text), ("other", "%d"))
+                self.check(error="files: one: unsupported format")
+
+    def test_plural_without_arguments_and_escaped_percent(self):
+        self.write_plurals("values", ("other", "100% ready"))
+        self.write_plurals("values-es", ("other", "100% listo"))
+        self.check()
+        self.write_plurals("values", ("other", "%d files"))
+        self.write_plurals("values-es", ("one", "Un archivo"), ("other", "100%% listo%n"))
+        self.check()
+
     def test_invalid_plural_structure(self):
         for forms, message in [([("one", "One")], "missing plural quantity: other"),
                                ([("other", "x"), ("other", "y")], "duplicate plural quantity"),
