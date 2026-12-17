@@ -32,4 +32,18 @@ final class BootWait {
         int shift = Math.max(0, Math.min(attempt, 10));
         return Math.min(10L << shift, maxMs);
     }
+
+    /** Waits until {@code worker} exits, retrying across interrupts and restoring the interrupt flag afterwards. */
+    static void joinUninterruptibly(Thread worker) {
+        boolean interrupted = false;
+        while (true) {
+            try {
+                worker.join();
+                break;
+            } catch (InterruptedException e) {
+                interrupted = true;
+            }
+        }
+        if (interrupted) Thread.currentThread().interrupt();
+    }
 }

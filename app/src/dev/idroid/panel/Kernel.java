@@ -197,13 +197,7 @@ final class Kernel {
         } else {
             Thread prepThread = new Thread(guestPrep, "guest-prep");
             prepThread.start();
-            Runnable awaitPrep = () -> {
-                try {
-                    prepThread.join();
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                }
-            };
+            Runnable awaitPrep = () -> BootWait.joinUninterruptibly(prepThread);
             try {
                 gpu = Gpu.start(c, home, display, camera, awaitPrep);
             } finally {

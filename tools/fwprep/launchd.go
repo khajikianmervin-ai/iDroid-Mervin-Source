@@ -3,7 +3,8 @@
 package main
 
 import (
-	"encoding/binary"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -450,67 +451,49 @@ var launchdCoreKeepLabels = map[string]bool{
 	"dev.idroid.installd":                      true,
 }
 
-// validBinaryPlist verifies the bplist00 header, 32-byte trailer, offset-table bounds,
-// and root dictionary marker without decoding the full launchd job cache on every boot.
+const launchdCacheSumFile = ".launchd.sha256"
+
+func launchdChecksum(raw []byte) string {
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:]) + "\n"
+}
+
+func writeLaunchdCache(cachePath string, out []byte) error {
+	if err := writeFileAtomic(cachePath, out); err != nil {
+		return fmt.Errorf("write launchd.plist: %w", err)
+	}
+	_ = writeFileAtomic(filepath.Join(filepath.Dir(cachePath), launchdCacheSumFile), []byte(launchdChecksum(out)))
+	return nil
+}
+
+// validBinaryPlist verifies that path holds a decodable bplist00 dictionary.
+// For launchd.plist, a matching SHA-256 digest in .launchd.sha256 proves the
+// file is byte-for-byte identical to the last valid cache written or verified
+// by fwprep without decoding the full plist on every boot. Any missing or
+// mismatched digest falls back to full plist decoding so partial interior
+// corruption still triggers recovery from .orig.
 func validBinaryPlist(path string) bool {
-	f, err := os.Open(path)
-	if err != nil {
+	raw, err := os.ReadFile(path)
+	if err != nil || len(raw) < 8 || string(raw[:8]) != "bplist00" {
 		return false
 	}
-	defer f.Close()
-	st, err := f.Stat()
-	if err != nil || !st.Mode().IsRegular() || st.Size() < 40 {
+	useSum := filepath.Base(path) == "launchd.plist"
+	var sumPath, got string
+	if useSum {
+		sumPath = filepath.Join(filepath.Dir(path), launchdCacheSumFile)
+		got = launchdChecksum(raw)
+		if want, err := os.ReadFile(sumPath); err == nil && string(want) == got {
+			return true
+		}
+	}
+	var doc map[string]any
+	if _, err := plist.Unmarshal(raw, &doc); err != nil {
 		return false
 	}
-	size := uint64(st.Size())
-	var hdr [8]byte
-	if _, err := f.ReadAt(hdr[:], 0); err != nil || string(hdr[:]) != "bplist00" {
-		return false
+	if useSum {
+		_ = writeFileAtomic(sumPath, []byte(got))
 	}
-	var trailer [32]byte
-	trailerOff := size - 32
-	if _, err := f.ReadAt(trailer[:], int64(trailerOff)); err != nil {
-		return false
-	}
-	offSize := uint64(trailer[6])
-	refSize := uint64(trailer[7])
-	switch offSize {
-	case 1, 2, 4, 8:
-	default:
-		return false
-	}
-	switch refSize {
-	case 1, 2, 4, 8:
-	default:
-		return false
-	}
-	numObjects := binary.BigEndian.Uint64(trailer[8:16])
-	topObject := binary.BigEndian.Uint64(trailer[16:24])
-	offTableOff := binary.BigEndian.Uint64(trailer[24:32])
-	if numObjects == 0 || topObject >= numObjects || offTableOff < 8 || offTableOff >= trailerOff {
-		return false
-	}
-	avail := trailerOff - offTableOff
-	if numObjects > avail/offSize || numObjects*offSize != avail {
-		return false
-	}
-	var rawOff [8]byte
-	entryPos := offTableOff + topObject*offSize
-	if _, err := f.ReadAt(rawOff[:offSize], int64(entryPos)); err != nil {
-		return false
-	}
-	var topOff uint64
-	for i := uint64(0); i < offSize; i++ {
-		topOff = (topOff << 8) | uint64(rawOff[i])
-	}
-	if topOff < 8 || topOff >= offTableOff {
-		return false
-	}
-	var marker [1]byte
-	if _, err := f.ReadAt(marker[:], int64(topOff)); err != nil {
-		return false
-	}
-	return (marker[0] & 0xF0) == 0xD0
+	return true
 }
 
 // pruneLaunchdCache rewrites /System/Library/xpc/launchd.plist (the firmware's sole job
@@ -578,8 +561,8 @@ func pruneLaunchdCache(root string) error {
 	if err != nil {
 		return fmt.Errorf("marshal launchd.plist: %w", err)
 	}
-	if err := writeFileAtomic(cachePath, out); err != nil {
-		return fmt.Errorf("write launchd.plist: %w", err)
+	if err := writeLaunchdCache(cachePath, out); err != nil {
+		return err
 	}
 	if !watch {
 		if st, err := os.Stat(cachePath); err == nil {
@@ -773,8 +756,8 @@ func ensureOwnJobs(root string) error {
 		if err != nil {
 			return fmt.Errorf("marshal launchd.plist: %w", err)
 		}
-		if err := writeFileAtomic(cachePath, out); err != nil {
-			return fmt.Errorf("write launchd.plist: %w", err)
+		if err := writeLaunchdCache(cachePath, out); err != nil {
+			return err
 		}
 		if st, err = os.Stat(cachePath); err == nil {
 			wantStamp = ownJobsStamp(root, st)

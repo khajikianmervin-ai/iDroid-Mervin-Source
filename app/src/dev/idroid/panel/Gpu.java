@@ -154,8 +154,9 @@ final class Gpu {
 
     /**
      * Same as {@link #start(Context, File, PhoneDisplay, boolean)}, running {@code beforeOptions}
-     * (if non-null) after gpu-host is listening and before inspecting root state (wallpaper cache
-     * and camera provider) so guest preparation can overlap Vulkan startup.
+     * (if non-null) before selecting the panel mode when it comes from the guest identity file
+     * (iPad), and otherwise after gpu-host is listening and before inspecting root state
+     * (wallpaper cache and camera provider) so guest preparation can overlap Vulkan startup.
      */
     static List<String> start(Context c, File home, PhoneDisplay display, boolean enableCamera,
             Runnable beforeOptions) {
@@ -178,6 +179,11 @@ final class Gpu {
             // Inspect the previous boot's log before clearing it (preferTurnip).
             List<Attempt> order = attempts(c, home, device);
             log.delete();
+            boolean prepDone = false;
+            if (beforeOptions != null && needsIdentityPanel(device, display)) {
+                beforeOptions.run();
+                prepDone = true;
+            }
             boolean timedOut = false;
             for (Attempt a : order) {
                 // The frames go to this app's window through the relay the package carries for a
@@ -208,7 +214,10 @@ final class Gpu {
                 if (listens(p, log, from, SOCKET)) {
                     Log.i(TAG, "the GPU's host is up (" + a.name() + ", " + a.probe + ")");
                     remember(c, home, a, !timedOut);
-                    if (beforeOptions != null) beforeOptions.run();
+                    if (beforeOptions != null && !prepDone) {
+                        beforeOptions.run();
+                        prepDone = true;
+                    }
                     if (device == Device.PHONE || device == Device.PAD) {
                         try {
                             File root = new File(home, "root");
@@ -236,6 +245,10 @@ final class Gpu {
             Log.w(TAG, "no GPU's host: drawing on the CPU", e);
         }
         return Collections.emptyList();
+    }
+
+    static boolean needsIdentityPanel(Device device, PhoneDisplay display) {
+        return device != Device.MAC && device != Device.WATCH && display == null;
     }
 
     private static boolean hasCameraProvider(File home) {

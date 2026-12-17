@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"os"
 	"path/filepath"
@@ -580,6 +581,130 @@ func TestPruneLaunchdCacheRebuildsZeroedOrMissing(t *testing.T) {
 	}
 	if !validBinaryPlist(cache) {
 		t.Fatal("rebuilt missing launchd.plist is not a valid binary plist")
+	}
+}
+
+func TestPruneLaunchdCacheRebuildsInteriorCorruption(t *testing.T) {
+	root := t.TempDir()
+	xpc := filepath.Join(root, "System/Library/xpc")
+	if err := os.MkdirAll(xpc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cache := filepath.Join(xpc, "launchd.plist")
+	orig := map[string]any{
+		"LaunchDaemons": map[string]any{
+			"/System/Library/LaunchDaemons/com.apple.chronod.plist": map[string]any{
+				"Label":        "com.apple.chronod",
+				"RunAtLoad":    true,
+				"MachServices": map[string]any{"com.apple.chronod": true},
+			},
+		},
+		"AppExtensions": map[string]any{},
+	}
+	if err := writePlist(cache, orig); err != nil {
+		t.Fatal(err)
+	}
+	if err := pruneLaunchdCache(root); err != nil {
+		t.Fatalf("initial prune: %v", err)
+	}
+	sumPath := filepath.Join(xpc, launchdCacheSumFile)
+	beforeSum, err := os.ReadFile(sumPath)
+	if err != nil {
+		t.Fatalf("expected checksum stamp after prune: %v", err)
+	}
+
+	// Corrupt a nested object inside the binary plist while preserving the bplist00
+	// header, 32-byte trailer, offset table, and root dictionary marker (0xD*).
+	raw, err := os.ReadFile(cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	trailer := raw[len(raw)-32:]
+	offSize := int(trailer[6])
+	numObjects := int(binary.BigEndian.Uint64(trailer[8:16]))
+	topObject := int(binary.BigEndian.Uint64(trailer[16:24]))
+	offTableOff := int(binary.BigEndian.Uint64(trailer[24:32]))
+	readObjOff := func(idx int) int {
+		pos := offTableOff + idx*offSize
+		var off int
+		for i := 0; i < offSize; i++ {
+			off = (off << 8) | int(raw[pos+i])
+		}
+		return off
+	}
+	topOff := readObjOff(topObject)
+	if (raw[topOff] & 0xF0) != 0xD0 {
+		t.Fatalf("unexpected root marker 0x%x", raw[topOff])
+	}
+	corrupted := append([]byte(nil), raw...)
+	corruptedObj := false
+	for idx := 0; idx < numObjects; idx++ {
+		if idx == topObject {
+			continue
+		}
+		off := readObjOff(idx)
+		if off <= topOff || off >= offTableOff {
+			continue
+		}
+		// 0x7F is not a valid bplist00 object marker; header, trailer, offset table,
+		// and root marker remain untouched.
+		corrupted[off] = 0x7F
+		corruptedObj = true
+		break
+	}
+	if !corruptedObj {
+		t.Fatal("failed to locate an interior object to corrupt")
+	}
+	var checkDoc map[string]any
+	if _, err := plist.Unmarshal(corrupted, &checkDoc); err == nil {
+		t.Fatal("test setup error: corrupted interior object unexpectedly decoded")
+	}
+	if err := os.WriteFile(cache, corrupted, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if validBinaryPlist(cache) {
+		t.Fatal("validBinaryPlist accepted launchd.plist with corrupted interior object")
+	}
+
+	// With matching .launchd.pruned and stale .launchd.sha256, pruneLaunchdCache must
+	// detect the mismatch, fail full decode, and rebuild a valid cache from .orig.
+	if err := pruneLaunchdCache(root); err != nil {
+		t.Fatalf("rebuild after interior corruption: %v", err)
+	}
+	rebuilt, err := os.ReadFile(cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if _, err := plist.Unmarshal(rebuilt, &doc); err != nil {
+		t.Fatalf("rebuilt launchd.plist does not decode: %v", err)
+	}
+	lds, _ := doc["LaunchDaemons"].(map[string]any)
+	if lds["/System/Library/LaunchDaemons/com.apple.chronod.plist"] == nil || lds[installerJobKey] == nil {
+		t.Fatalf("rebuilt launchd.plist missing expected jobs: %#v", lds)
+	}
+	afterSum, err := os.ReadFile(sumPath)
+	if err != nil || string(afterSum) != launchdChecksum(rebuilt) || string(afterSum) != string(beforeSum) {
+		t.Fatalf("checksum stamp not refreshed after rebuild: got=%q want=%q err=%v", afterSum, beforeSum, err)
+	}
+
+	// Missing checksum stamp on an intact cache must backfill the stamp without rebuilding.
+	if err := os.Remove(sumPath); err != nil {
+		t.Fatal(err)
+	}
+	if !validBinaryPlist(cache) {
+		t.Fatal("validBinaryPlist rejected intact launchd.plist without checksum stamp")
+	}
+	if backfilled, err := os.ReadFile(sumPath); err != nil || string(backfilled) != string(afterSum) {
+		t.Fatalf("checksum stamp was not backfilled: got=%q err=%v", backfilled, err)
+	}
+
+	// Matching checksum stamp takes the fast path without reading/rebuilding from .orig.
+	if err := os.WriteFile(cache+".orig", []byte("not-a-plist"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := pruneLaunchdCache(root); err != nil {
+		t.Fatalf("fast path unexpectedly touched .orig: %v", err)
 	}
 }
 
