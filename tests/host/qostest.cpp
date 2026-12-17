@@ -4,19 +4,21 @@
 // signals.cpp retirement/fork synchronization across the compiled kernel TUs
 // (threads.cpp, signals.cpp, mig.cpp, bsd_fs.cpp, bsd_misc.cpp, proc.cpp):
 //   - getpriority / setpriority (PRIO_DARWIN_THREAD with QoS removal -2 & static EPERM,
-//     PRIO_DARWIN_PROCESS/ROLE cred checks on both get and set, PROC_FLAG_APPLICATION
-//     ENOTSUP on PRIO_DARWIN_ROLE, cross-process background/unbackground host niceness
-//     reconciliation via kQosRefreshSignal, spawn/fork/exec/SETEXEC lifecycle)
+//     PRIO_DARWIN_PROCESS/ROLE cred checks on both get and set (including self under
+//     assumed identity), cross-process external BG readback, PROC_FLAG_APPLICATION ENOTSUP
+//     on PRIO_DARWIN_ROLE, signal-free cross-process NiceTable reconciliation across poll(),
+//     overlapping BG/FG transitions, and immediate fork+background with live parent workers)
 //   - iopolicysys (IOPOL_TYPE_DISK tier-0 normalization, QoS stripping -2 before IMPORTANT
 //     normalization, static workqueue EINVAL, DEFAULT/PASSIVE preservation, iOS vs macOS)
 //   - MIG thread_policy_set / thread_policy_get (STANDARD, EXTENDED, TIME_CONSTRAINT,
 //     PRECEDENCE, AFFINITY ENOTSUP, internal/external BACKGROUND split, LATENCY/THROUGHPUT,
 //     QOS get-only, KERN_POLICY_STATIC on static workers, stale keys, remote ports)
 //   - bsdthread_ctl (6-bit ffs QoS mask, relpri validation, SET_SELF eligibility EPERM/
-//     EINVAL/ENOTSUP, START/END with >32 overflow resources, DISPATCH ulock owner check
-//     & EPERM, RESET EPERM, base_qos==0 non-demotion, and production signals.cpp
-//     retirement + concurrent proc::fork() stress).
+//     EINVAL/ENOTSUP and cooperative vs ordinary pool transitions, START/END with >32
+//     overflow resources, DISPATCH ulock owner check & EPERM, RESET EPERM, base_qos==0
+//     non-demotion, and production signals.cpp retirement + concurrent proc::fork() stress).
 //   scripts/test-host.sh
+#include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
@@ -273,8 +275,6 @@ void check(bool ok, const char* what) {
   }
 }
 
-void qos_refresh_handler(int) { qos_refresh_signal_dispatch(); }
-
 constexpr uint32_t kMigThreadPolicySet = 3617;
 constexpr uint32_t kMigThreadPolicyGet = 3618;
 constexpr uint64_t kQosRemovedRet = static_cast<uint64_t>(static_cast<int64_t>(-2));
@@ -472,21 +472,37 @@ void* wq_worker_thread_main(void* arg) {
       }
       IoPolParam chk{1, 0, -1};
       r = r && call_iopol(1, &chk).err == 0 && chk.policy == 2 && th->policy.base_qos == 2;
-      // Item 9: SET_SELF on normal workqueue worker: QoS & cooperative override succeed;
-      // FIXEDPRIORITY/TIMESHARE return ENOTSUP.
-      r = r && call_ctl(0x100, pp_qos(3, -2), 0, 0x1).err == 0 && th->policy.base_qos == 3;
+      // Item 9: SET_SELF on ordinary worker accepts ordinary QoS, rejects cooperative flags
+      // and overrides with EINVAL, and rejects FIXEDPRIORITY/TIMESHARE with ENOTSUP.
+      r = r && call_ctl(0x100, pp_qos(3, -2), 0, 0x1).err == 0 && th->policy.base_qos == 3 &&
+          th->policy.qos_relpri == -2;
+      const uint64_t coop_plain = pp_qos(3, -2) | 0x08000000ull;
       const uint64_t coop_hi = pp_qos(2) | 0x08000000ull | 0x00800000ull | (1ull << (14 + 5));
       const uint64_t coop_lo = pp_qos(2) | 0x08000000ull | 0x00800000ull | (1ull << (14 + 2));
-      r = r && call_ctl(0x100, coop_hi, 0, 0x41).err == 0 && th->policy.dispatch_override_qos == 6;
-      r = r && call_ctl(0x100, coop_lo, 0, 0x41).err == 0 && th->policy.dispatch_override_qos == 6;
-      r = r && call_ctl(0x200).err == 0 && th->policy.dispatch_override_qos == 0;
+      r = r && call_ctl(0x100, coop_plain, 0, 0x1).err == darwin::EINVAL_ &&
+          th->policy.base_qos == 3;
+      r = r && call_ctl(0x100, coop_hi, 0, 0x41).err == darwin::EINVAL_ &&
+          th->policy.base_qos == 3 && th->policy.dispatch_override_qos == 0;
       r = r && call_ctl(0x100, 0, 0, 0x4 /*FIXEDPRIORITY*/).err == darwin::ENOTSUP_;
       r = r && call_ctl(0x100, 0, 0, 0x8 /*TIMESHARE*/).err == darwin::ENOTSUP_;
-      // Item 9: event manager worker rejects SET_SELF QoS with EINVAL.
+      // Cooperative worker accepts cooperative QoS and monotonic cooperative overrides,
+      // and rejects non-cooperative priorities with EINVAL (XNU pthread_workqueue.c:2447-2456).
+      threads::qos_nice_worker_reset(2, /*manager=*/false, /*cooperative=*/true);
+      r = r && th->policy.workq_cooperative == 1;
+      r = r && call_ctl(0x100, pp_qos(4), 0, 0x1).err == darwin::EINVAL_ &&
+          th->policy.base_qos == 2;
+      r = r && call_ctl(0x100, coop_plain, 0, 0x1).err == 0 &&
+          th->policy.base_qos == 3 && th->policy.qos_relpri == -2;
+      r = r && call_ctl(0x100, coop_hi, 0, 0x41).err == 0 &&
+          th->policy.base_qos == 2 && th->policy.dispatch_override_qos == 6;
+      r = r && call_ctl(0x100, coop_lo, 0, 0x41).err == 0 && th->policy.dispatch_override_qos == 6;
+      r = r && call_ctl(0x200).err == 0 && th->policy.dispatch_override_qos == 0;
+      // Event manager worker rejects both ordinary and cooperative SET_SELF with EINVAL.
       threads::qos_nice_worker_reset(0, /*manager=*/true);
       r = r && call_ctl(0x100, pp_qos(4), 0, 0x1).err == darwin::EINVAL_;
-      // Restore normal worker at BACKGROUND(2) for cross-thread 0x400 tests.
-      threads::qos_nice_worker_reset(2, /*manager=*/false);
+      r = r && call_ctl(0x100, coop_plain, 0, 0x1).err == darwin::EINVAL_;
+      // Restore ordinary worker at BACKGROUND(2) for cross-thread 0x400 tests.
+      threads::qos_nice_worker_reset(2, /*manager=*/false, /*cooperative=*/false);
       ws->ok.store(r, std::memory_order_release);
       ws->cmd.store(0, std::memory_order_release);
       ws->cmd_done.fetch_add(1, std::memory_order_release);
@@ -506,12 +522,14 @@ void* wq_worker_thread_main(void* arg) {
   return nullptr;
 }
 
-// Child threads for Item 2 cross-process background/unbackground host niceness test.
+// Child threads blocked in real Linux poll() during cross-process BG/role transitions.
 struct ChildBgThreadArgs {
   uint32_t qos;
+  int wake_fd;
   std::atomic<int32_t> tid{0};
   std::atomic<bool> ready{false};
-  std::atomic<bool> stop{false};
+  std::atomic<int> poll_ret{0};
+  std::atomic<int> poll_err{0};
 };
 
 void* child_bg_thread_main(void* arg) {
@@ -520,8 +538,55 @@ void* child_bg_thread_main(void* arg) {
   threads::qos_nice_apply(a->qos, 0);
   a->tid.store(th->host_tid, std::memory_order_release);
   a->ready.store(true, std::memory_order_release);
+  struct pollfd pfd{a->wake_fd, POLLIN, 0};
+  errno = 0;
+  int r = poll(&pfd, 1, 5000);
+  a->poll_err.store(errno, std::memory_order_release);
+  a->poll_ret.store(r, std::memory_order_release);
+  threads::qos_nice_on_exit();
+  thread_retire();
+  return nullptr;
+}
+
+// Concurrent cross-process BG/FG hammer worker for overlapping-transition stress.
+struct OverlapHammerArgs {
+  uint32_t target_gpid;
+  bool use_role;
+  std::atomic<bool>* go;
+  std::atomic<bool> ok{true};
+};
+
+void* overlap_hammer_main(void* arg) {
+  auto* a = static_cast<OverlapHammerArgs*>(arg);
+  while (!a->go->load(std::memory_order_acquire)) sched_yield();
+  bool ok = true;
+  for (int i = 0; i < 60; ++i) {
+    if (a->use_role) {
+      ok = ok && call_setprio(6 /*PRIO_DARWIN_ROLE*/, a->target_gpid, (i & 1) ? 1 : 6).err == 0;
+    } else {
+      ok = ok && call_setprio(4 /*PRIO_DARWIN_PROCESS*/, a->target_gpid, (i & 1) ? 0 : 0x1000).err == 0;
+    }
+  }
+  a->ok.store(ok, std::memory_order_release);
+  return nullptr;
+}
+
+// Parent live worker for immediate fork+background isolation test.
+struct ParentWorkerArgs {
+  uint32_t qos;
+  std::atomic<int32_t> tid{0};
+  std::atomic<bool> ready{false};
+  std::atomic<bool> stop{false};
+};
+
+void* parent_worker_main(void* arg) {
+  auto* a = static_cast<ParentWorkerArgs*>(arg);
+  ThreadHost* th = thread_prepare();
+  threads::qos_nice_apply(a->qos, 0);
+  a->tid.store(th->host_tid, std::memory_order_release);
+  a->ready.store(true, std::memory_order_release);
   while (!a->stop.load(std::memory_order_acquire)) {
-    struct timespec ts{0, 5 * 1000 * 1000};
+    struct timespec ts{0, 2 * 1000 * 1000};
     nanosleep(&ts, nullptr);
   }
   threads::qos_nice_on_exit();
@@ -564,14 +629,6 @@ int main() {
       (void)setrlimit(RLIMIT_NICE, &want);
     }
   }
-  {
-    struct sigaction sa{};
-    sa.sa_handler = qos_refresh_handler;
-    sa.sa_flags = SA_RESTART;
-    sigemptyset(&sa.sa_mask);
-    check(sigaction(kQosRefreshSignal, &sa, nullptr) == 0, "install kQosRefreshSignal handler");
-  }
-
   shm::init();
   proc::init_first(100);
   threads::qos_nice_init();
@@ -726,8 +783,8 @@ int main() {
     const uint32_t child_gpid = static_cast<uint32_t>(fr.v0);
     const pid_t child_hpid = proc::host_pid_of(static_cast<int32_t>(child_gpid));
     check(child_gpid != 100 && child_hpid > 0, "proc::fork allocated distinct child Proc slot");
-    check(call_setprio(4, child_gpid, 0x1000).err == 0 && call_getprio(4, child_gpid).v0 == 1,
-          "root cross-process PRIO_DARWIN_PROCESS BG succeeds");
+    check(call_setprio(4, child_gpid, 0x1000).err == 0 && call_getprio(4, child_gpid).v0 == 0,
+          "root cross-process PRIO_DARWIN_PROCESS BG succeeds and foreign get reads caller ext bit (0)");
     check(call_setprio(4, child_gpid, 0x1001).err == 0,
           "root cross-process PRIO_DARWIN_NONUI succeeds");
     check(call_setprio(6, child_gpid, 2).err == 0 && call_getprio(6, child_gpid).v0 == 2,
@@ -742,28 +799,89 @@ int main() {
               call_setprio(4, child_gpid, 0x1001).err == darwin::EPERM_ &&
               call_setprio(6, child_gpid, 1).err == darwin::EPERM_,
           "unprivileged cross-process setpriority(PROCESS/NONUI/ROLE) -> EPERM");
-    check(call_getprio(4, 0).err == 0 && call_getprio(6, 0).err == 0 &&
-              call_setprio(6, 0, 1).err == 0 && call_setprio(4, 0, 0x1001).err == 0,
-          "unprivileged self get/set PRIO_DARWIN_PROCESS/ROLE/NONUI still permitted");
+    // XNU bsd/kern/kern_resource.c compares calling thread cred against target proc cred even
+    // for self (who == 0 or who == self_pid), so assumed uid 501 on root proc gets EPERM.
+    for (uint32_t self_who : {0u, 100u}) {
+      check(call_getprio(4, self_who).err == darwin::EPERM_ &&
+                call_getprio(6, self_who).err == darwin::EPERM_ &&
+                call_setprio(4, self_who, 0x1000).err == darwin::EPERM_ &&
+                call_setprio(4, self_who, 0).err == darwin::EPERM_ &&
+                call_setprio(4, self_who, 0x1001).err == darwin::EPERM_ &&
+                call_setprio(6, self_who, 1).err == darwin::EPERM_,
+            "assumed non-root thread gets EPERM on self PRIO_DARWIN_PROCESS/NONUI/ROLE");
+    }
     check(proc::assume_identity(proc::kAuthIdNone, proc::kAuthIdNone) == 0, "restore root identity");
+    check(proc::assume_identity(0, 501) == 0, "assume root uid 0 identity");
+    check(call_getprio(4, 0).err == 0 && call_getprio(6, 0).err == 0 &&
+              call_setprio(4, 0, 0x1001).err == 0 && call_setprio(6, 0, 1).err == 0,
+          "assumed root uid 0 thread still permitted on root self");
+    check(proc::assume_identity(proc::kAuthIdNone, proc::kAuthIdNone) == 0, "restore process identity");
     close(hold_pipe[1]);
     int st = 0;
     check(waitpid(child_hpid, &st, 0) == child_hpid && WIFEXITED(st) && WEXITSTATUS(st) == 0,
           "proc::fork child inherited bg_clamp/apptype, did not inherit role, and observed role update");
 
-    // Item 2: Cross-process backgrounding AND unbackgrounding reconciles existing child threads'
-    // actual host Linux niceness via kQosRefreshSignal (both PRIO_DARWIN_PROCESS and PRIO_DARWIN_ROLE).
+    // Cross-process getpriority(PRIO_DARWIN_PROCESS, foreign_pid) external-bit parity
+    // (XNU bsd/kern/kern_resource.c:1206-1208): validates target lookup + creds, then reads
+    // current_task()'s external BG bit rather than target_task's.
     check(call_setprio(4, 0, 0).err == 0 && call_setprio(6, 0, 0).err == 0 &&
               call_setprio(3, 0, 0).err == 0,
-          "clear BG state before cross-process host niceness test");
-    int tid_pipe[2] = {-1, -1}, bg_hold[2] = {-1, -1};
-    check(pipe(tid_pipe) == 0 && pipe(bg_hold) == 0, "pipes for cross-process nice test");
+          "clear BG state before cross-process external-bit and NiceTable tests");
+    {
+      int ext_go[2] = {-1, -1}, ext_done[2] = {-1, -1};
+      check(pipe(ext_go) == 0 && pipe(ext_done) == 0, "pipes for external-bit readback test");
+      fflush(stdout);
+      trap::Sys fr_ext = proc::fork();
+      if (fr_ext.err == 0 && fr_ext.v1 == 1) {
+        close(ext_go[1]);
+        close(ext_done[0]);
+        char c = 0;
+        (void)read(ext_go[0], &c, 1);
+        close(ext_go[0]);
+        // Child has kBgProcessExt==1, kBgProcessSelf==0; parent (pid 100) has both == 0.
+        bool ok = call_getprio(4, 0).err == 0 && call_getprio(4, 0).v0 == 0 &&
+                  call_getprio(4, 100).err == 0 && call_getprio(4, 100).v0 == 1 &&
+                  call_getprio(4, 99999).err == darwin::ESRCH_;
+        // Assumed non-root uid 501 still gets EPERM against root parent (pid 100).
+        ok = ok && proc::assume_identity(501, 501) == 0 &&
+             call_getprio(4, 100).err == darwin::EPERM_ &&
+             proc::assume_identity(proc::kAuthIdNone, proc::kAuthIdNone) == 0;
+        c = ok ? 'P' : 'F';
+        (void)write(ext_done[1], &c, 1);
+        close(ext_done[1]);
+        _exit(ok ? 0 : 1);
+      }
+      check(fr_ext.err == 0, "fork child for external-bit readback test");
+      close(ext_go[0]);
+      close(ext_done[1]);
+      const uint32_t ext_gpid = static_cast<uint32_t>(fr_ext.v0);
+      const pid_t ext_hpid = proc::host_pid_of(static_cast<int32_t>(ext_gpid));
+      check(call_setprio(4, ext_gpid, 0x1000).err == 0 &&
+                call_getprio(4, ext_gpid).err == 0 && call_getprio(4, ext_gpid).v0 == 0,
+            "parent with ext=0 calling getpriority(PROCESS, bg_child) reads 0");
+      char go = 'G', res = 0;
+      (void)write(ext_go[1], &go, 1);
+      close(ext_go[1]);
+      check(read(ext_done[0], &res, 1) == 1 && res == 'P',
+            "child with ext=1 calling getpriority(PROCESS, fg_parent) reads 1 (self=0, ESRCH/EPERM kept)");
+      close(ext_done[0]);
+      st = 0;
+      check(waitpid(ext_hpid, &st, 0) == ext_hpid && WIFEXITED(st) && WEXITSTATUS(st) == 0,
+            "external-bit readback child exited cleanly");
+    }
+
+    // Signal-free cross-process NiceTable reconciliation:
+    // (1) Child threads blocked in real Linux poll() are NEVER interrupted with EINTR while
+    //     PRIO_DARWIN_PROCESS and PRIO_DARWIN_ROLE toggle their real host niceness.
+    // (2) Rapid overlapping BG/FG transitions from concurrent threads never lose the final state.
+    int tid_pipe[2] = {-1, -1}, wake_pipe[2] = {-1, -1};
+    check(pipe(tid_pipe) == 0 && pipe(wake_pipe) == 0, "pipes for cross-process poll/nice test");
     fflush(stdout);
     trap::Sys fr_bg = proc::fork();
     if (fr_bg.err == 0 && fr_bg.v1 == 1) {
       close(tid_pipe[0]);
-      close(bg_hold[1]);
-      ChildBgThreadArgs ui_arg{6 /*UI*/}, util_arg{3 /*UTILITY*/};
+      close(wake_pipe[1]);
+      ChildBgThreadArgs ui_arg{6 /*UI*/, wake_pipe[0]}, util_arg{3 /*UTILITY*/, wake_pipe[0]};
       pthread_t t_ui{}, t_util{};
       pthread_create(&t_ui, nullptr, child_bg_thread_main, &ui_arg);
       pthread_create(&t_util, nullptr, child_bg_thread_main, &util_arg);
@@ -774,18 +892,16 @@ int main() {
                          util_arg.tid.load(std::memory_order_acquire)};
       (void)write(tid_pipe[1], tids, sizeof tids);
       close(tid_pipe[1]);
-      char c = 0;
-      (void)read(bg_hold[0], &c, 1);
-      close(bg_hold[0]);
-      ui_arg.stop.store(true, std::memory_order_release);
-      util_arg.stop.store(true, std::memory_order_release);
       pthread_join(t_ui, nullptr);
       pthread_join(t_util, nullptr);
-      _exit(0);
+      close(wake_pipe[0]);
+      const bool poll_ok = ui_arg.poll_ret.load(std::memory_order_acquire) == 1 &&
+                           util_arg.poll_ret.load(std::memory_order_acquire) == 1;
+      _exit(poll_ok ? 0 : 1);
     }
-    check(fr_bg.err == 0, "fork child for cross-process niceness test");
+    check(fr_bg.err == 0, "fork child for cross-process poll/niceness test");
     close(tid_pipe[1]);
-    close(bg_hold[0]);
+    close(wake_pipe[0]);
     int32_t child_tids[2] = {0, 0};
     check(read(tid_pipe[0], child_tids, sizeof child_tids) == static_cast<ssize_t>(sizeof child_tids) &&
               child_tids[0] > 0 && child_tids[1] > 0,
@@ -793,33 +909,129 @@ int main() {
     close(tid_pipe[0]);
     const uint32_t bg_gpid = static_cast<uint32_t>(fr_bg.v0);
     const pid_t bg_hpid = proc::host_pid_of(static_cast<int32_t>(bg_gpid));
+    {
+      // Give child workers time to enter blocking poll() before toggling background/role state.
+      struct timespec ts{0, 20 * 1000 * 1000};
+      nanosleep(&ts, nullptr);
+    }
     if (have_nice_rlimit) {
       check(wait_for_host_nice(child_tids[0], host_base_nice + 0) &&
                 wait_for_host_nice(child_tids[1], host_base_nice + 2),
             "existing child threads start at UI (+0) and UTILITY (+2) host nice");
       check(call_setprio(4 /*PRIO_DARWIN_PROCESS*/, bg_gpid, 0x1000).err == 0 &&
-                wait_for_host_nice(child_tids[0], host_base_nice + 6) &&
-                wait_for_host_nice(child_tids[1], host_base_nice + 6),
-            "cross-process PRIO_DARWIN_PROCESS BG clamps existing child threads to +6");
+                getpriority(PRIO_PROCESS, static_cast<id_t>(child_tids[0])) == host_base_nice + 6 &&
+                getpriority(PRIO_PROCESS, static_cast<id_t>(child_tids[1])) == host_base_nice + 6,
+            "cross-process PRIO_DARWIN_PROCESS BG clamps poll()-blocked child threads to +6");
       check(call_setprio(4 /*PRIO_DARWIN_PROCESS*/, bg_gpid, 0).err == 0 &&
-                wait_for_host_nice(child_tids[0], host_base_nice + 0) &&
-                wait_for_host_nice(child_tids[1], host_base_nice + 2),
+                getpriority(PRIO_PROCESS, static_cast<id_t>(child_tids[0])) == host_base_nice + 0 &&
+                getpriority(PRIO_PROCESS, static_cast<id_t>(child_tids[1])) == host_base_nice + 2,
             "cross-process PRIO_DARWIN_PROCESS un-BG restores UI (+0) and UTILITY (+2)");
       check(call_setprio(6 /*PRIO_DARWIN_ROLE*/, bg_gpid, 6 /*DARWIN_BG*/).err == 0 &&
-                wait_for_host_nice(child_tids[0], host_base_nice + 6) &&
-                wait_for_host_nice(child_tids[1], host_base_nice + 6),
-            "cross-process PRIO_DARWIN_ROLE_DARWIN_BG clamps existing child threads to +6");
+                getpriority(PRIO_PROCESS, static_cast<id_t>(child_tids[0])) == host_base_nice + 6 &&
+                getpriority(PRIO_PROCESS, static_cast<id_t>(child_tids[1])) == host_base_nice + 6,
+            "cross-process PRIO_DARWIN_ROLE_DARWIN_BG clamps poll()-blocked child threads to +6");
       check(call_setprio(6 /*PRIO_DARWIN_ROLE*/, bg_gpid, 1 /*UI_FOCAL*/).err == 0 &&
-                wait_for_host_nice(child_tids[0], host_base_nice + 0) &&
-                wait_for_host_nice(child_tids[1], host_base_nice + 2),
+                getpriority(PRIO_PROCESS, static_cast<id_t>(child_tids[0])) == host_base_nice + 0 &&
+                getpriority(PRIO_PROCESS, static_cast<id_t>(child_tids[1])) == host_base_nice + 2,
             "cross-process PRIO_DARWIN_ROLE un-BG restores UI (+0) and UTILITY (+2)");
+
+      // Rapid overlapping BG/FG transitions from two concurrent setter threads without waiting.
+      std::atomic<bool> go{false};
+      OverlapHammerArgs h_proc{bg_gpid, false, &go}, h_role{bg_gpid, true, &go};
+      pthread_t th_proc{}, th_role{};
+      check(pthread_create(&th_proc, nullptr, overlap_hammer_main, &h_proc) == 0 &&
+                pthread_create(&th_role, nullptr, overlap_hammer_main, &h_role) == 0,
+            "spawn concurrent BG/FG setter threads");
+      go.store(true, std::memory_order_release);
+      pthread_join(th_proc, nullptr);
+      pthread_join(th_role, nullptr);
+      bool seq_ok = h_proc.ok.load(std::memory_order_acquire) && h_role.ok.load(std::memory_order_acquire);
+      // Back-to-back BG->FG->BG->FG with no waits: final state FG must restore +0 / +2.
+      for (int k = 0; k < 20; ++k) {
+        seq_ok = seq_ok && call_setprio(4, bg_gpid, 0x1000).err == 0 &&
+                 call_setprio(4, bg_gpid, 0).err == 0;
+      }
+      seq_ok = seq_ok && call_setprio(6, bg_gpid, 1).err == 0 &&
+               getpriority(PRIO_PROCESS, static_cast<id_t>(child_tids[0])) == host_base_nice + 0 &&
+               getpriority(PRIO_PROCESS, static_cast<id_t>(child_tids[1])) == host_base_nice + 2;
+      // Back-to-back FG->BG->FG->BG with no waits: final state BG must clamp both to +6.
+      for (int k = 0; k < 20; ++k) {
+        seq_ok = seq_ok && call_setprio(4, bg_gpid, 0).err == 0 &&
+                 call_setprio(4, bg_gpid, 0x1000).err == 0;
+      }
+      seq_ok = seq_ok &&
+               getpriority(PRIO_PROCESS, static_cast<id_t>(child_tids[0])) == host_base_nice + 6 &&
+               getpriority(PRIO_PROCESS, static_cast<id_t>(child_tids[1])) == host_base_nice + 6;
+      // Final restore to FG.
+      seq_ok = seq_ok && call_setprio(4, bg_gpid, 0).err == 0 &&
+               getpriority(PRIO_PROCESS, static_cast<id_t>(child_tids[0])) == host_base_nice + 0 &&
+               getpriority(PRIO_PROCESS, static_cast<id_t>(child_tids[1])) == host_base_nice + 2;
+      check(seq_ok, "rapid overlapping BG/FG transitions preserve exact final host niceness");
     } else {
-      printf("ok   cross-process host niceness skipped (RLIMIT_NICE disallows restore)\n");
+      // Even without RLIMIT_NICE, exercise transitions so poll() EINTR isolation is verified.
+      check(call_setprio(4, bg_gpid, 0x1000).err == 0 && call_setprio(4, bg_gpid, 0).err == 0 &&
+                call_setprio(6, bg_gpid, 6).err == 0 && call_setprio(6, bg_gpid, 1).err == 0,
+            "cross-process transitions exercised while child blocks in poll()");
     }
-    close(bg_hold[1]);
+    char wake = 'W';
+    (void)write(wake_pipe[1], &wake, 1);
+    close(wake_pipe[1]);
     st = 0;
     check(waitpid(bg_hpid, &st, 0) == bg_hpid && WIFEXITED(st) && WEXITSTATUS(st) == 0,
-          "cross-process niceness child exited cleanly");
+          "child threads blocked in poll() were never interrupted with EINTR");
+
+    // Immediate backgrounding after proc::fork() with live parent workers:
+    // parent workers must NEVER be demoted to +6 while every child observes +6.
+    {
+      constexpr int kParentWorkers = 4;
+      ParentWorkerArgs pw[kParentWorkers] = {{6}, {6}, {3}, {3}};
+      pthread_t pth[kParentWorkers]{};
+      bool spawned_ok = true;
+      for (int i = 0; i < kParentWorkers; ++i)
+        spawned_ok = spawned_ok && pthread_create(&pth[i], nullptr, parent_worker_main, &pw[i]) == 0;
+      check(spawned_ok, "spawn live parent workers before immediate fork+background stress");
+      for (int i = 0; i < kParentWorkers; ++i)
+        while (!pw[i].ready.load(std::memory_order_acquire)) sched_yield();
+
+      bool iso_ok = true;
+      for (int iter = 0; iter < 16 && iso_ok; ++iter) {
+        int ack_pipe[2] = {-1, -1};
+        if (pipe(ack_pipe) != 0) { iso_ok = false; break; }
+        fflush(stdout);
+        trap::Sys fr_iso = proc::fork();
+        if (fr_iso.err == 0 && fr_iso.v1 == 1) {
+          close(ack_pipe[1]);
+          char c = 0;
+          (void)read(ack_pipe[0], &c, 1);
+          close(ack_pipe[0]);
+          errno = 0;
+          int my_nice = getpriority(PRIO_PROCESS, 0);
+          bool ok = proc::bg_clamp_self() && (!have_nice_rlimit || my_nice == host_base_nice + 6);
+          _exit(ok ? 0 : 1);
+        }
+        close(ack_pipe[0]);
+        if (fr_iso.err != 0) { close(ack_pipe[1]); iso_ok = false; break; }
+        const uint32_t cgpid = static_cast<uint32_t>(fr_iso.v0);
+        const pid_t chpid = proc::host_pid_of(static_cast<int32_t>(cgpid));
+        // Background the child IMMEDIATELY without waiting for child startup!
+        if (call_setprio(4, cgpid, 0x1000).err != 0) iso_ok = false;
+        if (have_nice_rlimit) {
+          for (int i = 0; i < kParentWorkers; ++i) {
+            const int want = host_base_nice + (pw[i].qos == 3 ? 2 : 0);
+            if (getpriority(PRIO_PROCESS, static_cast<id_t>(pw[i].tid.load(std::memory_order_acquire))) != want)
+              iso_ok = false;
+          }
+        }
+        char a = 'A';
+        (void)write(ack_pipe[1], &a, 1);
+        close(ack_pipe[1]);
+        int wst = 0;
+        if (waitpid(chpid, &wst, 0) != chpid || !WIFEXITED(wst) || WEXITSTATUS(wst) != 0) iso_ok = false;
+      }
+      for (int i = 0; i < kParentWorkers; ++i) pw[i].stop.store(true, std::memory_order_release);
+      for (int i = 0; i < kParentWorkers; ++i) pthread_join(pth[i], nullptr);
+      check(iso_ok, "immediate fork+background clamps child to +6 without demoting parent workers");
+    }
 
     // Role-only kBgRole MUST NOT leak across fork; same-UID mobile (501) manages same-UID child.
     check(call_setprio(4, 0, 0).err == 0 && call_setprio(6, 0, 6).err == 0,
@@ -852,7 +1064,7 @@ int main() {
     const uint32_t mob_gpid = static_cast<uint32_t>(fr2.v0);
     const pid_t mob_hpid = proc::host_pid_of(static_cast<int32_t>(mob_gpid));
     check(call_setprio(4, mob_gpid, 0x1000).err == 0 &&
-              call_getprio(4, mob_gpid).v0 == 1 &&
+              call_getprio(4, mob_gpid).v0 == 0 &&
               call_setprio(4, mob_gpid, 0x1001).err == 0 &&
               call_setprio(6, mob_gpid, 3).err == 0 &&
               call_getprio(6, mob_gpid).v0 == 3,

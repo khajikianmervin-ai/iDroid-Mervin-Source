@@ -61,9 +61,7 @@ int32_t self_host_tid() { return static_cast<int32_t>(syscall(SYS_gettid)); }
 
 struct PolicyLock {
   std::atomic<int32_t>& lock;
-  bool drain;
-  explicit PolicyLock(ThreadPolicy& p, bool drain_deferred = true)
-      : lock(p.lock), drain(drain_deferred) {
+  explicit PolicyLock(ThreadPolicy& p) : lock(p.lock) {
     const int32_t tid = self_host_tid();
     int32_t zero = 0;
     while (!lock.compare_exchange_weak(zero, tid, std::memory_order_acquire,
@@ -72,10 +70,7 @@ struct PolicyLock {
       sched_yield();
     }
   }
-  ~PolicyLock() {
-    lock.store(0, std::memory_order_seq_cst);
-    if (drain && qos_refresh_take_deferred()) qos_nice_refresh_process();
-  }
+  ~PolicyLock() { lock.store(0, std::memory_order_release); }
 };
 
 uint8_t decode_qos_mask(uint64_t pp, int shift) {
@@ -99,12 +94,16 @@ bool decode_priority_to_qos(uint64_t pp, uint8_t* qos_out, int32_t* relpri_out) 
 
 void apply_nice_locked(ThreadHost* th) {
   if (!g_nice_usable || !th || th->policy.dead) return;
-  const int delta = effective_nice_delta(th->policy, proc::bg_clamp_self());
-  if (delta == th->policy.applied_nice) return;
+  const int unclamped = effective_nice_delta(th->policy, /*proc_bg_clamp=*/false);
   const int32_t tid = (th == current_guest_thread())
-                          ? static_cast<int32_t>(syscall(SYS_gettid))
+                          ? self_host_tid()
                           : __atomic_load_n(&th->host_tid, __ATOMIC_ACQUIRE);
   if (tid <= 0) return;
+  if (proc::nice_apply_thread(&th->policy.nice_slot, tid, static_cast<int8_t>(g_base_nice),
+                              static_cast<int8_t>(unclamped), &th->policy.applied_nice))
+    return;
+  const int delta = proc::bg_clamp_self() ? kNiceBackground : unclamped;
+  if (delta == th->policy.applied_nice) return;
   if (setpriority(PRIO_PROCESS, static_cast<id_t>(tid), g_base_nice + delta) == 0)
     th->policy.applied_nice = delta;
 }
@@ -162,7 +161,8 @@ void override_end_locked(ThreadPolicy& p, uint64_t resource) {
   }
 }
 
-void reset_worker_policy(ThreadHost* th, uint32_t qos, bool apply_nice = true, bool manager = false) {
+void reset_worker_policy(ThreadHost* th, uint32_t qos, bool apply_nice = true, bool manager = false,
+                         bool cooperative = false) {
   trap::iopol_reset_thread_after_fork();
   if (!th) return;
   PolicyLock h(th->policy);
@@ -172,6 +172,7 @@ void reset_worker_policy(ThreadHost* th, uint32_t qos, bool apply_nice = true, b
   th->policy.thread_bg_int = th->policy.thread_bg_ext = 0;
   th->policy.workq_worker = 1;
   th->policy.workq_manager = manager ? 1 : 0;
+  th->policy.workq_cooperative = (!manager && cooperative) ? 1 : 0;
   th->policy.rt_policy = 0;
   th->policy.timeshare = 1;
   th->policy.importance = th->policy.qos_relpri = 0;
@@ -365,43 +366,19 @@ void qos_nice_refresh() {
 
 void qos_nice_refresh_process() {
   if (!g_nice_usable) return;
-  do {
-    thread_for_each_live(
-        [](ThreadHost* th, void*) {
-          PolicyLock h(th->policy, /*drain_deferred=*/false);
-          apply_nice_locked(th);
-        },
-        nullptr);
-  } while (qos_refresh_take_deferred());
-}
-
-void qos_nice_refresh_process_from_signal() {
-  if (!g_nice_usable) return;
-  int32_t self_tid = self_host_tid();
-  thread_for_each_live_try(
-      [](ThreadHost* th, void* p) {
-        const int32_t tid = *static_cast<const int32_t*>(p);
-        // Never spin in a signal handler (a sibling holding policy.lock may wait on a
-        // heap lock held by this interrupted thread); defer with a seq_cst re-check.
-        int32_t zero = 0;
-        if (!th->policy.lock.compare_exchange_strong(zero, tid, std::memory_order_acquire,
-                                                     std::memory_order_relaxed)) {
-          qos_refresh_mark_deferred();
-          zero = 0;
-          if (!th->policy.lock.compare_exchange_strong(zero, tid, std::memory_order_seq_cst,
-                                                       std::memory_order_relaxed))
-            return;
-        }
+  thread_for_each_live(
+      [](ThreadHost* th, void*) {
+        PolicyLock h(th->policy);
         apply_nice_locked(th);
-        th->policy.lock.store(0, std::memory_order_seq_cst);
       },
-      &self_tid);
+      nullptr);
 }
 
 void qos_nice_on_exec() {
   if (ThreadHost* th = current_guest_thread()) {
     PolicyLock h(th->policy);
     th->policy.reset_fields();
+    proc::nice_clear_process(static_cast<int32_t>(getpid()));
     th->policy.base_qos = proc::primordial_main_qos();
     apply_nice_locked(th);
   }
@@ -410,13 +387,15 @@ void qos_nice_on_exec() {
 void qos_nice_on_exit() {
   if (ThreadHost* th = current_guest_thread()) {
     PolicyLock h(th->policy);
+    proc::nice_unregister_thread(&th->policy.nice_slot,
+                                 __atomic_load_n(&th->host_tid, __ATOMIC_ACQUIRE));
     th->policy.reset_fields();
     th->policy.dead = 1;
   }
 }
 
-void qos_nice_worker_reset(uint32_t qos, bool manager) {
-  reset_worker_policy(current_guest_thread(), qos, /*apply_nice=*/true, manager);
+void qos_nice_worker_reset(uint32_t qos, bool manager, bool cooperative) {
+  reset_worker_policy(current_guest_thread(), qos, /*apply_nice=*/true, manager, cooperative);
 }
 
 trap::Sys bsdthread_ctl(const uint64_t* a) {
@@ -496,10 +475,13 @@ trap::Sys bsdthread_ctl(const uint64_t* a) {
       PolicyLock h(th->policy);
       if (want_qos) {
         // XNU bsd/pthread/pthread_workqueue.c bsdthread_set_self:
-        // non-workqueue threads without requested QoS get EPERM; manager workers get EINVAL.
+        // non-workqueue threads without requested QoS get EPERM; manager workers and
+        // cooperative <-> non-cooperative pool transitions get EINVAL.
         if (!th->policy.workq_worker) {
           if (th->policy.base_qos == 0) return trap::Sys::fail(d::EPERM_);
         } else if (th->policy.workq_manager) {
+          return trap::Sys::fail(d::EINVAL_);
+        } else if (((pp & kPrioCooperativeFlag) != 0) != (th->policy.workq_cooperative != 0)) {
           return trap::Sys::fail(d::EINVAL_);
         }
         th->policy.base_qos = new_qos;
@@ -782,9 +764,10 @@ struct Request {
   uint32_t upcall_flags;  // priority and overcommit bits; KEVENT for event delivery
   uint64_t wl_id = 0;     // WORKLOOP: the workloop to serve
 };
-constexpr uint32_t kFlagWorkloop = 0x00400000;  // WQ_FLAG_THREAD_WORKLOOP
+constexpr uint32_t kFlagWorkloop = 0x00400000;     // WQ_FLAG_THREAD_WORKLOOP
 constexpr uint32_t kFlagKevent = 0x00080000;
-constexpr uint32_t kFlagManager = 0x00100000;  // WQ_FLAG_THREAD_EVENT_MANAGER
+constexpr uint32_t kFlagManager = 0x00100000;      // WQ_FLAG_THREAD_EVENT_MANAGER
+constexpr uint32_t kFlagCooperative = 0x01000000;  // WQ_FLAG_THREAD_COOPERATIVE
 constexpr uint64_t kKeventListLen = 16, kKevSize = 72, kKeventDataSize = 32 * 1024;
 std::atomic<bool> g_kevent_requested[2];  // [0] normal, [1] manager
 std::atomic<bool> g_manager_busy{false};  // one event manager thread at a time
@@ -900,7 +883,8 @@ bool wq_regs(const Worker& w, uint32_t flags, bool reuse, GuestRegs* out, uint64
   reset_worker_policy(current_guest_thread(),
                       (flags & 0x00004000 /*PRIO_QOS*/) ? (flags & 0xfff) : 0,
                       /*apply_nice=*/true,
-                      /*manager=*/(flags & kFlagManager) != 0);
+                      /*manager=*/(flags & kFlagManager) != 0,
+                      /*cooperative=*/(flags & kFlagCooperative) != 0);
   return true;
 }
 
@@ -1091,14 +1075,6 @@ void workloop_request(uint64_t id, int32_t qos) {
 
 void reset_after_fork() {
   t_worker = nullptr;
-  // The child's one thread may be a background worker's copy: reset thread policy and
-  // re-apply niceness from the child's inherited process BG state.
-  if (ThreadHost* th = current_guest_thread()) {
-    __atomic_store_n(&th->host_tid, static_cast<int32_t>(syscall(SYS_gettid)), __ATOMIC_RELEASE);
-    th->policy.reset_unlocked();
-    PolicyLock h(th->policy);
-    apply_nice_locked(th);
-  }
   new (&g_wq_lock) Lock();
   g_idle = nullptr;
   g_nworkers = 0;
@@ -1108,6 +1084,14 @@ void reset_after_fork() {
   g_kevent_requested[1].store(false);
   g_manager_busy.store(false);  // The parent's event manager cannot collect for the child.
   threads_retired_reset();
+  // The child's one thread may be a background worker's copy: reset thread policy (clearing
+  // inherited nice_slot so parent NiceTable slots are untouched) and register the child tid.
+  if (ThreadHost* th = current_guest_thread()) {
+    __atomic_store_n(&th->host_tid, self_host_tid(), __ATOMIC_RELEASE);
+    th->policy.reset_unlocked();
+    PolicyLock h(th->policy);
+    apply_nice_locked(th);
+  }
 }
 
 void reset_on_exec() {

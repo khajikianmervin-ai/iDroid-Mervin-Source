@@ -62,10 +62,9 @@ int qos_nice_on_thread_disk_iopol(int32_t policy);
 uint8_t qos_nice_register_main();
 void qos_nice_refresh();
 void qos_nice_refresh_process();
-void qos_nice_refresh_process_from_signal();
 void qos_nice_on_exec();
 void qos_nice_on_exit();
-void qos_nice_worker_reset(uint32_t qos = 0, bool manager = false);
+void qos_nice_worker_reset(uint32_t qos = 0, bool manager = false, bool cooperative = false);
 
 uint8_t decode_pthread_priority_qos(uint64_t pp);
 int32_t decode_pthread_priority_relpri(uint64_t pp);

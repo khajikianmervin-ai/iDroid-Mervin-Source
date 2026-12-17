@@ -28,11 +28,11 @@ struct ThreadPolicy {
   static constexpr int kMaxOverrides = 32;
   static constexpr uint32_t kDefaultRtPriority = 97u;  // BASEPRI_RTQUEUES (osfmk/mach/thread_policy_private.h)
   std::atomic<int32_t> lock;  // owner host tid, 0 = unlocked
-  int32_t applied_nice, importance, qos_relpri;
+  int32_t applied_nice, importance, qos_relpri, nice_slot;
   uint32_t rt_period, rt_computation, rt_constraint, rt_preemptible, rt_priority;
   uint32_t latency_qos, throughput_qos;
   uint8_t base_qos, dispatch_override_qos, thread_bg_int, thread_bg_ext;
-  uint8_t workq_worker, workq_manager, rt_policy, timeshare, dead, _pad[3];
+  uint8_t workq_worker, workq_manager, workq_cooperative, rt_policy, timeshare, dead, _pad[2];
   ThreadOverride overrides[kMaxOverrides];
   ThreadOverrideNode* override_overflow;
 
@@ -48,13 +48,14 @@ struct ThreadPolicy {
   void clear_fields_no_free() {
     applied_nice = INT_MIN;
     importance = qos_relpri = 0;
+    nice_slot = -1;
     rt_period = latency_qos = throughput_qos = 0;
     rt_computation = 120000;
     rt_constraint = 240000;
     rt_preemptible = timeshare = 1;
     rt_priority = kDefaultRtPriority;
     base_qos = dispatch_override_qos = thread_bg_int = thread_bg_ext = 0;
-    workq_worker = workq_manager = rt_policy = dead = 0;
+    workq_worker = workq_manager = workq_cooperative = rt_policy = dead = 0;
     memset(overrides, 0, sizeof overrides);
     override_overflow = nullptr;
   }
@@ -171,12 +172,6 @@ ThreadHost* current_guest_thread();
 bool thread_with_port(uint32_t port, uint64_t key, void (*fn)(ThreadHost*, void*), void* ctx);
 // Pins and visits every currently live thread of this process safely across retirement.
 void thread_for_each_live(void (*fn)(ThreadHost*, void*), void* ctx);
-// Signal-safe live-thread scan: defers instead of deadlocking if the interrupted thread
-// already owns g_live_lock.
-bool thread_for_each_live_try(void (*fn)(ThreadHost*, void*), void* ctx);
-void qos_refresh_signal_dispatch();
-void qos_refresh_mark_deferred();
-bool qos_refresh_take_deferred();
 
 // kill -PWR PID from outside: every thread of the process logs where its guest code is
 // (the program counter and the frames' return addresses; in a system call, the call's).
@@ -189,7 +184,6 @@ inline constexpr int kDumpSignal = 30;  // SIGPWR, which no guest signal maps to
 // in guest code stands still in kSuspendSignal's handler; one in a system call stands with the
 // call's guest registers and stops where the call returns to guest code, so it never stops
 // inside the kernel holding a lock.
-inline constexpr int kQosRefreshSignal = 60;  // cross-process background niceness refresh (above Bionic SIGRTMIN=40, below QEMU's reserved 61..64)
 inline constexpr int kSuspendSignal = 63;  // a real-time signal no guest signal maps to
 int thread_suspend_port(uint32_t port);
 int thread_resume_port(uint32_t port);

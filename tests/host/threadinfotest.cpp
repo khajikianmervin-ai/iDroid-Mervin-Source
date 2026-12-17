@@ -151,6 +151,8 @@ int32_t memorystatus_level() { return 0; }
 bool host_mem_available_bytes(uint64_t*) { return false; }
 int task_suspend_resume(int, bool) { return 0; }
 bool bg_clamp_self() { return false; }
+bool nice_apply_thread(int32_t*, int32_t, int8_t, int8_t, int32_t*) { return false; }
+void nice_unregister_thread(int32_t* slot, int32_t) { if (slot) *slot = -1; }
 bool crash_report(int, int, uint64_t, uint64_t, uint64_t, uint64_t) { return false; }
 int darwin_signal_to_linux(int s) { return s; }
 void note_exit(int) {}

@@ -305,6 +305,13 @@ void parse_spawn_apptype(uint64_t attr, uint64_t attr_size, bool* has_apptype,
                          uint32_t* apptype_out, uint8_t* spawn_bg);
 void apply_spawn_bg_on_exec(bool has_apptype, uint32_t apptype, uint8_t spawn_bg);
 
+// Shared per-thread niceness registry so cross-process background/role changes reconcile
+// live target threads directly via setpriority without delivering signals.
+bool nice_apply_thread(int32_t* slot_io, int32_t host_tid, int8_t base_nice,
+                       int8_t unclamped_delta, int32_t* applied_io);
+void nice_unregister_thread(int32_t* slot_io, int32_t host_tid);
+void nice_clear_process(int32_t host_pid);
+
 int darwin_signal_to_linux(int sig);
 int linux_signal_to_darwin(int sig);
 

@@ -18,7 +18,9 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/sysinfo.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -27,6 +29,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <climits>
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
@@ -148,6 +151,27 @@ struct Proc {
   uint64_t udp_rx_bytes, udp_tx_bytes, udp_rx_packets, udp_tx_packets;
 };
 
+constexpr int kMaxNiceThreads = 8192;
+
+struct NiceSlot {
+  int32_t host_pid;
+  int32_t host_tid;
+  int8_t base_nice;
+  int8_t unclamped_delta;
+  int8_t applied_delta;
+  uint8_t used;
+};
+static_assert(sizeof(NiceSlot) == 12);
+
+// Leaf-locked shared registry of guest threads whose host niceness is managed.
+// Lock order: PolicyLock -> NiceTable::lock and g->lock -> NiceTable::lock.
+struct NiceTable {
+  shm::Lock lock;
+  std::atomic<uint32_t> active_count;
+  int32_t high_water;
+  NiceSlot slots[kMaxNiceThreads];
+};
+
 struct Table {
   Transfers transfers;
   shm::Lock lock;
@@ -161,6 +185,7 @@ struct Table {
   bool sb_culprit_exact;                   // true if sb_culprit came directly from a crash backtrace
   char sb_culprit[256];                    // culprit tweak .dylib name(s) recorded before safe mode
   Proc procs[kMaxProcs];  // a slot stays taken until the process is reaped
+  NiceTable nice_table;
 };
 
 Table* g;
@@ -206,6 +231,7 @@ void discard_child(int pslot, int slot, int32_t pid, pid_t host) {
     task = take_task(p);
   }
   if (task >= 0) ipc::task_destroy(task, pid);
+  if (host > 0) nice_clear_process(static_cast<int32_t>(host));
 }
 
 // p_comm as XNU sets it at exec: the last component of the full path, before `path` may
@@ -849,6 +875,7 @@ void on_exit(int status) {
   // Running this last avoids inverting against process-local locks taken above (such as
   // torch::on_process_exit or fileport::port_gone).
   shm::quiesce_others();
+  if (g) nice_clear_process(static_cast<int32_t>(getpid()));
 }
 
 // Host memory pressure as the guest's memorystatus level (kern.memorystatus_level,
@@ -1168,6 +1195,7 @@ bool poll_children() {
     if (task < 0 && !posted) continue;
     if (task >= 0) ipc::task_destroy(task, kids[i].pid);
     torch::release_process(static_cast<int32_t>(kids[i].host));
+    nice_clear_process(static_cast<int32_t>(kids[i].host));
     if (posted) post_signal(self_pid(), 20 /*SIGCHLD*/);
     shm::wake_all(&g->events);
   }
@@ -2271,7 +2299,10 @@ void reap_auto_reaped_children() {
     }
     if (reap_task >= 0) ipc::task_destroy(reap_task, out_pid);
     if (posted) post_signal(self_pid(), 20 /*SIGCHLD*/);
-    if (WIFEXITED(st) || WIFSIGNALED(st)) torch::release_process(static_cast<int32_t>(r));
+    if (WIFEXITED(st) || WIFSIGNALED(st)) {
+      torch::release_process(static_cast<int32_t>(r));
+      nice_clear_process(static_cast<int32_t>(r));
+    }
   }
 }
 
@@ -2319,7 +2350,10 @@ trap::Sys wait4(trap::Ctx& c, const uint64_t* a) {
     }
     if (posted) post_signal(self_pid(), 20 /*SIGCHLD*/);
     if (reap_task >= 0) ipc::task_destroy(reap_task, out_pid);  // when the child could not (killed)
-    if (WIFEXITED(st) || WIFSIGNALED(st)) torch::release_process(static_cast<int32_t>(r));
+    if (WIFEXITED(st) || WIFSIGNALED(st)) {
+      torch::release_process(static_cast<int32_t>(r));
+      nice_clear_process(static_cast<int32_t>(r));
+    }
     if (autoreap && (WIFEXITED(st) || WIFSIGNALED(st))) continue;
     int dst = wait_status_to_darwin(st);
     if (a[1]) memcpy(reinterpret_cast<void*>(a[1]), &dst, 4);
@@ -2557,57 +2591,184 @@ namespace {
 bool can_manage_priority(const Cred& cr, const Proc& target) {
   return cr.euid == 0 || cr.ruid == 0 || cr.euid == target.cred.euid || cr.ruid == target.cred.euid;
 }
+
+void reconcile_process_nice_locked(const Proc& p) {
+  if (p.host_pid <= 0 || g->nice_table.active_count.load(std::memory_order_seq_cst) == 0) return;
+  const int saved_errno = errno;
+  NiceTable& nt = g->nice_table;
+  shm::Hold h(nt.lock);
+  const bool bg = p.bg_clamp.load(std::memory_order_seq_cst) != 0;
+  for (int i = 0; i < nt.high_water; ++i) {
+    NiceSlot& s = nt.slots[i];
+    if (!s.used || s.host_pid != p.host_pid) continue;
+    const int8_t eff = bg ? static_cast<int8_t>(6) : s.unclamped_delta;
+    if (eff == s.applied_delta) continue;
+    if (::setpriority(PRIO_PROCESS, static_cast<id_t>(s.host_tid),
+                      static_cast<int>(s.base_nice) + static_cast<int>(eff)) == 0) {
+      s.applied_delta = eff;
+    } else if (errno == ESRCH) {
+      s.used = 0;
+      nt.active_count.fetch_sub(1, std::memory_order_seq_cst);
+    }
+  }
+  while (nt.high_water > 0 && !nt.slots[nt.high_water - 1].used) --nt.high_water;
+  errno = saved_errno;
+}
 }  // namespace
+
+bool nice_apply_thread(int32_t* slot_io, int32_t host_tid, int8_t base_nice,
+                       int8_t unclamped_delta, int32_t* applied_io) {
+  if (!g || !slot_io || host_tid <= 0) return false;
+  const int saved_errno = errno;
+  NiceTable& nt = g->nice_table;
+  shm::Hold h(nt.lock);
+  const int32_t my_pid = static_cast<int32_t>(getpid());
+  int32_t idx = *slot_io;
+  const bool valid = idx >= 0 && idx < kMaxNiceThreads && nt.slots[idx].used &&
+                     nt.slots[idx].host_pid == my_pid && nt.slots[idx].host_tid == host_tid;
+  if (!valid) {
+    int32_t found = -1, free_idx = -1;
+    for (int i = 0; i < nt.high_water; ++i) {
+      const NiceSlot& s = nt.slots[i];
+      if (s.used) {
+        if (s.host_pid == my_pid && s.host_tid == host_tid) {
+          found = i;
+          break;
+        }
+      } else if (free_idx < 0) {
+        free_idx = i;
+      }
+    }
+    if (found >= 0) {
+      idx = found;
+      *slot_io = idx;
+    } else {
+      if (free_idx < 0 && nt.high_water < kMaxNiceThreads) free_idx = nt.high_water++;
+      if (free_idx < 0) {
+        // Table full: lazily reap slots whose host threads no longer exist.
+        for (int i = 0; i < kMaxNiceThreads; ++i) {
+          NiceSlot& s = nt.slots[i];
+          if (s.used && syscall(SYS_tgkill, s.host_pid, s.host_tid, 0) != 0 && errno == ESRCH) {
+            s.used = 0;
+            nt.active_count.fetch_sub(1, std::memory_order_seq_cst);
+            if (free_idx < 0) free_idx = i;
+          }
+        }
+        while (nt.high_water > 0 && !nt.slots[nt.high_water - 1].used) --nt.high_water;
+        if (free_idx < 0 && nt.high_water < kMaxNiceThreads) free_idx = nt.high_water++;
+      }
+      if (free_idx < 0) {
+        errno = saved_errno;
+        return false;
+      }
+      idx = free_idx;
+      NiceSlot& s = nt.slots[idx];
+      s.host_pid = my_pid;
+      s.host_tid = host_tid;
+      s.base_nice = base_nice;
+      s.unclamped_delta = unclamped_delta;
+      s.applied_delta = INT8_MIN;
+      s.used = 1;
+      if (idx + 1 > nt.high_water) nt.high_water = idx + 1;
+      nt.active_count.fetch_add(1, std::memory_order_seq_cst);
+      *slot_io = idx;
+    }
+  }
+  NiceSlot& s = nt.slots[idx];
+  s.base_nice = base_nice;
+  s.unclamped_delta = unclamped_delta;
+  const bool bg = self().bg_clamp.load(std::memory_order_seq_cst) != 0;
+  const int8_t eff = bg ? static_cast<int8_t>(6) : unclamped_delta;
+  if (eff != s.applied_delta) {
+    if (::setpriority(PRIO_PROCESS, static_cast<id_t>(host_tid),
+                      static_cast<int>(s.base_nice) + static_cast<int>(eff)) == 0) {
+      s.applied_delta = eff;
+      if (applied_io) *applied_io = static_cast<int32_t>(eff);
+    } else if (errno == ESRCH) {
+      s.used = 0;
+      nt.active_count.fetch_sub(1, std::memory_order_seq_cst);
+      while (nt.high_water > 0 && !nt.slots[nt.high_water - 1].used) --nt.high_water;
+      *slot_io = -1;
+    }
+  } else if (applied_io) {
+    *applied_io = static_cast<int32_t>(eff);
+  }
+  errno = saved_errno;
+  return true;
+}
+
+void nice_unregister_thread(int32_t* slot_io, int32_t host_tid) {
+  if (!g || !slot_io) return;
+  const int32_t idx = *slot_io;
+  *slot_io = -1;
+  if (idx < 0 || idx >= kMaxNiceThreads) return;
+  NiceTable& nt = g->nice_table;
+  shm::Hold h(nt.lock);
+  NiceSlot& s = nt.slots[idx];
+  const int32_t my_pid = static_cast<int32_t>(getpid());
+  if (s.used && s.host_pid == my_pid && (host_tid <= 0 || s.host_tid == host_tid)) {
+    s.used = 0;
+    nt.active_count.fetch_sub(1, std::memory_order_seq_cst);
+    while (nt.high_water > 0 && !nt.slots[nt.high_water - 1].used) --nt.high_water;
+  }
+}
+
+void nice_clear_process(int32_t host_pid) {
+  if (!g || host_pid <= 0) return;
+  NiceTable& nt = g->nice_table;
+  if (nt.active_count.load(std::memory_order_seq_cst) == 0) return;
+  shm::Hold h(nt.lock);
+  for (int i = 0; i < nt.high_water; ++i) {
+    NiceSlot& s = nt.slots[i];
+    if (s.used && s.host_pid == host_pid) {
+      s.used = 0;
+      nt.active_count.fetch_sub(1, std::memory_order_seq_cst);
+    }
+  }
+  while (nt.high_water > 0 && !nt.slots[nt.high_water - 1].used) --nt.high_water;
+}
 
 int get_bg_clamp(int32_t pid, int* out) {
   if (!g) { *out = 0; return 0; }
-  if (pid == 0 || pid == self().pid) {
+  const bool self_target = (pid == 0 || pid == self().pid);
+  if (self_target && !assumed()) {
     *out = (self().bg_clamp.load(std::memory_order_acquire) & kBgProcessSelf) ? 1 : 0;
     return 0;
   }
   shm::Hold h(g->lock);
-  Proc* p = by_pid(pid);
+  Proc* p = self_target ? &self() : by_pid(pid);
   if (!p || p->exited) return d::ESRCH_;
   if (!can_manage_priority(cred(), *p)) return d::EPERM_;
-  *out = (p->bg_clamp.load(std::memory_order_acquire) & kBgProcessExt) ? 1 : 0;
+  // XNU bsd/kern/kern_resource.c get_background_proc picks internal vs external from
+  // curp == targetp, then reads that category from current_task().
+  const uint8_t bit = self_target ? kBgProcessSelf : kBgProcessExt;
+  *out = (self().bg_clamp.load(std::memory_order_acquire) & bit) ? 1 : 0;
   return 0;
 }
 
 int set_bg_clamp(int32_t pid, bool on) {
   if (!g) return 0;
-  auto update = [on](std::atomic<uint8_t>& mask, uint8_t bit, uint8_t* old_out, uint8_t* new_out) {
-    const uint8_t prev = on ? mask.fetch_or(bit, std::memory_order_acq_rel)
-                            : mask.fetch_and(static_cast<uint8_t>(~bit), std::memory_order_acq_rel);
-    *old_out = prev;
-    *new_out = on ? static_cast<uint8_t>(prev | bit) : static_cast<uint8_t>(prev & ~bit);
-  };
-  uint8_t old_mask = 0, new_mask = 0;
-  if (pid == 0 || pid == self().pid) {
-    update(self().bg_clamp, kBgProcessSelf, &old_mask, &new_mask);
-    return 0;
-  }
-  pid_t target_host = 0;
-  {
-    shm::Hold h(g->lock);
-    Proc* p = by_pid(pid);
-    if (!p || p->exited) return d::ESRCH_;
-    if (!can_manage_priority(cred(), *p)) return d::EPERM_;
-    update(p->bg_clamp, kBgProcessExt, &old_mask, &new_mask);
-    target_host = p->host_pid;
-  }
-  if (target_host > 0 && (old_mask != 0) != (new_mask != 0))
-    ::kill(target_host, kQosRefreshSignal);
+  const bool self_target = (pid == 0 || pid == self().pid);
+  shm::Hold h(g->lock);
+  Proc* p = self_target ? &self() : by_pid(pid);
+  if (!p || p->exited) return d::ESRCH_;
+  if (!can_manage_priority(cred(), *p)) return d::EPERM_;
+  const uint8_t bit = self_target ? kBgProcessSelf : kBgProcessExt;
+  if (on) p->bg_clamp.fetch_or(bit, std::memory_order_seq_cst);
+  else p->bg_clamp.fetch_and(static_cast<uint8_t>(~bit), std::memory_order_seq_cst);
+  reconcile_process_nice_locked(*p);
   return 0;
 }
 
 int get_darwin_role(int32_t pid, int* out) {
   if (!g) { *out = 0; return 0; }
-  if (pid == 0 || pid == self().pid) {
+  const bool self_target = (pid == 0 || pid == self().pid);
+  if (self_target && !assumed()) {
     *out = static_cast<int>(self().darwin_role.load(std::memory_order_acquire));
     return 0;
   }
   shm::Hold h(g->lock);
-  Proc* p = by_pid(pid);
+  Proc* p = self_target ? &self() : by_pid(pid);
   if (!p || p->exited) return d::ESRCH_;
   if (!can_manage_priority(cred(), *p)) return d::EPERM_;
   *out = static_cast<int>(p->darwin_role.load(std::memory_order_acquire));
@@ -2617,36 +2778,29 @@ int get_darwin_role(int32_t pid, int* out) {
 int set_darwin_role(int32_t pid, int32_t role) {
   if (!g) return 0;
   const bool self_target = (pid == 0 || pid == self().pid);
-  uint8_t old_mask = 0, new_mask = 0;
-  pid_t target_host = 0;
-  {
-    shm::Hold h(g->lock);
-    Proc* p = self_target ? &self() : by_pid(pid);
-    if (!p || p->exited) return d::ESRCH_;
-    if (!self_target && !can_manage_priority(cred(), *p)) return d::EPERM_;
-    // XNU bsd/kern/kern_resource.c proc_set_darwin_role rejects non-application tasks with ENOTSUP.
-    const uint32_t at = p->apptype.load(std::memory_order_acquire);
-    if (at != kSpawnProcTypeAppDefault && at != kSpawnProcTypeAppNonUi) return d::ENOTSUP_;
-    if (role < 0 || role > 7) return d::EINVAL_;
-    p->darwin_role.store(static_cast<uint8_t>(role), std::memory_order_release);
-    if (role == 6 /*PRIO_DARWIN_ROLE_DARWIN_BG, bsd/sys/resource_private.h*/) {
-      old_mask = p->bg_clamp.fetch_or(kBgRole, std::memory_order_acq_rel);
-      new_mask = static_cast<uint8_t>(old_mask | kBgRole);
-    } else {
-      old_mask = p->bg_clamp.fetch_and(static_cast<uint8_t>(~kBgRole), std::memory_order_acq_rel);
-      new_mask = static_cast<uint8_t>(old_mask & ~kBgRole);
-    }
-    target_host = p->host_pid;
-  }
-  if (!self_target && target_host > 0 && (old_mask != 0) != (new_mask != 0))
-    ::kill(target_host, kQosRefreshSignal);
+  shm::Hold h(g->lock);
+  Proc* p = self_target ? &self() : by_pid(pid);
+  if (!p || p->exited) return d::ESRCH_;
+  if (!can_manage_priority(cred(), *p)) return d::EPERM_;
+  // XNU bsd/kern/kern_resource.c proc_set_darwin_role rejects non-application tasks with ENOTSUP.
+  const uint32_t at = p->apptype.load(std::memory_order_acquire);
+  if (at != kSpawnProcTypeAppDefault && at != kSpawnProcTypeAppNonUi) return d::ENOTSUP_;
+  if (role < 0 || role > 7) return d::EINVAL_;
+  p->darwin_role.store(static_cast<uint8_t>(role), std::memory_order_release);
+  if (role == 6 /*PRIO_DARWIN_ROLE_DARWIN_BG, bsd/sys/resource_private.h*/)
+    p->bg_clamp.fetch_or(kBgRole, std::memory_order_seq_cst);
+  else
+    p->bg_clamp.fetch_and(static_cast<uint8_t>(~kBgRole), std::memory_order_seq_cst);
+  reconcile_process_nice_locked(*p);
   return 0;
 }
 
 int check_priority_access(int32_t pid) {
-  if (!g || pid == 0 || pid == self().pid) return 0;
+  if (!g) return 0;
+  const bool self_target = (pid == 0 || pid == self().pid);
+  if (self_target && !assumed()) return 0;
   shm::Hold h(g->lock);
-  Proc* p = by_pid(pid);
+  Proc* p = self_target ? &self() : by_pid(pid);
   if (!p || p->exited) return d::ESRCH_;
   return can_manage_priority(cred(), *p) ? 0 : d::EPERM_;
 }
@@ -2695,9 +2849,9 @@ void apply_spawn_bg_on_exec(bool has_apptype, uint32_t apptype, uint8_t spawn_bg
   shm::Hold h(g->lock);
   self().apptype.store(apptype, std::memory_order_release);
   if (spawn_bg & kBgSpawn)
-    self().bg_clamp.fetch_or(kBgSpawn, std::memory_order_acq_rel);
+    self().bg_clamp.fetch_or(kBgSpawn, std::memory_order_seq_cst);
   else
-    self().bg_clamp.fetch_and(static_cast<uint8_t>(~kBgSpawn), std::memory_order_acq_rel);
+    self().bg_clamp.fetch_and(static_cast<uint8_t>(~kBgSpawn), std::memory_order_seq_cst);
 }
 
 }  // namespace idroid::proc
