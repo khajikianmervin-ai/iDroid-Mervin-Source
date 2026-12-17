@@ -3679,6 +3679,21 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (policy && strcmp(policy, "Sandbox") == 0) return Sys::ok();
       if (policy && strcmp(policy, "Quarantine") == 0) {
         if (call == 87) return Sys::ok();  // qtn_proc_apply_to_self
+        if (call == 180) {
+          // responsibility_get_pid_responsible_for_pid (libquarantine): {pid, u64* responsible
+          // pid, u64* its unique id, 0, 0}. xpcproxy's setter (181) keeps nothing here, so
+          // every process answers for itself, as an app LaunchServices started does; its
+          // unique id is its pid, as proc_info's. Chromium PCHECKs the answer
+          // (base/process/process_info_mac.mm): with ENOATTR, Electron apps end at launch.
+          uint64_t args[3] = {};
+          if (!copy_in(args, a[2], sizeof args)) return Sys::fail(d::EFAULT_);
+          if (args[0] == 0 || args[0] > INT32_MAX) return Sys::fail(d::ESRCH_);
+          proc::Cred cr{};
+          if (!proc::cred_of_pid(static_cast<int32_t>(args[0]), &cr)) return Sys::fail(d::ESRCH_);
+          if (args[1] && !copy_out(args[1], &args[0], 8)) return Sys::fail(d::EFAULT_);
+          if (args[2] && !copy_out(args[2], &args[0], 8)) return Sys::fail(d::EFAULT_);
+          return Sys::ok();
+        }
         if (call == 182) {
           // Process responsibility query (libquarantine responsibility_get_*).
           // macOS tccd calls this on every request to resolve the responsible audit token

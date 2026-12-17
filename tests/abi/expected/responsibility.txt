@@ -1,0 +1,3 @@
+self: a process
+self errno: 0
+end: reached
