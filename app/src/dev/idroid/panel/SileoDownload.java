@@ -61,6 +61,16 @@ final class SileoDownload {
         return new File(dir, "ready").isFile();
     }
 
+    /**
+     * The downloads were not what fwprep installs (a file changed on the storage, or this
+     * build names other files than the one that fetched them): no longer ready, so that the
+     * setting is off and turning it on fetches what is wrong again. The files stay; the ones
+     * that are still right are not fetched twice.
+     */
+    static void reject(File dir) {
+        new File(dir, "ready").delete();
+    }
+
     static void clear(File dir) {
         File[] files = dir.listFiles();
         if (files != null) for (File f : files) f.delete();

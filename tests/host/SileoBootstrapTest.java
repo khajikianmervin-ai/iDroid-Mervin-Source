@@ -161,6 +161,20 @@ public final class SileoBootstrapTest {
         check(last[0] == a.length + b.length && last[1] == last[0], "progress reaches the total");
         check(Arrays.equals(b, SileoBootstrap.readAll(new File(dir, "b.deb"))), "package stored");
 
+        // Downloads fwprep refused are fetched again from Settings, only the file that is wrong.
+        Files.write(new File(dir, "b.deb").toPath(), "changed".getBytes(StandardCharsets.UTF_8));
+        SileoDownload.reject(dir);
+        check(!SileoDownload.ready(dir) && SileoDownload.archive(new File("fwprep"), dir) == null,
+                "rejected downloads are not ready");
+        opened[0] = 0;
+        SileoDownload.fetch(items, dir, url -> {
+            opened[0]++;
+            check(url.endsWith("/b"), "only the changed file is fetched again");
+            return new ByteArrayInputStream(b);
+        }, progress, cancelled);
+        check(opened[0] == 1 && SileoDownload.ready(dir), "ready again after the retry");
+        check(Arrays.equals(b, SileoBootstrap.readAll(new File(dir, "b.deb"))), "changed package replaced");
+
         cancelled.set(true);
         check(new File(dir, "b.deb").delete(), "remove package");
         try {
