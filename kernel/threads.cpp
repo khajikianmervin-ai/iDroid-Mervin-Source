@@ -151,12 +151,13 @@ constexpr uint64_t kKeventListLen = 16, kKevSize = 72, kKeventDataSize = 32 * 10
 std::atomic<bool> g_kevent_requested[2];  // [0] normal, [1] manager
 std::atomic<bool> g_manager_busy{false};  // one event manager thread at a time
 
-struct Worker {
+struct alignas(128) Worker {
   uint64_t stack_base;  // guard page at stack_base
   uint64_t map_size = 0;
   uint32_t port;
   uint64_t port_key = 0;
   std::atomic<int> wake{0};
+  std::atomic<uint32_t> sleeping{0};
   Request req{};
   Worker* next_idle = nullptr;
   uint64_t serving_wl = 0;
@@ -171,8 +172,8 @@ struct WakeBatch {
   int count = 0;
 
   static void wake_one(Worker* w) {
-    w->wake.store(1, std::memory_order_release);
-    futex(&w->wake, FUTEX_WAKE_PRIVATE, 1);
+    w->wake.store(1, std::memory_order_seq_cst);
+    if (w->sleeping.load(std::memory_order_seq_cst) != 0) futex(&w->wake, FUTEX_WAKE_PRIVATE, 1);
   }
 
   void push(Worker* w) {
@@ -472,11 +473,15 @@ void park_until_request(Worker* w) {
       return;
     }
     w->wake.store(0, std::memory_order_release);
+    w->sleeping.store(0, std::memory_order_relaxed);
     w->next_idle = g_idle;
     g_idle = w;
   }
-  while (!w->wake.load(std::memory_order_acquire))
-    futex(&w->wake, FUTEX_WAIT_PRIVATE, 0);
+  while (!w->wake.load(std::memory_order_acquire)) {
+    w->sleeping.store(1, std::memory_order_seq_cst);
+    if (!w->wake.load(std::memory_order_seq_cst)) futex(&w->wake, FUTEX_WAIT_PRIVATE, 0);
+    w->sleeping.store(0, std::memory_order_relaxed);
+  }
   t_constrained_worker = w->constrained;
 }
 
@@ -608,9 +613,13 @@ int worker_count() {
 void reset_after_fork() {
   t_worker = nullptr;
   t_constrained_worker = false;
-  // The child's one thread may be a background worker's copy: the process's own niceness.
-  t_nice = INT_MIN;
-  qos_nice_apply(0);
+  // The child's one thread may be a background worker's copy: return to the process's own niceness.
+  const int prev_nice = t_nice;
+  t_nice = 0;
+  if (prev_nice != 0 && prev_nice != INT_MIN) {
+    t_nice = INT_MIN;
+    qos_nice_apply(0);
+  }
   new (&g_wq_lock) Lock();
   g_idle = nullptr;
   g_nworkers = 0;

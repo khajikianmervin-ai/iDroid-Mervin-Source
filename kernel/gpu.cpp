@@ -632,6 +632,8 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
            (unsigned long long)rp.map_offset, (unsigned long long)rp.map_size, errno);
       return kIOReturnNoMemory;
     }
+    // Children reset their GPU window immediately after fork(); skip copying GPU PTEs.
+    madvise(reinterpret_cast<void*>(g_window + rp.map_offset), rp.map_size, MADV_DONTFORK);
     g_blocks[rp.map_offset] = rp.map_size;
     memobj::bump_maps_gen();
   }
