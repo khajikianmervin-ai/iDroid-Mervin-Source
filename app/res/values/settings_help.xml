@@ -1,6 +1,8 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <resources>
     <string name="settings_advanced_graphics">Advanced graphics</string>
+    <string name="settings_renderbox_gpu">SwiftUI GPU acceleration (experimental)</string>
+    <string name="settings_renderbox_gpu_detail">Requires full GPU rendering on iPhone. Experimental drivers and partial GPU modes ignore this setting. If widgets or rounded corners turn black, turn it off and restart iOS.</string>
     <string name="settings_developer_diagnostics">Developer diagnostics</string>
     <string name="settings_help_button">Help for %1$s</string>
     <string name="settings_refresh_help">Auto follows the refresh rate Android allows. A 60 Hz or 30 Hz limit can save power but may make motion less smooth. Changes take effect the next time the guest starts.</string>

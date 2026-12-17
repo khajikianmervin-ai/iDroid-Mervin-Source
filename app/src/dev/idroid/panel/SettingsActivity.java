@@ -1436,15 +1436,27 @@ public final class SettingsActivity extends Activity {
         ui.switchRow(g, getString(R.string.settings_performance),
                 getString(R.string.settings_performance_detail), PerformanceOverlay.enabled(this),
                 (button, checked) -> PerformanceOverlay.setEnabled(this, checked));
-        if (Gpu.carriesTurnip(this)) {
-            Gpu.DriverMode driver = Gpu.DriverMode.current(this);
-            Gpu.TurnipMode mode = Gpu.TurnipMode.current(this);
+        boolean turnip = Gpu.carriesTurnip(this);
+        boolean renderBox = current == Device.PHONE && Gpu.supportsHost()
+                && new java.io.File(getApplicationInfo().nativeLibraryDir, Gpu.HOST).isFile();
+        if (turnip || renderBox) {
             LinearLayout gpu = group(getString(R.string.settings_advanced_graphics));
-            row(gpu, getString(R.string.settings_gpu_driver), getString(driver.label),
-                    v -> chooseDriverMode(driver));
-            ui.row(gpu, getString(R.string.settings_turnip_mode),
-                    getString(R.string.settings_turnip_detail, getString(mode.label)),
-                    R.string.settings_turnip_help, v -> chooseTurnipMode(mode));
+            if (turnip) {
+                Gpu.DriverMode driver = Gpu.DriverMode.current(this);
+                Gpu.TurnipMode mode = Gpu.TurnipMode.current(this);
+                row(gpu, getString(R.string.settings_gpu_driver), getString(driver.label),
+                        v -> chooseDriverMode(driver));
+                ui.row(gpu, getString(R.string.settings_turnip_mode),
+                        getString(R.string.settings_turnip_detail, getString(mode.label)),
+                        R.string.settings_turnip_help, v -> chooseTurnipMode(mode));
+            }
+            if (renderBox) {
+                android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
+                ui.switchRow(gpu, getString(R.string.settings_renderbox_gpu),
+                        getString(R.string.settings_renderbox_gpu_detail),
+                        prefs.getBoolean(Gpu.RENDERBOX_GPU, false),
+                        (button, checked) -> prefs.edit().putBoolean(Gpu.RENDERBOX_GPU, checked).apply());
+            }
             ui.footer(gpu, Device.current(this).words(getString(R.string.display_next_boot)));
         }
     }

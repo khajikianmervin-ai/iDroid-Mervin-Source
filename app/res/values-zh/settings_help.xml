@@ -1,6 +1,8 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <resources>
     <string name="settings_advanced_graphics">高级图形选项</string>
+    <string name="settings_renderbox_gpu">SwiftUI GPU 加速（实验性）</string>
+    <string name="settings_renderbox_gpu_detail">仅在 iPhone 使用完整 GPU 渲染时生效。使用实验性驱动或仅为应用或系统服务启用 GPU 时，此设置无效。如果小组件或圆角变黑，请关闭此选项并重启 iOS。</string>
     <string name="settings_developer_diagnostics">开发者诊断</string>
     <string name="settings_help_button">查看“%1$s”的说明</string>
     <string name="settings_refresh_help">“自动”会跟随 Android 允许的屏幕刷新率。限制到 60 Hz 或 30 Hz 可以省电，但画面可能不够流畅。更改在下次启动客体系统时生效。</string>

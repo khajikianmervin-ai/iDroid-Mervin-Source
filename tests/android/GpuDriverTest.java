@@ -88,8 +88,29 @@ public class GpuDriverTest {
         checkAttempt(recovered.get(0), Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES);
     }
 
+    private static void checkRendering(Device device, Gpu.Probe probe, boolean enabled, boolean cpu) {
+        List<String> got = new java.util.ArrayList<>();
+        Gpu.renderingOptions(got, device, probe, enabled);
+        List<String> want = new java.util.ArrayList<>();
+        if (device != Device.MAC) want.addAll(Arrays.asList("--system-env",
+                "CA_DISABLE_PRECOMPILED_PIPELINES=1", "--system-env", "CA_DISABLE_COMPRESSED_CG_IMAGES=1"));
+        if (cpu) want.addAll(Arrays.asList("--system-env", "RB_DISABLE_GPU=1"));
+        want.addAll(Arrays.asList("--system-env", "CA_DISABLE_COMPUTE_BLUR=1",
+                "--system-env", "CA_DISABLE_BACKDROP_COMPUTE=1",
+                "--system-env", "CA_DISABLE_COMPUTE_COPY_BASE_MIP=1",
+                "--system-env", "CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR=1"));
+        if (!got.equals(want)) throw new AssertionError(device + " " + probe + " " + got);
+    }
+
     public static void main(String[] args) throws Exception {
         checkAttempts();
+        checkRendering(Device.PHONE, Gpu.Probe.YES, false, true);
+        checkRendering(Device.PHONE, Gpu.Probe.YES, true, false);
+        checkRendering(Device.PHONE, Gpu.Probe.APPS, true, true);
+        checkRendering(Device.PHONE, Gpu.Probe.EXPERIMENTAL, true, true);
+        checkRendering(Device.PAD, Gpu.Probe.YES, true, true);
+        checkRendering(Device.WATCH, Gpu.Probe.YES, true, true);
+        checkRendering(Device.MAC, Gpu.Probe.YES, true, true);
         // At 8 GB there is no memory warning. The CPU result alone keeps the notice.
         if (!Gpu.Probe.SERVICES.cpuRendering() || !Gpu.Probe.NO_HOST.cpuRendering()
                 || !Gpu.Probe.REFUSED.cpuRendering() || Gpu.Probe.YES.cpuRendering()

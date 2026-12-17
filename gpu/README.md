@@ -271,6 +271,12 @@ shown. After removing
 actions produce no `frame:` lines: `grep -c 'frame: ' gpu-host-trace.log` is 0
 while the host's ordinary lines remain.
 
+The Android app can instead let SwiftUI choose its renderer. On iPhone, enable
+**SwiftUI GPU acceleration (experimental)** under **Advanced graphics** and restart
+iOS. A full GPU boot omits `RB_DISABLE_GPU=1` while retaining the blur and backdrop
+options. A partial or experimental driver path keeps its original options. Turn
+the switch off and restart iOS if widgets or rounded corners turn black.
+
 ## Tests
 
 ```sh
@@ -648,9 +654,12 @@ watch event semaphores or the device cannot export a fence for that submission.
   boot of a new Data volume with the GPU, and a device whose GPU the library refuses,
   have not been run.
 - `cameracaptured` gets no GPU, Core Animation's precompiled pipelines and compressed
-  images are off, SwiftUI's RenderBox draws on the CPU (`scripts/boot-gpu.sh` says why:
-  an Adreno shader compiler crash, and shaders that read the attachment they draw into;
-  RenderBox has not yet been re-tested with the in-place read fixes above).
+  images are off, SwiftUI's RenderBox draws on the CPU by default. After the in-place
+  read fixes, an Adreno 830 displayed the Home Screen widgets, Today and Control Center
+  without black corners in a short test with RenderBox enabled on the GPU. Over three
+  repeats of Control Center, search and Today at 1170×2604, backboardd recorded about
+  34k render passes versus 52k with the default. Control Center still paused at the
+  start of the gesture. Other drivers and apps need separate verification.
 - Core Animation's compute kernels are slow on Adreno (an imageblock is emulated with
   threadgroup memory and barriers). Its blurs, and its variable blurs' base-mip copy and
   downsample, are switched to render passes for that (on a Mali-G715 one variable-blur kernel
