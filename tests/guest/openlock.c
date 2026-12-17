@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <assert.h>
 #include <errno.h>
+#include <signal.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -12,10 +17,89 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-static int opened;
+static int opened, open_error;
 static void *writer(void *name) {
   opened = open(name, O_RDWR | O_EXLOCK | O_TRUNC | O_CLOEXEC);
+  open_error = errno;
   return NULL;
+}
+
+static volatile sig_atomic_t caught;
+static void handler(int sig) { caught = sig; }
+
+static void interrupted(int reader, char *path) {
+  struct sigaction action = {.sa_handler = handler}, old;
+  sigemptyset(&action.sa_mask);
+  assert(!sigaction(SIGALRM, &action, &old));
+  struct itimerval timer = {.it_value.tv_usec = 100000};
+  assert(!setitimer(ITIMER_REAL, &timer, NULL));
+  assert(open(path, O_RDWR | O_EXLOCK | O_TRUNC) < 0 && errno == EINTR);
+  assert(caught == SIGALRM);
+  assert(!sigaction(SIGALRM, &old, NULL));
+  assert(!flock(reader, LOCK_UN));
+  usleep(50000);
+  char buf[3];
+  assert(pread(reader, buf, 3, 0) == 3 && !memcmp(buf, "old", 3));
+  assert(!flock(reader, LOCK_SH | LOCK_NB));
+  puts("interrupted writer: ok");
+}
+
+extern int proc_pidinfo(int, int, uint64_t, void *, int);
+
+static int sockets(void) {
+  struct { int fd; unsigned type; } list[128];
+  int bytes = proc_pidinfo(getpid(), 1 /* PROC_PIDLISTFDS */, 0, list, sizeof list);
+  assert(bytes > 0 && bytes < sizeof list);
+  int count = 0;
+  for (unsigned i = 0; i < bytes / sizeof list[0]; ++i)
+    if (list[i].type == 2) ++count;
+  return count;
+}
+
+static void mapped_reader(void) {
+  char path[] = "/tmp/mapped.XXXXXX";
+  int fd = mkstemp(path);
+  assert(fd >= 0 && write(fd, "old", 3) == 3 && !flock(fd, LOCK_SH));
+  void *map = mmap(NULL, getpagesize(), PROT_READ, MAP_SHARED, fd, 0);
+  assert(map != MAP_FAILED);
+  int before = sockets();
+  alarm(10);
+  pthread_t thread;
+  assert(!pthread_create(&thread, NULL, writer, path));
+  usleep(100000);
+  assert(sockets() == before);
+  assert(!munmap(map, getpagesize()) && !close(fd));
+  assert(!pthread_join(thread, NULL) && opened >= 0);
+  close(opened);
+  alarm(0);
+  unlink(path);
+  puts("mapped reader and private receiver: ok");
+}
+
+static void full_table(int reader, char *path, int source) {
+  struct rlimit limit;
+  assert(!getrlimit(RLIMIT_NOFILE, &limit));
+  // Avoid filling a large CI host's entire table. Android uses 32768.
+  if (limit.rlim_cur > 65536) return;
+  pid_t child = fork();
+  assert(child >= 0);
+  if (!child) {
+    alarm(30);
+    pthread_t thread;
+    assert(!pthread_create(&thread, NULL, writer, path));
+    usleep(100000);
+    while (dup(source) >= 0) {}
+    assert(errno == EMFILE);
+    assert(!flock(reader, LOCK_UN));
+    assert(!pthread_join(thread, NULL) && opened < 0 && open_error == EMFILE);
+    _exit(0);
+  }
+  int status;
+  assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
+  char data[3];
+  assert(pread(reader, data, 3, 0) == 3 && !memcmp(data, "old", 3));
+  assert(!flock(reader, LOCK_SH | LOCK_NB));
+  puts("full descriptor table: ok");
 }
 
 static void record_lock(int fd, const char *path, int source) {
@@ -107,6 +191,9 @@ int main(int argc, char **argv) {
   assert(write(reader, "old", 3) == 3 && write(source, "keep", 4) == 4);
   record_lock(reader, path, source);
   assert(flock(reader, LOCK_SH) == 0);
+  interrupted(reader, path);
+  mapped_reader();
+  full_table(reader, path, source);
   setexec_race(argv[0], path, source);
   int next = dup(source);
   assert(next >= 0);

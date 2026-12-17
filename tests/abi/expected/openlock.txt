@@ -6,4 +6,5 @@ reader during write: opened 0 errno 35
 writer still open: opened 0 errno 35
 last close: opened 1 errno 0
 truncate after release: length 0 readonly 1
+directory: opened 0 errno 21
 end: reached

@@ -40,6 +40,9 @@ int main(void) {
   REC("truncate after release", "length %lld readonly %d", (long long)st.st_size,
       (fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDONLY);
   close(fd);
+  fd = open("/tmp", O_RDONLY | O_EXLOCK | O_NONBLOCK | O_TRUNC);
+  REC("directory", "opened %d errno %d", fd >= 0, fd < 0 ? errno : 0);
+  if (fd >= 0) close(fd);
   unlink(name);
   ABI_END();
   return 0;

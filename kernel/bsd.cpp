@@ -6,6 +6,7 @@
 #include <linux/futex.h>
 #include <linux/magic.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sched.h>
 #include <signal.h>
 #include <sys/prctl.h>
@@ -362,6 +363,10 @@ int acquire_open(void* arg) {
   if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != r.parent) return EIO;
   // Do not retain a lock that the caller is about to release by close,
   // or either endpoint of an unrelated pipe. Avoid malloc after clone.
+  // Closing inherited file descriptors isn't enough: an inherited mmap
+  // also pins its open description. This clone has a private address space
+  // and runs on a host stack, outside the guest reservation.
+  if (munmap(reinterpret_cast<void*>(vm::kGuestLo), vm::guest_hi() - vm::kGuestLo)) return errno;
   int dir = open("/proc/self/fd", O_DIRECTORY | O_RDONLY);
   if (dir < 0) return errno;
   alignas(dirent) char entries[4096];
@@ -379,17 +384,13 @@ int acquire_open(void* arg) {
   }
   close(dir);
   int fd = open(r.path, r.flags & ~O_TRUNC, r.mode);
-  if (fd < 0 || flock(fd, r.op | ((r.flags & O_NONBLOCK) ? LOCK_NB : 0))) return errno;
+  if (fd < 0) return errno;
   if (r.flags & O_TRUNC) {
     struct stat st;
     if (fstat(fd, &st)) return errno;
-    if (S_ISREG(st.st_mode)) {
-      if ((r.flags & O_ACCMODE) == O_RDONLY) {
-        // The isolated open gets slot zero. Preserve read-only access.
-        if (truncate("/proc/self/fd/0", 0)) return errno;
-      } else if (ftruncate(fd, 0)) return errno;
-    }
+    if (S_ISDIR(st.st_mode)) return EISDIR;
   }
+  if (flock(fd, r.op | ((r.flags & O_NONBLOCK) ? LOCK_NB : 0))) return errno;
   char byte = 0;
   iovec iov{&byte, 1};
   alignas(cmsghdr) char control[CMSG_SPACE(sizeof fd)]{};
@@ -406,7 +407,38 @@ int acquire_open(void* arg) {
   return sendmsg(r.sender, &msg, MSG_NOSIGNAL) == 1 ? 0 : errno;
 }
 
-int locked_open(const char* name, int flags, mode_t mode, int op) {
+// The child never truncates. It is safe to cancel even between sendmsg
+// and exit: closing the receiver discards the queued description.
+int wait_open(ThreadHost* th, int child, int receiver) {
+  pollfd event{receiver, POLLIN, 0};
+  int status;
+  for (;;) {
+    int result = waitpid(child, &status, __WCLONE | WNOHANG);
+    if (result == child) return WIFEXITED(status) ? WEXITSTATUS(status) : EIO;
+    if (result < 0 && errno != EINTR) return errno;
+    if (guest_signal_has_pending(th)) {
+      kill(child, SIGKILL);
+      while (waitpid(child, &status, __WCLONE) < 0 && errno == EINTR) {}
+      return EINTR;
+    }
+    // Bound the gap if the signal arrived just before entering poll.
+    poll(&event, 1, 20);
+  }
+}
+
+int truncate_locked(int fd, int flags) {
+  struct stat st;
+  if (fstat(fd, &st)) return -1;
+  if (!S_ISREG(st.st_mode)) return 0;
+  if ((flags & O_ACCMODE) != O_RDONLY) return ftruncate(fd, 0);
+  // Resolve the transferred inode, even if the original name has moved.
+  // Keep the caller's description read-only.
+  char path[64];
+  snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
+  return truncate(path, 0);
+}
+
+int locked_open(ThreadHost* th, const char* name, int flags, mode_t mode, int op) {
   int receiver, child;
   {
     Hold hold(g_open_lock);
@@ -435,11 +467,11 @@ int locked_open(const char* name, int flags, mode_t mode, int op) {
     }
     g_pending_opens.push_back(receiver);
   }
-  int status, result;
-  do result = waitpid(child, &status, __WCLONE); while (result < 0 && errno == EINTR);
+  int error = wait_open(th, child, receiver);
   Hold hold(g_open_lock);
   std::erase(g_pending_opens, receiver);
-  int error = result < 0 || !WIFEXITED(status) ? EIO : WEXITSTATUS(status);
+  // Serialize descriptor installation and truncation with guest close,
+  // replacement and fork. In particular, MSG_CTRUNC must leave data intact.
   int fd = -1;
   if (!error) {
     char byte;
@@ -458,11 +490,16 @@ int locked_open(const char* name, int flags, mode_t mode, int op) {
     else error = n < 0 ? errno : (msg.msg_flags & MSG_CTRUNC) ? EMFILE : EIO;
   }
   close(receiver);
+  if (fd >= 0 && (flags & O_TRUNC) && truncate_locked(fd, flags)) {
+    error = errno;
+    close(fd);
+    fd = -1;
+  }
   if (error) errno = error;
   return fd;
 }
 
-Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
+Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
   const char* gpth = gstr(p);
   if (!gpth) return Sys::fail(d::EFAULT_);
   char host_path[path::kMax];
@@ -588,7 +625,7 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   LockedOpen reservation(lock != 0);
   if (lock && !reservation.active) return Sys::fail(d::EBUSY_);
   mode_t create_mode = narrow ? (want | 0600) : want;
-  int fd = lock ? locked_open(host_path, lflags, create_mode, lock)
+  int fd = lock ? locked_open(th, host_path, lflags, create_mode, lock)
                 : open(host_path, lflags, create_mode);
   if (fd >= 0 && download::writer(g_exe_path, host_path, lflags)) {
     if (int error = download::lock_writer(fd, host_path)) {
@@ -1503,6 +1540,14 @@ void open_after_fork(bool child) {
   g_open_lock.unlock();
 }
 
+bool is_open_receiver(int fd) {
+  if (fd < fileport::kPrivate) return false;
+  Hold hold(g_open_lock);
+  for (int pending : g_pending_opens)
+    if (pending == fd) return true;
+  return false;
+}
+
 bool synthetic_device(const char* host_path) {
   bool raw;
   uint32_t rdev;
@@ -1727,7 +1772,31 @@ static Sys transfer(int fd, bool write, Sys result, uint64_t darwin_peer = 0, ui
   return result;
 }
 
+// Only interpret argument zero as a descriptor on descriptor operations.
+static bool takes_fd(int n) {
+  switch (n) {
+    case B_read: case B_read_nocancel: case B_readv: case B_readv_nocancel:
+    case B_write: case B_write_nocancel: case B_writev: case B_writev_nocancel:
+    case B_recvmsg: case B_recvmsg_nocancel: case B_recvmsg_x:
+    case B_recvfrom: case B_recvfrom_nocancel: case B_shutdown:
+    case B_sendmsg: case B_sendmsg_nocancel: case B_sendmsg_x:
+    case B_sendto: case B_sendto_nocancel: case B_sendfile:
+    case B_ioctl: case B_fcntl: case B_fcntl_nocancel:
+    case B_dup: case B_dup2: case B_dup3: case B_fileport_makeport:
+    case B_getsockname: case B_getpeername: case B_getsockopt: case B_setsockopt:
+    case B_bind: case B_listen: case B_connect: case B_connect_nocancel:
+    case B_accept: case B_accept_nocancel: case B_flock:
+    case B_fstat: case B_fstat64: case B_fstat_extended: case B_fstat64_extended:
+    case B_close: case B_close_nocancel: case B_guarded_close_np:
+    case B_guarded_write_np: case B_guarded_writev_np:
+      return true;
+    default: return false;
+  }
+}
+
 Sys bsd(Ctx& c, int n, const uint64_t* a) {
+  if (static_cast<int>(a[0]) >= fileport::kPrivate && takes_fd(n) && is_open_receiver(a[0]))
+    return Sys::fail(d::EBADF_);
   switch (n) {
     case B_exit: do_exit(static_cast<int>(a[0]));
     case B_read: case B_read_nocancel: {
@@ -1886,20 +1955,20 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (a[5]) *gp<int>(a[5]) = old_flags;
       return Sys::ok();
     }
-    case B_guarded_open_np: return do_open(d::AT_FDCWD_, a[0], static_cast<int>(a[3]), static_cast<int>(a[4]));
-    case B_guarded_open_dprotected_np: return do_open(d::AT_FDCWD_, a[0], static_cast<int>(a[3]), static_cast<int>(a[6]));
-    case B_open: case B_open_nocancel: return do_open(d::AT_FDCWD_, a[0], static_cast<int>(a[1]), static_cast<int>(a[2]));
+    case B_guarded_open_np: return do_open(c.th, d::AT_FDCWD_, a[0], static_cast<int>(a[3]), static_cast<int>(a[4]));
+    case B_guarded_open_dprotected_np: return do_open(c.th, d::AT_FDCWD_, a[0], static_cast<int>(a[3]), static_cast<int>(a[6]));
+    case B_open: case B_open_nocancel: return do_open(c.th, d::AT_FDCWD_, a[0], static_cast<int>(a[1]), static_cast<int>(a[2]));
     // (path, flags, class, dpflags, mode) / (fd, path, flags, class, dpflags, mode): data
     // protection classes do not exist here; the file is opened as usual.
-    case B_open_dprotected_np: return do_open(d::AT_FDCWD_, a[0], static_cast<int>(a[1]), static_cast<int>(a[4]));
-    case B_openat_dprotected_np: return do_open(static_cast<int64_t>(a[0]), a[1], static_cast<int>(a[2]), static_cast<int>(a[5]));
+    case B_open_dprotected_np: return do_open(c.th, d::AT_FDCWD_, a[0], static_cast<int>(a[1]), static_cast<int>(a[4]));
+    case B_openat_dprotected_np: return do_open(c.th, static_cast<int64_t>(a[0]), a[1], static_cast<int>(a[2]), static_cast<int>(a[5]));
     // open_extended(path, flags, uid, gid, mode, xsecurity): the owner a new file is to get
     // and an ACL it is to carry. Ownership here is the guest's own record, kept beside the file
     // (an extended attribute, darwin::set_owner), and a new file takes its creator's
     // credentials there, so an explicit uid and gid are not acted on: the file is the caller's.
     // No file here carries an ACL either, so xsecurity is unused, and the open is open(2)'s.
-    case B_open_extended: return do_open(d::AT_FDCWD_, a[0], static_cast<int>(a[1]), static_cast<int>(a[4]));
-    case B_openat: case B_openat_nocancel: return do_open(static_cast<int64_t>(a[0]), a[1], static_cast<int>(a[2]), static_cast<int>(a[3]));
+    case B_open_extended: return do_open(c.th, d::AT_FDCWD_, a[0], static_cast<int>(a[1]), static_cast<int>(a[4]));
+    case B_openat: case B_openat_nocancel: return do_open(c.th, static_cast<int64_t>(a[0]), a[1], static_cast<int>(a[2]), static_cast<int>(a[3]));
     case B_dup: return duplicated(static_cast<int>(a[0]), dup(static_cast<int>(a[0])));
     case B_dup2: {
       int from = static_cast<int>(a[0]), to = static_cast<int>(a[1]), lo = -1;
