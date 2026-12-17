@@ -1,0 +1,96 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: khang <pk.duykhang@gmail.com>
+Date: Thu, 17 Dec 2026 21:06:28 +0700
+Subject: [PATCH] Runtime: expose used render and compute buffer slot masks
+
+Expose RenderPipelineState::used_buffer_masks and ComputePipelineState::buffer_masks
+so reims-vgpu can skip syncing copied shader buffers bound only to unused slots
+while remaining conservative whenever reads_unbound or writes_unbound is set.
+
+Upstream-Status: Pending
+Signed-off-by: khang <pk.duykhang@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/pipeline.rs | 25 ++++++++++++++++
+ crates/metal2vulkan-runtime/src/render.rs   | 33 +++++++++++++++++++++
+ 2 files changed, 58 insertions(+)
+
+diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-runtime/src/pipeline.rs
+index 13239a96132576cfa54564882b834f1997646b78..bf9d94ddb504676d1cac7e90092b097486e366d8 100644
+--- a/crates/metal2vulkan-runtime/src/pipeline.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline.rs
+@@ -2729,6 +2729,31 @@ impl ComputePipelineState {
+             .collect()
+     }
+ 
++    /// No Metal counterpart: bitmasks `(used, writable)` of buffer slots (`0..31`) that dispatches
++    /// with this pipeline may read or write. Returns `u32::MAX` for the corresponding mask when the
++    /// kernel reads or writes through an unbound address (`reads_unbound`, `writes_unbound`).
++    pub fn buffer_masks(&self) -> (u32, u32) {
++        let interface = &self.inner.compiled.whole.interface;
++        let mut used = 0u32;
++        let mut writable = 0u32;
++        for &(slot, access) in &interface.buffers {
++            if slot < BUFFER_SLOTS {
++                let bit = 1 << slot;
++                used |= bit;
++                if access.writes() {
++                    writable |= bit;
++                }
++            }
++        }
++        if interface.writes_unbound {
++            writable = u32::MAX;
++        }
++        if interface.reads_unbound || interface.writes_unbound {
++            used = u32::MAX;
++        }
++        (used, writable)
++    }
++
+     /// No Metal counterpart: where the kernel's answers may differ from Metal's on this device,
+     /// fixed per operation by the translator, for every module the state runs: those made with
+     /// the state (an observing kernel's one-row module among them), its variants among them: the
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 3545a110f7c7cb40dc5baef8dd350598597c4ea4..c709b356cbf94ae98c76d6b71bc146673eb4519e 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -4089,6 +4089,39 @@ impl RenderPipelineState {
+         !draws.fetched.is_empty() || draws.needs_own_inputs || !draws.in_place_colors.is_empty()
+     }
+ 
++    /// No Metal counterpart: bitmasks `(vertex, fragment)` of buffer slots (`0..31`) that draws
++    /// with this pipeline may read or write (including fixed-function and pulled vertex inputs).
++    /// Returns `(u32::MAX, u32::MAX)` if any shader reads or writes through an unbound address
++    /// (`reads_unbound || writes_unbound`).
++    pub fn used_buffer_masks(&self) -> (u32, u32) {
++        let draws = &self.inner.compiled.draws;
++        if draws.reads_unbound || draws.writes_unbound {
++            return (u32::MAX, u32::MAX);
++        }
++        let mut masks = [0u32; TABLES];
++        for &(table, slot, _) in &draws.buffers {
++            if slot < BUFFER_SLOTS {
++                masks[table] |= 1 << slot;
++            }
++        }
++        for binding in &draws.bindings {
++            if binding.index < BUFFER_SLOTS {
++                masks[VERTEX] |= 1 << binding.index;
++            }
++        }
++        for &(_, table, value) in &draws.fields {
++            match value {
++                FieldValue::BufferAddress { slot, .. } | FieldValue::BufferBounds(slot)
++                    if slot < BUFFER_SLOTS =>
++                {
++                    masks[table] |= 1 << slot;
++                }
++                _ => {}
++            }
++        }
++        (masks[VERTEX], masks[FRAGMENT])
++    }
++
+     /// No Metal counterpart: bitmasks `(vertex, fragment)` of buffer slots (`0..31`) that draws
+     /// with this pipeline may write. Returns `(u32::MAX, u32::MAX)` if any shader writes through
+     /// an unbound address (`writes_unbound`).
