@@ -14,8 +14,8 @@
 //   it still carries the attachment's token: never a folder made at that place since;
 // - an eject checks whether the volume is busy once it holds the list's lock: a file opened
 //   while it waited keeps the volume attached;
-// - an attach that fails leaves the empty mount point it was given as it was (a fake fwprep
-//   unpacks the image).
+// - an attach that fails leaves the mount point it was given as it was, empty or with a file
+//   written into it (a fake fwprep unpacks the image).
 //   scripts/test-host.sh
 #include <dirent.h>
 #include <fcntl.h>
@@ -388,6 +388,16 @@ static void test_attach_mount_point(const std::string& top) {
   check(inode(mp) == was && !exists(mp + "/App.app"), "the empty mount point is put back as it was");
   check(read_file(top + "/attached-volumes").find(mp) == std::string::npos, "and it is not listed");
   for (const std::string& f : fillers) trap::remove_volume(f.c_str());
+
+  // A mount point that is not empty (a file written into it): not taken, and the file is kept,
+  // by the attach and by a boot after it (nothing of it is in a folder a boot removes).
+  put_file(mp + "/user-file", 10);
+  e = diskimage::attach("/Users/u/Fake.dmg", "/Volumes/MP", true, on, sizeof on, msg, sizeof msg);
+  check(e != 0 && !trap::is_volume("/Volumes/MP"), "an attach at a mount point with a file in it fails");
+  diskimage::boot();
+  check(inode(mp) == was && exists(mp + "/user-file") && !exists(mp + "/App.app"),
+        "the file in the mount point survives the attach and a boot");
+  unlink((mp + "/user-file").c_str());
 
   // It succeeds: the volume in the mount point's place, marked with the token it is listed with.
   e = diskimage::attach("/Users/u/Fake.dmg", "/Volumes/MP", true, on, sizeof on, msg, sizeof msg);

@@ -11,7 +11,6 @@
 #include <sys/file.h>
 #include <sys/random.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <sys/xattr.h>
 #include <unistd.h>
@@ -148,18 +147,6 @@ int remove_one(const char* p, const struct stat*, int type, struct FTW*) {
 }
 
 void remove_tree(const char* host) { nftw(host, remove_one, 32, FTW_DEPTH | FTW_PHYS); }
-
-// renameat2's: to must not be there, or from and to trade places.
-constexpr unsigned kNoReplace = 1, kExchange = 2;
-
-bool move(const char* from, const char* to, unsigned how) {
-  if (syscall(SYS_renameat2, AT_FDCWD, from, AT_FDCWD, to, how) == 0) return true;
-  // A file system without renameat2: what is not there yet can still be moved in.
-  struct stat st;
-  if (how == kNoReplace && (errno == ENOSYS || errno == EINVAL) && lstat(to, &st) != 0 && errno == ENOENT)
-    return rename(from, to) == 0;
-  return false;
-}
 
 // What is at a volume's place: 0 nothing, 1 an empty folder (a mount point made for it), -1
 // anything else (not to be taken).
@@ -458,10 +445,18 @@ const char* g_fwprep = nullptr;
     return d::EIO_;
   }
 
+  // f_mntfromname: the name %-escaped, cut at a whole character (mount_source). On the heap:
+  // this runs on the signal stack.
+  std::string from(kSourceMax, '\0');
+  mount_source(name.c_str(), from.data(), from.size());
+
   // Where: the mount point asked for (made, or an empty folder), or /Volumes/NAME, NAME 1, ...
-  // All under the list's lock until the mount table has it (lock_list), listed before it is
-  // there (a boot removes it if this is cut short). An empty folder there trades places with
-  // the volume's (renameat2), not removed first: a failure puts it back as it was.
+  // All under the list's lock (lock_list). A place is listed (a boot removes it if this is cut
+  // short), then taken in the mount table, which makes it read-only (no guest writes into an
+  // empty mount point from then on), and only then does the volume's folder move there:
+  // rename(2) replaces an empty folder, and refuses one that is not, or anything else. Nothing
+  // can fail after the move, so a mount point given is never lost: a failure before it leaves
+  // the folder as it was.
   int list = lock_list();
   if (list < 0) {
     remove_tree(staging);
@@ -469,8 +464,10 @@ const char* g_fwprep = nullptr;
     return d::EIO_;
   }
   char target_guest[path::kMax], target_host[path::kMax];
-  bool placed = false, unrecorded = false, exchanged = false;
-  for (int i = 0; i < 100 && !placed && !unrecorded; ++i) {
+  bool placed = false;
+  const char* failure = nullptr;  // why no place was tried further
+  int failure_code = 0;
+  for (int i = 0; i < 100 && !placed && !failure; ++i) {
     if (mount_point) {
       if (i) break;
       snprintf(target_guest, sizeof target_guest, "%s", mount_point);
@@ -484,58 +481,47 @@ const char* g_fwprep = nullptr;
     // Only in /Volumes: what is mounted elsewhere would be left behind by a reboot's cleanup.
     if (!volumes_child(canonical)) break;
     if (trap::is_volume(canonical)) continue;
-    int kind = place_kind(target_host);
-    if (kind < 0) continue;  // something else is there (an eject still leaving, a folder)
-    // Not attached unless a boot would remove it.
-    if (!update_list(list, token, target_host, false)) {
-      unrecorded = true;
+    if (strlen(canonical) >= kMountPointMax) {
+      failure = "the volume's name is too long";
+      failure_code = d::ENAMETOOLONG_;
       break;
     }
-    if (move(staging, target_host, kind == 1 ? kExchange : kNoReplace)) {
+    if (place_kind(target_host) < 0) continue;  // something else is there (an eject leaving, a folder)
+    // Not attached unless a boot would remove it.
+    if (!update_list(list, token, target_host, false)) {
+      failure = "the volume cannot be listed for its removal at the next boot";
+      failure_code = d::EIO_;
+      break;
+    }
+    // Typed apfs, as every other volume here, whatever the image's file system: with "hfs",
+    // LaunchServices refuses its apps ("executable is missing", lsregister -10813: Finder
+    // shows them crossed out), and Finder takes no volume whose getattrlist says HFS+.
+    if (trap::add_volume(canonical, from.c_str(), name.c_str(), kVolumeFlags | (browse ? 0 : kDontBrowse), img_guest,
+                         st.st_dev, st.st_ino, size, free) < 0) {
+      update_list(list, nullptr, target_host, true);
+      failure = "too many disk images attached";
+      failure_code = d::EBUSY_;
+      break;
+    }
+    if (rename(staging, target_host) == 0) {
       snprintf(target_guest, sizeof target_guest, "%s", canonical);
-      exchanged = kind == 1;
       placed = true;
     } else {
+      trap::remove_volume(canonical);
       update_list(list, nullptr, target_host, true);
     }
   }
   if (!placed) {
     unlock_list(list);
     remove_tree(staging);
-    if (unrecorded) {
-      snprintf(error, error_cap, "the volume cannot be listed for its removal at the next boot");
-      return d::EIO_;
+    if (failure) {
+      snprintf(error, error_cap, "%s", failure);
+      return failure_code;
     }
     snprintf(error, error_cap, "%s: mount point not available (disk images attach in /Volumes)",
              mount_point ? mount_point : name.c_str());
     return d::EBUSY_;
   }
-  // f_mntfromname: the name %-escaped, cut at a whole character (mount_source). On the heap:
-  // this runs on the signal stack.
-  std::string from(kSourceMax, '\0');
-  mount_source(name.c_str(), from.data(), from.size());
-  // Typed apfs, as every other volume here, whatever the image's file system: with "hfs",
-  // LaunchServices refuses its apps ("executable is missing", lsregister -10813: Finder shows
-  // them crossed out), and Finder takes no volume whose getattrlist says HFS+.
-  if (trap::add_volume(target_guest, from.c_str(), name.c_str(), kVolumeFlags | (browse ? 0 : kDontBrowse),
-                       img_guest, st.st_dev, st.st_ino, size, free) < 0) {
-    // Back as it was, under the lock: the mount point's empty folder (traded back) or none,
-    // the volume's folder at staging. Then deleted.
-    if (exchanged ? move(staging, target_host, kExchange) : move(target_host, staging, kNoReplace)) {
-      update_list(list, nullptr, target_host, true);
-      unlock_list(list);
-      remove_tree(staging);
-    } else {
-      remove_tree(target_host);
-      update_list(list, nullptr, target_host, true);
-      unlock_list(list);
-    }
-    snprintf(error, error_cap, "%s", strlen(target_guest) >= kMountPointMax ? "the volume's name is too long"
-                                                                             : "too many disk images attached");
-    return d::EBUSY_;
-  }
-  // The empty folder the mount point was, now at staging: replaced by the volume's.
-  if (exchanged) rmdir(staging);
   unlock_list(list);
   logf("ikernel: disk image %s attached at %s", img_guest, target_guest);
   snprintf(on, on_cap, "%s", target_guest);
