@@ -31,6 +31,6 @@ int main(void) {
   }
   struct timespec none = {0, 100000000};
   if (kevent(kq, 0, 0, &ev, 1, &none) != 0) printf("an event with no child\n"), ++bad;
-  printf("kqsignal: %s\n", bad ? "FAIL" : "ok");
+  printf(bad ? "kqsignal: FAILED\n" : "done\n");
   return bad != 0;
 }

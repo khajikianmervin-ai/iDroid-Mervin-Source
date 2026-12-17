@@ -56,6 +56,6 @@ int main(void) {
   snprintf(p, sizeof p, "%s/file", in); unlink(p);
   unlink(out); rmdir(in); rmdir(dir);
   if (st) ++failures;
-  printf(failures ? "chroot: FAILED\n" : "chroot: all ok\n");
+  printf(failures ? "chroot: FAILED\n" : "done\n");
   return failures != 0;
 }

@@ -1,8 +1,8 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Builds netfs-host, the SMB client of the guest's network volumes, with libsmb2
-# (LGPL-2.1, https://github.com/sahlberg/libsmb2), as build/netfs/netfs-host. It is static, so
-# it runs on an ordinary Linux too. LIBSMB2 names a checkout; without it one is fetched.
+# (LGPL-2.1, https://github.com/sahlberg/libsmb2), as build/netfs/netfs-host. LIBSMB2 names a
+# checkout; without it one is fetched.
 set -eu
 cd "$(dirname "$0")/.."
 REV=43095d96a1 # 2026-12-16

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // A tracking speed one process sets is what another reads back, as the Trackpad settings do.
+// For a Mac: a phone has no trackpad, nor a speed for one.
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <dlfcn.h>
@@ -37,6 +38,10 @@ static int set_speed(int v) {
 int main(int argc, char **argv) {
     if (argc > 1) return set_speed(atoi(argv[1]));
     const int was = speed();
+    if (was == -1 && access("/System/Library/CoreServices/Finder.app", F_OK) != 0) {
+        printf("no trackpad here\ndone\n");
+        return 0;
+    }
     const int want[] = {0, 0x18000, was};
     for (int i = 0; i < 3; i++) {
         pid_t p = fork();
