@@ -186,6 +186,65 @@ static void restrictive_mapping(enum scenario what) {
   unlink(path);
 }
 
+static void *unlink_file(void *name) {
+  assert(!unlink(name));
+  return NULL;
+}
+
+static void creation_race(void) {
+  char name[] = "/tmp/create.XXXXXX";
+  int seed = mkstemp(name);
+  assert(seed >= 0 && !close(seed) && !unlink(name));
+  for (int i = 0; i < 12; ++i) {
+    int old = open(name, O_CREAT | O_EXCL | O_RDWR, 0600);
+    assert(old >= 0 && !close(old));
+    mode_t mask = umask(0222);
+    pthread_t thread;
+    assert(!pthread_create(&thread, NULL, unlink_file, name));
+    int fd = open(name, O_RDWR | O_CREAT | O_EXLOCK, 0600);
+    umask(mask);
+    assert(fd >= 0 && !pthread_join(thread, NULL));
+    assert(write(fd, "abc", 3) == 3);
+    void *map = mmap(NULL, getpagesize(), PROT_READ, MAP_SHARED, fd, 0);
+    assert(map != MAP_FAILED && !close(fd));
+    int next = open(name, O_RDONLY | O_EXLOCK | O_NONBLOCK);
+    if (next < 0) assert(errno == ENOENT);
+    else {
+      assert(!close(next) && !unlink(name));
+    }
+    assert(!memcmp(map, "abc", 3) && !munmap(map, getpagesize()));
+  }
+  puts("create racing unlink: ok");
+}
+
+static void guest_permissions(void) {
+  pid_t child = fork();
+  assert(child >= 0);
+  if (!child) {
+    if (!geteuid()) assert(!setgid(501) && !setuid(501));
+    assert(geteuid() != 0);
+    char path[] = "/tmp/permissions.XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0 && !close(fd) && !unlink(path));
+    umask(0222);
+    fd = open(path, O_CREAT | O_RDWR | O_EXLOCK, 0600);
+    assert(fd >= 0 && write(fd, "keep", 4) == 4 && !close(fd));
+    assert(open(path, O_WRONLY | O_TRUNC) < 0 && errno == EACCES);
+    assert(open(path, O_RDONLY | O_EXLOCK | O_TRUNC) < 0 && errno == EACCES);
+    assert(open(path, O_RDWR | O_CREAT, 0600) < 0 && errno == EACCES);
+    assert(open(path, O_RDWR | O_CREAT | O_EXLOCK, 0600) < 0 && errno == EACCES);
+    fd = open(path, O_RDONLY);
+    char buf[4];
+    assert(fd >= 0 && read(fd, buf, 4) == 4 && !memcmp(buf, "keep", 4));
+    close(fd);
+    unlink(path);
+    _exit(0);
+  }
+  int status;
+  assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
+  puts("non-root truncation denied: ok");
+}
+
 static void independent_close(void) {
   int listener = socket(AF_INET, SOCK_STREAM, 0);
   assert(listener >= 0);
@@ -431,6 +490,8 @@ int main(int argc, char **argv) {
   interrupted(reader, path);
   mapped_reader();
   denied_truncate();
+  guest_permissions();
+  creation_race();
   restrictive_mapping(FORK_FIRST);
   restrictive_mapping(MAP_FIRST);
   restrictive_mapping(KILLED);

@@ -120,10 +120,6 @@ void stat_from_linux(const struct ::stat& s, stat64_* o) {
 }
 
 
-namespace {
-constexpr const char* kModeAttr = "user.idroid.mode";
-}
-
 int set_guest_mode(const char* host_path, int fd, uint32_t mode, bool follow) {
   if (host_path ? is_macos_sealed_host_path(host_path) : is_macos_sealed_fd(fd)) return EROFS_;
   struct ::stat st;

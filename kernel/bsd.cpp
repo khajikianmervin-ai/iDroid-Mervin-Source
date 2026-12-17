@@ -354,6 +354,115 @@ int change_fd(int fd, F change) {
   return change();
 }
 
+// A successful exclusive creation is the only proof that this caller
+// created the inode. Never leave O_CREAT on the existing-file retry.
+int open_known(const char* path, int flags, mode_t mode, bool& created) {
+  created = false;
+  if (!(flags & O_CREAT)) return open(path, flags);
+  for (int i = 0; i < 16; ++i) {
+    int fd = open(path, flags | O_EXCL, mode);
+    if (fd >= 0) {
+      created = true;
+      return fd;
+    }
+    if (errno != EEXIST || (flags & O_EXCL)) return -1;
+    fd = open(path, flags & ~O_CREAT);
+    if (fd >= 0 || errno != ENOENT) return fd;
+  }
+  errno = EAGAIN;
+  return -1;
+}
+
+// Guest processes must not observe an owner-write window between the
+// host chmod and publication of the narrower guest mode.
+shm::Lock* g_open_mode_lock;
+
+bool needs_write(int flags) {
+  return (flags & O_ACCMODE) != O_RDONLY || (flags & O_TRUNC);
+}
+
+// The guest's mode can be narrower than the host owner's. Only check
+// virtualized regular files, using the opened inode, not a mutable name.
+int write_denied(const char* path, int fd, uid_t uid, gid_t gid) {
+  if (!uid) return 0;
+  uint16_t mode;
+  ssize_t n = fd >= 0 ? fgetxattr(fd, d::kModeAttr, &mode, sizeof mode)
+                      : getxattr(path, d::kModeAttr, &mode, sizeof mode);
+  if (n < 0 && (errno == ENODATA || errno == ENOTSUP)) return 0;
+  if (n != sizeof mode) return EACCES;
+  struct stat st;
+  if ((fd >= 0 ? fstat(fd, &st) : stat(path, &st)) < 0) return errno;
+  if (!S_ISREG(st.st_mode)) return 0;
+  d::apply_guest_mode(st, path, fd, true, true, false);
+  int shift = uid == st.st_uid ? 6 : gid == st.st_gid ? 3 : 0;
+  return (mode & (2 << shift)) ? 0 : EACCES;
+}
+
+// For an ordinary destructive open, pin the inode before checking the
+// virtual mode. Closing O_PATH cannot release POSIX record locks. Keep
+// the private slot protected, but do not hold the guard over a FIFO open.
+int checked_write_open(const char* name, int flags, mode_t mode, bool& created) {
+  const auto& cr = proc::cred();
+  if (!cr.euid || !needs_write(flags) || (flags & O_PATH))
+    return open(name, flags, mode);
+  int pinned;
+  bool regular;
+  {
+    Hold hold(g_open_lock);
+    int how = O_PATH | O_CLOEXEC | (flags & (O_NOFOLLOW | O_DIRECTORY));
+    created = false;
+    for (int i = 0;; ++i) {
+      if (flags & O_CREAT) {
+        int fd = open(name, flags | O_EXCL, mode);
+        if (fd >= 0) {
+          created = true;
+          return fd;
+        }
+        if (errno != EEXIST || (flags & O_EXCL)) return -1;
+      }
+      int path = open(name, how);
+      if (path < 0) {
+        if (errno == ENOENT && (flags & O_CREAT) && i < 15) continue;
+        return -1;
+      }
+      struct stat st;
+      if (fstat(path, &st) || S_ISLNK(st.st_mode)) {
+        close(path);
+        errno = ELOOP;
+        return -1;
+      }
+      regular = S_ISREG(st.st_mode);
+      pinned = fcntl(path, F_DUPFD_CLOEXEC, fileport::kPrivate);
+      int error = errno;
+      close(path);
+      if (pinned < 0) {
+        errno = error;
+        return -1;
+      }
+      g_pending_opens.push_back(pinned);
+      break;
+    }
+  }
+  char link[64];
+  snprintf(link, sizeof link, "/proc/self/fd/%d", pinned);
+  int error = 0;
+  int fd = -1;
+  int reopen = flags & ~(O_CREAT | O_EXCL | O_NOFOLLOW);
+  if (regular) {
+    shm::Hold mode_guard(*g_open_mode_lock);
+    error = write_denied(link, -1, cr.euid, cr.egid);
+    if (!error) fd = open(link, reopen);
+  } else {
+    fd = open(link, reopen);
+  }
+  if (fd < 0 && !error) error = errno;
+  Hold hold(g_open_lock);
+  std::erase(g_pending_opens, pinned);
+  close(pinned);
+  if (error) errno = error;
+  return fd;
+}
+
 // Linux drops *all* of a process's POSIX locks on an inode when it closes
 // even a failed tentative open. Do the open and flock in a separate file
 // table and transfer only a successful description, like a Mach fileport.
@@ -363,6 +472,8 @@ struct OpenRequest {
   int flags, op, sender;
   mode_t mode;
   pid_t parent;
+  uid_t uid;
+  gid_t gid;
 };
 
 int acquire_open(void* arg) {
@@ -395,19 +506,23 @@ int acquire_open(void* arg) {
   // owner write. As for narrow creation modes in do_open, represent
   // such a mode in the guest attribute so the mapping can have its
   // own description. Never change the mode of an existing file.
-  bool creating = (flags & (O_CREAT | O_ACCMODE)) == (O_CREAT | O_RDWR);
-  int fd = open(r.path, creating ? flags | O_EXCL : flags, r.mode);
-  if (fd < 0 && creating && errno == EEXIST && !(flags & O_EXCL)) {
-    creating = false;
-    fd = open(r.path, flags, r.mode);
-  }
+  bool creating;
+  int fd = open_known(r.path, flags, r.mode, creating);
   if (fd < 0) return errno;
+  if (!creating && needs_write(r.flags) && r.uid) {
+    shm::Hold mode_guard(*g_open_mode_lock);
+    if (int e = write_denied(nullptr, fd, r.uid, r.gid)) return e;
+  }
   if (r.flags & O_TRUNC) {
     struct stat st;
     if (fstat(fd, &st)) return errno;
     if (S_ISDIR(st.st_mode)) return EISDIR;
   }
   if (flock(fd, r.op | ((r.flags & O_NONBLOCK) ? LOCK_NB : 0))) return errno;
+  if (!creating && needs_write(r.flags) && r.uid) {
+    shm::Hold mode_guard(*g_open_mode_lock);
+    if (int e = write_denied(nullptr, fd, r.uid, r.gid)) return e;
+  }
   // O_RDONLY alone does not check write access. Do that here, after
   // the lock wait and before sending anything to the caller. A failed
   // open or a close here cannot remove the caller's POSIX record locks.
@@ -469,7 +584,7 @@ int truncate_locked(int fd, int flags) {
   return truncate(path, 0);
 }
 
-int locked_open(ThreadHost* th, const char* name, int flags, mode_t mode, int op) {
+int locked_open(ThreadHost* th, const char* name, int flags, mode_t mode, int op, bool& created) {
   int receiver, child;
   {
     Hold hold(g_open_lock);
@@ -483,7 +598,7 @@ int locked_open(ThreadHost* th, const char* name, int flags, mode_t mode, int op
       errno = error;
       return -1;
     }
-    OpenRequest request{name, flags, op, pair[1], mode, getpid()};
+    OpenRequest request{name, flags, op, pair[1], mode, getpid(), proc::cred().euid, proc::cred().egid};
     constexpr size_t size = 64 * 1024;
     void* stack = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     child = stack == MAP_FAILED ? -1 :
@@ -526,10 +641,18 @@ int locked_open(ThreadHost* th, const char* name, int flags, mode_t mode, int op
     close(fd);
     fd = -1;
   }
-  if (fd >= 0 && byte) {
+  created = byte != 0;
+  if (fd >= 0 && created && (flags & O_ACCMODE) == O_RDWR) {
     struct stat st;
-    if (!fstat(fd, &st) && S_ISREG(st.st_mode) && (st.st_mode & 0600) != 0600)
-      d::set_guest_mode(nullptr, fd, st.st_mode & 07777);
+    if (!fstat(fd, &st) && S_ISREG(st.st_mode) && (st.st_mode & 0600) == 0400) {
+      // The host requires owner write for user xattrs. As in set_guest_mode,
+      // record the guest restriction, restoring the host mode on failure.
+      shm::Hold mode_guard(*g_open_mode_lock);
+      uint16_t masked = st.st_mode & 07777;
+      if (!fchmod(fd, (masked & 0777) | 0200) &&
+          fsetxattr(fd, d::kModeAttr, &masked, sizeof masked, XATTR_CREATE))
+        fchmod(fd, masked & 0777);
+    }
   }
   if (error) errno = error;
   return fd;
@@ -661,15 +784,15 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
   LockedOpen reservation(lock != 0);
   if (lock && !reservation.active) return Sys::fail(d::EBUSY_);
   mode_t create_mode = narrow ? (want | 0600) : want;
-  int fd = lock ? locked_open(th, host_path, lflags, create_mode, lock)
-                : open(host_path, lflags, create_mode);
+  int fd = lock ? locked_open(th, host_path, lflags, create_mode, lock, creating)
+                : checked_write_open(host_path, lflags, create_mode, creating);
   if (fd >= 0 && download::writer(g_exe_path, host_path, lflags)) {
     if (int error = download::lock_writer(fd, host_path)) {
       close(fd);
       return Sys::fail(d::err(error));
     }
   }
-  if (fd >= 0 && narrow) d::set_guest_mode(nullptr, fd, want);
+  if (fd >= 0 && narrow && creating) d::set_guest_mode(nullptr, fd, want);
   if (fd >= 0 && creating) d::set_owner(host_path, fd, proc::cred().euid, proc::cred().egid, true, true);
   ILOG(kPath, "open %s -> %d", host_path, fd);
   return host(fd);
@@ -1683,7 +1806,10 @@ bool synthetic_device(const char* host_path) {
 
 bool is_anonymous_pipe(int fd) { return anonymous_pipe(fd); }
 
-void init_status_lock() { g_status_lock = new (shm::alloc(sizeof(shm::Lock))) shm::Lock(); }
+void init_status_lock() {
+  g_status_lock = new (shm::alloc(sizeof(shm::Lock))) shm::Lock();
+  g_open_mode_lock = new (shm::alloc(sizeof(shm::Lock))) shm::Lock();
+}
 
 void reset_sync_after_fork() {
   bsd_aio::reset();
