@@ -89,9 +89,14 @@ int32_t dev_from_linux(uint64_t dev);
 // owner access added, and the guest's own mode lives in the xattr user.idroid.mode.
 // Either a host path (lchmod semantics when !follow) or an fd.
 int set_guest_mode(const char* host_path, int fd, uint32_t mode, bool follow = true);
-// Puts the guest's mode into a host stat result (owner/mode lookups can be skipped when unneeded).
+// Puts the guest's mode into a host stat result (owner/mode/flags/crtime lookups can be
+// combined in one cached pass and skipped when unneeded).
 void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool follow = true,
-                      bool need_owner = true, bool need_mode = true);
+                      bool need_owner = true, bool need_mode = true,
+                      uint32_t* flags_out = nullptr, timespec_* crtime_out = nullptr,
+                      bool* has_crtime_out = nullptr);
+// Invalidates the calling thread's xattr metadata cache.
+void invalidate_xattr_cache();
 // Guest file owner (kept in an xattr; the host's is the App's). A new file is its creator's.
 // Returns 0 or a Darwin errno when the owner could not be recorded (a symbolic link's
 // cannot: Linux gives a link no user xattrs, and answers EPERM).

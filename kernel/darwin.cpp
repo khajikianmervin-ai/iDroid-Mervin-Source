@@ -121,6 +121,43 @@ void stat_from_linux(const struct ::stat& s, stat64_* o) {
 }
 
 
+namespace {
+constexpr const char* kOwnerAttr = "user.idroid.owner";
+constexpr const char* kFlagsAttr = "user.idroid.flags";
+constexpr const char* kCrtimeAttr = "user.idroid.crtime";
+
+// Per-thread xattr metadata cache keyed by (st_dev, st_ino, st_ctim, t_xattr_gen).
+// Linux updates st_ctim on every setxattr/removexattr/chmod/chown across processes, so a hit
+// proves the cached (owner, mode, flags, crtime) xattrs are fresh without issuing up to four
+// getxattr syscalls per stat/getattrlist.
+struct XattrMetaEntry {
+  uint64_t dev;
+  uint64_t ino;
+  int64_t ctim_sec;
+  int64_t ctim_nsec;
+  uint64_t gen;
+  uint32_t uid;
+  uint32_t gid;
+  uint32_t flags;
+  int64_t crtime_sec;
+  int64_t crtime_nsec;
+  uint16_t mode;
+  uint8_t valid;     // 1 = populated
+  uint8_t bitflags;  // bit 0: has_owner, bit 1: has_mode, bit 3: has_crtime
+};
+constexpr size_t kXattrCacheSize = 128;
+thread_local XattrMetaEntry t_xattr_cache[kXattrCacheSize]{};
+thread_local uint64_t t_xattr_gen = 1;
+
+inline size_t xattr_slot(uint64_t dev, uint64_t ino) {
+  uint64_t h = (dev * 0x9e3779b97f4a7c15ull) ^ (ino * 0xbf58476d1ce4e5b9ull);
+  h ^= h >> 30;
+  return static_cast<size_t>(h) & (kXattrCacheSize - 1);
+}
+}  // namespace
+
+void invalidate_xattr_cache() { ++t_xattr_gen; }
+
 int set_guest_mode(const char* host_path, int fd, uint32_t mode, bool follow) {
   if (host_path ? is_macos_sealed_host_path(host_path) : is_macos_sealed_fd(fd)) return EROFS_;
   struct ::stat st;
@@ -139,13 +176,11 @@ int set_guest_mode(const char* host_path, int fd, uint32_t mode, bool follow) {
     if (fd >= 0) fremovexattr(fd, kModeAttr);
     else removexattr(host_path, kModeAttr);
   }
+  ++t_xattr_gen;
   return 0;
 }
 
-constexpr const char* kOwnerAttr = "user.idroid.owner";
-constexpr const char* kFlagsAttr = "user.idroid.flags";
 constexpr const char* kDocumentAttr = "user.idroid.docid";
-
 // Files on the immutable System volume or /dev default to root:wheel and normally carry no
 // user.idroid.* xattrs. Set-ID firmware files are the exception: extraction records their
 // APFS owner/group so exec does not collapse a nonzero setgid group to wheel. Skipping the
@@ -277,13 +312,12 @@ int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow) 
     if (fd >= 0) fremovexattr(fd, kFlagsAttr);
     else if (follow) removexattr(host_path, kFlagsAttr);
     else lremovexattr(host_path, kFlagsAttr);
+    ++t_xattr_gen;
     return 0;
   }
-  return write_flags(host_path, fd, follow, {flags, document});
-}
-
-namespace {
-constexpr const char* kCrtimeAttr = "user.idroid.crtime";
+  int e = write_flags(host_path, fd, follow, {flags, document});
+  if (e == 0) ++t_xattr_gen;
+  return e;
 }
 
 // Where no creation time is kept: on a macOS guest the sealed System volume only (its
@@ -325,6 +359,7 @@ int set_guest_crtime(const char* host_path, int fd, int64_t sec, int64_t nsec, b
               : (follow ? setxattr(host_path, kCrtimeAttr, v, sizeof v, 0)
                         : lsetxattr(host_path, kCrtimeAttr, v, sizeof v, 0));
   if (r != 0 && errno != ENOTSUP && errno != EOPNOTSUPP) return err(errno);
+  ++t_xattr_gen;
   return 0;
 }
 
@@ -587,14 +622,18 @@ int set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool fo
   }
   // A file system without extended attributes keeps no owner, as it keeps no flags.
   if (r != 0 && errno != ENOTSUP && errno != EOPNOTSUPP) return err(errno);
+  ++t_xattr_gen;
   return 0;
 }
 
 void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool follow,
-                      bool need_owner, bool need_mode) {
-  const bool immutable = host_path && is_immutable_system_path(host_path);
+                      bool need_owner, bool need_mode, uint32_t* flags_out,
+                      timespec_* crtime_out, bool* has_crtime_out) {
+  if (has_crtime_out) *has_crtime_out = false;
+  const bool sealed = host_path && is_macos_sealed_host_path(host_path);
+  const bool immutable = !g_macos_ssv && host_path && is_immutable_system_path(host_path);
   // WebKit counts a body once while its Blobs entry has at least one record link.
-  if (!immutable && host_path && st.st_nlink && S_ISREG(st.st_mode)) {
+  if (!immutable && !sealed && host_path && st.st_nlink && S_ISREG(st.st_mode)) {
     const size_t rl = path::root_len();
     const char* rel = (rl > 1 && strncmp(host_path, path::root(), rl) == 0) ? host_path + rl : host_path;
     for (const char* b = strchr(rel, 'B'); b; b = strchr(b + 1, 'B')) {
@@ -607,8 +646,8 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
       }
     }
   }
-  if (!need_owner && !need_mode) return;
-  if (immutable) {
+  if (!need_owner && !need_mode && !flags_out && !has_crtime_out) return;
+  if (sealed || immutable) {
     if (need_owner) {
       st.st_uid = st.st_gid = 0;
       if (st.st_mode & (S_ISUID | S_ISGID)) {
@@ -620,8 +659,126 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
         }
       }
     }
+    if (flags_out) *flags_out = sealed ? 0x00080000u /* SF_RESTRICTED */ : 0u;
     return;
   }
+  // Linux forbids user.* xattrs (EPERM) on anything other than regular files and directories.
+  if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) {
+    if (need_owner) st.st_uid = st.st_gid = default_owner(host_path, fd);
+    if (flags_out) *flags_out = 0;
+    return;
+  }
+  // Use the per-thread (dev, ino, ctime) cache when we know sealed-volume policy cannot apply
+  // (all iOS guests, or macOS guests with host_path already checked above).
+  if (!g_macos_ssv || host_path != nullptr) {
+    XattrMetaEntry& ent = t_xattr_cache[xattr_slot(st.st_dev, st.st_ino)];
+    const bool hit = ent.valid && ent.gen == t_xattr_gen && ent.dev == st.st_dev && ent.ino == st.st_ino &&
+                     ent.ctim_sec == st.st_ctim.tv_sec && ent.ctim_nsec == st.st_ctim.tv_nsec;
+    if (!hit) {
+      ent.valid = 1;
+      ent.gen = t_xattr_gen;
+      ent.dev = st.st_dev;
+      ent.ino = st.st_ino;
+      ent.ctim_sec = st.st_ctim.tv_sec;
+      ent.ctim_nsec = st.st_ctim.tv_nsec;
+      ent.uid = 0;
+      ent.gid = 0;
+      ent.flags = 0;
+      ent.crtime_sec = 0;
+      ent.crtime_nsec = 0;
+      ent.mode = 0;
+      ent.bitflags = 0;
+
+      // Single listxattr probe: when a file carries no user.idroid.* xattrs (>95% of files),
+      // this avoids all four getxattr syscalls (owner, mode, flags, crtime) on a cache miss.
+      char proc[32];
+      bool use_proc = false;
+      char list[2048];
+      ssize_t ln;
+      if (fd >= 0) {
+        ln = flistxattr(fd, list, sizeof list);
+        if (ln < 0 && errno == EBADF) {
+          path::format_proc_self_fd(proc, sizeof proc, fd);
+          ln = listxattr(proc, list, sizeof list);
+          use_proc = true;
+        }
+      } else {
+        ln = follow ? listxattr(host_path, list, sizeof list) : llistxattr(host_path, list, sizeof list);
+      }
+
+      bool check_owner = false, check_mode = false, check_flags = false, check_crtime = false;
+      if (ln > 0) {
+        for (ssize_t i = 0; i < ln;) {
+          const char* nm = list + i;
+          const size_t nlen = strlen(nm);
+          i += static_cast<ssize_t>(nlen) + 1;
+          if (nlen > 12 && memcmp(nm, "user.idroid.", 12) == 0) {
+            if (strcmp(nm + 12, "owner") == 0) check_owner = true;
+            else if (strcmp(nm + 12, "mode") == 0) check_mode = true;
+            else if (strcmp(nm + 12, "flags") == 0) check_flags = true;
+            else if (strcmp(nm + 12, "crtime") == 0) check_crtime = true;
+          }
+        }
+      } else if (ln < 0 && errno == ERANGE) {
+        check_owner = check_mode = check_flags = check_crtime = true;
+      }
+
+      auto read_attr = [&](const char* attr, void* dst, size_t len) -> ssize_t {
+        if (fd >= 0) {
+          if (use_proc) return getxattr(proc, attr, dst, len);
+          return fgetxattr(fd, attr, dst, len);
+        }
+        return follow ? getxattr(host_path, attr, dst, len) : lgetxattr(host_path, attr, dst, len);
+      };
+
+      if (check_owner) {
+        uint32_t own[2];
+        if (read_attr(kOwnerAttr, own, sizeof own) == sizeof own) {
+          ent.uid = own[0];
+          ent.gid = own[1];
+          ent.bitflags |= 1u;
+        }
+      }
+      if (check_mode) {
+        uint16_t v = 0;
+        if (read_attr(kModeAttr, &v, sizeof v) == sizeof v) {
+          ent.mode = v;
+          ent.bitflags |= 2u;
+        }
+      }
+      if (check_flags) {
+        ent.flags = get_guest_flags(use_proc ? proc : host_path, use_proc ? -1 : fd, follow);
+      }
+      if (check_crtime) {
+        int64_t crt[2];
+        if (read_attr(kCrtimeAttr, crt, sizeof crt) == sizeof crt) {
+          ent.crtime_sec = crt[0];
+          ent.crtime_nsec = crt[1];
+          ent.bitflags |= 8u;
+        }
+      }
+    }
+
+    if (need_owner) {
+      if (ent.bitflags & 1u) {
+        st.st_uid = ent.uid;
+        st.st_gid = ent.gid;
+      } else {
+        st.st_uid = st.st_gid = default_owner(host_path, fd);
+      }
+    }
+    if (need_mode && (ent.bitflags & 2u)) {
+      st.st_mode = (st.st_mode & S_IFMT) | (ent.mode & 07777);
+    }
+    if (flags_out) *flags_out = ent.flags;
+    if (has_crtime_out && (ent.bitflags & 8u)) {
+      *has_crtime_out = true;
+      if (crtime_out) *crtime_out = {ent.crtime_sec, ent.crtime_nsec};
+    }
+    return;
+  }
+
+  // Fallback for macOS SSV fd-only lookups where policy depends on /proc/self/fd/N.
   if (need_owner) {
     uint32_t own[2];
     ssize_t on = fd >= 0 ? fgetxattr(fd, kOwnerAttr, own, 8)
@@ -633,10 +790,19 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
       st.st_uid = st.st_gid = default_owner(host_path, fd);
     }
   }
-  if (!need_mode || S_ISLNK(st.st_mode)) return;
-  uint16_t v;
-  ssize_t n = fd >= 0 ? fgetxattr(fd, kModeAttr, &v, 2)
-                      : (follow ? getxattr(host_path, kModeAttr, &v, 2) : lgetxattr(host_path, kModeAttr, &v, 2));
-  if (n == 2) st.st_mode = (st.st_mode & S_IFMT) | (v & 07777);
+  if (need_mode) {
+    uint16_t v;
+    ssize_t n = fd >= 0 ? fgetxattr(fd, kModeAttr, &v, 2)
+                        : (follow ? getxattr(host_path, kModeAttr, &v, 2) : lgetxattr(host_path, kModeAttr, &v, 2));
+    if (n == 2) st.st_mode = (st.st_mode & S_IFMT) | (v & 07777);
+  }
+  if (flags_out) *flags_out = get_guest_flags(host_path, fd, follow);
+  if (has_crtime_out) {
+    int64_t sec = 0, nsec = 0;
+    if (get_guest_crtime(host_path, fd, follow, &sec, &nsec)) {
+      *has_crtime_out = true;
+      if (crtime_out) *crtime_out = {sec, nsec};
+    }
+  }
 }
 }  // namespace idroid::darwin

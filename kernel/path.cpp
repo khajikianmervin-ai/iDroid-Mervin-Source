@@ -135,7 +135,77 @@ void sys_cache_insert(const char* key, size_t klen, uint64_t h, uint8_t kind,
   slot.busy.clear(std::memory_order_release);
 }
 
+// Per-thread cache of resolved parent directories, invalidated across all guest processes via a
+// shared-memory generation counter whenever any process mutates the filesystem namespace.
+// Disabled until init_cache() installs the shared generation counter (so standalone host tests
+// that mutate host paths directly with POSIX syscalls never observe stale entries).
+constexpr size_t kDirCacheSize = 64;
+constexpr size_t kDirCacheMaxPath = 256;
+
+struct DirCacheEntry {
+  uint64_t gen;
+  uint64_t hash;
+  uint16_t key_len;
+  uint16_t val_len;
+  char key[kDirCacheMaxPath];
+  char val[kDirCacheMaxPath];
+};
+
+std::atomic<uint64_t>* g_fs_gen = nullptr;
+thread_local DirCacheEntry t_dir_cache[kDirCacheSize]{};
+
+// Returns the index of the last '/' in a clean absolute guest path (no "//", no trailing '/',
+// and no "." or ".." components; dotfiles like ".DS_Store" are allowed), or 0 if not eligible.
+size_t fast_parent_slash(const char* guest, size_t plen) {
+  if (plen < 2 || guest[0] != '/' || guest[plen - 1] == '/') return 0;
+  size_t last_slash = 0;
+  for (size_t i = 0; i < plen; ++i) {
+    if (guest[i] == '/') {
+      if (i + 1 < plen && guest[i + 1] == '/') return 0;
+      if (i + 1 < plen && guest[i + 1] == '.') {
+        const char c2 = (i + 2 < plen) ? guest[i + 2] : '\0';
+        if (c2 == '\0' || c2 == '/') return 0;
+        if (c2 == '.') {
+          const char c3 = (i + 3 < plen) ? guest[i + 3] : '\0';
+          if (c3 == '\0' || c3 == '/') return 0;
+        }
+      }
+      last_slash = i;
+    }
+  }
+  return last_slash;
+}
+
+const DirCacheEntry* dir_cache_lookup(const char* key, size_t klen, uint64_t h, uint64_t gen) {
+  const DirCacheEntry& e = t_dir_cache[h & (kDirCacheSize - 1)];
+  if (e.gen == gen && e.hash == h && e.key_len == klen && memcmp(e.key, key, klen) == 0) return &e;
+  return nullptr;
+}
+
+void dir_cache_insert(const char* key, size_t klen, uint64_t h, uint64_t gen,
+                      const char* val, size_t vlen) {
+  if (klen == 0 || klen >= kDirCacheMaxPath || vlen == 0 || vlen >= kDirCacheMaxPath) return;
+  DirCacheEntry& e = t_dir_cache[h & (kDirCacheSize - 1)];
+  e.gen = gen;
+  e.hash = h;
+  e.key_len = static_cast<uint16_t>(klen);
+  e.val_len = static_cast<uint16_t>(vlen);
+  memcpy(e.key, key, klen);
+  e.key[klen] = '\0';
+  memcpy(e.val, val, vlen);
+  e.val[vlen] = '\0';
+}
+
 }  // namespace
+
+void init_cache(std::atomic<uint64_t>* shared_gen) {
+  g_fs_gen = shared_gen;
+  if (g_fs_gen) g_fs_gen->store(1, std::memory_order_release);
+}
+
+void invalidate_cache() {
+  if (g_fs_gen) g_fs_gen->fetch_add(1, std::memory_order_acq_rel);
+}
 
 void set_root(const char* r_in) {
   // Absolute: host paths read back from /proc/self/fd are matched against it.
@@ -147,6 +217,7 @@ void set_root(const char* r_in) {
   g_root[g_root_len] = 0;
   if (!g_shm[0]) snprintf(g_shm, sizeof g_shm, "%s/../.ikernel-shm", g_root);
   for (SysCacheSlot& slot : g_sys_cache) slot.valid = false;
+  invalidate_cache();
 }
 
 const char* root() { return g_root; }
@@ -204,15 +275,68 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
     prefixed = true;
   }
   size_t olen;
-  if (guest[0] == '/') {
-    out[0] = '/'; out[1] = 0; olen = 1;
-  } else {
-    const char* b = base ? base : cwd();
-    olen = strlen(b);
-    memcpy(out, b, olen + 1);
-  }
   int links = 0;
   size_t pos = 0;
+  size_t pslash = 0;
+  uint64_t phash = 0;
+  uint64_t cache_gen = 0;
+  bool can_cache_parent = false;
+  bool inserted_parent = false;
+  bool prev_is_dir = true;
+  size_t saved = 1;
+  ssize_t ln = 0;
+
+  bool init_out = true;
+  if (!prefixed && !no_link_anywhere && g_fs_gen && guest[0] == '/') {
+    pslash = fast_parent_slash(guest, plen);
+    if (pslash > 1 && pslash < kDirCacheMaxPath) {
+      cache_gen = g_fs_gen->load(std::memory_order_acquire);
+      phash = fnv1a(guest, pslash);
+      can_cache_parent = true;
+      if (const DirCacheEntry* hit = dir_cache_lookup(guest, pslash, phash, cache_gen)) {
+        olen = hit->val_len;
+        memcpy(out, hit->val, olen + 1);
+        saved = olen;
+        const size_t leaf_len = plen - pslash - 1;
+        if (!append(out, &olen, guest + pslash + 1, leaf_len)) return darwin::ENAMETOOLONG_;
+        inserted_parent = true;
+        if (!follow_last) goto finish;
+        if (strncmp(out, "/dev/", 5) == 0 && olen < kMax) goto finish;
+        if (!to_host(out, tmp)) return darwin::ENAMETOOLONG_;
+        struct stat st;
+        if (lstat(tmp, &st) != 0) goto finish;
+        if (!S_ISLNK(st.st_mode)) {
+          if (st_out && have_st) {
+            *st_out = st;
+            *have_st = true;
+          }
+          goto finish;
+        }
+        // Final component is a symlink: rewrite pending to its target and enter the walk loop.
+        if (++links > 32) return darwin::ELOOP_;
+        ln = readlink(tmp, link, sizeof link - 1);
+        if (ln <= 0) goto finish;
+        link[ln] = 0;
+        if (static_cast<size_t>(ln) + 1 >= kMax) return darwin::ENAMETOOLONG_;
+        memcpy(pending, link, static_cast<size_t>(ln) + 1);
+        pos = 0;
+        if (link[0] == '/') { out[0] = '/'; out[1] = 0; olen = 1; }
+        else { olen = saved; out[olen] = 0; if (olen == 0) { out[0] = '/'; out[1] = 0; olen = 1; } }
+        prev_is_dir = true;
+        init_out = false;
+      }
+    }
+  }
+
+  if (init_out) {
+    if (guest[0] == '/') {
+      out[0] = '/'; out[1] = 0; olen = 1;
+    } else {
+      const char* b = base ? base : cwd();
+      olen = strlen(b);
+      memcpy(out, b, olen + 1);
+    }
+  }
   while (true) {
     while (pending[pos] == '/') ++pos;
     if (!pending[pos]) break;
@@ -230,10 +354,17 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
       if (lstat(tmp, &st) != 0) return darwin::err(errno);
       if (!S_ISDIR(st.st_mode)) return darwin::ENOTDIR_;
       if (n == 2) pop(out, &olen);
+      prev_is_dir = true;
       pos = end;
       continue;
     }
-    size_t saved = olen;
+    saved = olen;
+    if (last && !inserted_parent) {
+      inserted_parent = true;
+      if (can_cache_parent && prev_is_dir && saved < kDirCacheMaxPath) {
+        dir_cache_insert(guest, pslash, phash, cache_gen, out, saved);
+      }
+    }
     if (!append(out, &olen, pending + pos, n)) return darwin::ENAMETOOLONG_;
     pos = end;
     if (last && !follow_last) break;
@@ -241,13 +372,16 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
     const bool cacheable = !prefixed && !no_link_anywhere && darwin::is_macos_sealed_guest_path(out) &&
                            is_cacheable_system_prefix(out, olen);
     uint64_t ch = 0;
-    ssize_t ln = 0;
+    ln = 0;
     if (cacheable) {
       ch = fnv1a(out, olen);
       uint8_t ckind = 0;
       size_t clen = 0;
       if (sys_cache_lookup(out, olen, ch, &ckind, link, &clen)) {
-        if (ckind == 1 && !last) continue;
+        if (ckind == 1 && !last) {
+          prev_is_dir = true;
+          continue;
+        }
         if (ckind == 2) {
           ln = static_cast<ssize_t>(clen);
           goto follow_link;
@@ -256,15 +390,20 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
     }
     if (!to_host(out, tmp)) return darwin::ENAMETOOLONG_;
     struct stat st;
-    if (lstat(tmp, &st) != 0) continue;
+    if (lstat(tmp, &st) != 0) {
+      prev_is_dir = false;
+      continue;
+    }
     if (!S_ISLNK(st.st_mode)) {
-      if (cacheable && !last && S_ISDIR(st.st_mode)) sys_cache_insert(out, olen, ch, 1, nullptr, 0);
+      prev_is_dir = S_ISDIR(st.st_mode);
+      if (cacheable && !last && prev_is_dir) sys_cache_insert(out, olen, ch, 1, nullptr, 0);
       if (last && follow_last && st_out && have_st) {
         *st_out = st;
         *have_st = true;
       }
       continue;
     }
+    prev_is_dir = false;
     // A lookup that may not pass through a link at all stops at the first one it meets in
     // the middle of the path, the way XNU's namei answers FSOPT_NOFOLLOW_ANY. A path
     // under "/.nofollow/" (that prefix taken off above) passes through none: that is
@@ -276,6 +415,7 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
     if (cacheable) sys_cache_insert(out, olen, ch, 2, link, static_cast<size_t>(ln));
     goto do_rewrite;
   follow_link:
+    prev_is_dir = false;
     if (prefixed || no_link_anywhere || ++links > 32) return darwin::ELOOP_;
   do_rewrite:
     // New pending = link target + rest of the old pending.
@@ -284,9 +424,10 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
     memmove(pending + ln, pending + pos, rest + 1);
     memcpy(pending, link, ln);
     pos = 0;
-    if (link[0] == '/') { out[0] = '/'; out[1] = 0; olen = 1; }
-    else { olen = saved; out[olen] = 0; if (olen == 0) { out[0] = '/'; out[1] = 0; olen = 1; } }
+    if (link[0] == '/') { out[0] = '/'; out[1] = 0; olen = 1; prev_is_dir = true; }
+    else { olen = saved; out[olen] = 0; if (olen == 0) { out[0] = '/'; out[1] = 0; olen = 1; } prev_is_dir = true; }
   }
+finish:
   if (guest_out) memcpy(guest_out, out, olen + 1);
   // Device nodes are the host's (null, zero, random, urandom, tty, ...).
   if (strncmp(out, "/dev/", 5) == 0 && olen < kMax) {
@@ -323,6 +464,30 @@ int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out
 int resolve_stat(const char* guest, bool follow_last, char* host_out, struct stat* st_out,
                  bool* have_st, const char* base) {
   return resolve_impl(guest, follow_last, host_out, nullptr, base, false, st_out, have_st);
+}
+
+bool fast_open_candidate(const char* guest, char* host_out) {
+  if (!g_fs_gen || !guest || guest[0] != '/') return false;
+  const size_t plen = strlen(guest);
+  if (plen >= kMax) return false;
+  const size_t pslash = fast_parent_slash(guest, plen);
+  if (pslash <= 1 || pslash >= kDirCacheMaxPath) return false;
+  const uint64_t gen = g_fs_gen->load(std::memory_order_acquire);
+  const uint64_t h = fnv1a(guest, pslash);
+  const DirCacheEntry* hit = dir_cache_lookup(guest, pslash, h, gen);
+  if (!hit) return false;
+  // Never short-circuit /dev/ paths; special device nodes are intercepted in do_open().
+  if (hit->val_len >= 4 && memcmp(hit->val, "/dev", 4) == 0 &&
+      (hit->val_len == 4 || hit->val[4] == '/'))
+    return false;
+  const size_t leaf_len = plen - pslash - 1;
+  const size_t total = g_root_len + hit->val_len + 1 + leaf_len;
+  if (total + 1 > kMax) return false;
+  memcpy(host_out, g_root, g_root_len);
+  memcpy(host_out + g_root_len, hit->val, hit->val_len);
+  host_out[g_root_len + hit->val_len] = '/';
+  memcpy(host_out + g_root_len + hit->val_len + 1, guest + pslash + 1, leaf_len + 1);
+  return true;
 }
 
 namespace {
@@ -474,10 +639,13 @@ int link_fallback(const char* src, const char* dst, int error) {
     if (fd < 0) return errno;
     error = flock(fd, LOCK_EX) ? errno : publish_blob(fd, src, dst);
     close(fd);
+    if (error == 0) invalidate_cache();
     return error;
   }
   if (jb_rootless_path(src) && jb_rootless_path(dst)) {
-    return copy_jb_link(src, dst);
+    error = copy_jb_link(src, dst);
+    if (error == 0) invalidate_cache();
+    return error;
   }
   return error;
 }
