@@ -486,7 +486,7 @@ public final class SettingsActivity extends Activity {
         LinearLayout g = group(null);
         ui.leadingRow(g, R.drawable.ic_ui_home_device, grey,
                 getString(R.string.settings_device),
-                current.name + " · " + current.system + " " + current.version, null,
+                current.name + " · " + current.systemVersion(this), null,
                 v -> go(Page.DEVICE));
         if (current == Device.MAC)
             desktopDetail = ui.leadingRow(g, R.drawable.ic_ui_home_desktop, blue,
@@ -781,7 +781,7 @@ public final class SettingsActivity extends Activity {
                 R.drawable.ic_ui_home_device, grey);
         for (Device d : Device.listed()) {
             searchIndex.add(new SearchEntry(d.name, pageCategory(Page.DEVICE),
-                    d.system + " " + d.version, "device system 系统 设备 切换 " + d.name + " " + d.system,
+                    d.systemVersion(this), "device system 系统 设备 切换 " + d.name + " " + d.system,
                     Page.DEVICE, R.drawable.ic_ui_home_device, grey));
         }
         if (phone && current.installed(this)) {
@@ -1227,7 +1227,7 @@ public final class SettingsActivity extends Activity {
         LinearLayout g = group(null);
         for (Device d : Device.listed()) {
             boolean now = d == current;
-            String detail = d.system + " " + d.version + (now ? " · " + getString(R.string.settings_device_current) : "");
+            String detail = d.systemVersion(this) + (now ? " · " + getString(R.string.settings_device_current) : "");
             row(g, d.name, detail, v -> { if (!now) switchTo(d); });
         }
         if ((current == Device.PHONE && current.installed(this)) || current == Device.WATCH) g = group(null);
@@ -2063,7 +2063,7 @@ public final class SettingsActivity extends Activity {
         String[] names = new String[installed.size()];
         for (int i = 0; i < names.length; i++) {
             Device d = installed.get(i);
-            names[i] = d.name + " · " + d.system + " " + d.version;
+            names[i] = d.name + " · " + d.systemVersion(this);
         }
         Dialogs.builder(this)
                 .setTitle(R.string.settings_delete_system_choose)

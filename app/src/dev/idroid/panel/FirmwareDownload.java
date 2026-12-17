@@ -167,6 +167,17 @@ final class FirmwareDownload {
         return n;
     }
 
+    /** Deletes what a download of another build left, unless a system is installed, whose files they are. */
+    static void clearLeftovers(Context c) {
+        if (Kernel.hasFirmware(c)) return;
+        Device d = Device.current(c);
+        try {
+            if (!FirmwareLeftovers.clear(dir(c), d.build, d.members)) Log.w(TAG, "cannot delete all of an earlier firmware");
+        } catch (IOException e) {
+            Log.w(TAG, "cannot clear an earlier firmware", e);
+        }
+    }
+
     static void delete(Context c) {
         for (String m : Device.current(c).members) deleteMember(c, m);
         status.phase = Phase.IDLE;
@@ -234,6 +245,7 @@ final class FirmwareDownload {
             status.done = have(context);  // less what chunks cut short by a failure had of themselves
             try {
                 dir(context).mkdirs();
+                clearLeftovers(context);  // also notes whose download this is
                 List<Member> plan = plan();
                 for (Member m : plan) {
                     if (file(context, m.name).exists()) continue;

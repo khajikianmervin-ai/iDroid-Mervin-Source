@@ -1524,6 +1524,8 @@ func TestPrepareMacOSDataUmaskAndLaunchAgents(t *testing.T) {
 	writeAgent("com.apple.Siri.plist", "com.apple.Siri.agent")
 	writeAgent("com.apple.someother.plist", "com.apple.someother")
 
+	writeMacVersion(t, root, "27.3", "26C62")
+
 	// Simulate Android Zygote's umask 0077.
 	oldMask := syscall.Umask(0o077)
 	defer syscall.Umask(oldMask)
