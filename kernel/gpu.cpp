@@ -20,6 +20,7 @@
 #include <map>
 #include <mutex>
 #include <new>
+#include <shared_mutex>
 
 #include "fileport.h"
 #include "gpu_link.h"
@@ -143,11 +144,17 @@ std::mutex g_lock;
 std::atomic<pid_t> g_lock_owner{0};
 // Set on process exit so racing threads cannot open or re-open a GPU client during teardown.
 std::atomic<bool> g_exiting{false};
+// Set across POSIX_SPAWN_SETEXEC file actions until exec_image() resets the new image.
+std::atomic<bool> g_exec_blocked{false};
 bool g_exit_cleaned = false;  // g_lock: teardown_for_exit_locked() ran at most once
 int g_slot = -1;
 uint64_t g_window = 0;
 // Bumped at the context's close, which lets its waiters go.
 std::atomic<uint32_t> g_closes{0};
+
+bool client_blocked() {
+  return g_exiting.load(std::memory_order_acquire) || g_exec_blocked.load(std::memory_order_acquire);
+}
 
 void teardown_for_exit_locked();
 
@@ -231,9 +238,13 @@ std::vector<int> g_plain;      // idle
 std::vector<int> g_plain_all;  // includes sockets being connected or waiting for a reply
 
 // The surface RAM's file here: -1 before the first ask, -2 where the host has none.
+// Readers hold g_ram_use_lock (shared) across mmap/fallocate; begin_setexec() and reset()
+// take it exclusively before closing g_ram_fd so no sibling touches a closed or reused fd.
+std::shared_mutex g_ram_use_lock;
 std::mutex g_ram_lock;
 int g_ram_fd = -1;
 uint64_t g_ram_size = 0;
+bool g_ram_exec_blocked = false;  // g_ram_lock (cleared/set under exclusive g_ram_use_lock)
 
 // This process's client at the host (g_lock).
 uint64_t g_client = 0, g_key = 0;
@@ -350,6 +361,29 @@ bool exchange(int fd, const gpulink::Request& rq, const void* struct_in, gpulink
   return ok;
 }
 
+// Replaces every writable MAP_SHARED region block in g_window with an isolated PROT_NONE
+// guard mapping before end_client() lets gpu-host reclaim those blocks. Returns false if
+// any block could not be revoked (caller must leave the host client open in that case).
+bool revoke_blocks_locked() {
+  if (!g_window || g_blocks.empty()) return true;
+  bool all_revoked = true;
+  bool any_revoked = false;
+  for (auto it = g_blocks.begin(); it != g_blocks.end();) {
+    if (mmap(reinterpret_cast<void*>(g_window + it->first), it->second, PROT_NONE,
+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) == MAP_FAILED) {
+      logf("ikernel: failed to revoke GPU region block at %#llx (%llu bytes, errno %d)",
+           (unsigned long long)it->first, (unsigned long long)it->second, errno);
+      all_revoked = false;
+      ++it;
+    } else {
+      any_revoked = true;
+      it = g_blocks.erase(it);
+    }
+  }
+  if (any_revoked) memobj::bump_maps_gen();
+  return all_revoked;
+}
+
 // The client's end here (g_lock held): its connections closed, which is its close at the
 // host, the calls in flight on them let go. The window's range is the caller's to drop.
 void end_client() {
@@ -368,11 +402,15 @@ void teardown_for_exit_locked() {
   if (g_exit_cleaned) return;
   g_exit_cleaned = true;
   g_opens = 0;
-  g_window = 0;
   if (!g_host.empty()) {
+    // If revoking any writable mapping failed, defer disconnecting to process teardown so
+    // gpu-host cannot reassign a still-mapped block while sibling threads are running.
+    if (!revoke_blocks_locked()) return;
     end_client();
+    g_window = 0;
     return;
   }
+  g_window = 0;
   if (g_slot >= 0) {
     give_back();
     g_closes.fetch_add(1);
@@ -380,11 +418,36 @@ void teardown_for_exit_locked() {
   }
 }
 
+bool teardown_client_for_exec_locked(bool allow_window_fallback) {
+  g_opens = 0;
+  if (!g_host.empty()) {
+    if (!revoke_blocks_locked()) {
+      if (!allow_window_fallback || !g_window ||
+          mmap(reinterpret_cast<void*>(g_window), g_record.region_size, PROT_NONE,
+               MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) == MAP_FAILED) {
+        return false;
+      }
+      g_blocks.clear();
+      memobj::bump_maps_gen();
+    }
+    end_client();
+    g_window = 0;  // vm::reset drops the PROT_NONE reservation
+    return true;
+  }
+  g_window = 0;  // vm::reset drops it
+  if (g_slot >= 0) {
+    give_back();
+    g_closes.fetch_add(1);
+    shm::wake_all(&g_closes);
+  }
+  return true;
+}
+
 // A connection of this process's client for one call, the client opened at the first.
 // When require_open is true, returns -2 if the shared client has no open contexts (g_opens == 0).
 int take_connection(uint32_t* generation, bool require_open = false) {
   ClientLock hold;
-  if (g_exiting.load(std::memory_order_acquire) || (require_open && g_opens == 0)) return -2;
+  if (client_blocked() || (require_open && g_opens == 0)) return -2;
   *generation = g_generation;
   if (!g_idle.empty()) {
     int fd = g_idle.back();
@@ -397,7 +460,7 @@ int take_connection(uint32_t* generation, bool require_open = false) {
     logf("ikernel: the GPU's host at %s is gone (errno %d)", g_host.c_str(), errno);
     return -1;
   }
-  if (g_exiting.load(std::memory_order_acquire)) {
+  if (client_blocked()) {
     ::close(fd);
     return -2;
   }
@@ -412,9 +475,9 @@ int take_connection(uint32_t* generation, bool require_open = false) {
   if (!exchange(fd, rq, nullptr, rp, bytes, &region) || rp.result != 0 || (!g_client && region < 0)) {
     if (region >= 0) ::close(region);
     ::close(fd);
-    return g_exiting.load(std::memory_order_acquire) ? -2 : -1;
+    return client_blocked() ? -2 : -1;
   }
-  if (g_exiting.load(std::memory_order_acquire)) {
+  if (client_blocked()) {
     if (region >= 0) ::close(region);
     ::close(fd);
     return -2;
@@ -440,7 +503,7 @@ void give_connection(int fd, uint32_t generation, bool good) {
   // One of a client that has ended since, or that failed, is not used again. A failed one
   // ends the client at the host, as any of its connections' ends does, so live attached sockets
   // stay pooled in g_idle rather than closing overflow ones.
-  if (g_exiting.load(std::memory_order_acquire)) {
+  if (client_blocked()) {
     ::close(fd);
     return;
   }
@@ -483,7 +546,8 @@ constexpr size_t kMaxIdlePlain = 1;
 
 void give_plain(int fd, bool good) {
   std::lock_guard<std::mutex> hold(g_plain_lock);
-  if (good && fd >= fileport::kPrivate && g_plain.size() < kMaxIdlePlain) {
+  if (good && !g_exec_blocked.load(std::memory_order_acquire) &&
+      fd >= fileport::kPrivate && g_plain.size() < kMaxIdlePlain) {
     g_plain.push_back(fd);
     return;
   }
@@ -495,6 +559,7 @@ int take_plain() {
   int fd;
   {
     std::lock_guard<std::mutex> hold(g_plain_lock);
+    if (g_exec_blocked.load(std::memory_order_acquire)) return -1;
     if (!g_plain.empty()) {
       fd = g_plain.back();
       g_plain.pop_back();
@@ -561,7 +626,7 @@ int32_t host_method(uint32_t selector, const std::vector<uint64_t>& in, const st
       !bad_args && selector == kRgfxSelSurfaceBlock && in.size() == 6 && op == gpulink::kMethod;
   if (require_open && (bad_args || need_surface_prep)) {
     ClientLock hold;
-    if (g_exiting.load(std::memory_order_acquire) || g_opens == 0) return kIOReturnNotOpen;
+    if (client_blocked() || g_opens == 0) return kIOReturnNotOpen;
   }
   if (bad_args) return kIOReturnBadArgument;
   if (need_surface_prep) {
@@ -578,7 +643,7 @@ int32_t host_method(uint32_t selector, const std::vector<uint64_t>& in, const st
   if (selector == kRgfxSelFree && in.size() == 1) {
     // The block leaves the process before the host learns of its release.
     ClientLock hold;
-    if (g_exiting.load(std::memory_order_acquire) || (require_open && g_opens == 0)) return kIOReturnNotOpen;
+    if (client_blocked() || (require_open && g_opens == 0)) return kIOReturnNotOpen;
     auto it = g_blocks.find(in[0]);
     if (it != g_blocks.end()) {
       if (g_window) {
@@ -615,7 +680,7 @@ int32_t host_method(uint32_t selector, const std::vector<uint64_t>& in, const st
   if (rp.result != 0) return rp.result;
   if (selector != kRgfxSelOpenContext && rp.map_size == 0) return 0;
   ClientLock hold;
-  if (g_exiting.load(std::memory_order_acquire) || generation != g_generation) return kIOReturnNotOpen;
+  if (client_blocked() || generation != g_generation) return kIOReturnNotOpen;
   if (selector == kRgfxSelOpenContext) {
     // The window: the region's size of this process's addresses, nothing of it mapped yet.
     if (!g_window) g_window = vm::allocate(g_record.region_size);
@@ -753,7 +818,7 @@ int32_t open(uint32_t type) {
   if (!g_present) return kIOReturnUnsupported;
   if (type == kRgfxClient) {
     ClientLock hold;
-    if (g_exiting.load(std::memory_order_acquire)) return kIOReturnNotOpen;
+    if (client_blocked()) return kIOReturnNotOpen;
     g_opens++;
     return 0;
   }
@@ -768,6 +833,7 @@ void close(uint32_t type) {
   if (!g_host.empty()) {
     // The process's connections share its one client at the host, which the last ends.
     if (g_opens > 0) return;
+    if (!revoke_blocks_locked()) return;
     end_client();
     if (g_window) vm::release(g_window, g_record.region_size);
     g_window = 0;
@@ -779,6 +845,32 @@ void close(uint32_t type) {
   g_window = 0;
   g_closes.fetch_add(1);
   shm::wake_all(&g_closes);
+}
+
+void begin_setexec() {
+  g_exec_blocked.store(true, std::memory_order_seq_cst);
+  {
+    std::lock_guard<std::mutex> hold(g_calls_lock);
+    g_calls = {};
+  }
+  {
+    std::lock_guard<std::mutex> hold(g_plain_lock);
+    for (int fd : g_plain) {
+      std::erase(g_plain_all, fd);
+      ::close(fd);
+    }
+    g_plain.clear();
+  }
+  {
+    std::unique_lock<std::shared_mutex> use(g_ram_use_lock);
+    std::lock_guard<std::mutex> hold(g_ram_lock);
+    g_ram_exec_blocked = true;
+    if (g_ram_fd >= 0) ::close(g_ram_fd);
+    g_ram_fd = -1;
+    g_ram_size = 0;
+  }
+  ClientLock hold;
+  teardown_client_for_exec_locked(/*allow_window_fallback=*/false);
 }
 
 void reset() {
@@ -795,22 +887,16 @@ void reset() {
     g_plain.clear();
   }
   {
+    std::unique_lock<std::shared_mutex> use(g_ram_use_lock);
     std::lock_guard<std::mutex> hold(g_ram_lock);
     if (g_ram_fd >= 0) ::close(g_ram_fd);
     g_ram_fd = -1;
     g_ram_size = 0;
+    g_ram_exec_blocked = false;
   }
   ClientLock hold;
-  g_opens = 0;
-  g_window = 0;  // vm::reset drops it
-  if (!g_host.empty()) {
-    end_client();
-    return;
-  }
-  if (g_slot >= 0) {
-    give_back();
-    g_closes.fetch_add(1);
-    shm::wake_all(&g_closes);
+  if (teardown_client_for_exec_locked(/*allow_window_fallback=*/true)) {
+    g_exec_blocked.store(false, std::memory_order_release);
   }
 }
 
@@ -849,10 +935,13 @@ void reset_after_fork() {
   new (&g_lock) std::mutex();
   g_lock_owner.store(0, std::memory_order_relaxed);
   g_exiting.store(false, std::memory_order_relaxed);
+  g_exec_blocked.store(false, std::memory_order_relaxed);
   g_exit_cleaned = false;
   new (&g_plain_lock) std::mutex();
   close_plain();  // also called on execve without a fork
+  new (&g_ram_use_lock) std::shared_mutex();
   new (&g_ram_lock) std::mutex();
+  g_ram_exec_blocked = false;
   // Drop any inherited surface RAM fd so spawn file actions (e.g. CLOEXEC_DEFAULT)
   // cannot close or reassign it under the child; the child reacquires one on demand.
   if (g_ram_fd >= 0) ::close(g_ram_fd);
@@ -870,7 +959,7 @@ void reset_after_fork() {
     if (g_region_fd >= 0) ::close(g_region_fd);
     g_region_fd = -1;
     g_client = g_key = 0;
-    g_blocks.clear();
+    new (&g_blocks) std::map<uint64_t, uint64_t>();
     g_generation++;
   }
   if (g_window) vm::release(g_window, g_record.region_size);
@@ -939,7 +1028,7 @@ int32_t method(uint32_t type, uint32_t selector, const std::vector<uint64_t>& in
       // feature this one does not offer.
       if (!in.empty() || out.size() != 5) return kIOReturnBadArgument;
       ClientLock hold;
-      if (g_exiting.load(std::memory_order_acquire)) return kIOReturnNotOpen;
+      if (client_blocked()) return kIOReturnNotOpen;
       if (g_slot >= 0) return kIOReturnExclusiveAccess;
       int slot = -1;
       {
@@ -973,7 +1062,7 @@ int32_t method(uint32_t type, uint32_t selector, const std::vector<uint64_t>& in
       uint32_t closes;
       {
         ClientLock hold;
-        if (g_exiting.load(std::memory_order_acquire) || g_slot < 0) return kIOReturnNotOpen;
+        if (client_blocked() || g_slot < 0) return kIOReturnNotOpen;
         closes = g_closes.load();
       }
       while (g_closes.load() == closes) shm::wait(&g_closes, closes, -1);
@@ -1006,7 +1095,7 @@ int32_t event_method(uint64_t name, uint32_t selector, const std::vector<uint64_
   {
     // The caller's context is its client's, which it has open.
     ClientLock hold;
-    if (g_exiting.load(std::memory_order_acquire)) return kIOReturnNotOpen;
+    if (client_blocked()) return kIOReturnNotOpen;
     if (g_opens == 0) return kIOReturnBadArgument;
   }
   tell_gone_ports();
@@ -1074,39 +1163,45 @@ bool present_surface(uint32_t surface, bool* copied, uint64_t since_ns, uint64_t
   return shown;
 }
 
-bool surface_ram(int* fd, uint64_t* size) {
-  if (g_host.empty()) return false;
-  std::lock_guard<std::mutex> hold(g_ram_lock);
-  if (g_ram_fd == -1) {
-    g_ram_fd = -2;
-    const int link = dial();
-    if (link >= 0) {
-      gpulink::Request rq{};
-      rq.magic = gpulink::kMagic;
-      rq.op = gpulink::kSurfaceRam;
-      gpulink::Reply rp{};
-      std::vector<uint8_t> bytes;
-      int file = -1;
-      if (exchange(link, rq, nullptr, rp, bytes, &file) && rp.result == 0 && file >= 0 && rp.out[0] != 0) {
-        if (file < fileport::kPrivate) {
-          const int high = fcntl(file, F_DUPFD_CLOEXEC, fileport::kPrivate);
-          if (high >= 0) {
-            ::close(file);
-            file = high;
+SurfaceRam acquire_surface_ram() {
+  if (g_host.empty()) return {};
+  std::shared_lock<std::shared_mutex> use(g_ram_use_lock);
+  int fd = -1;
+  uint64_t size = 0;
+  {
+    std::lock_guard<std::mutex> hold(g_ram_lock);
+    if (g_ram_exec_blocked) return {};
+    if (g_ram_fd == -1) {
+      g_ram_fd = -2;
+      const int link = dial();
+      if (link >= 0) {
+        gpulink::Request rq{};
+        rq.magic = gpulink::kMagic;
+        rq.op = gpulink::kSurfaceRam;
+        gpulink::Reply rp{};
+        std::vector<uint8_t> bytes;
+        int file = -1;
+        if (exchange(link, rq, nullptr, rp, bytes, &file) && rp.result == 0 && file >= 0 && rp.out[0] != 0) {
+          if (file < fileport::kPrivate) {
+            const int high = fcntl(file, F_DUPFD_CLOEXEC, fileport::kPrivate);
+            if (high >= 0) {
+              ::close(file);
+              file = high;
+            }
           }
+          g_ram_fd = file;
+          g_ram_size = rp.out[0];
+        } else if (file >= 0) {
+          ::close(file);
         }
-        g_ram_fd = file;
-        g_ram_size = rp.out[0];
-      } else if (file >= 0) {
-        ::close(file);
+        ::close(link);
       }
-      ::close(link);
     }
+    if (g_ram_fd < 0) return {};
+    fd = g_ram_fd;
+    size = g_ram_size;
   }
-  if (g_ram_fd < 0) return false;
-  *fd = g_ram_fd;
-  *size = g_ram_size;
-  return true;
+  return SurfaceRam(fd, size, std::move(use));
 }
 
 void surface_lock(uint32_t id, bool read_only) { any_call(gpulink::kSurfaceLock, {id, read_only ? 1u : 0u}); }

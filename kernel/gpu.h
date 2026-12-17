@@ -13,7 +13,9 @@
 //    features, device info, context and completion wait, and nothing the device would carry out.
 #pragma once
 #include <cstdint>
+#include <shared_mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "gpu_link.h"
@@ -50,6 +52,9 @@ int32_t open(uint32_t type);
 void close(uint32_t type);
 // Forgets this process's context (exec: the address space is gone).
 void reset();
+// Drains surface RAM borrowers, blocks new GPU/RAM opens, revokes mapped blocks, and
+// disconnects the host client before POSIX_SPAWN_SETEXEC file actions run.
+void begin_setexec();
 // Disconnects this process's GPU client on exit and blocks later re-opens.
 void reset_on_exit();
 // Keep clientless socket ownership stable across the host fork, including calls in flight.
@@ -111,8 +116,41 @@ gpulink::SwapResult swap_surface(uint32_t surface, uint64_t since_ns, uint64_t p
 // host's device keeps a copy of the surface in the GPU's memory, which meets the pages at a
 // CPU's lock of the surface.
 //
-// The surface RAM's file, open in this process, and its size: false where the host has none.
-bool surface_ram(int* fd, uint64_t* size);
+// Scoped borrow of the process's surface RAM descriptor: keeps the descriptor open until
+// destroyed so POSIX_SPAWN_SETEXEC cannot close or alias it during mmap or fallocate.
+struct SurfaceRam {
+  int fd = -1;
+  uint64_t size = 0;
+
+  SurfaceRam() = default;
+  SurfaceRam(int fd_, uint64_t size_, std::shared_lock<std::shared_mutex> hold = {})
+      : fd(fd_), size(size_), hold_(std::move(hold)) {}
+  SurfaceRam(SurfaceRam&& other) noexcept
+      : fd(other.fd), size(other.size), hold_(std::move(other.hold_)) {
+    other.fd = -1;
+    other.size = 0;
+  }
+  SurfaceRam& operator=(SurfaceRam&& other) noexcept {
+    if (this != &other) {
+      fd = other.fd;
+      size = other.size;
+      hold_ = std::move(other.hold_);
+      other.fd = -1;
+      other.size = 0;
+    }
+    return *this;
+  }
+  SurfaceRam(const SurfaceRam&) = delete;
+  SurfaceRam& operator=(const SurfaceRam&) = delete;
+  explicit operator bool() const { return fd >= 0; }
+
+ private:
+  std::shared_lock<std::shared_mutex> hold_;
+};
+
+// The surface RAM's file, pinned open in this process, and its size: falsy where the host
+// has none or POSIX_SPAWN_SETEXEC has blocked new borrows.
+SurfaceRam acquire_surface_ram();
 // A CPU's lock of surface `id`, one a block in place was asked for: returns once its pages
 // hold what the GPU drew; a lock that writes has the GPU read them again.
 void surface_lock(uint32_t id, bool read_only);

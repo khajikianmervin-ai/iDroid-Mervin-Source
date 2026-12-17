@@ -4,12 +4,16 @@
 //   - gpu::reset() disconnects the host client, closes cached g_ram_fd, and drops open state.
 //   - gpu::event_method() enforces require_open across tell_gone_ports() (no TOCTOU re-open).
 //   - POSIX_SPAWN_SETEXEC ordering under RLIMIT_NOFILE <= 2000 avoids closing/aliasing low g_ram_fd.
+//   - gpu::begin_setexec() drains active SurfaceRam borrows and blocks repopulation until reset().
+//   - gpu::reset_on_exit(), begin_setexec(), and reset() revoke MAP_SHARED blocks before disconnect.
 //   - gpu::reset_on_exit() aborts in-flight calls, blocks re-opens, and avoids g_lock deadlock.
 //   scripts/test-host.sh
 #include <fcntl.h>
 #include <poll.h>
 #include <sched.h>
+#include <signal.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -34,6 +38,7 @@
 #include "../../kernel/gpu.h"
 #include "../../kernel/gpu_link.h"
 #include "../../kernel/iosurface.h"
+#include "../../kernel/memobj.h"
 #include "../../kernel/path.h"
 #include "../../kernel/shm.h"
 #include "../../kernel/vm.h"
@@ -48,7 +53,15 @@ void logf(const char*, ...) {}
 }
 namespace iosurface { bool pages_for_gpu(uint32_t, uint64_t, uint64_t, uint64_t*, uint64_t*) { return false; } }
 namespace path { const char* root() { return ""; } }
-namespace vm { uint64_t allocate(uint64_t, uint64_t, uint64_t) { return 0; } void release(uint64_t, uint64_t) {} }
+namespace vm {
+uint64_t allocate(uint64_t len, uint64_t, uint64_t) {
+  void* p = mmap(nullptr, len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  return p == MAP_FAILED ? 0 : reinterpret_cast<uint64_t>(p);
+}
+void release(uint64_t addr, uint64_t len) {
+  if (addr) munmap(reinterpret_cast<void*>(addr), len);
+}
+}  // namespace vm
 namespace shm {
 alignas(16) static uint8_t g_arena[65536];
 static std::atomic<size_t> g_arena_off{0};
@@ -76,8 +89,13 @@ namespace {
 constexpr int32_t kIOReturnBadArgument = static_cast<int32_t>(0xE00002C2);
 constexpr int32_t kIOReturnNotOpen = static_cast<int32_t>(0xE00002CD);
 constexpr int32_t kIOReturnAborted = static_cast<int32_t>(0xE00002EB);
+constexpr uint32_t kRgfxSelOpenContext = 0x100;
+constexpr uint32_t kTestSelMapBlock = 0x101;
 constexpr uint64_t kRamSize = 64 * 1024;
 constexpr uint64_t kRegionSize = 16ull << 20;
+constexpr uint64_t kRegionBackingSize = 64 * 1024;
+constexpr uint64_t kTestBlockOffset = 16 * 1024;
+constexpr uint64_t kTestBlockSize = 16 * 1024;
 
 struct DeviceRecord {
   uint32_t magic, wire_version;
@@ -88,7 +106,8 @@ static_assert(sizeof(DeviceRecord) == 48);
 
 struct SharedState {
   std::atomic<int> host_ready{0}, host_stop{0};
-  std::atomic<int> open_count{0}, active_clients{0};
+  std::atomic<int> open_count{0}, active_clients{0}, surface_ram_count{0};
+  std::atomic<int> region_byte_on_close{-1};
   std::atomic<uint32_t> pause_op{0};
   std::atomic<int> pause_hit{0}, pause_release{0};
   dev_t ram_dev{0};
@@ -107,10 +126,49 @@ bool wait_until(Pred pred, int timeout_ms = 2000) {
   return pred();
 }
 
+void bound_child(pid_t parent_pid, unsigned seconds) {
+  prctl(PR_SET_PDEATHSIG, SIGKILL);
+  if (getppid() != parent_pid) _exit(1);
+  alarm(seconds);
+}
+
+bool mapping_perms(uint64_t addr, char (&perms)[5]) {
+  FILE* f = fopen("/proc/self/maps", "re");
+  if (!f) return false;
+  char line[512];
+  bool found = false;
+  while (fgets(line, sizeof line, f)) {
+    unsigned long long lo = 0, hi = 0;
+    char p[8] = {};
+    if (sscanf(line, "%llx-%llx %7s", &lo, &hi, p) == 3 && addr >= lo && addr < hi) {
+      memcpy(perms, p, 4);
+      perms[4] = '\0';
+      found = true;
+      break;
+    }
+  }
+  fclose(f);
+  return found;
+}
+
 int32_t call_method() {
   std::vector<uint64_t> out(1);
   std::vector<uint8_t> so;
   return gpu::method(gpu::kBundleClient, 3, {}, "", 0, out, so);
+}
+
+bool map_test_block(uint64_t* window_out, uint64_t* block_out) {
+  if (gpu::open(gpu::kBundleClient) != 0) return false;
+  std::vector<uint64_t> ctx_out(5, 0);
+  std::vector<uint8_t> so;
+  if (gpu::method(gpu::kBundleClient, kRgfxSelOpenContext, {}, "", 0, ctx_out, so) != 0 ||
+      ctx_out[3] == 0 || ctx_out[4] != kRegionSize)
+    return false;
+  std::vector<uint64_t> alloc_out(1, 0);
+  if (gpu::method(gpu::kBundleClient, kTestSelMapBlock, {}, "", 0, alloc_out, so) != 0) return false;
+  *window_out = ctx_out[3];
+  *block_out = ctx_out[3] + kTestBlockOffset;
+  return true;
 }
 
 int make_backing_file(size_t bytes) {
@@ -155,7 +213,7 @@ struct FakeGpuHost {
   void run(SharedState* shared, const char* name) {
     st = shared;
     sock_name = name;
-    region_fd = make_backing_file(4096);
+    region_fd = make_backing_file(kRegionBackingSize);
     ram_fd = make_backing_file(kRamSize);
     struct stat ram_st{};
     if (region_fd < 0 || ram_fd < 0 || fstat(ram_fd, &ram_st) != 0) {
@@ -244,7 +302,15 @@ struct FakeGpuHost {
           rp.key = 0x55aa1234ull;
           pass_fd = region_fd;
           break;
+        case gpulink::kMethod:
+          rp.scalars_out = rq.scalars_out;
+          if (rq.selector == kTestSelMapBlock) {
+            rp.map_offset = kTestBlockOffset;
+            rp.map_size = kTestBlockSize;
+          }
+          break;
         case gpulink::kSurfaceRam:
+          st->surface_ram_count.fetch_add(1, std::memory_order_release);
           rp.scalars_out = 1;
           rp.out[0] = kRamSize;
           pass_fd = ram_fd;
@@ -254,17 +320,24 @@ struct FakeGpuHost {
       if (!send_reply(fd, rp, extra.data(), extra.size(), pass_fd)) break;
     }
     close(fd);
-    if (is_client) st->active_clients.fetch_sub(1, std::memory_order_release);
+    if (is_client) {
+      uint8_t byte = 0;
+      if (pread(region_fd, &byte, 1, static_cast<off_t>(kTestBlockOffset)) == 1)
+        st->region_byte_on_close.store(byte, std::memory_order_release);
+      st->active_clients.fetch_sub(1, std::memory_order_release);
+    }
   }
 };
 
 int run_in_child(void (*fn)(SharedState*), SharedState* st) {
   fflush(stdout); fflush(stderr);
+  const pid_t parent_pid = getpid();
   gpu::before_fork();
   pid_t pid = fork();
   gpu::after_fork(pid == 0);
   if (pid < 0) return -1;
   if (pid == 0) {
+    bound_child(parent_pid, 20);
     gpu::reset_after_fork();
     failures = 0;
     fn(st);
@@ -276,6 +349,59 @@ int run_in_child(void (*fn)(SharedState*), SharedState* st) {
   return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : 1;
 }
 
+void verify_block_revoked(SharedState* st, uint8_t marker, void (*teardown)(), const char* label) {
+  int pfd[2] = {-1, -1};
+  if (pipe(pfd) != 0) { check(false, label); return; }
+  uint64_t window = 0, block = 0;
+  if (!map_test_block(&window, &block)) {
+    close(pfd[0]); close(pfd[1]);
+    check(false, label);
+    return;
+  }
+  char perms_before[5] = {}, perms_after[5] = {};
+  const bool mapped_shared = mapping_perms(block, perms_before) && strcmp(perms_before, "rw-s") == 0;
+  const uint8_t in_byte = marker;
+  uint8_t out_byte = 0;
+  const bool wrote_before = write(pfd[1], &in_byte, 1) == 1 &&
+                            read(pfd[0], reinterpret_cast<void*>(block), 1) == 1 &&
+                            write(pfd[1], reinterpret_cast<const void*>(block), 1) == 1 &&
+                            read(pfd[0], &out_byte, 1) == 1 && out_byte == marker;
+
+  st->region_byte_on_close.store(-1, std::memory_order_release);
+  const uint64_t gen_before = memobj::g_maps_gen.load(std::memory_order_acquire);
+  teardown();
+  const bool disconnected = wait_until([&] { return st->active_clients.load(std::memory_order_acquire) == 0; });
+  const bool gen_bumped = memobj::g_maps_gen.load(std::memory_order_acquire) > gen_before;
+  const bool backing_saw_marker = st->region_byte_on_close.load(std::memory_order_acquire) == marker;
+
+  const uint8_t corrupt = static_cast<uint8_t>(marker ^ 0xff);
+  const bool read_faults = write(pfd[1], reinterpret_cast<const void*>(block), 1) == -1 && errno == EFAULT;
+  const bool write_faults = write(pfd[1], &corrupt, 1) == 1 &&
+                            read(pfd[0], reinterpret_cast<void*>(block), 1) == -1 && errno == EFAULT;
+  uint8_t drain = 0;
+  (void)read(pfd[0], &drain, 1);
+  const bool perms_none = mapping_perms(block, perms_after) && strcmp(perms_after, "---p") == 0;
+
+  close(pfd[0]); close(pfd[1]);
+  munmap(reinterpret_cast<void*>(window), kRegionSize);
+  check(mapped_shared && wrote_before && disconnected && gen_bumped && backing_saw_marker &&
+            read_faults && write_faults && perms_none,
+        label);
+}
+
+void test_revoke_blocks_on_exit(SharedState* st) {
+  verify_block_revoked(st, 0x5a, &gpu::reset_on_exit,
+                       "reset_on_exit revokes MAP_SHARED block to PROT_NONE before disconnect");
+}
+
+void test_revoke_blocks_on_exec(SharedState* st) {
+  verify_block_revoked(st, 0x6b, &gpu::begin_setexec,
+                       "begin_setexec revokes MAP_SHARED block to PROT_NONE before disconnect");
+  gpu::reset();
+  verify_block_revoked(st, 0x7c, &gpu::reset,
+                       "gpu::reset revokes MAP_SHARED block to PROT_NONE before disconnect");
+}
+
 void test_setexec_low_nofile(SharedState* st) {
   struct rlimit rl{};
   if (getrlimit(RLIMIT_NOFILE, &rl) == 0) {
@@ -284,16 +410,21 @@ void test_setexec_low_nofile(SharedState* st) {
   }
   int ram1 = -1;
   uint64_t sz1 = 0;
-  check(gpu::surface_ram(&ram1, &sz1) && ram1 >= 0 && ram1 < 1024 && sz1 == kRamSize,
-        "surface_ram uses low fd when RLIMIT_NOFILE <= 2000");
+  {
+    auto ram = gpu::acquire_surface_ram();
+    ram1 = ram.fd;
+    sz1 = ram.size;
+  }
+  check(ram1 >= 0 && ram1 < 1024 && sz1 == kRamSize,
+        "acquire_surface_ram uses low fd when RLIMIT_NOFILE <= 2000");
   check(gpu::open(gpu::kBundleClient) == 0 && call_method() == 0 && st->active_clients.load() == 1,
         "setexec opens host GPU client");
 
-  // POSIX_SPAWN_SETEXEC runs gpu::reset() before file actions / CLOEXEC_DEFAULT.
-  gpu::reset();
+  // POSIX_SPAWN_SETEXEC runs gpu::begin_setexec() before file actions / CLOEXEC_DEFAULT.
+  gpu::begin_setexec();
   check(wait_until([&] { return st->active_clients.load() == 0; }) &&
             fcntl(ram1, F_GETFD) == -1 && errno == EBADF,
-        "SETEXEC pre-file-action gpu::reset() disconnects client and closes low g_ram_fd");
+        "SETEXEC pre-file-action begin_setexec() disconnects client and closes low g_ram_fd");
 
   int pipefd[2] = {-1, -1};
   const char msg[] = "guest";
@@ -305,18 +436,91 @@ void test_setexec_low_nofile(SharedState* st) {
         "spawn file action reuses old g_ram_fd slot");
   if (wfd >= 0) close(wfd);
 
-  // exec_image() calls gpu::reset() again before iosurface::reset(): must leave ram1 intact.
+  // exec_image() calls gpu::reset() before iosurface::reset(): must leave ram1 intact.
   gpu::reset();
   int ram2 = -1;
   uint64_t sz2 = 0;
   struct stat ram2_st{};
   char buf[sizeof msg] = {};
-  check(fcntl(ram1, F_GETFD) >= 0 && gpu::surface_ram(&ram2, &sz2) && ram2 >= 0 && ram2 != ram1 &&
-            sz2 == kRamSize && fstat(ram2, &ram2_st) == 0 && ram2_st.st_dev == st->ram_dev &&
-            ram2_st.st_ino == st->ram_ino && read(ram1, buf, sizeof buf) == static_cast<ssize_t>(sizeof msg) &&
+  bool ram2_ok = false;
+  {
+    auto ram = gpu::acquire_surface_ram();
+    ram2 = ram.fd;
+    sz2 = ram.size;
+    ram2_ok = ram && ram2 >= 0 && ram2 != ram1 && sz2 == kRamSize &&
+              fstat(ram2, &ram2_st) == 0 && ram2_st.st_dev == st->ram_dev &&
+              ram2_st.st_ino == st->ram_ino;
+  }
+  check(fcntl(ram1, F_GETFD) >= 0 && ram2_ok &&
+            read(ram1, buf, sizeof buf) == static_cast<ssize_t>(sizeof msg) &&
             memcmp(buf, msg, sizeof msg) == 0,
-        "post-exec surface_ram reacquires backing fd while reused guest fd stays intact");
+        "post-exec acquire_surface_ram reacquires backing fd while reused guest fd stays intact");
   close(ram1);
+  gpu::reset();
+}
+
+void test_setexec_surface_ram_pin(SharedState* st) {
+  std::atomic<int> borrowed_fd{-1};
+  std::atomic<bool> borrower_holding{false}, release_borrower{false}, borrower_ok{false};
+  std::thread borrower([&] {
+    auto ram = gpu::acquire_surface_ram();
+    if (!ram || ram.size != kRamSize) {
+      borrower_holding.store(true, std::memory_order_release);
+      return;
+    }
+    borrowed_fd.store(ram.fd, std::memory_order_release);
+    borrower_holding.store(true, std::memory_order_release);
+    while (!release_borrower.load(std::memory_order_acquire)) usleep(1000);
+    struct stat fst{};
+    void* map = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, ram.fd, 0);
+    const bool valid = fcntl(ram.fd, F_GETFD) >= 0 && fstat(ram.fd, &fst) == 0 &&
+                       fst.st_dev == st->ram_dev && fst.st_ino == st->ram_ino && map != MAP_FAILED;
+    if (map != MAP_FAILED) munmap(map, 4096);
+    borrower_ok.store(valid, std::memory_order_release);
+  });
+  check(wait_until([&] { return borrower_holding.load(std::memory_order_acquire); }) &&
+            borrowed_fd.load(std::memory_order_acquire) >= 0,
+        "borrower holds active SurfaceRam pin");
+
+  std::atomic<bool> setexec_started{false}, setexec_done{false};
+  std::thread execer([&] {
+    setexec_started.store(true, std::memory_order_release);
+    gpu::begin_setexec();
+    setexec_done.store(true, std::memory_order_release);
+  });
+  check(wait_until([&] { return setexec_started.load(std::memory_order_acquire); }),
+        "begin_setexec thread enters teardown");
+  usleep(30000);
+  const int fd_held = borrowed_fd.load(std::memory_order_acquire);
+  check(!setexec_done.load(std::memory_order_acquire) && fcntl(fd_held, F_GETFD) >= 0,
+        "begin_setexec waits for active SurfaceRam borrower before closing g_ram_fd");
+
+  release_borrower.store(true, std::memory_order_release);
+  borrower.join();
+  execer.join();
+  check(borrower_ok.load(std::memory_order_acquire) && setexec_done.load(std::memory_order_acquire) &&
+            fcntl(fd_held, F_GETFD) == -1 && errno == EBADF,
+        "begin_setexec closes g_ram_fd once SurfaceRam borrower releases");
+
+  const int ram_calls_before = st->surface_ram_count.load(std::memory_order_acquire);
+  auto during = gpu::acquire_surface_ram();
+  check(!during && during.fd == -1 &&
+            st->surface_ram_count.load(std::memory_order_acquire) == ram_calls_before &&
+            gpu::open(gpu::kBundleClient) == kIOReturnNotOpen,
+        "sibling acquire_surface_ram and open are blocked during SETEXEC without dialing host");
+
+  gpu::reset();
+  struct stat after_st{};
+  bool after_ok = false;
+  {
+    auto after = gpu::acquire_surface_ram();
+    after_ok = after && after.fd >= 0 && after.size == kRamSize &&
+               fstat(after.fd, &after_st) == 0 && after_st.st_dev == st->ram_dev &&
+               after_st.st_ino == st->ram_ino;
+  }
+  check(after_ok && st->surface_ram_count.load(std::memory_order_acquire) == ram_calls_before + 1 &&
+            gpu::open(gpu::kBundleClient) == 0 && call_method() == 0,
+        "post-exec gpu::reset() allows acquire_surface_ram and GPU open again");
   gpu::reset();
 }
 
@@ -385,10 +589,12 @@ int main() {
   snprintf(sock_name, sizeof sock_name, "@idroid-gpuexittest-%d", static_cast<int>(getpid()));
   // Fork the fake GPU host before spawning any threads so every fork() in main() happens
   // while the parent process is single-threaded.
+  const pid_t parent_pid = getpid();
   fflush(stdout); fflush(stderr);
   pid_t host_pid = fork();
   if (host_pid < 0) { perror("fork"); return 2; }
   if (host_pid == 0) {
+    bound_child(parent_pid, 30);
     FakeGpuHost host;
     host.run(st, sock_name);
     _exit(0);
@@ -407,8 +613,13 @@ int main() {
   // 1. gpu::reset() disconnects client, closes g_ram_fd, and lets fresh opens recover.
   int ram_fd = -1, ram_fd2 = -1;
   uint64_t ram_sz = 0, ram_sz2 = 0;
-  check(gpu::surface_ram(&ram_fd, &ram_sz) && ram_fd >= 0 && ram_sz == kRamSize, "surface_ram fetches fd");
-  if (can_promote) check(ram_fd >= fileport::kPrivate, "surface_ram promotes g_ram_fd >= kPrivate");
+  {
+    auto ram = gpu::acquire_surface_ram();
+    ram_fd = ram.fd;
+    ram_sz = ram.size;
+  }
+  check(ram_fd >= 0 && ram_sz == kRamSize, "acquire_surface_ram fetches fd");
+  if (can_promote) check(ram_fd >= fileport::kPrivate, "acquire_surface_ram promotes g_ram_fd >= kPrivate");
   check(gpu::open(gpu::kBundleClient) == 0 && call_method() == 0 &&
             st->open_count.load() == 1 && st->active_clients.load() == 1,
         "first method opens host client");
@@ -416,9 +627,14 @@ int main() {
   check(wait_until([&] { return st->active_clients.load() == 0; }) && fcntl(ram_fd, F_GETFD) == -1 &&
             errno == EBADF && call_method() == kIOReturnNotOpen && st->open_count.load() == 1,
         "gpu::reset() disconnects client, closes g_ram_fd, and blocks method until re-open");
+  {
+    auto ram2 = gpu::acquire_surface_ram();
+    ram_fd2 = ram2.fd;
+    ram_sz2 = ram2.size;
+  }
   check(gpu::open(gpu::kBundleClient) == 0 && call_method() == 0 && st->open_count.load() == 2 &&
-            gpu::surface_ram(&ram_fd2, &ram_sz2) && ram_fd2 >= 0,
-        "post-reset open/method/surface_ram recover cleanly");
+            ram_fd2 >= 0 && ram_sz2 == kRamSize,
+        "post-reset open/method/acquire_surface_ram recover cleanly");
   gpu::reset();
   check(wait_until([&] { return st->active_clients.load() == 0; }), "second gpu::reset() disconnects");
 
@@ -447,10 +663,15 @@ int main() {
             st->active_clients.load() == 0,
         "event_method require_open refuses re-open after concurrent close");
 
-  // 3. POSIX_SPAWN_SETEXEC ordering under RLIMIT_NOFILE <= 2000.
+  // 3. POSIX_SPAWN_SETEXEC ordering under RLIMIT_NOFILE <= 2000 and SurfaceRam borrow pin.
   check(run_in_child(test_setexec_low_nofile, st) == 0, "POSIX_SPAWN_SETEXEC ordering child passed");
+  check(run_in_child(test_setexec_surface_ram_pin, st) == 0, "SETEXEC SurfaceRam pin child passed");
 
-  // 4. gpu::reset_on_exit() in-flight teardown and contended g_lock.
+  // 4. MAP_SHARED GPU block revocation before disconnect (exit, begin_setexec, reset).
+  check(run_in_child(test_revoke_blocks_on_exit, st) == 0, "exit MAP_SHARED block revocation child passed");
+  check(run_in_child(test_revoke_blocks_on_exec, st) == 0, "exec MAP_SHARED block revocation child passed");
+
+  // 5. gpu::reset_on_exit() in-flight teardown and contended g_lock.
   check(run_in_child(test_reset_on_exit_inflight, st) == 0, "reset_on_exit in-flight child passed");
   check(run_in_child(test_reset_on_exit_contended, st) == 0, "reset_on_exit contended child passed");
 

@@ -106,11 +106,9 @@ uint32_t g_rows = 64;
 int g_ram_fd = -1;
 uint64_t g_ram_size = 0;
 uint32_t surface_row_alignment() { return g_rows; }
-bool surface_ram(int* fd, uint64_t* size) {
-  if (g_ram_fd < 0) return false;
-  *fd = g_ram_fd;
-  *size = g_ram_size;
-  return true;
+SurfaceRam acquire_surface_ram() {
+  if (g_ram_fd < 0) return {};
+  return SurfaceRam(g_ram_fd, g_ram_size);
 }
 bool surface_gone(uint32_t) { return true; }
 void surface_lock(uint32_t, bool) {}

@@ -656,13 +656,15 @@ bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_r
   char f[path::kMax + 64];
   uint64_t len = kStatePage + alloc_size;
   int fd = -1;
-  uint64_t ram_size = 0;
+  gpu::SurfaceRam ram;
   if (in_ram) {
-    if (!gpu::surface_ram(&fd, &ram_size) || ram_at > ram_size || len > ram_size - ram_at) {
+    ram = gpu::acquire_surface_ram();
+    if (!ram || ram_at > ram.size || len > ram.size - ram_at) {
       logf("ikernel: IOSurface %u: no surface RAM here for its %llu bytes at %#llx", id, (unsigned long long)len,
            (unsigned long long)ram_at);
       return false;
     }
+    fd = ram.fd;
   } else {
     if (create) mkdir(path::shm_dir(), 0777);
     file_of(id, f, sizeof f);
@@ -756,10 +758,8 @@ void drop_global(uint32_t id) {
     return;
   }
   // Its memory back to the system, and zeros for the surface that takes the part next.
-  int fd = -1;
-  uint64_t ram_size = 0;
-  if (gpu::surface_ram(&fd, &ram_size))
-    fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, static_cast<off_t>(ram_at), static_cast<off_t>(ram_len));
+  if (auto ram = gpu::acquire_surface_ram())
+    fallocate(ram.fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, static_cast<off_t>(ram_at), static_cast<off_t>(ram_len));
   shm::Hold h(g->lock);
   for (auto& s : g->s)
     if (s.used && s.dying && s.id == id) s.used = false;
@@ -825,9 +825,11 @@ shm::Lock& kv_lock_for(uint32_t id) {
 void* map_state_page(uint32_t id, bool in_ram, uint64_t ram_at) {
   int fd = -1;
   uint64_t off = 0;
+  gpu::SurfaceRam ram;
   if (in_ram) {
-    uint64_t ram_size = 0;
-    if (!gpu::surface_ram(&fd, &ram_size) || ram_at > ram_size || kStatePage > ram_size - ram_at) return nullptr;
+    ram = gpu::acquire_surface_ram();
+    if (!ram || ram_at > ram.size || kStatePage > ram.size - ram_at) return nullptr;
+    fd = ram.fd;
     off = ram_at;
   } else {
     char f[path::kMax + 64];
@@ -1232,10 +1234,13 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       }
       uint32_t id = 0;
       // In the surface RAM where the GPU's host has one with room; a file of its own otherwise.
-      int ram_fd = -1;
       uint64_t ram_size = 0, ram_at = 0;
       const uint64_t ram_len = kStatePage + p.alloc_size;
-      bool in_ram = gpu::surface_ram(&ram_fd, &ram_size);
+      bool in_ram = false;
+      if (auto ram = gpu::acquire_surface_ram()) {
+        in_ram = true;
+        ram_size = ram.size;
+      }
       {
         shm::Hold h(g->lock);
         in_ram = in_ram && ram_room(ram_len, ram_size, &ram_at);

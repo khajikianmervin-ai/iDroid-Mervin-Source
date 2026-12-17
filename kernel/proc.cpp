@@ -1487,10 +1487,11 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     guest_signals_on_fork(current_thread());
     trap::necp_reset(trap::NecpReset::Spawn);
   } else {
-    // Disconnect the GPU client and close its cached fds (low-range client sockets and
-    // g_region_fd, plus g_ram_fd when RLIMIT_NOFILE <= 2000) before file actions and
-    // CLOEXEC_DEFAULT can close or alias them.
-    gpu::reset();
+    // Drain surface RAM borrowers, block new GPU/RAM opens, revoke mapped blocks, and
+    // disconnect the GPU client and cached fds (low-range client sockets and g_region_fd,
+    // plus g_ram_fd when RLIMIT_NOFILE <= 2000) before file actions and CLOEXEC_DEFAULT
+    // can close or alias them.
+    gpu::begin_setexec();
   }
   // File actions.
   bool keep[1025] = {};
@@ -1680,7 +1681,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   threads::kill_others();
   threads::reset_after_fork();
   kevent::reset_after_fork();
-  gpu::reset_after_fork();
+  gpu::begin_setexec();
   iosurface::reset_after_fork();
   iokit::reset_after_fork();
   trap::reset_sync_after_fork();
