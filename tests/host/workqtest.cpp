@@ -9,8 +9,11 @@
 //    and continues draining ready events on WQOPS_THREAD_WORKLOOP_RETURN.
 // 5. Repeated drop-and-return cycles (with and without thread_self_trap) reuse the worker's
 //    underlying kThread port so processor_set_counts and port-name usage stay bounded.
+#include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sys/file.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
@@ -21,6 +24,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "../../kernel/commpage.h"
@@ -29,10 +33,12 @@
 #include "../../kernel/ipc.h"
 #include "../../kernel/kevent.h"
 #include "../../kernel/log.h"
+#include "../../kernel/path.h"
 #include "../../kernel/proc.h"
 #include "../../kernel/shm.h"
 #include "../../kernel/signals.h"
 #include "../../kernel/threads.h"
+#include "../../kernel/trap.h"
 #include "../../kernel/vm.h"
 
 namespace idroid {
@@ -73,7 +79,7 @@ void linux_read(int fd, void* buf, size_t n) {
 
 // Invokes a Darwin trap from inside a guest upcall through idroid_fast_svc_entry.
 uint64_t guest_darwin_trap(int64_t nr, uint64_t a0 = 0, uint64_t a1 = 0, uint64_t a2 = 0,
-                           uint64_t a3 = 0) {
+                           uint64_t a3 = 0, uint64_t a4 = 0, uint64_t a5 = 0) {
   static_assert(__builtin_offsetof(idroid::ThreadHost, fast_uc) +
                     __builtin_offsetof(ucontext_t, uc_mcontext) +
                     __builtin_offsetof(mcontext_t, pc) ==
@@ -82,6 +88,8 @@ uint64_t guest_darwin_trap(int64_t nr, uint64_t a0 = 0, uint64_t a1 = 0, uint64_
   register uint64_t x1 asm("x1") = a1;
   register uint64_t x2 asm("x2") = a2;
   register uint64_t x3 asm("x3") = a3;
+  register uint64_t x4 asm("x4") = a4;
+  register uint64_t x5 asm("x5") = a5;
   register int64_t x16 asm("x16") = nr;
   asm volatile(
       "mrs x17, tpidr_el0\n"
@@ -91,9 +99,9 @@ uint64_t guest_darwin_trap(int64_t nr, uint64_t a0 = 0, uint64_t a1 = 0, uint64_
       "str x15, [x17, #1048]\n"
       "b idroid_fast_svc_entry\n"
       "1:\n"
-      : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x16)
+      : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x16)
       :
-      : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x17", "cc",
+      : "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x17", "cc",
         "memory");
   return x0;
 }
@@ -757,7 +765,7 @@ std::atomic<size_t> g_wv_read_total{0};
 int g_wv_pipes[2][2] = {{-1, -1}, {-1, -1}};
 uint64_t g_wv_page = 0;
 constexpr size_t kWvChunkBytes = 4096;
-constexpr int kWvChunksPerPipe = 48;  // 192 KiB > default 64 KiB Linux pipe capacity
+size_t g_wv_bytes_per_pipe = 0;
 
 [[noreturn]] void writev_blocking_worker_upcall(uint64_t, uint64_t, uint64_t, const uint64_t*,
                                                 uint64_t, uint64_t) {
@@ -771,7 +779,7 @@ constexpr int kWvChunksPerPipe = 48;  // 192 KiB > default 64 KiB Linux pipe cap
     auto* iov = reinterpret_cast<struct iovec*>(iov_addr);
     iov[0] = {reinterpret_cast<void*>(data_addr), kWvChunkBytes / 2};
     iov[1] = {reinterpret_cast<void*>(data_addr + kWvChunkBytes / 2), kWvChunkBytes / 2};
-    size_t remaining = static_cast<size_t>(kWvChunksPerPipe) * kWvChunkBytes;
+    size_t remaining = g_wv_bytes_per_pipe;
     while (remaining > 0) {
       size_t want = remaining < kWvChunkBytes ? remaining : kWvChunkBytes;
       iov[0].iov_len = want / 2;
@@ -806,6 +814,14 @@ bool test_blocking_writev_admission() {
   ucontext_t uc{};
   trap::Ctx ctx{&uc, th};
   if (pipe(g_wv_pipes[0]) != 0 || pipe(g_wv_pipes[1]) != 0) return false;
+  // Query the actual Linux pipe capacity (differs on 4 KiB vs 16 KiB/64 KiB page kernels)
+  // and write strictly more than that capacity per pipe so both writers are forced to block.
+  size_t max_cap = 65536;
+  for (int p = 0; p < 2; ++p) {
+    int sz = fcntl(g_wv_pipes[p][1], F_GETPIPE_SZ);
+    if (sz > 0 && static_cast<size_t>(sz) > max_cap) max_cap = static_cast<size_t>(sz);
+  }
+  g_wv_bytes_per_pipe = ((max_cap + 65536 + kWvChunkBytes - 1) / kWvChunkBytes) * kWvChunkBytes;
   uint64_t page = 0x170000000ull;
   if (vm::map_anon(&page, vm::kPage * 4, 0, 1 /* ANYWHERE */, 3) != 0) return false;
   g_wv_page = page;
@@ -817,7 +833,7 @@ bool test_blocking_writev_admission() {
   uint64_t req3[4] = {0x020, 0, 3, 0x00000400ull};
   if (threads::workq_kernreturn(ctx, req3).err != 0) return false;
   for (int i = 0; i < 4000 && g_wv_done.load(std::memory_order_acquire) < 3; ++i) usleep(1000);
-  const size_t expected = 2u * static_cast<size_t>(kWvChunksPerPipe) * kWvChunkBytes;
+  const size_t expected = 2u * g_wv_bytes_per_pipe;
   if (g_wv_done.load() != 3 || g_wv_read_total.load() != expected) {
     fprintf(stderr, "writev blocking admission failed: done=%d/3 read=%zu/%zu active=%d\n",
             g_wv_done.load(), g_wv_read_total.load(), expected, threads::active_constrained_count());
@@ -830,6 +846,178 @@ bool test_blocking_writev_admission() {
     return false;
   }
   return true;
+}
+
+std::atomic<int> g_open_seq{0};
+std::atomic<int> g_open_done{0};
+std::atomic<int> g_open_ok{0};
+int g_open_held[2] = {-1, -1};
+uint64_t g_open_paths[2] = {0, 0};
+
+[[noreturn]] void blocking_open_worker_upcall(uint64_t, uint64_t, uint64_t, const uint64_t*,
+                                              uint64_t, uint64_t) {
+  using namespace idroid::gen;
+  int id = g_open_seq.fetch_add(1, std::memory_order_acq_rel);
+  if (id < 2) {
+    // Both slots block in O_EXLOCK open until worker #2 is admitted to release the held locks.
+    uint64_t fd = guest_darwin_trap(B_open, g_open_paths[id],
+                                    static_cast<uint64_t>(O_RDWR | idroid::darwin::O_EXLOCK_), 0600);
+    if (static_cast<int>(fd) >= 3) {
+      g_open_ok.fetch_add(1, std::memory_order_release);
+      guest_darwin_trap(B_close, fd);
+    }
+  } else {
+    guest_darwin_trap(B_close, static_cast<uint64_t>(g_open_held[0]));
+    guest_darwin_trap(B_close, static_cast<uint64_t>(g_open_held[1]));
+  }
+  g_open_done.fetch_add(1, std::memory_order_release);
+  guest_darwin_trap(B_workq_kernreturn, 0x004 /* WQOPS_THREAD_RETURN */);
+  for (;;) asm volatile("wfe");
+}
+
+bool test_blocking_open_exlock_admission() {
+  using namespace idroid;
+  threads::g_max_active_constrained_override = 2;
+  trap::init_status_lock();
+  char tmpl[128];
+  const char* base_tmp = getenv("TMPDIR");
+  if (!base_tmp || !*base_tmp || access(base_tmp, W_OK) != 0)
+    base_tmp = access("/tmp", W_OK) == 0 ? "/tmp" : "/data/local/tmp";
+  snprintf(tmpl, sizeof tmpl, "%s/wq_open_XXXXXX", base_tmp);
+  char* dir = mkdtemp(tmpl);
+  if (!dir) return false;
+  path::set_root(dir);
+  char p0[256], p1[256];
+  snprintf(p0, sizeof p0, "%s/lock0", dir);
+  snprintf(p1, sizeof p1, "%s/lock1", dir);
+  g_open_held[0] = open(p0, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+  g_open_held[1] = open(p1, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+  if (g_open_held[0] < 0 || g_open_held[1] < 0 ||
+      flock(g_open_held[0], LOCK_EX) != 0 || flock(g_open_held[1], LOCK_EX) != 0) {
+    if (g_open_held[0] >= 0) close(g_open_held[0]);
+    if (g_open_held[1] >= 0) close(g_open_held[1]);
+    unlink(p0);
+    unlink(p1);
+    rmdir(dir);
+    return false;
+  }
+  uint64_t page = 0x170000000ull;
+  if (vm::map_anon(&page, vm::kPage, 0, 1 /* ANYWHERE */, 3) != 0) return false;
+  strcpy(reinterpret_cast<char*>(page), "/lock0");
+  strcpy(reinterpret_cast<char*>(page + 64), "/lock1");
+  g_open_paths[0] = page;
+  g_open_paths[1] = page + 64;
+  g_open_seq.store(0);
+  g_open_done.store(0);
+  g_open_ok.store(0);
+
+  ThreadHost* th = thread_prepare();
+  ucontext_t uc{};
+  trap::Ctx ctx{&uc, th};
+  threads::g_reg = {0, reinterpret_cast<uint64_t>(blocking_open_worker_upcall), 16384, 0, 16, 8};
+  uint64_t req3[4] = {0x020, 0, 3, 0x00000400ull};
+  bool ok = threads::workq_kernreturn(ctx, req3).err == 0;
+  for (int i = 0; ok && i < 4000 && g_open_done.load(std::memory_order_acquire) < 3; ++i)
+    usleep(1000);
+  if (!ok || g_open_done.load() != 3 || g_open_ok.load() != 2) {
+    fprintf(stderr, "blocking O_EXLOCK open deadlocked: done=%d/3 opened=%d/2 active=%d\n",
+            g_open_done.load(), g_open_ok.load(), threads::active_constrained_count());
+    ok = false;
+  }
+  for (int i = 0; ok && i < 200 && threads::active_constrained_count() != 0; ++i) usleep(1000);
+  if (ok && threads::active_constrained_count() != 0) {
+    fprintf(stderr, "blocking O_EXLOCK open leaked active count: %d\n",
+            threads::active_constrained_count());
+    ok = false;
+  }
+  unlink(p0);
+  unlink(p1);
+  rmdir(dir);
+  return ok;
+}
+
+std::atomic<int> g_nb_in_flight{0};
+std::atomic<int> g_nb_peak{0};
+std::atomic<int> g_nb_calls{0};
+std::atomic<int> g_nb_done{0};
+std::atomic<int> g_nb_gate{0};
+int g_nb_sock = -1;
+uint64_t g_nb_buf = 0;
+
+[[noreturn]] void nonblocking_sock_worker_upcall(uint64_t, uint64_t, uint64_t, const uint64_t*,
+                                                 uint64_t, uint64_t) {
+  using namespace idroid::gen;
+  int cur = g_nb_in_flight.fetch_add(1, std::memory_order_acq_rel) + 1;
+  int prev = g_nb_peak.load(std::memory_order_relaxed);
+  while (cur > prev && !g_nb_peak.compare_exchange_weak(prev, cur, std::memory_order_relaxed)) {}
+  // Repeatedly call recvfrom(flags=0) on an empty O_NONBLOCK socket while holding the gate:
+  // must never release a constrained slot or admit a 3rd worker past max_active=2.
+  for (int i = 0; g_nb_gate.load(std::memory_order_acquire) == 0 && i < 200000; ++i) {
+    guest_darwin_trap(B_recvfrom, static_cast<uint64_t>(g_nb_sock), g_nb_buf, 64, 0, 0, 0);
+    g_nb_calls.fetch_add(1, std::memory_order_release);
+  }
+  g_nb_in_flight.fetch_sub(1, std::memory_order_acq_rel);
+  g_nb_done.fetch_add(1, std::memory_order_release);
+  guest_darwin_trap(B_workq_kernreturn, 0x004 /* WQOPS_THREAD_RETURN */);
+  for (;;) asm volatile("wfe");
+}
+
+bool test_nonblocking_socket_preserves_cap() {
+  using namespace idroid;
+  threads::g_max_active_constrained_override = 2;
+  int fds[2] = {-1, -1};
+  if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, fds) != 0) return false;
+  g_nb_sock = fds[0];
+  uint64_t buf = 0x170000000ull;
+  if (vm::map_anon(&buf, vm::kPage, 0, 1 /* ANYWHERE */, 3) != 0) {
+    close(fds[0]);
+    close(fds[1]);
+    return false;
+  }
+  g_nb_buf = buf;
+  g_nb_in_flight.store(0);
+  g_nb_peak.store(0);
+  g_nb_calls.store(0);
+  g_nb_done.store(0);
+  g_nb_gate.store(0);
+
+  ThreadHost* th = thread_prepare();
+  ucontext_t uc{};
+  trap::Ctx ctx{&uc, th};
+  threads::g_reg = {0, reinterpret_cast<uint64_t>(nonblocking_sock_worker_upcall), 16384, 0, 16, 8};
+  uint64_t req3[4] = {0x020, 0, 3, 0x00000400ull};
+  bool ok = threads::workq_kernreturn(ctx, req3).err == 0;
+  for (int i = 0; ok && i < 2000 &&
+                  (g_nb_in_flight.load(std::memory_order_acquire) < 2 ||
+                   g_nb_calls.load(std::memory_order_acquire) < 200);
+       ++i)
+    usleep(1000);
+  if (ok) usleep(15000);
+  const int held_in_flight = g_nb_in_flight.load(std::memory_order_acquire);
+  const int held_peak = g_nb_peak.load(std::memory_order_acquire);
+  const int held_calls = g_nb_calls.load(std::memory_order_acquire);
+  g_nb_gate.store(1, std::memory_order_release);
+  if (!ok || held_in_flight != 2 || held_peak != 2 || held_calls < 200) {
+    fprintf(stderr, "O_NONBLOCK socket cap violated: in_flight=%d peak=%d calls=%d\n",
+            held_in_flight, held_peak, held_calls);
+    ok = false;
+  }
+  for (int i = 0; ok && i < 3000 && g_nb_done.load(std::memory_order_acquire) < 3; ++i)
+    usleep(1000);
+  if (ok && (g_nb_done.load() != 3 || g_nb_peak.load() > 2)) {
+    fprintf(stderr, "O_NONBLOCK socket test failed: done=%d/3 peak=%d\n", g_nb_done.load(),
+            g_nb_peak.load());
+    ok = false;
+  }
+  for (int i = 0; ok && i < 200 && threads::active_constrained_count() != 0; ++i) usleep(1000);
+  if (ok && threads::active_constrained_count() != 0) {
+    fprintf(stderr, "O_NONBLOCK socket test leaked active count: %d\n",
+            threads::active_constrained_count());
+    ok = false;
+  }
+  close(fds[0]);
+  close(fds[1]);
+  return ok;
 }
 
 std::atomic<int> g_stress_done{0};
@@ -956,6 +1144,8 @@ int main() {
   if (!run_in_fork(test_kqueue_close_reclaims_slots_and_knotes)) return 1;
   if (!run_in_fork(test_constrained_cap_and_blocking)) return 1;
   if (!run_in_fork(test_blocking_writev_admission)) return 1;
+  if (!run_in_fork(test_blocking_open_exlock_admission)) return 1;
+  if (!run_in_fork(test_nonblocking_socket_preserves_cap)) return 1;
   if (!run_in_fork(test_failed_worker_create_cleanup)) return 1;
   if (!run_in_fork(test_constrained_wake_burst_stress)) return 1;
   threads::g_reg = {0, reinterpret_cast<uint64_t>(manager), 16384, 0, 16, 8};

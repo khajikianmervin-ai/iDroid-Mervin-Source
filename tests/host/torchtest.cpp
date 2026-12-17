@@ -669,12 +669,26 @@ void test_scanout_pacer() {
           "ScanPacer does not accumulate burst credit across an idle gap");
   }
 
-  // Raising cap_fps from 30 to 60 clamps any long 30 Hz deadline cleanly.
+  // Raising cap_fps from 30 to 60 clamps any long 30 Hz deadline once and keeps converging
+  // across repeated mid-wait checks through the next delivered scan and subsequent 60 Hz frames.
   {
     hostlink::ScanPacer pacer;
     pacer.note_scan(1000000ULL, 30);  // next_scan_us = 1033333
-    uint64_t wait60 = pacer.wait_us(1001000ULL, 60);
-    check(wait60 <= 16666ULL, "ScanPacer clamps deadline when cap_fps increases");
+    const uint64_t wait1 = pacer.wait_us(1001000ULL, 60);
+    check(wait1 == 15000ULL, "ScanPacer clamps 30->60 Hz deadline on first check");
+    // Repeated check 9 ms later (e.g. another changed() wake) must not push the deadline out.
+    const uint64_t wait2 = pacer.wait_us(1010000ULL, 60);
+    check(wait2 == 6000ULL, "ScanPacer preserves clamped deadline across repeated checks");
+    check(pacer.wait_us(1016000ULL, 60) == 0, "ScanPacer delivers at clamped 60 Hz boundary");
+    pacer.note_scan(1016000ULL, 60);
+    uint64_t now = 1016000ULL;
+    int delayed = 0;
+    for (int f = 1; f <= 10; ++f) {
+      now += 16666ULL;
+      if (pacer.wait_us(now, 60) != 0) ++delayed;
+      pacer.note_scan(now, 60);
+    }
+    check(delayed == 0, "ScanPacer stays on 60 Hz cadence after dynamic rate increase");
   }
 }
 

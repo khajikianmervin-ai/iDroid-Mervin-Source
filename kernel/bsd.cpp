@@ -438,8 +438,19 @@ int checked_write_open(const char* name, int flags, mode_t mode, bool& created) 
   if (!cr.euid || !needs_write(flags) || (flags & O_PATH) ||
       !strcmp(name, "/dev/null") || !strcmp(name, "/dev/zero") ||
       !strcmp(name, "/dev/random") || !strcmp(name, "/dev/urandom") ||
-      !strcmp(name, "/dev/tty") || !strcmp(name, "/dev/full"))
+      !strcmp(name, "/dev/tty") || !strcmp(name, "/dev/full")) {
+    bool may_block_fifo = false;
+    if (__builtin_expect(threads::t_constrained_worker, 0) &&
+        !(flags & (O_NONBLOCK | O_PATH | O_DIRECTORY)) &&
+        strcmp(name, "/dev/null") && strcmp(name, "/dev/zero") &&
+        strcmp(name, "/dev/random") && strcmp(name, "/dev/urandom") &&
+        strcmp(name, "/dev/full")) {
+      struct stat st;
+      may_block_fifo = stat(name, &st) == 0 && S_ISFIFO(st.st_mode);
+    }
+    threads::BlockingGuard bg(may_block_fifo);
     return open(name, flags, mode);
+  }
   int pinned;
   int reopen = flags & ~(O_CREAT | O_EXCL | O_NOFOLLOW);
   {
@@ -502,7 +513,11 @@ int checked_write_open(const char* name, int flags, mode_t mode, bool& created) 
   }
   char link[64];
   path::format_proc_self_fd(link, sizeof link, pinned);
-  int fd = open(link, reopen);
+  int fd;
+  {
+    threads::BlockingGuard bg(!(reopen & (O_NONBLOCK | O_PATH | O_DIRECTORY)));
+    fd = open(link, reopen);
+  }
   int error = errno;
   Hold hold(g_open_lock);
   std::erase(g_pending_opens, pinned);
@@ -661,7 +676,11 @@ int locked_open(ThreadHost* th, const char* name, int flags, mode_t mode, int op
     }
     g_pending_opens.push_back(receiver);
   }
-  int error = wait_open(th, child, receiver);
+  int error;
+  {
+    threads::BlockingGuard bg(!(flags & O_NONBLOCK));
+    error = wait_open(th, child, receiver);
+  }
   Hold hold(g_open_lock);
   std::erase(g_pending_opens, receiver);
   // Serialize descriptor installation and truncation with guest close,
@@ -748,6 +767,7 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
     struct stat st;
     if (lstat(fifo, &st) != 0 || !S_ISFIFO(st.st_mode) || st.st_uid != getuid() || (st.st_mode & 0077))
       return Sys::fail(d::EACCES_);
+    threads::BlockingGuard bg(!(lflags & O_NONBLOCK));
     return host(open(fifo, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | (lflags & O_NONBLOCK)));
   }
   // Android creates a fresh report for one confirmed check. Never open a guest-provided
@@ -1110,7 +1130,7 @@ bool anonymous_pipe(int fd) {
 template <typename Write, typename ShortWrite>
 ssize_t pipe_write(int fd, Write op, ShortWrite short_write) {
   int flags = fcntl(fd, F_GETFL);
-  const bool may_block = flags < 0 || !(flags & O_NONBLOCK);
+  const bool may_block = flags >= 0 && !(flags & O_NONBLOCK);
   if (flags < 0 || !(flags & O_NOATIME) || !anonymous_pipe(fd)) {
     threads::BlockingGuard bg(may_block);
     return op();
@@ -2178,10 +2198,11 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
   switch (n) {
     case B_exit: do_exit(static_cast<int>(a[0]));
     case B_read: case B_read_nocancel: {
-      threads::BlockingGuard bg;
-      ssize_t r = read(static_cast<int>(a[0]), gp<void>(a[1]), a[2]);
+      const int fd = static_cast<int>(a[0]);
+      threads::BlockingGuard bg(threads::fd_may_block(fd));
+      ssize_t r = read(fd, gp<void>(a[1]), a[2]);
       if (r < 0 && errno == EFAULT && memobj::prepare_write(a[1], a[2]))
-        r = read(static_cast<int>(a[0]), gp<void>(a[1]), a[2]);
+        r = read(fd, gp<void>(a[1]), a[2]);
       return transfer(a[0], false, host(r));
     }
     case B_write: case B_write_nocancel: case B_guarded_write_np: {
@@ -2235,15 +2256,16 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_guarded_pwrite_np:
       return transfer(a[0], true, host(pwrite(static_cast<int>(a[0]), gp<void>(a[2]), a[3], static_cast<off_t>(a[4]))));
     case B_readv: case B_readv_nocancel: {
-      threads::BlockingGuard bg;
+      const int fd = static_cast<int>(a[0]);
+      threads::BlockingGuard bg(threads::fd_may_block(fd));
       auto* iov = gp<iovec>(a[1]);
       int cnt = static_cast<int>(a[2]);
-      ssize_t r = readv(static_cast<int>(a[0]), iov, cnt);
+      ssize_t r = readv(fd, iov, cnt);
       if (r < 0 && errno == EFAULT && cnt > 0 && cnt <= 1024) {
         bool hit = false;
         for (int i = 0; i < cnt; ++i)
           hit |= memobj::prepare_write(reinterpret_cast<uint64_t>(iov[i].iov_base), iov[i].iov_len);
-        if (hit) r = readv(static_cast<int>(a[0]), iov, cnt);
+        if (hit) r = readv(fd, iov, cnt);
       }
       return transfer(a[0], false, host(r));
     }

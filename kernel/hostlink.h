@@ -198,13 +198,13 @@ inline constexpr int kMaxFps = 60;
 struct ScanPacer {
   uint64_t next_scan_us = 0;
 
-  uint64_t wait_us(uint64_t now_us, int cap_fps) const {
+  uint64_t wait_us(uint64_t now_us, int cap_fps) {
     if (!next_scan_us || cap_fps <= 0) return 0;
     const uint64_t period = 1000000ULL / static_cast<uint64_t>(cap_fps);
     const uint64_t early = period / 10;
     const uint64_t max_deadline = now_us + period + early;
-    const uint64_t deadline = next_scan_us > max_deadline ? now_us + period : next_scan_us;
-    const uint64_t earliest = deadline > early ? deadline - early : 0;
+    if (next_scan_us > max_deadline) next_scan_us = now_us + period;
+    const uint64_t earliest = next_scan_us > early ? next_scan_us - early : 0;
     return now_us < earliest ? earliest - now_us : 0;
   }
 

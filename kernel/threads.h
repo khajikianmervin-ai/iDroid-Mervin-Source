@@ -3,6 +3,7 @@
 // Guest threads: pthreads (bsdthread_create/terminate) and the workqueue
 // (workq_kernreturn), each a host thread running guest code natively.
 #pragma once
+#include <fcntl.h>
 #include <cstdint>
 #include <ucontext.h>
 
@@ -64,6 +65,14 @@ void workloop_request(uint64_t id, int32_t qos);
 inline thread_local bool t_constrained_worker = false;
 inline void (*g_blocking_enter)(bool*) = nullptr;
 inline void (*g_blocking_leave)(bool) = nullptr;
+
+// Returns true iff this constrained worker's descriptor may block (checks O_NONBLOCK only
+// on constrained workers so non-constrained threads pay zero fcntl overhead).
+inline bool fd_may_block(int fd) {
+  if (__builtin_expect(!t_constrained_worker || g_blocking_enter == nullptr, 1)) return false;
+  const int fl = fcntl(fd, F_GETFL);
+  return fl >= 0 && !(fl & O_NONBLOCK);
+}
 
 struct BlockingGuard {
   bool active = false;

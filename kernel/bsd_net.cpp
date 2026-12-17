@@ -4267,7 +4267,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
         else if (done) *out = Sys::ok();
         else if (n == B_bind) *out = host(bind(fd, addr.ptr(), addr.len));
         else {
-          threads::BlockingGuard bg;
+          threads::BlockingGuard bg(threads::fd_may_block(fd));
           *out = lo_connected(fd, addr, connect_socket(fd, addr));
         }
       }
@@ -4294,7 +4294,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
           socklen_t icmp_peer_len = 0;
           const int rflags = message_flags(a[3]);
           {
-            threads::BlockingGuard bg(!(rflags & MSG_DONTWAIT));
+            threads::BlockingGuard bg(!(rflags & MSG_DONTWAIT) && threads::fd_may_block(fd));
             r = icmp_recv_packet(fd, a[2] ? gp<uint8_t>(a[1]) : nullptr, a[2], rflags,
                                  dst ? &icmp_peer : nullptr, dst ? &icmp_peer_len : nullptr);
           }
@@ -4311,7 +4311,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
                             (dst || icmp6_rx) ? &addr.len : nullptr);
           };
           {
-            threads::BlockingGuard bg(!(rflags & MSG_DONTWAIT));
+            threads::BlockingGuard bg(!(rflags & MSG_DONTWAIT) && threads::fd_may_block(fd));
             r = receive();
             if (r < 0 && errno == EFAULT && memobj::prepare_write(a[1], a[2])) r = receive();
           }
@@ -4370,7 +4370,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       };
       long r = -1;
       if (!e) {
-        threads::BlockingGuard bg(!(sflags & MSG_DONTWAIT));
+        threads::BlockingGuard bg(!(sflags & MSG_DONTWAIT) && threads::fd_may_block(fd));
         r = send();
         if (r < 0 && !a[4] && net_lo_reconnect(fd)) r = send();
       }
@@ -4385,7 +4385,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       }
       const int mflags = message_flags(a[2]);
       {
-        threads::BlockingGuard bg(!(mflags & MSG_DONTWAIT));
+        threads::BlockingGuard bg(!(mflags & MSG_DONTWAIT) && threads::fd_may_block(fd));
         *out = socket_message(fd, a[1], mflags, recv);
       }
       return true;
@@ -4412,7 +4412,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
         const int mflags = done ? (flags | MSG_DONTWAIT) : flags;
         Sys r;
         {
-          threads::BlockingGuard bg(!(mflags & MSG_DONTWAIT));
+          threads::BlockingGuard bg(!(mflags & MSG_DONTWAIT) && threads::fd_may_block(fd));
           r = socket_message(fd, m, mflags, receive);
         }
         if (r.err) {
@@ -4432,7 +4432,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       if (!out->err) kevent::socket_ready(fd);
       return true;
     case B_accept: case B_accept_nocancel: {
-      threads::BlockingGuard bg;
+      threads::BlockingGuard bg(threads::fd_may_block(fd));
       *out = accept_socket(fd, a[1], a[2]);
       return true;
     }
