@@ -43,10 +43,10 @@ Signed-off-by: google-labs-stitch[bot] <315546542+google-labs-stitch[bot]@users.
  8 files changed, 638 insertions(+), 135 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
-index 15bf362c36957da98c1623388df5dac08a299c6f..a02066edc74b51c1f601a42aec7e353f1cf80f83 100644
+index 2a888995c30df1e037fd5a29fac74f160f3a16ac..59712be3e59f59f958fc38453802a9e7259b0bfc 100644
 --- a/crates/metal2vulkan-runtime/README.md
 +++ b/crates/metal2vulkan-runtime/README.md
-@@ -7731,13 +7731,14 @@ cache is answered compile-required on both.
+@@ -7742,13 +7742,14 @@ cache is answered compile-required on both.
    80,906 passes over 1,115 frames, 7.9%, and 4,886 of 73,212 over 1,036 frames, 6.7%).
    Each of those passes stores one colour attachment and does not care about a second one
    or its stencil attachment.
@@ -521,7 +521,7 @@ index 1c46ca3b25a1af7f3a2da5fe27b163d00d5fe13f..62b419300ff0bccd345dcf3c130eb476
 +    }
 +}
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index efd2b98b6718e8f68ea3d1aca6b94d4dddd0bd43..a60526cd74e23c4054affc0328198c824b56480e 100644
+index 4a1dee5874e79044c4c6bd622d787736da1fe6f7..a2b2ea2481bb86c68b49545ca4321db9ec45fa40 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
 @@ -10,9 +10,9 @@
@@ -537,7 +537,7 @@ index efd2b98b6718e8f68ea3d1aca6b94d4dddd0bd43..a60526cd74e23c4054affc0328198c82
  //!
  //! The pass orders itself as a blit's copy does. Its first barrier runs it after every earlier
  //! command, makes their writes visible to it, and moves each attachment whose home is
-@@ -1329,7 +1329,7 @@ fn begin(
+@@ -1334,7 +1334,7 @@ fn begin(
      let can_upgrade_own_inputs =
          !core.feedback_loop && crate::render_pass::can_defer_own_inputs(core, &pass, descriptor);
      if !core.feedback_loop && !can_upgrade_own_inputs {
@@ -546,7 +546,7 @@ index efd2b98b6718e8f68ea3d1aca6b94d4dddd0bd43..a60526cd74e23c4054affc0328198c82
      }
      // The attachments, and where the pass resolves the resolve textures, which the pass writes:
      // a pass that resolves nothing walks no resolve.
-@@ -1589,12 +1589,18 @@ fn begin(
+@@ -1594,12 +1594,18 @@ fn begin(
      if let Some(trace) = building.pass_trace() {
          trace.render(device, command, &pass, descriptor);
      }
@@ -571,7 +571,7 @@ index efd2b98b6718e8f68ea3d1aca6b94d4dddd0bd43..a60526cd74e23c4054affc0328198c82
          return Ok(Recording {
              pass,
              command: secondary,
-@@ -3088,7 +3094,11 @@ impl RenderCommandEncoder {
+@@ -3093,7 +3099,11 @@ impl RenderCommandEncoder {
      ///
      /// Err: as [`set_color_store_action`](Self::set_color_store_action).
      pub fn set_depth_store_action(&mut self, action: StoreAction) -> Result<(), Error> {
@@ -584,7 +584,7 @@ index efd2b98b6718e8f68ea3d1aca6b94d4dddd0bd43..a60526cd74e23c4054affc0328198c82
      }
  
      /// `setStencilStoreAction:`: the store action of the stencil attachment, as
-@@ -3096,7 +3106,11 @@ impl RenderCommandEncoder {
+@@ -3101,7 +3111,11 @@ impl RenderCommandEncoder {
      ///
      /// Err: as [`set_color_store_action`](Self::set_color_store_action).
      pub fn set_stencil_store_action(&mut self, action: StoreAction) -> Result<(), Error> {
@@ -597,7 +597,7 @@ index efd2b98b6718e8f68ea3d1aca6b94d4dddd0bd43..a60526cd74e23c4054affc0328198c82
      }
  
      /// `memoryBarrierWithScope:afterStages:beforeStages:` and
-@@ -3400,6 +3414,9 @@ impl RenderCommandEncoder {
+@@ -3414,6 +3428,9 @@ impl RenderCommandEncoder {
          if (moves.iter()).any(|m| self.pass.clears(m.moved.image)) {
              self.rendering()?;
          }
@@ -607,7 +607,7 @@ index efd2b98b6718e8f68ea3d1aca6b94d4dddd0bd43..a60526cd74e23c4054affc0328198c82
          let mut images = Vec::new();
          for m in &moves {
              let Moved {
-@@ -6271,15 +6288,14 @@ impl RenderCommandEncoder {
+@@ -6293,15 +6310,14 @@ impl RenderCommandEncoder {
          self.command = primary;
          let device = &self.core.device;
          if ready {
@@ -824,10 +824,10 @@ index 2755925c3eae6b0fc2b8e9c0d1ad70c2bff70aeb..d7618ae8551465c580b478b5f1aac69c
          kept.pass(core, &shape.discarding(mask))
              .ok()
 diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
-index 2d077571eb70315fd39c8778044042e0a6f4cdee..4e8b64b2bb735bb20353a992abea66750c2231af 100644
+index ba9a6a97a4abbb42e65cb947a0e221740c8f8fed..95e612c78ae60f61ee4d8bba8a4f7d39e7a2615e 100644
 --- a/crates/metal2vulkan-runtime/src/tests/labels.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
-@@ -720,6 +720,7 @@ labels! {
+@@ -721,6 +721,7 @@ labels! {
      MemoryAllocationCount = "memory_allocation_count",
      Memoryless = "memoryless",
      MemorylessBytes = "memoryless_bytes",
