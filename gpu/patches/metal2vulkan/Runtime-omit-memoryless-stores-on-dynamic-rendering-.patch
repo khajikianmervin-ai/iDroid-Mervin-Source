@@ -38,9 +38,9 @@ Signed-off-by: google-labs-stitch[bot] <315546542+google-labs-stitch[bot]@users.
  .../src/render_encoder.rs                     |  50 ++--
  .../metal2vulkan-runtime/src/render_pass.rs   | 112 ++------
  .../metal2vulkan-runtime/src/tests/labels.rs  |   1 +
- .../src/tests/memoryless.rs                   | 166 ++++++++++-
+ .../src/tests/memoryless.rs                   | 179 +++++++++++-
  .../src/tests/render_pass.rs                  |  62 +++-
- 8 files changed, 625 insertions(+), 135 deletions(-)
+ 8 files changed, 638 insertions(+), 135 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
 index 15bf362c36957da98c1623388df5dac08a299c6f..a02066edc74b51c1f601a42aec7e353f1cf80f83 100644
@@ -836,7 +836,7 @@ index 2d077571eb70315fd39c8778044042e0a6f4cdee..4e8b64b2bb735bb20353a992abea6675
      MemorylessErrorTimes = "memoryless_error_times",
      MemorylessGpuRun = "memoryless_gpu_run",
 diff --git a/crates/metal2vulkan-runtime/src/tests/memoryless.rs b/crates/metal2vulkan-runtime/src/tests/memoryless.rs
-index 235843cc1530981860d59a6d4e9d89fc18a14a8c..6b242f533fbe1af392de40d6aeb0c12f3f13414d 100644
+index 235843cc1530981860d59a6d4e9d89fc18a14a8c..8115633141767831ca74bfedea31d425a4e442b7 100644
 --- a/crates/metal2vulkan-runtime/src/tests/memoryless.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/memoryless.rs
 @@ -118,9 +118,6 @@ mod on_device {
@@ -859,7 +859,7 @@ index 235843cc1530981860d59a6d4e9d89fc18a14a8c..6b242f533fbe1af392de40d6aeb0c12f
              let drawn = state(name, &device, &pd);
              let mut td = TextureDescriptor::new(
                  TextureType::Type2DMultisample,
-@@ -291,6 +285,166 @@ mod on_device {
+@@ -291,6 +285,179 @@ mod on_device {
          });
      }
  
@@ -934,10 +934,22 @@ index 235843cc1530981860d59a6d4e9d89fc18a14a8c..6b242f533fbe1af392de40d6aeb0c12f
 +            pass.stencil_attachment.load_action = LoadAction::Clear;
 +            pass.stencil_attachment.store_action = StoreAction::DontCare;
 +
-+            for interrupts in [0, 1, 2] {
++            // The default lazy input-attachment path stays inline for a
++            // depth/stencil-only mask. Exercise its output before forcing
++            // eager pass selection for the deferred-store checks.
++            let checked = crate::pass::Pass::check(device.core(), &pass).unwrap();
++            let lazy = !device.core().feedback_loop
++                && device.core().adreno_two_subpasses
++                && crate::render_pass::own_inputs(&checked);
++            for (prefer, interrupts) in [(false, 0), (true, 0), (true, 1), (true, 2)] {
++                pass.prefer_own_inputs = prefer;
 +                let command = queue.command_buffer().unwrap();
 +                let mut encoder = command.render_command_encoder(&pass).unwrap();
-+                assert!(encoder.stores_deferred(), "{name}: deferred at begin");
++                assert_eq!(
++                    encoder.stores_deferred(),
++                    prefer || !lazy,
++                    "{name}: deferred at begin"
++                );
 +                encoder.set_cull_mode(CullMode::None);
 +                encoder.set_render_pipeline_state(&drawn).unwrap();
 +                encoder.set_vertex_buffer(Some(&positions), 0, 0).unwrap();
@@ -975,6 +987,7 @@ index 235843cc1530981860d59a6d4e9d89fc18a14a8c..6b242f533fbe1af392de40d6aeb0c12f
 +                );
 +            }
 +
++            pass.prefer_own_inputs = true;
 +            // Late depth/stencil store action updates, Unknown, and Load must downgrade deferral.
 +            let command = queue.command_buffer().unwrap();
 +            let mut encoder = command.render_command_encoder(&pass).unwrap();
