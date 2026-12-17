@@ -21,6 +21,7 @@ PREBUILT_TESTS="
   keventservicetest
   locktest
   pathtest
+  porttest
   scalertest
   semtest
   stattest
@@ -71,8 +72,7 @@ HOST_TESTS="
   pacgatest
   shmtest
   inocachetest
-  procpathtest
-  fchmodexttest
+  porttest procpathtest fchmodexttest
 "
 
 have_prebuilt_tests() {
@@ -156,6 +156,7 @@ if [ -x "$CXX" ]; then
   link_test pkgspawntest  tests/host/pkgspawntest.cpp
   link_test bundletest     tests/host/bundletest.cpp "$OBJ/darwin.o" "$OBJ/path.o" "$OBJ/log.o"
   link_test fileporttest   -Wl,-z,separate-code tests/host/fileporttest.cpp "$OBJ/fileport.o" "$OBJ/ipc.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/log.o"
+  link_test porttest       tests/host/porttest.cpp "$OBJ/ipc.o" "$OBJ/shm.o" "$OBJ/log.o"
   link_test torchtest      -Wl,-z,separate-code tests/host/torchtest.cpp "$OBJ/torch.o" "$OBJ/hostlink.o" "$OBJ/shm.o" "$OBJ/counter.o"
   link_test wifitest       -Wl,-z,separate-code tests/host/wifitest.cpp "$OBJ/wifi.o" "$OBJ/hostlink.o" "$OBJ/shm.o" "$OBJ/counter.o"
   link_test sensorstest    tests/host/sensorstest.cpp "$OBJ/sensors.o" "$OBJ/shm.o" "$OBJ/counter.o"

@@ -273,6 +273,17 @@ jobs:
           path: |
             build/android/ikernel
             build/android/ikernel-base
+            build/host/locktest
+            build/host/porttest
+            build/host/pathtest
+            build/host/waittest
+            build/host/credtest
+            build/host/stattest
+            build/host/torchtest
+            build/host/iokittest
+            build/host/semtest
+            build/host/threadinfotest
+            build/host/vulkanadapttest
           if-no-files-found: error
       # Cache main's ikernel (as build/android/ikernel-base) so pull requests built on this
       # kernel tree skip building the base worktree.

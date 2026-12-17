@@ -2407,6 +2407,13 @@ int port_deallocate(uint32_t name) {
   if (!name || name == kDead) return 0;
   Entry* e = entry(name);
   if (!e) return 15;
+  if (e->pset) {
+    // A port-set name has no user references of its own: deallocating it destroys the
+    // set, and its members stay (XNU ipc_right_dealloc, MACH_PORT_TYPE_PORT_SET).
+    destroy_set(e->port);
+    free_name(name);
+    return 0;
+  }
   if (e->dead_urefs) {
     if (--e->dead_urefs == 0) free_name(name);
     return 0;
