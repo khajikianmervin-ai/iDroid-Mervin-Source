@@ -1,0 +1,74 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: crazyblog <11154881+crazyblog@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 02:07:43 +0800
+Subject: [PATCH] Order in-place reads of memoryless R32Float colours
+
+A surface context adds signed coverage into an R32Float attachment,
+then reads it in place to fill a path. On Adreno 840 the first path
+is drawn correctly but subsequent fills can streak across the row
+when rasterization order alone orders those reads.
+
+Pay the existing by-region barrier after intervening writes when
+the draw reads a memoryless R32Float input attachment. Keep the
+first-read barrier and the existing path for other attachments.
+
+Tested alternating the two builds on an Adreno 840 with eight arrows
+in one pass. All ten baseline runs failed 42 of the 48 sampled rows.
+All ten patched runs matched the expected fill on every row.
+
+Upstream-Status: Pending
+Signed-off-by: crazyblog <11154881+crazyblog@users.noreply.github.com>
+---
+ .../src/render_encoder.rs                     | 21 +++++++++++++++----
+ 1 file changed, 17 insertions(+), 4 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 4a1dee5874e79044c4c6bd622d787736da1fe6f7..d79dfc4731a543bd2d995a00bd0116cb27cfb387 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -3217,13 +3217,14 @@ impl RenderCommandEncoder {
+     /// [`Metrics::attachment_in_place_reads`](crate::Metrics::attachment_in_place_reads).
+     ///
+     /// Err: as [`pixel_ordered`](Self::pixel_ordered).
+-    fn in_place_ordered(&mut self) -> Result<(), Error> {
++    fn in_place_ordered(&mut self, reads_memoryless_r32: bool) -> Result<(), Error> {
+         // Even after an ordinary draw or a restart make the load visible to the first
+         // input read. Rasterization order covers the later input reads in this subpass, except
+         // after draws whose pipeline carries no rasterization-order flag (a fragment function
+-        // that reads no input attachment): their writes need a by-region barrier first.
++        // that reads no input attachment) or for signed path coverage reads of a memoryless
++        // R32Float attachment, where intervening writes must be made visible by region.
+         self.pixel_owed = self.in_place_first_pending
+-            || (self.pixel_owed && !self.core.raster_order)
++            || (self.pixel_owed && (!self.core.raster_order || reads_memoryless_r32))
+             || (self.in_place_unflagged && self.core.raster_order);
+         self.pixel_ordered(vk::AccessFlags2::INPUT_ATTACHMENT_READ)?;
+         self.in_place_first_pending = false;
+@@ -4714,6 +4715,18 @@ impl RenderCommandEncoder {
+         let planes = draws.planes;
+         let inputs = draws.inputs && own_inputs;
+         let in_place_colors = !draws.in_place_colors.is_empty();
++        let reads_memoryless_r32 = inputs
++            && draws.in_place_colors.iter().any(|&color| {
++                self.pass
++                    .colors
++                    .get(color as usize)
++                    .and_then(Option::as_ref)
++                    .is_some_and(|target| {
++                        target.attachment.format == vk::Format::R32_SFLOAT
++                            && target.texture.descriptor().storage_mode
++                                == crate::StorageMode::Memoryless
++                    })
++            });
+         let building = (self.building.as_deref())
+             .expect("an encoder holds its command buffer's recording until it ends");
+         // An execution's shape and its preprocess region, before anything is recorded.
+@@ -4791,7 +4804,7 @@ impl RenderCommandEncoder {
+                 // A coherent tile-image read is already ordered after earlier colour writes.
+                 self.building().count(Metric::AttachmentInPlaceReads);
+             } else {
+-                self.in_place_ordered()?;
++                self.in_place_ordered(reads_memoryless_r32)?;
+             }
+         }
+         if inputs {

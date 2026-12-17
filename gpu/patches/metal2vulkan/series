@@ -51,3 +51,4 @@ Wake-command-buffer-waiters-at-their-requested-miles.patch
 Runtime-share-barriers-and-merge-adjacent-same-value.patch
 Trace-coherence-range-amplification-behind-a-diagnos.patch
 Runtime-order-in-place-reads-after-unflagged-draws.patch
+Order-in-place-reads-of-memoryless-R32Float-colours.patch

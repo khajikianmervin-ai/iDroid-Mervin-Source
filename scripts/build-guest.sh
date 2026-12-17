@@ -18,6 +18,7 @@ for src in tests/guest/*.c tests/guest/*.m; do
     tone) extra="-framework AVFAudio" ;;
     surfacetiles) extra="-framework IOSurface" ;;
     atxwrite) extra="-framework CoreGraphics -framework ImageIO -framework IOSurface" ;;
+    pathfill) extra="-framework CoreGraphics -framework IOSurface -framework Metal" ;;
     metaltri|metalsurf|metalblur|metalfetch)
       # Their shaders (metaltri's), compiled here and carried in the binary.
       mkdir -p build/guest-shaders
