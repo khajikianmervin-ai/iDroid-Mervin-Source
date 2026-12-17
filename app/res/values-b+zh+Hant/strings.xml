@@ -172,6 +172,20 @@
 
     <!-- 設定（SettingsActivity），長按 App 圖示進入。 -->
     <string name="settings_title">設定</string>
+    <string name="settings_search_hint">搜尋設定</string>
+    <string name="settings_search_empty">找不到符合的設定</string>
+    <string name="settings_appearance">外觀</string>
+    <string name="settings_theme">主題</string>
+    <string name="theme_system">依照系統設定</string>
+    <string name="theme_light">淺色</string>
+    <string name="theme_dark">深色</string>
+    <string name="settings_language">語言</string>
+    <string name="settings_language_app">App 語言</string>
+    <string name="settings_language_system">系統預設</string>
+    <string name="settings_language_note">iDroid 介面會使用這個語言。</string>
+    <string name="settings_language_guest">客體系統語言</string>
+    <string name="settings_language_guest_system">依照 Android 設定</string>
+    <string name="settings_language_guest_note">客體系統會在下次啟動時使用這個語言。</string>
     <string name="settings_version">版本 %1$s</string>
     <string name="settings_update">檢查更新</string>
     <string name="settings_beta">接收測試版</string>
