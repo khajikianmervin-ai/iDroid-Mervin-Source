@@ -111,6 +111,7 @@ struct Volumes {
   // Reservations (pending slots): while there are any, active_mounts settles the stale ones
   // (an attach killed after placing its folder) before taking its copy.
   std::atomic<int> pending;
+  shm::Lock places;  // trap::VolumePlaces
   // Hidden folders of /Volumes an attach or eject may have left (diskimage::in_hidden_folder):
   // one more while one makes and fills or deletes its folder, never fewer for one killed in
   // the middle. While there are any, a descriptor's file is looked at too (is_read_only_fd).
@@ -1242,6 +1243,39 @@ bool remove_volume(const char* on) {
   return false;
 }
 
+namespace {
+// Whether a host path is in the guest's /Volumes (not /Volumes itself).
+bool under_volumes(const char* host_path) {
+  if (!host_path) return false;
+  size_t rl = path::root_len();
+  while (rl > 1 && path::root()[rl - 1] == '/') --rl;
+  return strncmp(host_path, path::root(), rl) == 0 && strncmp(host_path + rl, "/Volumes/", 9) == 0 &&
+         host_path[rl + 9] != 0;
+}
+}  // namespace
+
+// Taken once per thread: an attach started inside a call that holds it (DiskImageMounter's
+// open of an image, do_open: diskimage::opening) is already covered by it.
+thread_local int t_places_depth = 0;
+
+VolumePlaces::VolumePlaces(const char* host_path) {
+  if (g_volumes && under_volumes(host_path)) {
+    if (t_places_depth++ == 0) g_volumes->places.lock();
+    held_ = true;
+  }
+}
+
+VolumePlaces::VolumePlaces() {
+  if (g_volumes) {
+    if (t_places_depth++ == 0) g_volumes->places.lock();
+    held_ = true;
+  }
+}
+
+VolumePlaces::~VolumePlaces() {
+  if (held_ && --t_places_depth == 0) g_volumes->places.unlock();
+}
+
 void hidden_folder_made() {
   if (g_volumes) g_volumes->hidden.fetch_add(1, std::memory_order_acq_rel);
 }
@@ -1639,6 +1673,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_mkdir: case B_mkdirat: {
       bool isat = n == B_mkdirat;
       if ((e = at(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, a[isat ? 1 : 0], false, hp))) { *out = Sys::fail(e); return true; }
+      VolumePlaces places(hp);  // checked and made with no attach placing a volume between
       if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
       uint32_t want = static_cast<uint32_t>(a[isat ? 2 : 1]) & 07777;
       if (mkdir(hp, want | 0700) != 0) { *out = Sys::fail(d::err(errno)); return true; }
@@ -1660,6 +1695,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         return true;
       }
       if ((e = at(static_cast<int64_t>(a[byfd ? 1 : 2]), a[byfd ? 2 : 3], false, hp2))) { *out = Sys::fail(e); return true; }
+      VolumePlaces places(hp2);
       if (d::is_read_only_host_path(hp2)) { *out = Sys::fail(d::EROFS_); return true; }
       struct stat st;
       if (lstat(hp2, &st) == 0) { *out = Sys::fail(d::EEXIST_); return true; }
@@ -1695,6 +1731,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       const bool no_links = (fl & 0x10) != 0;
       if ((e = at(fd1, a[isat ? 1 : 0], false, hp, nullptr, no_links)) ||
           (e = at(fd2, a[isat ? 3 : 1], false, hp2, nullptr, no_links))) { *out = Sys::fail(e); return true; }
+      VolumePlaces places(hp2);  // the destination: an entry made (RENAME_SWAP: hp's too, checked alike)
       if (d::is_read_only_host_path(hp) || d::is_read_only_host_path(hp2)) { *out = Sys::fail(d::EROFS_); return true; }
       if ((e = d::app_bundle_denies_rename(hp, hp2, proc::cred().euid, proc::cred().egid))) { *out = Sys::fail(e); return true; }
       // RENAME_SWAP 0x2 / RENAME_EXCL 0x4 -> Linux RENAME_EXCHANGE / RENAME_NOREPLACE
@@ -1707,6 +1744,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       uint64_t target = a[0], lp = n == B_symlink ? a[1] : a[2];
       int64_t fd = n == B_symlink ? d::AT_FDCWD_ : static_cast<int64_t>(a[1]);
       if ((e = at(fd, lp, false, hp))) { *out = Sys::fail(e); return true; }
+      VolumePlaces places(hp);
       if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
       *out = host(symlink(gstr(target), hp));
       return true;
@@ -1715,6 +1753,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       bool isat = n == B_linkat;
       if ((e = at(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, a[isat ? 1 : 0], true, hp)) ||
           (e = at(isat ? static_cast<int64_t>(a[2]) : d::AT_FDCWD_, a[isat ? 3 : 1], false, hp2))) { *out = Sys::fail(e); return true; }
+      VolumePlaces places(hp2);
       if (d::is_read_only_host_path(hp2)) { *out = Sys::fail(d::EROFS_); return true; }
       if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EXDEV_); return true; }
       if (link(hp, hp2) == 0) *out = Sys::ok();
@@ -1957,11 +1996,13 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_flock: *out = host(flock(static_cast<int>(a[0]), static_cast<int>(a[1]))); return true;
     case B_getdtablesize: *out = Sys::ok(1000); return true;
     case B_umask: *out = Sys::ok(umask(static_cast<mode_t>(a[0]))); return true;
-    case B_mkfifo:
+    case B_mkfifo: {
       if ((e = path::resolve(gstr(a[0]), false, hp))) { *out = Sys::fail(e); return true; }
+      VolumePlaces places(hp);
       if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
       *out = host(mkfifo(hp, static_cast<mode_t>(a[1])));
       return true;
+    }
     case B_pathconf: case B_fpathconf: {
       struct stat st;
       if (n == B_pathconf) {

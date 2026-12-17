@@ -501,8 +501,15 @@ const char* g_fwprep = nullptr;
     // Reserved (pending): read-only from here, but not seen as mounted until it is there.
     // The reservation is this attach's own (its fsid): publishing or cancelling it touches no
     // other slot.
-    int32_t fsid = trap::add_volume(canonical, from.c_str(), name.c_str(), kVolumeFlags | (browse ? 0 : kDontBrowse),
-                                    img_guest, st.st_dev, st.st_ino, size, free, true, token);
+    // Reserved with no guest call between its read-only check and its making something here
+    // (trap::VolumePlaces): one made before keeps the mount point from taking the volume (the
+    // rename below fails, not empty), one after is refused.
+    int32_t fsid;
+    {
+      trap::VolumePlaces places;
+      fsid = trap::add_volume(canonical, from.c_str(), name.c_str(), kVolumeFlags | (browse ? 0 : kDontBrowse),
+                              img_guest, st.st_dev, st.st_ino, size, free, true, token);
+    }
     if (fsid == -2) {  // taken meanwhile: another place
       update_list(list, nullptr, target_host, true);
       continue;

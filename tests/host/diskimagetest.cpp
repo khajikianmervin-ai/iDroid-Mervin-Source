@@ -566,6 +566,55 @@ static void test_settle_by_mount_list_and_unreadable_mark(const std::string& top
   check(diskimage::detach("/Volumes/Late", true) == 0 && !exists(place) && free_slots() == 8, "and it ejects");
 }
 
+// A guest call that passed its read-only check and is about to make a file in an empty mount
+// point, while an attach goes for that mount point: the file is made before the attach can
+// reserve it (VolumePlaces), so the volume does not move in, and the file survives the
+// attach, an eject and a boot.
+static void test_create_during_attach(const std::string& top) {
+  std::string root = top + "/root", volumes = root + "/Volumes", mp = volumes + "/Race";
+  static std::string fwprep;
+  fwprep = fake_fwprep(top);
+  diskimage::g_fwprep = fwprep.c_str();
+  mkdir((root + "/Users").c_str(), 0755);
+  mkdir((root + "/Users/u").c_str(), 0755);
+  put_file(root + "/Users/u/Race.dmg", 4096);
+  mkdir(mp.c_str(), 0755);
+  std::string file = mp + "/user-file";
+  std::atomic<int> stage{0};
+  bool ro = true;
+  std::thread guest([&] {
+    trap::VolumePlaces places(file.c_str());
+    ro = darwin::is_read_only_host_path(file.c_str());
+    stage = 1;
+    usleep(300 * 1000);  // the attach starts meanwhile
+    if (!ro) put_file(file, 10);
+  });
+  while (stage.load() == 0) usleep(1000);
+  char on[1024] = "", msg[1024] = "";
+  int e = diskimage::attach("/Users/u/Race.dmg", "/Volumes/Race", true, on, sizeof on, msg, sizeof msg);
+  guest.join();
+  check(!ro, "the guest call's check passed before the attach");
+  check(exists(file) && !exists(mp + "/App.app"), "the volume did not move into the mount point the file is in");
+  check(e != 0 || strcmp(on, "/Volumes/Race") != 0, "the attach did not take that mount point");
+  if (e == 0) diskimage::detach(on, true);
+  diskimage::boot();
+  check(exists(file) && read_file(file).size() == 10, "the file survives the attach, an eject and a boot");
+  unlink(file.c_str());
+  rmdir(mp.c_str());
+
+  // After the reservation, the same call is refused: a guest that checks while an attach
+  // holds the places waits, then sees the reservation or the volume.
+  mkdir(mp.c_str(), 0755);
+  e = diskimage::attach("/Users/u/Race.dmg", "/Volumes/Race", true, on, sizeof on, msg, sizeof msg);
+  check(e == 0 && strcmp(on, "/Volumes/Race") == 0, "an attach with no guest call in the way takes the mount point");
+  {
+    trap::VolumePlaces places(file.c_str());
+    check(darwin::is_read_only_host_path(file.c_str()), "and a guest call after it is refused");
+  }
+  check(diskimage::detach("/Volumes/Race", true) == 0 && !exists(mp), "it ejects");
+  diskimage::g_fwprep = nullptr;
+}
+
 // A live attach's reservation stays when its process cannot be told about: here a checker
 // that has no descriptor left to read /proc with.
 static void test_indeterminate_owner(const std::string& top) {
@@ -816,6 +865,7 @@ int main() {
   test_reattach_same_place(top);
   test_killed_after_placing(top);
   test_settle_by_mount_list_and_unreadable_mark(top);
+  test_create_during_attach(top);
   test_indeterminate_owner(top);
   test_eject_open_directory(top);
   std::string rm = std::string("rm -rf '") + top + "'";

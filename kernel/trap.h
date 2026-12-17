@@ -138,6 +138,27 @@ bool remove_volume(const char* on);
 // the next boot, and so does the look at descriptors.
 void hidden_folder_made();
 void hidden_folder_gone();
+
+// The places of /Volumes, against an attach putting a volume where a guest is making something.
+// A guest call that makes a new entry under /Volumes (open with O_CREAT, mkdir, mkfifo,
+// symlink, link, rename's or clonefile's destination) holds this from its read-only check to
+// its host call; an attach holds it while it reserves its mount point (add_volume). So the
+// entry is made either before the reservation, and the mount point is no longer empty for the
+// volume to move into (the attach takes another name or fails), or after it, and the check
+// refuses it (EROFS): never into a volume placed in between, which an eject or the next boot
+// deletes. A shared lock, taken over from a holder that died. Held only for paths under
+// /Volumes; with nothing attached ever, nothing is taken.
+class VolumePlaces {
+ public:
+  explicit VolumePlaces(const char* host_path);  // held when host_path is under the guest's /Volumes
+  VolumePlaces();                                // held (an attach)
+  ~VolumePlaces();
+  VolumePlaces(const VolumePlaces&) = delete;
+  VolumePlaces& operator=(const VolumePlaces&) = delete;
+
+ private:
+  bool held_ = false;
+};
 // The mount point of the volume attached from the image file (dev, ino), if there is one.
 bool volume_of_image(uint64_t image_dev, uint64_t image_ino, char* on, size_t cap);
 bool is_volume(const char* on);

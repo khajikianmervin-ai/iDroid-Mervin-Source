@@ -3,6 +3,7 @@
 // BSD system calls.
 #include <dirent.h>
 #include <fcntl.h>
+#include <optional>
 #include <linux/futex.h>
 #include <linux/magic.h>
 #include <netinet/in.h>
@@ -717,6 +718,9 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
   // Keep O_NOFOLLOW on host open(2) for "/.nofollow/" paths so a concurrent swap of the
   // final component to a symlink after path::resolve() cannot open or truncate its target.
   if (path::has_nofollow_prefix(gpth)) lflags |= O_NOFOLLOW;
+  // A file it may make: checked and made with no attach placing a volume between (VolumePlaces).
+  std::optional<trap::VolumePlaces> places;
+  if (lflags & O_CREAT) places.emplace(host_path);
   if (((lflags & O_ACCMODE) != O_RDONLY || (lflags & (O_CREAT | O_TRUNC | O_APPEND))) &&
       d::is_read_only_host_path(host_path)) {
     return Sys::fail(d::EROFS_);
@@ -1853,6 +1857,8 @@ void open_after_fork(bool child) {
 }
 
 int spawn_open(const char* name, int flags, unsigned mode) {
+  std::optional<VolumePlaces> places;
+  if (flags & O_CREAT) places.emplace(name);
   // As do_open: nothing written, made or truncated on a read-only volume (an attached disk
   // image, whose files an eject or the next boot deletes; the sealed System volume).
   if (((flags & O_ACCMODE) != O_RDONLY || (flags & (O_CREAT | O_TRUNC | O_APPEND))) &&
