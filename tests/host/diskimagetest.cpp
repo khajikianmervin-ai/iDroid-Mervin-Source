@@ -524,6 +524,48 @@ static void test_killed_after_placing(const std::string& top) {
   rmdir(place.c_str());
 }
 
+// An attach killed after placing its folder: the first thing to look may be a filesystem
+// query (statfs, getfsstat: the mount list), which finds the volume, not the root's identity.
+// And one whose folder's mark cannot be read (here: /Volumes unreadable to a non-root caller,
+// EACCES) stays reserved and read-only until a later check can read it.
+static void test_settle_by_mount_list_and_unreadable_mark(const std::string& top) {
+  std::string volumes = top + "/root/Volumes", place = volumes + "/Late";
+  const char* token = "fedcba9876543210fedcba9876543210";
+  auto killed_after_placing = [&](uint64_t ino) {
+    pid_t child = fork();
+    if (child == 0) {
+      int r = trap::add_volume("/Volumes/Late", "idroid-dmg:L", "L", 0x1, "/Users/u/Late.dmg", 7, ino, 1 << 20, 0,
+                               true, token);
+      make_tree(place);
+      lsetxattr(place.c_str(), "user.idroid.volume", token, strlen(token), 0);
+      _exit(r >= 0 ? 0 : 1);
+    }
+    int status = 0;
+    waitpid(child, &status, 0);
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+  };
+  int32_t root_dev = trap::volume_dev((top + "/root/Users").c_str());
+  check(killed_after_placing(95), "an attach placed /Volumes/Late and was killed");
+  int32_t dev = trap::volume_dev((place + "/readme").c_str());
+  check(dev >= 0x1000010 && dev != root_dev, "the mount list, asked first, has it as its own volume");
+  check(trap::is_volume("/Volumes/Late") && diskimage::detach("/Volumes/Late", true) == 0 && !exists(place),
+        "and it ejects");
+
+  if (geteuid() == 0) {
+    printf("skip: the unreadable mark needs a non-root caller\n");
+    return;
+  }
+  check(killed_after_placing(96), "another attach placed /Volumes/Late and was killed");
+  chmod(volumes.c_str(), 0);
+  bool ro = darwin::is_read_only_host_path((place + "/new").c_str());
+  bool unseen = !trap::is_volume("/Volumes/Late");
+  chmod(volumes.c_str(), 0755);
+  check(ro && unseen, "its mark unreadable, it stays reserved: read-only, not yet mounted");
+  check(trap::is_volume("/Volumes/Late") && darwin::is_read_only_host_path((place + "/new").c_str()),
+        "once the mark can be read, it is mounted");
+  check(diskimage::detach("/Volumes/Late", true) == 0 && !exists(place) && free_slots() == 8, "and it ejects");
+}
+
 // A live attach's reservation stays when its process cannot be told about: here a checker
 // that has no descriptor left to read /proc with.
 static void test_indeterminate_owner(const std::string& top) {
@@ -773,6 +815,7 @@ int main() {
   test_stale_pending(top);
   test_reattach_same_place(top);
   test_killed_after_placing(top);
+  test_settle_by_mount_list_and_unreadable_mark(top);
   test_indeterminate_owner(top);
   test_eject_open_directory(top);
   std::string rm = std::string("rm -rf '") + top + "'";

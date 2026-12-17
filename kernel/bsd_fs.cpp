@@ -108,6 +108,9 @@ struct Volumes {
   shm::Lock lock;
   std::atomic<uint32_t> gen;  // changes with every attach and detach
   std::atomic<int> count;
+  // Reservations (pending slots): while there are any, active_mounts settles the stale ones
+  // (an attach killed after placing its folder) before taking its copy.
+  std::atomic<int> pending;
   // Hidden folders of /Volumes an attach or eject may have left (diskimage::in_hidden_folder):
   // one more while one makes and fills or deletes its folder, never fewer for one killed in
   // the middle. While there are any, a descriptor's file is looked at too (is_read_only_fd).
@@ -130,6 +133,8 @@ thread_local int t_nmounts = -1, t_nvolumes = 0;
 thread_local uint32_t t_mounts_gen;
 thread_local bool t_mounts_ssv;
 
+void settle_stale_locked();  // below, with the volume table's other functions
+
 const Mount* active_mounts(int* count) {
   const Mount* fixed = d::g_macos_ssv ? kMacMounts : kMounts;
   int nfixed = d::g_macos_ssv ? static_cast<int>(sizeof kMacMounts / sizeof kMacMounts[0])
@@ -139,6 +144,7 @@ const Mount* active_mounts(int* count) {
     *count = nfixed;
     return fixed;
   }
+  if (g_volumes->pending.load(std::memory_order_acquire) > 0) settle_stale_locked();
   uint32_t gen = g_volumes->gen.load(std::memory_order_acquire);
   if (t_nmounts < 0 || t_mounts_gen != gen || t_mounts_ssv != d::g_macos_ssv) {
     int n = 0, nv = 0;
@@ -1092,44 +1098,58 @@ bool stale_pending(const Volume& v) {
 }
 
 void free_slot(Volume& v) {
+  if (v.pending) g_volumes->pending.fetch_sub(1, std::memory_order_acq_rel);
   v.used = false;
   g_volumes->count.fetch_sub(1, std::memory_order_acq_rel);
   g_volumes->gen.fetch_add(1, std::memory_order_acq_rel);
 }
 
-// Whether a stale reservation's folder is in place: at its mount point, carrying its token.
-// Out of line (a path on the stack), errno kept.
-[[gnu::noinline]] bool placed(const Volume& v) {
-  if (!v.token[0]) return false;
+// A reservation made a volume: mounted, seen by every query.
+void unpend(Volume& v) {
+  v.pending = false;
+  v.owner_pid = 0;
+  g_volumes->pending.fetch_sub(1, std::memory_order_acq_rel);
+  g_volumes->gen.fetch_add(1, std::memory_order_acq_rel);
+}
+
+// Whether a stale reservation's folder is in place, at its mount point carrying its token: 1
+// yes, 0 no (nothing there, a folder without the mark or with another token), -1 cannot be
+// told (the mark could not be read: EIO, ENOMEM...; asked again at the next check). Out of
+// line (a path on the stack), errno kept.
+[[gnu::noinline]] int placed(const Volume& v) {
+  if (!v.token[0]) return 0;
   int saved = errno;
   char host[path::kMax], mark[2 * diskimage::kTokenBytes + 2];
-  bool yes = false;
+  int r = 0;
   size_t rl = path::root_len();
   while (rl > 1 && path::root()[rl - 1] == '/') --rl;
   if (rl + strlen(v.on) < sizeof host) {
     snprintf(host, sizeof host, "%.*s%s", static_cast<int>(rl), path::root(), v.on);
-    ssize_t n = lgetxattr(host, diskimage::kMarkAttr, mark, sizeof mark - 1);
-    if (n > 0) {
+    ssize_t n;
+    do n = lgetxattr(host, diskimage::kMarkAttr, mark, sizeof mark - 1);
+    while (n < 0 && errno == EINTR);
+    if (n >= 0) {
       mark[n] = 0;
-      yes = strcmp(mark, v.token) == 0;
+      r = strcmp(mark, v.token) == 0 ? 1 : 0;
+    } else if (errno == ERANGE) {
+      r = 0;  // longer than a token: not this attachment's mark
+    } else if (errno != ENOENT && errno != ENOTDIR && errno != ENODATA) {
+      r = -1;
     }
   }
   errno = saved;
-  return yes;
+  return r;
 }
 
 // A stale reservation (stale_pending): its attach was killed. Before its folder moved into
 // place, nothing is left of it: freed. After, the volume is there (and listed, for the next
 // boot to remove): published, so it is mounted and read-only, and an eject takes it away, as
-// if the attach had ended. Under the lock.
+// if the attach had ended. One whose mark cannot be read stays reserved (read-only, unseen)
+// until a later check can tell. Under the lock.
 void settle(Volume& v) {
-  if (placed(v)) {
-    v.pending = false;
-    v.owner_pid = 0;
-    g_volumes->gen.fetch_add(1, std::memory_order_acq_rel);
-  } else {
-    free_slot(v);
-  }
+  int r = placed(v);
+  if (r > 0) unpend(v);
+  else if (r == 0) free_slot(v);
 }
 
 // Every stale reservation settled, before a query: one whose attach was killed after placing
@@ -1137,6 +1157,11 @@ void settle(Volume& v) {
 void settle_stale() {
   for (Volume& v : g_volumes->v)
     if (stale_pending(v)) settle(v);
+}
+
+void settle_stale_locked() {
+  shm::Hold h(g_volumes->lock);
+  settle_stale();
 }
 }  // namespace
 
@@ -1172,6 +1197,7 @@ int add_volume(const char* on, const char* from, const char* name, uint32_t flag
       if (pending) {
         v.owner_pid = getpid();
         v.owner_start = self_start();
+        g_volumes->pending.fetch_add(1, std::memory_order_acq_rel);
       }
       v.used = true;
       g_volumes->count.fetch_add(1, std::memory_order_acq_rel);
@@ -1188,9 +1214,7 @@ bool publish_volume(int32_t fsid) {
   shm::Hold h(g_volumes->lock);
   for (Volume& v : g_volumes->v) {
     if (!v.used || !v.pending || v.fsid != fsid || v.owner_pid != getpid()) continue;
-    v.pending = false;
-    v.owner_pid = 0;
-    g_volumes->gen.fetch_add(1, std::memory_order_acq_rel);
+    unpend(v);
     return true;
   }
   return false;

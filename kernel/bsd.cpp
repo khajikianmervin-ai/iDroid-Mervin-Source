@@ -1853,6 +1853,13 @@ void open_after_fork(bool child) {
 }
 
 int spawn_open(const char* name, int flags, unsigned mode) {
+  // As do_open: nothing written, made or truncated on a read-only volume (an attached disk
+  // image, whose files an eject or the next boot deletes; the sealed System volume).
+  if (((flags & O_ACCMODE) != O_RDONLY || (flags & (O_CREAT | O_TRUNC | O_APPEND))) &&
+      d::is_read_only_host_path(name)) {
+    errno = EROFS;
+    return -1;
+  }
   bool created = false;
   return checked_write_open(name, flags, mode, created);
 }
