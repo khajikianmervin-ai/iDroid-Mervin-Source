@@ -468,8 +468,16 @@ int checked_write_open(const char* name, int flags, mode_t mode, bool& created) 
         int error = write_denied(link, -1, cr.euid, cr.egid);
         int fd = -1;
         if (!error) {
-          fd = open(link, reopen);
-          if (fd < 0 && errno == EMFILE) return reopen_last_slot(path, reopen);
+          // Return the lowest free slot, including a closed stdout.
+          int moved = fcntl(path, F_DUPFD_CLOEXEC, 0);
+          if (moved < 0 && errno == EMFILE) return reopen_last_slot(path, reopen);
+          if (moved >= 0) {
+            close(path);
+            path = moved;
+            snprintf(link, sizeof link, "/proc/self/fd/%d", path);
+            fd = open(link, reopen);
+            if (fd < 0 && errno == EMFILE) return reopen_last_slot(path, reopen);
+          }
           error = errno;
         }
         close(path);
@@ -1825,19 +1833,49 @@ void open_after_fork(bool child) {
   g_open_lock.unlock();
 }
 
+int spawn_open(const char* name, int flags, unsigned mode) {
+  bool created = false;
+  return checked_write_open(name, flags, mode, created);
+}
+
 Sys checked_truncate(const char* name, int64_t length) {
   const auto& cr = proc::cred();
   if (!cr.euid) return host(truncate(name, length));
   Hold hold(g_open_lock);
-  int path = open(name, O_PATH | O_CLOEXEC);
-  if (path < 0) return host(-1);
-  char link[64];
-  snprintf(link, sizeof link, "/proc/self/fd/%d", path);
-  shm::Hold mode_guard(*g_open_mode_lock);
-  int error = write_denied(link, -1, cr.euid, cr.egid);
-  auto result = error ? Sys::fail(d::err(error)) : host(truncate(link, length));
-  close(path);
-  return result;
+  struct Request {
+    const char* path;
+    int64_t length;
+    uid_t uid;
+    gid_t gid;
+    bool private_table;
+  } request{name, length, cr.euid, cr.egid, false};
+  auto run = [](void* arg) -> int {
+    auto& r = *static_cast<Request*>(arg);
+    if (r.private_table) close(0);
+    int path = open(r.path, O_PATH | O_CLOEXEC);
+    if (path < 0) return errno;
+    char link[64];
+    snprintf(link, sizeof link, "/proc/self/fd/%d", path);
+    shm::Hold mode_guard(*g_open_mode_lock);
+    int error = write_denied(link, -1, r.uid, r.gid);
+    if (!error && truncate(link, r.length)) error = errno;
+    close(path);
+    return error;
+  };
+  int error = run(&request);
+  if (error == EMFILE) {
+    // Pathname truncation needs no free caller slot. Borrow one in
+    // a private file table without dropping the caller's record locks.
+    request.private_table = true;
+    alignas(16) char stack[16384];
+    int pid = clone(run, stack + sizeof stack, CLONE_VM | CLONE_VFORK, &request);
+    if (pid < 0) return host(-1);
+    int status, result;
+    do result = waitpid(pid, &status, __WCLONE); while (result < 0 && errno == EINTR);
+    if (result < 0) return host(-1);
+    error = WIFEXITED(status) ? WEXITSTATUS(status) : EIO;
+  }
+  return error ? Sys::fail(d::err(error)) : Sys::ok();
 }
 
 bool is_open_receiver(int fd) {

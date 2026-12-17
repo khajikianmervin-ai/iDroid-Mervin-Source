@@ -1515,7 +1515,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
           if (path::resolve(gpth, !(oflag & (d::O_NOFOLLOW_ | d::O_SYMLINK_)), hp) == 0) {
             int lflags = d::open_flags_to_linux(oflag, hp);
             if (path::has_nofollow_prefix(gpth)) lflags |= O_NOFOLLOW;
-            int nfd = open(hp, lflags, mode);
+            int nfd = trap::spawn_open(hp, lflags, mode);
             if (nfd >= 0 && nfd != fd) {
               if (trap::replace_guest_slot(nfd, fd, 0) >= 0) {
                 if (setexec) kevent::fd_gone(fd);

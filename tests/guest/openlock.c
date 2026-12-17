@@ -220,7 +220,9 @@ static void creation_race(void) {
   puts("create racing unlink: ok");
 }
 
-static void guest_permissions(void) {
+extern char **environ;
+
+static void guest_permissions(const char *program) {
   pid_t child = fork();
   assert(child >= 0);
   if (!child) {
@@ -246,18 +248,32 @@ static void guest_permissions(void) {
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     assert(syscall(SYS_openbyid_np, &fs, &ino, O_RDWR | O_TRUNC) < 0 && errno == EACCES);
 #pragma clang diagnostic pop
+    posix_spawn_file_actions_t actions;
+    assert(!posix_spawn_file_actions_init(&actions));
+    assert(!posix_spawn_file_actions_addopen(&actions, 42, path, O_WRONLY | O_TRUNC, 0));
+    char *args[] = {(char *)program, "redirect", NULL};
+    pid_t redirected;
+    int result = posix_spawn(&redirected, program, &actions, NULL, args, environ);
+    assert(!posix_spawn_file_actions_destroy(&actions));
+    if (!result) {
+      int status;
+      assert(waitpid(redirected, &status, 0) == redirected && WIFEXITED(status) && WEXITSTATUS(status) == 1);
+    } else assert(result == EACCES);
     fd = open(path, O_RDONLY);
     char buf[4];
     assert(fd >= 0 && read(fd, buf, 4) == 4 && !memcmp(buf, "keep", 4));
     close(fd);
-    unlink(path);
+    char protected_path[128];
+    snprintf(protected_path, sizeof protected_path, "%s.protected", path);
+    assert(!rename(path, protected_path));
     umask(0444);
     fd = open(path, O_CREAT | O_WRONLY, 0600);
     assert(fd >= 0 && !close(fd));
     fd = open(path, O_WRONLY | O_EXLOCK);
     assert(fd >= 0 && !close(fd));
+    int lowest = fd;
     fd = open(path, O_WRONLY);
-    assert(fd >= 0 && !close(fd) && !unlink(path));
+    assert(fd == lowest && !close(fd) && !unlink(path));
     umask(0);
     fd = open(path, O_CREAT | O_RDWR, 0600);
     assert(fd >= 0);
@@ -274,6 +290,11 @@ static void guest_permissions(void) {
       assert(errno == EMFILE && !close(source));
       int reopened = open(path, O_WRONLY);
       assert(reopened >= 0 && write(reopened, "a", 1) == 1);
+      assert(!truncate(path, 0));
+      struct stat st;
+      assert(!fstat(fd, &st) && !st.st_size);
+      assert(truncate(protected_path, 0) < 0 && errno == EACCES);
+      assert(!stat(protected_path, &st) && st.st_size == 4);
       for (int i = 0; i < 16; ++i) close(spare[i]);
       pid_t probe = fork();
       assert(probe >= 0);
@@ -285,6 +306,7 @@ static void guest_permissions(void) {
       assert(waitpid(probe, &status, 0) == probe && WIFEXITED(status) && !WEXITSTATUS(status));
       assert(!unlink(path));
     } else unlink(path);
+    assert(!unlink(protected_path));
     _exit(0);
   }
   int status;
@@ -493,8 +515,6 @@ static void *fifo_reader(void *name) {
   return NULL;
 }
 
-extern char **environ;
-
 static void setexec_race(const char *program, char *path, int source) {
   pid_t child = fork();
   assert(child >= 0);
@@ -537,7 +557,7 @@ int main(int argc, char **argv) {
   interrupted(reader, path);
   mapped_reader();
   denied_truncate();
-  guest_permissions();
+  guest_permissions(argv[0]);
   creation_race();
   restrictive_mapping(FORK_FIRST);
   restrictive_mapping(MAP_FIRST);
