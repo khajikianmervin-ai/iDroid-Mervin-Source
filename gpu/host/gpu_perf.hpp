@@ -104,28 +104,34 @@ inline std::vector<int> gpu_online(const std::vector<int>& cpuset,
   return both;
 }
 
-// The plan from the CPU's policies (`policies`) and the CPUs a thread of this process may run on
-// (`allowed`, usually the online CPUs of its cpuset). Efficiency clusters are classified against
-// the full hardware cpufreq policies before intersecting with `allowed`, so heterogeneous SoCs
-// keep their performance-core P set even when Android temporarily excludes efficiency cores.
+// The plan from the CPU's hardware policies (`policies`) and the CPUs a thread of this process may
+// run on (`allowed`, usually the online CPUs of its cpuset). Efficiency clusters and the 4-core
+// hardware P-core floor are evaluated against the full hardware policies before intersecting with
+// `allowed`, so heterogeneous SoCs keep their P set when Android excludes efficiency cores or
+// takes one prime core offline on a 4-P-core SoC (while still requiring at least 3 live P cores).
 inline GpuPlan gpu_plan(const std::vector<GpuPolicy>& policies, const std::vector<int>& allowed) {
   GpuPlan plan;
   std::vector<GpuPolicy> valid;
+  std::unordered_set<int> hw_cpus;
   for (const GpuPolicy& p : policies) {
     if (p.max_khz <= 0 || p.cpus.empty()) continue;
     valid.push_back(p);
+    for (int c : p.cpus) hw_cpus.insert(c);
   }
   std::unordered_set<int> may_run(allowed.begin(), allowed.end());
   std::vector<GpuPolicy> live;
-  size_t total = 0;
+  std::unordered_set<int> live_cpus;
   for (const GpuPolicy& p : valid) {
     GpuPolicy q{p.max_khz, {}};
     for (int c : p.cpus)
-      if (may_run.count(c)) q.cpus.push_back(c);
+      if (may_run.count(c)) {
+        q.cpus.push_back(c);
+        live_cpus.insert(c);
+      }
     if (q.cpus.empty()) continue;
-    total += q.cpus.size();
     live.push_back(std::move(q));
   }
+  const size_t total = live_cpus.size();
   char line[256];
   if (live.empty()) {
     // Nothing of the policies may run: a container or a VM whose CPU reports no cpufreq, an
@@ -138,7 +144,7 @@ inline GpuPlan gpu_plan(const std::vector<GpuPolicy>& policies, const std::vecto
   }
   if (valid.size() == 1) {
     snprintf(line, sizeof line, "none (one cluster that may run now: %zu CPUs at %ld kHz)",
-             live[0].cpus.size(), live[0].max_khz);
+             total, live[0].max_khz);
     plan.why = line;
     return plan;
   }
@@ -159,23 +165,35 @@ inline GpuPlan gpu_plan(const std::vector<GpuPolicy>& policies, const std::vecto
   }
   // Classify efficiency clusters against the full hardware topology: clusters within a twentieth
   // of the hardware minimum are efficiency cores, and the remaining hardware clusters form the
-  // performance-core set before intersecting with `allowed`.
-  std::unordered_set<int> p_set;
-  for (const GpuPolicy& p : live) {
+  // hardware performance-core set before intersecting with `allowed`.
+  std::unordered_set<int> hw_p_set;
+  for (const GpuPolicy& p : valid) {
     if (p.max_khz <= hw_min_khz + hw_min_khz / 20) continue;
-    for (int c : p.cpus) p_set.insert(c);
+    for (int c : p.cpus) hw_p_set.insert(c);
   }
+  std::unordered_set<int> p_set;
+  for (int c : hw_p_set)
+    if (may_run.count(c)) p_set.insert(c);
   if (p_set.empty() && live.size() == 1) {
     snprintf(line, sizeof line, "none (one cluster that may run now: %zu CPUs at %ld kHz)",
              live[0].cpus.size(), live[0].max_khz);
     plan.why = line;
     return plan;
   }
-  // Fewer than four: the display relay, the window thread, the submissions and their completions
-  // wake together, and a set of two or three would have them wait for each other.
-  if (p_set.size() < 4) {
-    snprintf(line, sizeof line, "none (the P set is %zu of %zu CPUs: fewer than four)", p_set.size(),
-             total);
+  // Hardware topology floor: chips built with fewer than four performance cores (such as 2P+6E
+  // or 3P+5E layouts) stay unpinned so frame threads do not contend on two or three fast cores.
+  if (hw_p_set.size() < 4) {
+    snprintf(line, sizeof line, "none (the P set is %zu of %zu CPUs: fewer than four)",
+             hw_p_set.size(), hw_cpus.size());
+    plan.why = line;
+    return plan;
+  }
+  // Live floor: on a 4+-P-core SoC, tolerate a single excluded or hotplugged-offline prime core
+  // (leaving at least three live P cores), but stop pinning if fewer than three live P cores
+  // remain so frame threads do not oversubscribe one or two cores.
+  if (p_set.size() < 3) {
+    snprintf(line, sizeof line, "none (the live P set is %zu of %zu CPUs: fewer than three)",
+             p_set.size(), total);
     plan.why = line;
     return plan;
   }
@@ -232,15 +250,32 @@ class GpuPerf {
   // set can refuse the affinity, and a refusal is retried by the next scan. `refused` says which
   // call said no, when one did.
   bool boost_tid(int32_t tid, int nice_val, bool pin_p, Refusal* refused = nullptr) {
-    bool has_p = false;
+    bool set_affinity = false;
+    bool pinning = false;
     std::vector<int> cpus;
     {
       std::lock_guard<std::mutex> hold(lock_);
       plan_locked();
-      has_p = plan_.has_p_cores;
-      if (pin_p && has_p) cpus = plan_.cpus;
+      if (pin_p && plan_.has_p_cores) {
+        set_affinity = true;
+        pinning = true;
+        cpus = plan_.cpus;
+      } else if (pin_p && !plan_.has_p_cores && pinned_.count(tid) != 0 && !last_allowed_.empty()) {
+        set_affinity = true;
+        cpus = last_allowed_;
+      }
     }
-    return apply_boost(tid, nice_val, pin_p, has_p, cpus, refused);
+    bool affinity_ok = false;
+    const bool ok =
+        apply_boost(tid, nice_val, set_affinity, set_affinity, cpus, refused, &affinity_ok);
+    if (affinity_ok) {
+      std::lock_guard<std::mutex> hold(lock_);
+      if (pinning)
+        pinned_.insert(tid);
+      else
+        pinned_.erase(tid);
+    }
+    return ok;
   }
 
   // A queue can outlive several generations of ring and lane workers. Ask the listener
@@ -299,6 +334,8 @@ class GpuPerf {
     }
     for (auto it = boosted_.begin(); it != boosted_.end();)
       if (live.count(it->first)) ++it; else it = boosted_.erase(it);
+    for (auto it = pinned_.begin(); it != pinned_.end();)
+      if (live.count(*it)) ++it; else it = pinned_.erase(it);
     if (hint) hint->offer_threads(std::move(threads));
   }
 
@@ -344,34 +381,106 @@ class GpuPerf {
   }
 
   bool apply_boost(int32_t tid, int nice_val, bool pin_p, bool has_p,
-                   const std::vector<int>& cpus, Refusal* refused) const {
+                   const std::vector<int>& cpus, Refusal* refused,
+                   bool* affinity_ok = nullptr) const {
     Refusal r;
+    if (affinity_ok) *affinity_ok = false;
     if (seams_.set_nice(tid, nice_val) != 0) {
       r.refused = true;
       r.error = errno;
     }
-    if (pin_p && has_p && seams_.set_cpus(tid, cpus) != 0) {
-      // Both refused: the affinity is the one worth naming.
-      r.refused = true;
-      r.affinity = true;
-      r.error = errno;
+    if (pin_p && has_p) {
+      if (seams_.set_cpus(tid, cpus) != 0) {
+        // Both refused: the affinity is the one worth naming.
+        r.refused = true;
+        r.affinity = true;
+        r.error = errno;
+      } else if (affinity_ok) {
+        *affinity_ok = true;
+      }
     }
     if (refused) *refused = r;
     return !r.refused;
   }
 
-  bool boost_tid_locked(int32_t tid, int nice_val, bool pin_p, Refusal* refused) const {
-    return apply_boost(tid, nice_val, pin_p, plan_.has_p_cores, plan_.cpus, refused);
+  bool boost_tid_locked(int32_t tid, int nice_val, bool pin_p, Refusal* refused) {
+    const bool pin = pin_p && plan_.has_p_cores;
+    const bool unpin =
+        pin_p && !plan_.has_p_cores && pinned_.count(tid) != 0 && !last_allowed_.empty();
+    const std::vector<int>& cpus = pin ? plan_.cpus : last_allowed_;
+    bool affinity_ok = false;
+    const bool ok =
+        apply_boost(tid, nice_val, pin || unpin, pin || unpin, cpus, refused, &affinity_ok);
+    if (affinity_ok) {
+      if (pin)
+        pinned_.insert(tid);
+      else if (unpin)
+        pinned_.erase(tid);
+    }
+    return ok;
   }
 
-  // Whether a previously boosted thread still holds the active P-set affinity mask.
+  // Whether a previously boosted thread still holds the active P-set affinity mask, or has no
+  // stale pin left to clear when placement is disabled.
   bool affinity_intact_locked(int32_t tid) const {
-    if (!plan_.has_p_cores || !seams_.get_cpus) return true;
+    if (!plan_.has_p_cores) return pinned_.count(tid) == 0;
+    if (!seams_.get_cpus) return true;
     std::vector<int> current;
     if (seams_.get_cpus(tid, &current) != 0) return false;
     std::sort(current.begin(), current.end());
     current.erase(std::unique(current.begin(), current.end()), current.end());
     return current == plan_.cpus;
+  }
+
+  // Retain hardware cpufreq policies observed while their CPUs were online. Linux returns -EBUSY
+  // on cpuinfo_max_freq when the sole CPU of a single-CPU policy (such as a prime core) is
+  // hotplugged offline, which would otherwise drop that cluster from sysfs_policies(). A policy
+  // already offline before startup cannot be observed from sysfs until it comes online.
+  void merge_policies_locked(const std::vector<GpuPolicy>& fresh) {
+    for (GpuPolicy incoming : fresh) {
+      if (incoming.max_khz <= 0 || incoming.cpus.empty()) continue;
+      std::sort(incoming.cpus.begin(), incoming.cpus.end());
+      incoming.cpus.erase(std::unique(incoming.cpus.begin(), incoming.cpus.end()),
+                          incoming.cpus.end());
+      bool matched = false;
+      for (GpuPolicy& existing : observed_policies_) {
+        if (existing.cpus == incoming.cpus) {
+          if (incoming.max_khz > existing.max_khz) existing.max_khz = incoming.max_khz;
+          matched = true;
+          break;
+        }
+      }
+      if (matched) continue;
+      std::unordered_set<int> in_set(incoming.cpus.begin(), incoming.cpus.end());
+      for (auto it = observed_policies_.begin(); it != observed_policies_.end();) {
+        bool overlaps = false;
+        for (int c : it->cpus) {
+          if (in_set.count(c)) {
+            overlaps = true;
+            break;
+          }
+        }
+        if (!overlaps) {
+          ++it;
+          continue;
+        }
+        if (it->max_khz == incoming.max_khz) {
+          for (int c : it->cpus) in_set.insert(c);
+          it = observed_policies_.erase(it);
+        } else {
+          it->cpus.erase(std::remove_if(it->cpus.begin(), it->cpus.end(),
+                                        [&](int c) { return in_set.count(c) != 0; }),
+                         it->cpus.end());
+          if (it->cpus.empty())
+            it = observed_policies_.erase(it);
+          else
+            ++it;
+        }
+      }
+      incoming.cpus.assign(in_set.begin(), in_set.end());
+      std::sort(incoming.cpus.begin(), incoming.cpus.end());
+      observed_policies_.push_back(std::move(incoming));
+    }
   }
 
   // Dynamically evaluate the plan whenever `allowed` changes (or on first call). Returns true
@@ -385,7 +494,8 @@ class GpuPerf {
     planned_ = true;
     last_allowed_ = std::move(allowed);
     if (was_planned) boosted_.clear();
-    GpuPlan next = gpu_plan(seams_.policies(), last_allowed_);
+    merge_policies_locked(seams_.policies());
+    GpuPlan next = gpu_plan(observed_policies_, last_allowed_);
     const bool changed = !was_planned || next.has_p_cores != plan_.has_p_cores ||
                          next.cpus != plan_.cpus || next.why != plan_.why;
     plan_ = std::move(next);
@@ -552,12 +662,16 @@ class GpuPerf {
   GpuPlan plan_{};
   bool planned_ = false;
   std::vector<int> last_allowed_;  // under lock: sorted allowed CPUs from the last plan
+  // Under lock: hardware policies merged across replans so hotplugged-offline single-CPU policies
+  // stay in the known topology.
+  std::vector<GpuPolicy> observed_policies_;
   std::atomic<bool> pending_scan_{false};
   int nice_refusals_ = 0;      // under lock: what a refusal of each call has said, three times each
   int affinity_refusals_ = 0;
   // Under lock: each thread already given render priority, by the name it had: a thread whose TID
   // the kernel gives to another is not mistaken for the one that had it.
   std::unordered_map<int32_t, std::string> boosted_;
+  std::unordered_set<int32_t> pinned_;  // under lock: tids with an active P-core pin
   static constexpr auto kScanInterval = std::chrono::milliseconds(500);
   static constexpr auto kSlowScanInterval = std::chrono::seconds(2);
   std::atomic<int64_t> last_frame_ns_{-1}, last_refresh_ns_{0};

@@ -593,10 +593,18 @@ void test_exynos2400_plan() {
   check(plan.why == "the P set is 6 of the 6 CPUs that may run (1959 to 3110 MHz)",
         "and preserves the full hardware frequency range");
 
-  // Narrowed to fewer than four P cores disables pinning temporarily.
+  // Narrowed to three live P cores on a 6-P-core SoC still meets the live floor of three.
   fake.allowed = {7, 8, 9};
   plan = gpu_plan(fake.policies, fake.allowed);
-  check(!plan.has_p_cores, "fewer than four allowed P cores disables pinning");
+  check(plan.has_p_cores && joined(plan.cpus) == "7,8,9",
+        "Exynos 2400e keeps pinning when narrowed to three live P cores");
+
+  // Narrowed to fewer than three live P cores disables pinning temporarily.
+  fake.allowed = {8, 9};
+  plan = gpu_plan(fake.policies, fake.allowed);
+  check(!plan.has_p_cores, "fewer than three allowed P cores disables pinning");
+  check(plan.why == "none (the live P set is 2 of 2 CPUs: fewer than three)",
+        "and reports the live floor");
 
   // Exynos 2500 10-core layout (2E + 5M + 2B + 1X) keeps its 8 P cores with or without E cores.
   fake.policies = exynos2500();
@@ -681,6 +689,154 @@ void test_deferred_scan_after_throttle() {
         "burst thread is pinned once the deferred scan runs");
 }
 
+// The policies of a MediaTek Dimensity 9400 (MT6991): 4x A720 at 2.400 GHz, 3x X4 at 3.300 and
+// one Cortex-X925 at 3.626, each cluster a policy of its own.
+std::vector<GpuPolicy> mt6991() {
+  return {{2400000, {0, 1, 2, 3}}, {3300000, {4, 5, 6}}, {3626000, {7}}};
+}
+
+void test_mt6991_cpuset_and_hotplug() {
+  // (a) Cpuset excludes prime core 7 while policy7 is present: 4 hardware P cores, 3 live -> 4-6.
+  {
+    GpuPlan full = gpu_plan(mt6991(), {0, 1, 2, 3, 4, 5, 6, 7});
+    check(full.has_p_cores && joined(full.cpus) == "4,5,6,7",
+          "MT6991 full topology pins to all four P cores (4-7)");
+    GpuPlan cpuset = gpu_plan(mt6991(), {0, 1, 2, 3, 4, 5, 6});
+    check(cpuset.has_p_cores && joined(cpuset.cpus) == "4,5,6",
+          "MT6991 with cpuset 0-6 keeps pinning onto the three X4 cores (4-6)");
+    check(cpuset.why == "the P set is 3 of the 7 CPUs that may run (2400 to 3626 MHz)",
+          "and keeps the full hardware frequency span");
+    GpuPlan narrow = gpu_plan(mt6991(), {0, 1, 2, 3, 4, 5});
+    check(!narrow.has_p_cores, "MT6991 narrowed to 0-5 (two live P cores) disables pinning");
+    check(narrow.why == "none (the live P set is 2 of 6 CPUs: fewer than three)",
+          "and names the live P-core floor");
+  }
+
+  // (b) True Linux hotplug: after init() observes policy7 online, cpu7 goes offline and Linux
+  // returns -EBUSY on policy7/cpuinfo_max_freq so sysfs_policies() drops policy7. GpuPerf retains
+  // observed hardware policies across replans, so pinning stays active on 4-6.
+  // (c) Narrowing further to 0-5 (only 2 live P cores) disables pinning and unpins previously
+  // pinned frame threads back onto 0-5 so they do not oversubscribe two cores.
+  {
+    Fake fake;
+    g = &fake;
+    fake.policies = mt6991();
+    fake.allowed = {0, 1, 2, 3, 4, 5, 6, 7};
+    fake.threads = {{101, "reims-vgpu.wind"}, {102, "gpu-client-0"}};
+    GpuPerf perf(seam_say, test_seams());
+    perf.init();
+    fake.now = std::chrono::steady_clock::time_point(std::chrono::seconds(30));
+    perf.apply_placement();
+    check(perf.has_p_cores() && joined(perf.p_cpus()) == "4,5,6,7",
+          "MT6991 starts pinned to 4-7 with all cores online");
+    check(joined(fake.affinities[101]) == "4,5,6,7" && joined(fake.affinities[102]) == "4,5,6,7",
+          "initial scan pins both frame threads to 4-7");
+
+    // Hotplug cpu7 offline: policy7 disappears from sysfs_policies().
+    fake.policies = {{2400000, {0, 1, 2, 3}}, {3300000, {4, 5, 6}}};
+    fake.allowed = {0, 1, 2, 3, 4, 5, 6};
+    fake.now += std::chrono::milliseconds(100);
+    perf.apply_placement();
+    check(perf.has_p_cores() && joined(perf.p_cpus()) == "4,5,6",
+          "hotplugging cpu7 offline retains policy7 in observed topology and pins to 4-6");
+    check(joined(fake.affinities[101]) == "4,5,6" && joined(fake.affinities[102]) == "4,5,6",
+          "frame threads are re-pinned to 4-6 across single-core hotplug");
+
+    // Narrow further to 0-5 (only 2 live P cores left): disable pinning and release old pins.
+    fake.allowed = {0, 1, 2, 3, 4, 5};
+    fake.now += std::chrono::milliseconds(100);
+    perf.apply_placement();
+    check(!perf.has_p_cores(), "narrowing to 0-5 disables P-core pinning");
+    check(joined(fake.affinities[101]) == "0,1,2,3,4,5" &&
+              joined(fake.affinities[102]) == "0,1,2,3,4,5",
+          "previously pinned frame threads are unpinned onto 0-5");
+
+    // A late thread spawning while unpinned gets render priority only and no set_cpus call.
+    const size_t pins_before = fake.pins.size();
+    fake.threads.push_back({103, "m2v-submit"});
+    fake.now += std::chrono::milliseconds(500);
+    perf.apply_placement();
+    check(fake.pins.size() == pins_before,
+          "new frame thread while unpinned is not handed an affinity mask");
+
+    // Hotplugging cpu6 and cpu7 back online restores 4-7 pinning for all frame threads.
+    fake.policies = mt6991();
+    fake.allowed = {0, 1, 2, 3, 4, 5, 6, 7};
+    fake.now += std::chrono::milliseconds(100);
+    perf.apply_placement();
+    check(perf.has_p_cores() && joined(perf.p_cpus()) == "4,5,6,7",
+          "restoring 0-7 re-enables full 4-7 P-core pinning");
+    check(joined(fake.affinities[101]) == "4,5,6,7" &&
+              joined(fake.affinities[102]) == "4,5,6,7" &&
+              joined(fake.affinities[103]) == "4,5,6,7",
+          "all frame threads are pinned onto 4-7 once restored");
+  }
+
+  // A prime policy already offline before startup cannot be observed from sysfs, so startup
+  // stays unpinned until cpu7 comes online at least once; after that it is remembered across a
+  // later hotplug offline.
+  {
+    Fake fake;
+    g = &fake;
+    fake.policies = {{2400000, {0, 1, 2, 3}}, {3300000, {4, 5, 6}}};
+    fake.allowed = {0, 1, 2, 3, 4, 5, 6};
+    GpuPerf perf(seam_say, test_seams());
+    perf.init();
+    check(!perf.has_p_cores(),
+          "policy7 already offline before startup cannot be observed from sysfs");
+
+    fake.policies = mt6991();
+    fake.allowed = {0, 1, 2, 3, 4, 5, 6, 7};
+    perf.apply_placement();
+    check(perf.has_p_cores() && joined(perf.p_cpus()) == "4,5,6,7",
+          "once cpu7 comes online, policy7 is observed and pinning enables on 4-7");
+
+    fake.policies = {{2400000, {0, 1, 2, 3}}, {3300000, {4, 5, 6}}};
+    fake.allowed = {0, 1, 2, 3, 4, 5, 6};
+    perf.apply_placement();
+    check(perf.has_p_cores() && joined(perf.p_cpus()) == "4,5,6",
+          "a later hotplug offline of cpu7 now remembers policy7 and stays pinned on 4-6");
+  }
+}
+
+void test_small_pcore_topologies_stay_unpinned() {
+  // (d) Genuine 3P+5E topologies (both single-P-cluster and 1+2+5 tri-cluster) stay unpinned.
+  const std::vector<GpuPolicy> three_p_two_cluster = {{1800000, {0, 1, 2, 3, 4}},
+                                                      {2600000, {5, 6, 7}}};
+  const std::vector<GpuPolicy> three_p_tri_cluster = {
+      {1800000, {0, 1, 2, 3, 4}}, {2500000, {5, 6}}, {3000000, {7}}};
+  for (const auto& topo : {three_p_two_cluster, three_p_tri_cluster}) {
+    GpuPlan full = gpu_plan(topo, {0, 1, 2, 3, 4, 5, 6, 7});
+    check(!full.has_p_cores && full.why == "none (the P set is 3 of 8 CPUs: fewer than four)",
+          "genuine 3P+5E topology stays unpinned with all cores allowed");
+    GpuPlan p_only = gpu_plan(topo, {5, 6, 7});
+    check(!p_only.has_p_cores && p_only.why == "none (the P set is 3 of 8 CPUs: fewer than four)",
+          "genuine 3P+5E topology stays unpinned even with E cores excluded");
+  }
+
+  // Genuine 2P+6E topology stays unpinned.
+  const std::vector<GpuPolicy> two_p = {{1800000, {0, 1, 2, 3, 4, 5}}, {2600000, {6, 7}}};
+  GpuPlan two_p_full = gpu_plan(two_p, {0, 1, 2, 3, 4, 5, 6, 7});
+  check(!two_p_full.has_p_cores &&
+            two_p_full.why == "none (the P set is 2 of 8 CPUs: fewer than four)",
+        "genuine 2P+6E topology stays unpinned with all cores allowed");
+  GpuPlan two_p_only = gpu_plan(two_p, {6, 7});
+  check(!two_p_only.has_p_cores &&
+            two_p_only.why == "none (the P set is 2 of 8 CPUs: fewer than four)",
+        "genuine 2P+6E topology stays unpinned even with E cores excluded");
+
+  Fake fake;
+  g = &fake;
+  fake.policies = three_p_tri_cluster;
+  fake.allowed = {0, 1, 2, 3, 4, 5, 6, 7};
+  fake.threads = {{101, "reims-vgpu.wind"}};
+  GpuPerf perf(seam_say, test_seams());
+  perf.init();
+  perf.apply_placement();
+  check(!perf.has_p_cores() && fake.nices.size() == 1 && fake.pins.empty(),
+        "3P+5E gets render priority with zero affinity pins");
+}
+
 }  // namespace
 
 int main() {
@@ -703,6 +859,8 @@ int main() {
   test_exynos2400_plan();
   test_dynamic_replan_and_cpuset_reset();
   test_deferred_scan_after_throttle();
+  test_mt6991_cpuset_and_hotplug();
+  test_small_pcore_topologies_stay_unpinned();
   printf("%s: %d failure(s)\n", failures ? "FAIL" : "ok", failures);
   return failures != 0;
 }
