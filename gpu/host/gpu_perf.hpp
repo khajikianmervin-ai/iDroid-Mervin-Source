@@ -250,32 +250,9 @@ class GpuPerf {
   // set can refuse the affinity, and a refusal is retried by the next scan. `refused` says which
   // call said no, when one did.
   bool boost_tid(int32_t tid, int nice_val, bool pin_p, Refusal* refused = nullptr) {
-    bool set_affinity = false;
-    bool pinning = false;
-    std::vector<int> cpus;
-    {
-      std::lock_guard<std::mutex> hold(lock_);
-      plan_locked();
-      if (pin_p && plan_.has_p_cores) {
-        set_affinity = true;
-        pinning = true;
-        cpus = plan_.cpus;
-      } else if (pin_p && !plan_.has_p_cores && pinned_.count(tid) != 0 && !last_allowed_.empty()) {
-        set_affinity = true;
-        cpus = last_allowed_;
-      }
-    }
-    bool affinity_ok = false;
-    const bool ok =
-        apply_boost(tid, nice_val, set_affinity, set_affinity, cpus, refused, &affinity_ok);
-    if (affinity_ok) {
-      std::lock_guard<std::mutex> hold(lock_);
-      if (pinning)
-        pinned_.insert(tid);
-      else
-        pinned_.erase(tid);
-    }
-    return ok;
+    std::lock_guard<std::mutex> hold(lock_);
+    plan_locked();
+    return boost_tid_locked(tid, nice_val, pin_p, refused, nullptr);
   }
 
   // A queue can outlive several generations of ring and lane workers. Ask the listener
@@ -322,11 +299,16 @@ class GpuPerf {
     auto threads = seams_.threads();
     for (const Thread& t : threads) {
       live.insert(t.tid);
-      if (!is_frame_thread(t.comm)) continue;
+      if (!is_frame_thread(t.comm)) {
+        boosted_.erase(t.tid);
+        managed_affinity_.erase(t.tid);
+        continue;
+      }
+      reconcile_managed_comm_locked(t.tid, t.comm);
       auto it = boosted_.find(t.tid);
       if (it != boosted_.end() && it->second == t.comm && affinity_intact_locked(t.tid)) continue;
       Refusal refused;
-      if (boost_tid_locked(t.tid, -8, true, &refused)) {
+      if (boost_tid_locked(t.tid, -8, true, &refused, &t.comm)) {
         boosted_[t.tid] = t.comm;
       } else if (refused.refused) {
         note_refusal(t.tid, t.comm, refused);
@@ -334,8 +316,8 @@ class GpuPerf {
     }
     for (auto it = boosted_.begin(); it != boosted_.end();)
       if (live.count(it->first)) ++it; else it = boosted_.erase(it);
-    for (auto it = pinned_.begin(); it != pinned_.end();)
-      if (live.count(*it)) ++it; else it = pinned_.erase(it);
+    for (auto it = managed_affinity_.begin(); it != managed_affinity_.end();)
+      if (live.count(it->first)) ++it; else it = managed_affinity_.erase(it);
     if (hint) hint->offer_threads(std::move(threads));
   }
 
@@ -346,10 +328,11 @@ class GpuPerf {
   bool place_thread(int32_t tid, const std::string& comm) {
     std::lock_guard<std::mutex> hold(lock_);
     plan_locked();
+    reconcile_managed_comm_locked(tid, comm);
     auto it = boosted_.find(tid);
     if (it != boosted_.end() && it->second == comm && affinity_intact_locked(tid)) return true;
     Refusal refused;
-    if (boost_tid_locked(tid, -8, true, &refused)) {
+    if (boost_tid_locked(tid, -8, true, &refused, &comm)) {
       boosted_[tid] = comm;
       return true;
     }
@@ -380,55 +363,74 @@ class GpuPerf {
          static_cast<int>(tid));
   }
 
-  bool apply_boost(int32_t tid, int nice_val, bool pin_p, bool has_p,
-                   const std::vector<int>& cpus, Refusal* refused,
-                   bool* affinity_ok = nullptr) const {
+  static void normalize_cpus(std::vector<int>& cpus) {
+    std::sort(cpus.begin(), cpus.end());
+    cpus.erase(std::unique(cpus.begin(), cpus.end()), cpus.end());
+  }
+
+  // Connection workers start as gpu-client-* and rename themselves in place to display-link-rx on
+  // the display socket's first swap.
+  static bool is_same_thread_rename(const std::string& from, const std::string& to) {
+    return from.compare(0, 11, "gpu-client-") == 0 && to == "display-link-rx";
+  }
+
+  void reconcile_managed_comm_locked(int32_t tid, const std::string& comm) {
+    auto it = managed_affinity_.find(tid);
+    if (it == managed_affinity_.end()) return;
+    if (it->second.comm.empty() || is_same_thread_rename(it->second.comm, comm)) {
+      it->second.comm = comm;
+      return;
+    }
+    if (it->second.comm != comm) managed_affinity_.erase(it);
+  }
+
+  bool boost_tid_locked(int32_t tid, int nice_val, bool pin_p, Refusal* refused,
+                        const std::string* comm) {
+    const bool pin = pin_p && plan_.has_p_cores;
+    const bool restore =
+        pin_p && !plan_.has_p_cores && !last_allowed_.empty() && !affinity_intact_locked(tid);
     Refusal r;
-    if (affinity_ok) *affinity_ok = false;
     if (seams_.set_nice(tid, nice_val) != 0) {
       r.refused = true;
       r.error = errno;
     }
-    if (pin_p && has_p) {
+    if (pin || restore) {
+      const std::vector<int>& cpus = pin ? plan_.cpus : last_allowed_;
       if (seams_.set_cpus(tid, cpus) != 0) {
         // Both refused: the affinity is the one worth naming.
         r.refused = true;
         r.affinity = true;
         r.error = errno;
-      } else if (affinity_ok) {
-        *affinity_ok = true;
+      } else {
+        auto& entry = managed_affinity_[tid];
+        entry.cpus = cpus;
+        if (comm) entry.comm = *comm;
       }
     }
     if (refused) *refused = r;
     return !r.refused;
   }
 
-  bool boost_tid_locked(int32_t tid, int nice_val, bool pin_p, Refusal* refused) {
-    const bool pin = pin_p && plan_.has_p_cores;
-    const bool unpin =
-        pin_p && !plan_.has_p_cores && pinned_.count(tid) != 0 && !last_allowed_.empty();
-    const std::vector<int>& cpus = pin ? plan_.cpus : last_allowed_;
-    bool affinity_ok = false;
-    const bool ok =
-        apply_boost(tid, nice_val, pin || unpin, pin || unpin, cpus, refused, &affinity_ok);
-    if (affinity_ok) {
-      if (pin)
-        pinned_.insert(tid);
-      else if (unpin)
-        pinned_.erase(tid);
-    }
-    return ok;
-  }
-
-  // Whether a previously boosted thread still holds the active P-set affinity mask, or has no
-  // stale pin left to clear when placement is disabled.
+  // Whether a thread already holds the target affinity mask, or has never had its affinity
+  // narrowed by GpuPerf when placement is disabled.
   bool affinity_intact_locked(int32_t tid) const {
-    if (!plan_.has_p_cores) return pinned_.count(tid) == 0;
-    if (!seams_.get_cpus) return true;
+    if (!plan_.has_p_cores) {
+      auto it = managed_affinity_.find(tid);
+      if (it == managed_affinity_.end() || last_allowed_.empty()) return true;
+      if (it->second.cpus != last_allowed_) return false;
+      if (!seams_.get_cpus) return true;
+      std::vector<int> current;
+      if (seams_.get_cpus(tid, &current) != 0) return true;
+      normalize_cpus(current);
+      return current == last_allowed_;
+    }
+    if (!seams_.get_cpus) {
+      auto it = managed_affinity_.find(tid);
+      return it != managed_affinity_.end() && it->second.cpus == plan_.cpus;
+    }
     std::vector<int> current;
     if (seams_.get_cpus(tid, &current) != 0) return false;
-    std::sort(current.begin(), current.end());
-    current.erase(std::unique(current.begin(), current.end()), current.end());
+    normalize_cpus(current);
     return current == plan_.cpus;
   }
 
@@ -439,9 +441,7 @@ class GpuPerf {
   void merge_policies_locked(const std::vector<GpuPolicy>& fresh) {
     for (GpuPolicy incoming : fresh) {
       if (incoming.max_khz <= 0 || incoming.cpus.empty()) continue;
-      std::sort(incoming.cpus.begin(), incoming.cpus.end());
-      incoming.cpus.erase(std::unique(incoming.cpus.begin(), incoming.cpus.end()),
-                          incoming.cpus.end());
+      normalize_cpus(incoming.cpus);
       bool matched = false;
       for (GpuPolicy& existing : observed_policies_) {
         if (existing.cpus == incoming.cpus) {
@@ -487,13 +487,15 @@ class GpuPerf {
   // when `allowed` changed after an existing plan (requiring affinity repair).
   bool plan_locked() {
     std::vector<int> allowed = seams_.allowed();
-    std::sort(allowed.begin(), allowed.end());
-    allowed.erase(std::unique(allowed.begin(), allowed.end()), allowed.end());
+    normalize_cpus(allowed);
     if (planned_ && allowed == last_allowed_) return false;
     const bool was_planned = planned_;
     planned_ = true;
     last_allowed_ = std::move(allowed);
-    if (was_planned) boosted_.clear();
+    if (was_planned) {
+      boosted_.clear();
+      placed_at_ = {};
+    }
     merge_policies_locked(seams_.policies());
     GpuPlan next = gpu_plan(observed_policies_, last_allowed_);
     const bool changed = !was_planned || next.has_p_cores != plan_.has_p_cores ||
@@ -671,7 +673,14 @@ class GpuPerf {
   // Under lock: each thread already given render priority, by the name it had: a thread whose TID
   // the kernel gives to another is not mistaken for the one that had it.
   std::unordered_map<int32_t, std::string> boosted_;
-  std::unordered_set<int32_t> pinned_;  // under lock: tids with an active P-core pin
+  struct ManagedAffinity {
+    std::vector<int> cpus;
+    std::string comm;
+  };
+  // Under lock: tids whose affinity GpuPerf has explicitly set, with the last applied mask and
+  // thread comm so staged CPU online transitions refresh restored masks while recycled tids are
+  // dropped.
+  std::unordered_map<int32_t, ManagedAffinity> managed_affinity_;
   static constexpr auto kScanInterval = std::chrono::milliseconds(500);
   static constexpr auto kSlowScanInterval = std::chrono::seconds(2);
   std::atomic<int64_t> last_frame_ns_{-1}, last_refresh_ns_{0};
