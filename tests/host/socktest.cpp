@@ -125,6 +125,8 @@ int snapshot_net(NetSnapshot* out, int max_out) {
 }  // namespace idroid
 
 namespace idroid::trap {
+static int pending_receiver = -1;
+bool is_open_receiver(int fd) { return fd >= 0 && fd == pending_receiver; }
 bool net_call(int n, const uint64_t* a, Sys* out);
 Sys dns4(const uint64_t* a);
 Sys resolve4(const uint64_t* a);
@@ -827,6 +829,10 @@ int main() {
       sm->count = 1;
       sm->control = G(4200);
       sm->control_len = sizeof sc;
+      idroid::trap::pending_receiver = ru;
+      auto denied = call(B_sendmsg, {static_cast<uint64_t>(sp[0]), G(4300), 0});
+      check("SCM_RIGHTS rejects a pending open receiver", denied.err == 9 && !readable(sp[1], 0));
+      idroid::trap::pending_receiver = -1;
       auto rs = call(B_sendmsg, {static_cast<uint64_t>(sp[0]), G(4300), 0});
       if (rs.err == 0 && readable(sp[1], 1000)) {
         gmem[4400] = 0;
