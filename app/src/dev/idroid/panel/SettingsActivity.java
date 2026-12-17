@@ -826,6 +826,10 @@ public final class SettingsActivity extends Activity {
         }
         if (current == Device.MAC) {
             MacDesktop.Config macCfg = MacDesktopPrefs.load(this);
+            indexSetting(R.string.mac_feature_software_update,
+                    "software update command line tools xcode install suhelperd softwareupdated "
+                            + "软件更新 命令行工具 安装 更新",
+                    Page.DEVICE, R.drawable.ic_ui_home_device, grey);
             boolean macSetupVisible = !macCfg.setupDone || showDesktopSetup;
             indexSetting(R.string.mac_desktop_title,
                     "external display monitor desktop scrcpy 外接显示器 桌面 电脑", Page.MAC_DESKTOP,
