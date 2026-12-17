@@ -105,8 +105,10 @@ namespace gpu {
 uint32_t g_rows = 64;
 int g_ram_fd = -1;
 uint64_t g_ram_size = 0;
+bool g_last_wait_for_exec = false;
 uint32_t surface_row_alignment() { return g_rows; }
-SurfaceRam acquire_surface_ram() {
+SurfaceRam acquire_surface_ram(bool wait_for_exec) {
+  g_last_wait_for_exec = wait_for_exec;
   if (g_ram_fd < 0) return {};
   return SurfaceRam(g_ram_fd, g_ram_size);
 }
@@ -2358,6 +2360,62 @@ int main() {
         const uint64_t rel[6] = {qid};
         iosurface::trap(5, rel);
         iosurface::trap(5, rel);
+      }
+    }
+    // If drop_global cannot acquire surface RAM to punch the hole, it must pass
+    // wait_for_exec=true and leave the dying slot reserved so uncleared pages are never reused.
+    {
+      char ram_path[320];
+      snprintf(ram_path, sizeof ram_path, "%s/test-drop-ram", path::g_shm_dir);
+      int ram_fd = open(ram_path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+      unlink(ram_path);
+      const uint64_t ram_bytes = 2 * vm::kPage;
+      const bool ram_ready = ram_fd >= 0 && ftruncate(ram_fd, static_cast<off_t>(ram_bytes)) == 0;
+      check(ram_ready, "backing file for drop_global uncleared RAM test");
+      if (ram_ready) {
+        gpu::g_ram_fd = ram_fd;
+        gpu::g_ram_size = ram_bytes;
+        iosurface::Props p{};
+        p.width = p.height = 16;
+        p.pixel_format = 0x42475241;
+        std::vector<uint64_t> out;
+        std::vector<uint8_t> first, second;
+        check(iosurface::method(0, {}, "", &p, out, first) == 0 && first.size() >= 0x28,
+              "create in-ram surface before failed drop_global");
+        if (first.size() >= 0x28) {
+          uint64_t px1 = 0;
+          uint32_t id1 = 0;
+          memcpy(&px1, first.data() + 0x00, 8);
+          memcpy(&id1, first.data() + 0x18, 4);
+          *reinterpret_cast<uint8_t*>(px1) = 0xab;
+
+          gpu::g_ram_fd = -1;
+          gpu::g_ram_size = 0;
+          gpu::g_last_wait_for_exec = false;
+          const uint64_t rel1[6] = {id1};
+          iosurface::trap(5, rel1);
+          check(gpu::g_last_wait_for_exec, "drop_global passes wait_for_exec=true to acquire_surface_ram");
+
+          gpu::g_ram_fd = ram_fd;
+          gpu::g_ram_size = ram_bytes;
+          check(iosurface::method(0, {}, "", &p, out, second) == 0 && second.size() >= 0x28,
+                "subsequent surface allocates cleanly after uncleared drop_global");
+          if (second.size() >= 0x28) {
+            uint64_t px2 = 0;
+            uint32_t id2 = 0;
+            memcpy(&px2, second.data() + 0x00, 8);
+            memcpy(&id2, second.data() + 0x18, 4);
+            const uint8_t byte2 = *reinterpret_cast<const uint8_t*>(px2);
+            check(byte2 == 0, "subsequent surface never sees stale bytes from uncleared RAM slot");
+            const uint64_t rel2[6] = {id2};
+            iosurface::trap(5, rel2);
+          }
+        }
+        gpu::g_ram_fd = -1;
+        gpu::g_ram_size = 0;
+        close(ram_fd);
+      } else if (ram_fd >= 0) {
+        close(ram_fd);
       }
     }
     check(rmdir(path::g_shm_dir) == 0, "surface release cleans up ios-<id> and ios-<id>-kv");

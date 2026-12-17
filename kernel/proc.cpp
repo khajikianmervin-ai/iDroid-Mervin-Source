@@ -1487,11 +1487,14 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     guest_signals_on_fork(current_thread());
     trap::necp_reset(trap::NecpReset::Spawn);
   } else {
-    // Drain surface RAM borrowers, block new GPU/RAM opens, revoke mapped blocks, and
-    // disconnect the GPU client and cached fds (low-range client sockets and g_region_fd,
-    // plus g_ram_fd when RLIMIT_NOFILE <= 2000) before file actions and CLOEXEC_DEFAULT
-    // can close or alias them.
-    gpu::begin_setexec();
+    // Drain surface RAM borrowers, block new GPU/RAM opens, revoke mapped blocks,
+    // disconnect the GPU client, and drain busy sockets and cached fds (low-range client
+    // sockets and g_region_fd, plus g_ram_fd when RLIMIT_NOFILE <= 2000) before file
+    // actions and CLOEXEC_DEFAULT can close or alias them.
+    if (!gpu::begin_setexec()) {
+      trap::end_open_exec();
+      return finish(trap::Sys::fail(d::ENOMEM_));
+    }
   }
   // File actions.
   bool keep[1025] = {};
@@ -1678,10 +1681,17 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   char** envp = copy_strings(a[2], added, nadded);
   // Other threads of the old image end with it (exec keeps only the calling thread).
   stay_if_ending();
+  if (!gpu::begin_setexec()) {
+    trap::end_open_exec();
+    for (char** s = argv; *s; ++s) free(*s);
+    for (char** s = envp; *s; ++s) free(*s);
+    free(argv);
+    free(envp);
+    return trap::Sys::fail(d::ENOMEM_);
+  }
   threads::kill_others();
   threads::reset_after_fork();
   kevent::reset_after_fork();
-  gpu::begin_setexec();
   iosurface::reset_after_fork();
   iokit::reset_after_fork();
   trap::reset_sync_after_fork();

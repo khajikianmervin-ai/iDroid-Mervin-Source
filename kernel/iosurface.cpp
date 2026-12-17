@@ -758,8 +758,16 @@ void drop_global(uint32_t id) {
     return;
   }
   // Its memory back to the system, and zeros for the surface that takes the part next.
-  if (auto ram = gpu::acquire_surface_ram())
-    fallocate(ram.fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, static_cast<off_t>(ram_at), static_cast<off_t>(ram_len));
+  // Wait across SETEXEC so cleanup punches the hole once exec resets surface RAM; if
+  // clearing still fails, keep the slot reserved so uncleared pages are never reused.
+  auto ram = gpu::acquire_surface_ram(/*wait_for_exec=*/true);
+  if (!ram || ram_at > ram.size || ram_len > ram.size - ram_at ||
+      fallocate(ram.fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, static_cast<off_t>(ram_at),
+                static_cast<off_t>(ram_len)) != 0) {
+    logf("ikernel: IOSurface %u is gone but its %llu bytes in surface RAM could not be cleared: staying unused",
+         id, (unsigned long long)ram_len);
+    return;
+  }
   shm::Hold h(g->lock);
   for (auto& s : g->s)
     if (s.used && s.dying && s.id == id) s.used = false;

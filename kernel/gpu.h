@@ -52,9 +52,11 @@ int32_t open(uint32_t type);
 void close(uint32_t type);
 // Forgets this process's context (exec: the address space is gone).
 void reset();
-// Drains surface RAM borrowers, blocks new GPU/RAM opens, revokes mapped blocks, and
-// disconnects the host client before POSIX_SPAWN_SETEXEC file actions run.
-void begin_setexec();
+// Drains surface RAM borrowers, blocks new GPU/RAM opens, revokes mapped blocks,
+// disconnects the host client, and drains in-flight client sockets before
+// POSIX_SPAWN_SETEXEC file actions run. Returns false (and undoes the block) if
+// mappings could not be revoked or busy descriptors did not drain.
+bool begin_setexec();
 // Disconnects this process's GPU client on exit and blocks later re-opens.
 void reset_on_exit();
 // Keep clientless socket ownership stable across the host fork, including calls in flight.
@@ -149,8 +151,9 @@ struct SurfaceRam {
 };
 
 // The surface RAM's file, pinned open in this process, and its size: falsy where the host
-// has none or POSIX_SPAWN_SETEXEC has blocked new borrows.
-SurfaceRam acquire_surface_ram();
+// has none or POSIX_SPAWN_SETEXEC has blocked new borrows. With wait_for_exec, waits until
+// SETEXEC clears the block instead of returning empty (for final IOSurface cleanup).
+SurfaceRam acquire_surface_ram(bool wait_for_exec = false);
 // A CPU's lock of surface `id`, one a block in place was asked for: returns once its pages
 // hold what the GPU drew; a lock that writes has the GPU read them again.
 void surface_lock(uint32_t id, bool read_only);
