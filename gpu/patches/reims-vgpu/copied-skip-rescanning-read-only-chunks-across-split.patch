@@ -19,8 +19,8 @@ Upstream-Status: Pending
 Signed-off-by: weishu <twsxtd@gmail.com>
 ---
  .../src/rt_platform/command.rs                |  16 +-
- .../src/rt_platform/copied.rs                 | 248 +++++++++++++++++-
- 2 files changed, 259 insertions(+), 5 deletions(-)
+ .../src/rt_platform/copied.rs                 | 346 +++++++++++++++++-
+ 2 files changed, 357 insertions(+), 5 deletions(-)
 
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/command.rs b/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
 index 697b9d98c1f9590e9e76181b5ef4eebe1f36e3bb..37bfab434ecee67fb3a30901102ea4e0a955cf84 100644
@@ -78,7 +78,7 @@ index 697b9d98c1f9590e9e76181b5ef4eebe1f36e3bb..37bfab434ecee67fb3a30901102ea4e0
                          rt_refused(sel, &error);
                      }
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
-index 663917a2fd52a32632721cd9ed9fbc5d7e2dcbf2..62408c46808ce879a648bb1dddc8d30183c97d79 100644
+index 663917a2fd52a32632721cd9ed9fbc5d7e2dcbf2..442f06152b9d545025296b9c45ed9b0b55cb4a07 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
 @@ -789,6 +789,8 @@ pub(super) struct CopyUse {
@@ -90,19 +90,45 @@ index 663917a2fd52a32632721cd9ed9fbc5d7e2dcbf2..62408c46808ce879a648bb1dddc8d301
  }
  
  impl CopyUse {
-@@ -882,6 +884,128 @@ impl Ranges {
+@@ -882,6 +884,154 @@ impl Ranges {
              None
          })
      }
 +
-+    /// Merges every chunk range in `other` into `self`.
-+    fn merge_from(&mut self, other: &Self) {
-+        match other {
-+            Self::All => *self = Self::All,
-+            Self::Known(ranges) => {
-+                for range in ranges {
-+                    self.add_chunks(range.clone());
++    /// Merges chunk ranges in `other` into `self` without widening to [`Self::All`] on overflow.
++    ///
++    /// Unlike [`Self::add_chunks`], which conservatively widens to `All` when selecting chunks to
++    /// synchronize, cached *already-synchronized* coverage must never claim unsynchronized gaps
++    /// as synced. If the coalesced union exceeds [`MAX_RANGES`], only the first [`MAX_RANGES`]
++    /// verified runs are retained; any dropped runs safely re-compare on a later part.
++    fn merge_exact(&mut self, other: &Self) {
++        match (&mut *self, other) {
++            (Self::All, _) => {}
++            (_, Self::All) => *self = Self::All,
++            (Self::Known(existing), Self::Known(added)) => {
++                if added.is_empty() {
++                    return;
 +                }
++                let mut merged: Vec<Range<usize>> =
++                    Vec::with_capacity((existing.len() + added.len()).min(MAX_RANGES));
++                let mut a = existing.iter().peekable();
++                let mut b = added.iter().peekable();
++                while let Some(next) = match (a.peek(), b.peek()) {
++                    (Some(x), Some(y)) if x.start <= y.start => a.next(),
++                    (_, Some(_)) => b.next(),
++                    _ => a.next(),
++                } {
++                    if let Some(last) = merged.last_mut()
++                        && next.start <= last.end
++                    {
++                        last.end = last.end.max(next.end);
++                    } else if merged.len() < MAX_RANGES {
++                        merged.push(next.clone());
++                    } else {
++                        break;
++                    }
++                }
++                *existing = merged;
 +            }
 +        }
 +    }
@@ -206,12 +232,12 @@ index 663917a2fd52a32632721cd9ed9fbc5d7e2dcbf2..62408c46808ce879a648bb1dddc8d301
 +            .iter_mut()
 +            .find(|(weak, _)| weak.strong_count() > 0 && Weak::as_ptr(weak) == ptr)
 +        {
-+            ranges.merge_from(reads);
-+            ranges.merge_from(writes);
++            ranges.merge_exact(reads);
++            ranges.merge_exact(writes);
 +        } else {
 +            let mut ranges = Ranges::EMPTY;
-+            ranges.merge_from(reads);
-+            ranges.merge_from(writes);
++            ranges.merge_exact(reads);
++            ranges.merge_exact(writes);
 +            entries.push((Arc::downgrade(copied), ranges));
 +            self.any.store(true, Ordering::Release);
 +        }
@@ -219,7 +245,7 @@ index 663917a2fd52a32632721cd9ed9fbc5d7e2dcbf2..62408c46808ce879a648bb1dddc8d301
  }
  
  /// The copies a command buffer uses, each once, with the ranges it can read or write ("Synced
-@@ -918,6 +1042,7 @@ impl Used {
+@@ -918,6 +1068,7 @@ impl Used {
                      writes: Ranges::EMPTY,
                      writes_live: true,
                      named: Vec::new(),
@@ -227,7 +253,7 @@ index 663917a2fd52a32632721cd9ed9fbc5d7e2dcbf2..62408c46808ce879a648bb1dddc8d301
                  };
                  note(&mut use_);
                  if !use_.reads.is_empty() || !use_.writes.is_empty() || !use_.named.is_empty() {
-@@ -1238,13 +1363,26 @@ static STORE_OUT_SAID: AtomicBool = AtomicBool::new(false);
+@@ -1238,13 +1389,26 @@ static STORE_OUT_SAID: AtomicBool = AtomicBool::new(false);
  /// its uses reach or the whole of the pages ("Writes dropped"), gives each chunk a use that can
  /// write it reaches its base where it has none ("The base"), and counts them: at its commit,
  /// before rt is handed it. Nothing where it uses none.
@@ -255,7 +281,7 @@ index 663917a2fd52a32632721cd9ed9fbc5d7e2dcbf2..62408c46808ce879a648bb1dddc8d301
      if copies.is_empty() {
          return;
      }
-@@ -1275,9 +1413,42 @@ fn sync_in(copies: &[CopyUse], commit: bool) {
+@@ -1275,9 +1439,42 @@ fn sync_in(copies: &[CopyUse], commit: bool) {
          let at = clock.now_mono();
          // A write needs the pre-submit CPU bytes in the base too. Otherwise merge_back
          // would see those bytes as CPU writes made during the submission.
@@ -300,7 +326,7 @@ index 663917a2fd52a32632721cd9ed9fbc5d7e2dcbf2..62408c46808ce879a648bb1dddc8d301
          tally.note(&u.copied, copied_in, (&clock, at));
      }
      tally.count(commit);
-@@ -1470,6 +1641,7 @@ pub(super) fn take_named(copies: &mut [CopyUse]) -> Taken {
+@@ -1470,6 +1667,7 @@ pub(super) fn take_named(copies: &mut [CopyUse]) -> Taken {
              for run in list {
                  u.reads.add_chunks(run.clone());
              }
@@ -308,7 +334,7 @@ index 663917a2fd52a32632721cd9ed9fbc5d7e2dcbf2..62408c46808ce879a648bb1dddc8d301
              taken.push((pending, ranges));
          }
      }
-@@ -3562,4 +3734,74 @@ mod tests {
+@@ -3562,4 +3760,146 @@ mod tests {
          );
          Ok(())
      }
@@ -380,6 +406,78 @@ index 663917a2fd52a32632721cd9ed9fbc5d7e2dcbf2..62408c46808ce879a648bb1dddc8d301
 +        assert_eq!(unsafe { copied.copy.as_ptr().read() }, 0x44);
 +        assert_eq!(copied.base_bytes(), CHUNK.to_u64());
 +        assert!(synced.lookup(&copied).is_none());
++        Ok(())
++    }
++
++    #[test]
++    fn part_synced_overflow_never_marks_gap_chunks_as_synced() -> Result<(), &'static str> {
++        // Two parts each read 40 disjoint even chunks (80 > MAX_RANGES = 64). Merging their
++        // cached coverage must stay exact rather than widening to Ranges::All, so untouched odd
++        // gap chunks are still synchronized when a later part reads them.
++        const TOTAL_CHUNKS: usize = 160;
++        let len = TOTAL_CHUNKS * CHUNK;
++        let mut pages = chunks(TOTAL_CHUNKS);
++        let home = NonNull::new(pages.as_mut_ptr().cast::<u8>()).ok_or("pages")?;
++        // SAFETY: `pages` outlives `copied`.
++        let copied = Arc::new(unsafe { copy_of(home, len, Kind::Merges) }.ok_or("copy")?);
++        let synced = PartSynced::default();
++
++        // Part 1 reads 40 disjoint even chunks: 0, 2, ..., 78.
++        let used = Used::default();
++        let part1 = (0..40).map(|i| {
++            let start = (2 * i * CHUNK).to_u64();
++            start..start + CHUNK.to_u64()
++        });
++        used.add_ranges(&copied, false, 0, part1);
++        copy_in_part(&used.take(), &synced, true);
++
++        // Part 2 reads 40 more disjoint even chunks: 80, 82, ..., 158.
++        let used = Used::default();
++        let part2 = (40..80).map(|i| {
++            let start = (2 * i * CHUNK).to_u64();
++            start..start + CHUNK.to_u64()
++        });
++        used.add_ranges(&copied, false, 0, part2);
++        copy_in_part(&used.take(), &synced, true);
++
++        // Cached coverage must stay bounded and never widen to All.
++        match synced.lookup(&copied) {
++            Some(Ranges::Known(runs)) => assert_eq!(runs.len(), MAX_RANGES),
++            other => panic!("expected bounded Ranges::Known, got {other:?}"),
++        }
++
++        // Write into untouched odd gap chunks (both inside and beyond the retained prefix)
++        // and verify Part 3 synchronizes them into `copied.copy`.
++        let early_gap = CHUNK;
++        let late_gap = 159 * CHUNK;
++        // SAFETY: `early_gap` and `late_gap` lie inside `pages`.
++        unsafe {
++            home.as_ptr().add(early_gap).write(0x5a);
++            home.as_ptr().add(late_gap).write(0xa5);
++        }
++        let used = Used::default();
++        used.add_ranges(
++            &copied,
++            false,
++            0,
++            [
++                early_gap.to_u64()..(early_gap + CHUNK).to_u64(),
++                late_gap.to_u64()..(late_gap + CHUNK).to_u64(),
++            ]
++            .into_iter(),
++        );
++        copy_in_part(&used.take(), &synced, false);
++        // SAFETY: `early_gap` and `late_gap` lie inside `copied.copy`.
++        assert_eq!(
++            unsafe { copied.copy.as_ptr().add(early_gap).read() },
++            0x5a,
++            "untouched early gap chunk must still be synced after cache overflow"
++        );
++        assert_eq!(
++            unsafe { copied.copy.as_ptr().add(late_gap).read() },
++            0xa5,
++            "untouched late gap chunk must still be synced after cache overflow"
++        );
 +        Ok(())
 +    }
  }

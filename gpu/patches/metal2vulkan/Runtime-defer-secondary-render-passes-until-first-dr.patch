@@ -15,8 +15,8 @@ Signed-off-by: weishu <twsxtd@gmail.com>
  .../src/render_encoder.rs                     | 149 +++++++++++++-----
  .../metal2vulkan-runtime/src/render_pass.rs   |  44 ++++--
  .../src/tests/memoryless.rs                   |  15 +-
- .../src/tests/render_pass.rs                  |  92 +++++++++++
- 5 files changed, 268 insertions(+), 61 deletions(-)
+ .../src/tests/render_pass.rs                  |  95 +++++++++++
+ 5 files changed, 271 insertions(+), 61 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
 index 27d18b0ff71a59a5f32f2d4bc60c8ebde7e43c0d..5b04f87a333154d12d03133395fe2dfff3dfea61 100644
@@ -480,10 +480,10 @@ index 82ac424f280cfe2a8d8c06150dbe6c0fd9cba3f5..35fc95033d838d7a259a08102d4cb16c
                  encoder.set_render_pipeline_state(&drawn).unwrap();
                  encoder.set_vertex_buffer(Some(&positions), 0, 0).unwrap();
 diff --git a/crates/metal2vulkan-runtime/src/tests/render_pass.rs b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
-index 3e560d8ce57eb8e83d8859825c796dcc25a9bd03..d4d228a88a894103d4bc2b6bba92ccb09ec11bad 100644
+index 3e560d8ce57eb8e83d8859825c796dcc25a9bd03..d3ce696ac1e71436229d0fa19c670da165ab14e0 100644
 --- a/crates/metal2vulkan-runtime/src/tests/render_pass.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
-@@ -888,6 +888,98 @@ mod on_device {
+@@ -888,6 +888,101 @@ mod on_device {
                      "{name}: static framebuffer-fetch pipeline reports uses_own_inputs()"
                  );
              }
@@ -558,6 +558,7 @@ index 3e560d8ce57eb8e83d8859825c796dcc25a9bd03..d4d228a88a894103d4bc2b6bba92ccb0
 +            draw(enc.set_vertex_buffer(Some(&colors), 0, 1));
 +            draw(enc.set_render_pipeline_state(&plain_s_state));
 +            draw(enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
++            let was_own = enc.is_own_inputs();
 +            draw(enc.memory_barrier());
 +            draw(enc.set_fragment_texture(Some(&color), 0));
 +            draw(enc.set_render_pipeline_state(&own_s_state));
@@ -565,12 +566,14 @@ index 3e560d8ce57eb8e83d8859825c796dcc25a9bd03..d4d228a88a894103d4bc2b6bba92ccb0
 +            if uses_own {
 +                assert!(
 +                    enc.is_own_inputs(),
-+                    "{name}: memoryless scratch mixed pass upgrades to own_inputs"
++                    "{name}: memoryless scratch mixed pass uses own_inputs"
 +                );
-+                assert!(
-+                    !enc.stores_deferred(),
-+                    "{name}: upgraded pass drops deferred stores"
-+                );
++                if !was_own {
++                    assert!(
++                        !enc.stores_deferred(),
++                        "{name}: upgraded pass drops deferred stores"
++                    );
++                }
 +            }
 +            enc.end_encoding();
 +            run(name, &cb);
