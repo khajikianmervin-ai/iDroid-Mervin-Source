@@ -6,7 +6,10 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
+
+	"github.com/blacktop/go-plist"
 )
 
 func TestSyncPackageServices(t *testing.T) {
@@ -23,7 +26,7 @@ func TestSyncPackageServices(t *testing.T) {
 		}
 	}
 	// No manifest: no file.
-	if err := syncPackageServices(root, true); err != nil {
+	if _, err := syncPackageServices(root, true); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(out); !os.IsNotExist(err) {
@@ -73,7 +76,7 @@ func TestSyncPackageServices(t *testing.T) {
 			{"props", vDict{{"IOClass", vStr("org.example.Other")}, {"IOProviderClass", vStr("IOResources")},
 				{"IOMatchCategory", vStr("org.example.Other")}, {"IOUserClientClass", vStr("OtherClient")}}}},
 	}}})
-	if err := syncPackageServices(root, true); err != nil {
+	if _, err := syncPackageServices(root, true); err != nil {
 		t.Fatal(err)
 	}
 	have, err := os.ReadFile(out)
@@ -87,7 +90,7 @@ func TestSyncPackageServices(t *testing.T) {
 		t.Fatal(err)
 	}
 	before, _ := os.Stat(out)
-	if err := syncPackageServices(root, true); err != nil {
+	if _, err := syncPackageServices(root, true); err != nil {
 		t.Fatal(err)
 	}
 	if after, _ := os.Stat(out); !after.ModTime().Equal(before.ModTime()) {
@@ -96,7 +99,7 @@ func TestSyncPackageServices(t *testing.T) {
 
 	// The setting off: no file, and none to remove the next time; the manifests stay.
 	for range 2 {
-		if err := syncPackageServices(root, false); err != nil {
+		if _, err := syncPackageServices(root, false); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := os.Stat(out); !os.IsNotExist(err) {
@@ -105,5 +108,108 @@ func TestSyncPackageServices(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "a-example.plist")); err != nil {
 		t.Error(err)
+	}
+}
+
+// A service brings back the firmware's jobs that are disabled for want of it, and only
+// those; without packages they are disabled again.
+func TestPackageServiceRestoresJobs(t *testing.T) {
+	root := t.TempDir()
+	xpc := filepath.Join(root, "System/Library/xpc")
+	manifests := filepath.Join(root, "private/var/jb/Library/idroid/IOKitServices")
+	db := filepath.Join(root, "private/var/db/com.apple.xpc.launchd")
+	for _, d := range []string{xpc, manifests} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const (
+		wanted   = "com.apple.fairplayd.H2" // disabled by fwprep, and named by the manifest
+		unwanted = "com.apple.lskdd"        // disabled by fwprep, named by no manifest
+		lsdKey   = "/System/Library/LaunchDaemons/com.apple.lsd.plist"
+		fpKey    = "/System/Library/LaunchDaemons/com.apple.fairplayd.H2.plist"
+		lskdKey  = "/System/Library/LaunchDaemons/com.apple.lskdd.plist"
+	)
+	firmware := map[string]any{"LaunchDaemons": map[string]any{
+		lsdKey: map[string]any{"Label": "com.apple.lsd", "Program": "/usr/libexec/lsd"},
+		fpKey: map[string]any{"Label": wanted, "Program": "/usr/sbin/fairplayd.H2", "RunAtLoad": true,
+			"KeepAlive": true, "MachServices": map[string]any{"com.apple.fairplayd.versioned": true}},
+		lskdKey: map[string]any{"Label": unwanted, "Program": "/usr/libexec/lskdd"},
+	}}
+	cache := filepath.Join(xpc, "launchd.plist")
+	if err := writePlist(cache, firmware); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePlist(filepath.Join(manifests, "fp.plist"), map[string]any{
+		"IOClass": "org_example_Driver", "Socket": "/var/jb/tmp/x.sock",
+		"LaunchDaemons": []any{wanted, "com.apple.lsd", "org.example.none"}}); err != nil {
+		t.Fatal(err)
+	}
+	jobs := func() map[string]any {
+		t.Helper()
+		raw, err := os.ReadFile(cache)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc map[string]any
+		if _, err := plist.Unmarshal(raw, &doc); err != nil {
+			t.Fatal(err)
+		}
+		return doc["LaunchDaemons"].(map[string]any)
+	}
+	overrides := func() map[string]any {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(db, "disabled.plist"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc map[string]any
+		if _, err := plist.Unmarshal(raw, &doc); err != nil {
+			t.Fatal(err)
+		}
+		return doc
+	}
+
+	// The first run keeps the firmware's cache as .orig and prunes it; the service's job is
+	// back in it, to be started by its Mach service, and no longer overridden as disabled.
+	for range 2 {
+		if err := jobCmd([]string{"-root", root, "-packages"}); err != nil {
+			t.Fatal(err)
+		}
+		lds := jobs()
+		want := map[string]any{"Label": wanted, "Program": "/usr/sbin/fairplayd.H2",
+			"MachServices": map[string]any{"com.apple.fairplayd.versioned": true}}
+		if !reflect.DeepEqual(lds[fpKey], want) {
+			t.Fatalf("the job brought back = %#v", lds[fpKey])
+		}
+		if _, there := lds[lskdKey]; there {
+			t.Error("a disabled job no manifest names is in the cache")
+		}
+		if _, there := lds[lsdKey]; !there {
+			t.Error("the system's job is gone")
+		}
+		o := overrides()
+		if _, disabled := o[wanted]; disabled {
+			t.Errorf("%s is still overridden as disabled", wanted)
+		}
+		if o[unwanted] != true {
+			t.Errorf("%s is not disabled", unwanted)
+		}
+		if _, touched := o["com.apple.lsd"]; touched {
+			t.Error("a job fwprep does not disable was overridden")
+		}
+	}
+
+	// Without packages: disabled again, both ways.
+	for range 2 {
+		if err := jobCmd([]string{"-root", root}); err != nil {
+			t.Fatal(err)
+		}
+		if _, there := jobs()[fpKey]; there {
+			t.Fatal("the job is still in the cache with packages off")
+		}
+		if overrides()[wanted] != true {
+			t.Fatalf("%s is not disabled with packages off", wanted)
+		}
 	}
 }

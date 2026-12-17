@@ -12,6 +12,9 @@ package main
 //	IOUserClientClass  the class of its connections (IOClass + "UserClient" if absent)
 //	Properties         the service's other properties: strings, integers, booleans, data,
 //	                   arrays and dictionaries of them
+//	LaunchDaemons      labels of the firmware's jobs that fwprep disables for want of this
+//	                   service (launchd.go, launchdDisabledLabels) and that are to run
+//	                   again with it, on demand as the firmware's other daemons do
 //
 // `fwprep job -packages`, which the app runs before a boot with the Sileo setting on,
 // makes of the manifests the file ikernel reads when a process first asks for the
@@ -48,6 +51,7 @@ var packageServiceOwnKeys = map[string]bool{
 type packageService struct {
 	class, socket string
 	props         vDict
+	jobs          []string // the firmware's jobs it brings back
 }
 
 func isClassName(s string) bool {
@@ -158,7 +162,21 @@ func readPackageService(path string) (*packageService, error) {
 			props = append(props, e)
 		}
 	}
-	return &packageService{class: class, socket: socket, props: props}, nil
+	var jobs []string
+	if list, there := doc["LaunchDaemons"]; there {
+		labels, ok := list.([]any)
+		if !ok {
+			return nil, fmt.Errorf("LaunchDaemons is not an array")
+		}
+		for _, l := range labels {
+			label, ok := l.(string)
+			if !ok || label == "" {
+				return nil, fmt.Errorf("LaunchDaemons has what is not a label")
+			}
+			jobs = append(jobs, label)
+		}
+	}
+	return &packageService{class: class, socket: socket, props: props, jobs: jobs}, nil
 }
 
 // packageServices reads the manifests, in their files' order. Of two for one class the
@@ -193,18 +211,41 @@ func packageServices(root string) []*packageService {
 }
 
 // syncPackageServices writes the file of the packages' services (enable), or removes it.
-func syncPackageServices(root string, enable bool) error {
+// It returns the firmware's jobs those services bring back: of the labels the manifests
+// name, the ones fwprep disables on this kind of device. No other job is a package's to
+// change.
+func syncPackageServices(root string, enable bool) (map[string]bool, error) {
 	path := filepath.Join(root, packageServicesPath)
 	var want []byte
+	restored := map[string]bool{}
 	if enable {
-		if services := packageServices(root); len(services) > 0 {
-			list := vArray{}
-			for _, s := range services {
-				list = append(list, vDict{{"class", vStr(s.class)}, {"socket", vStr(s.socket)}, {"props", s.props}})
+		services := packageServices(root)
+		disabled := map[string]bool{}
+		for _, l := range disabledLabels(isWatch(root)) {
+			disabled[l] = true
+		}
+		list := vArray{}
+		for _, s := range services {
+			list = append(list, vDict{{"class", vStr(s.class)}, {"socket", vStr(s.socket)}, {"props", s.props}})
+			for _, label := range s.jobs {
+				if !disabled[label] {
+					fmt.Printf("package service %s: %s is not a job fwprep disables\n", s.class, label)
+					continue
+				}
+				if !restored[label] {
+					fmt.Printf("package service %s: brings back %s\n", s.class, label)
+				}
+				restored[label] = true
 			}
+		}
+		if len(services) > 0 {
 			want = serializeRegistry(vDict{{"services", list}})
 		}
 	}
+	return restored, writePackageServices(path, want)
+}
+
+func writePackageServices(path string, want []byte) error {
 	have, err := os.ReadFile(path)
 	if err != nil && !os.IsNotExist(err) {
 		return err
@@ -222,4 +263,100 @@ func syncPackageServices(root string, enable bool) error {
 		return err
 	}
 	return writeFileAtomic(path, want)
+}
+
+// syncRestoredJobs makes the disabled jobs in launchd's cache the ones packages' services
+// bring back, and no others. pruneLaunchdCache takes a disabled job out of the cache it
+// makes from the firmware's (launchd.plist.orig); one that is brought back is put in again
+// from there, as the cache keeps the firmware's other daemons: started on demand, by its
+// Mach services, not with the system. The cache is written only when that changes it.
+func syncRestoredJobs(root string, restored map[string]bool) error {
+	cachePath := filepath.Join(root, "System/Library/xpc/launchd.plist")
+	raw, err := os.ReadFile(cachePath)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read launchd.plist: %w", err)
+	}
+	// A cache without its .orig is the firmware's own, which pruneLaunchdCache has yet to
+	// keep as that and prune: nothing was brought back into it, and it is not to be changed
+	// before it is kept.
+	if _, err := os.Stat(cachePath + ".orig"); err != nil {
+		return nil
+	}
+	disabled := map[string]bool{}
+	there := false
+	for _, l := range disabledLabels(isWatch(root)) {
+		disabled[l] = true
+		// (A label is ASCII, and stored as it is written: most caches have none of them.)
+		there = there || bytes.Contains(raw, []byte(l))
+	}
+	if len(restored) == 0 && !there {
+		return nil
+	}
+	var doc map[string]any
+	if _, err := plist.Unmarshal(raw, &doc); err != nil {
+		return fmt.Errorf("unmarshal launchd.plist: %w", err)
+	}
+	lds, ok := doc["LaunchDaemons"].(map[string]any)
+	if !ok {
+		return fmt.Errorf("launchd.plist has no LaunchDaemons")
+	}
+	changed := false
+	have := map[string]bool{}
+	for key, rawJob := range lds {
+		job, _ := rawJob.(map[string]any)
+		label, _ := job["Label"].(string)
+		if !disabled[label] {
+			continue
+		}
+		if restored[label] {
+			have[label] = true
+		} else {
+			delete(lds, key)
+			changed = true
+		}
+	}
+	missing := false
+	for label := range restored {
+		missing = missing || !have[label]
+	}
+	if missing {
+		origRaw, err := os.ReadFile(cachePath + ".orig")
+		if err != nil {
+			return fmt.Errorf("read launchd.plist.orig: %w", err)
+		}
+		var orig map[string]any
+		if _, err := plist.Unmarshal(origRaw, &orig); err != nil {
+			return fmt.Errorf("unmarshal launchd.plist.orig: %w", err)
+		}
+		origJobs, _ := orig["LaunchDaemons"].(map[string]any)
+		for key, rawJob := range origJobs {
+			job, _ := rawJob.(map[string]any)
+			label, _ := job["Label"].(string)
+			if !restored[label] || have[label] {
+				continue
+			}
+			delete(job, "RunAtLoad")
+			delete(job, "KeepAlive")
+			delete(job, "LaunchEvents")
+			lds[key] = job
+			have[label] = true
+			changed = true
+		}
+		for label := range restored {
+			if !have[label] {
+				fmt.Printf("package services: the firmware has no job %s to bring back\n", label)
+			}
+		}
+	}
+	if !changed {
+		return nil
+	}
+	out, err := plist.Marshal(doc, plist.BinaryFormat)
+	if err != nil {
+		return fmt.Errorf("marshal launchd.plist: %w", err)
+	}
+	return writeFileAtomic(cachePath, out)
 }

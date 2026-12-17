@@ -230,7 +230,12 @@ host scripts. To add a new patch to the shared cache:
   socket. Not passed on: asynchronous methods, notifications, mapped memory, traps. A class
   the system already has is left out, and a daemon that is not there or does not answer in
   ten seconds gives the client an error. `files/fwprep-job.log` names each service taken
-  and each left out.
+  and each left out. A manifest may also list, under `LaunchDaemons`, labels of the
+  firmware's jobs that `fwprep` disables for want of the service (`launchdDisabledLabels`
+  in `tools/fwprep/launchd.go`): with the service they are in launchd's cache again, started
+  on demand, and no other job can be named. Such a daemon was disabled because its clients
+  wait on it without end when what it needs is missing, so a service that does not answer
+  it brings that back.
 - **Tweaks in daemons (experimental):** with tweak injection on, `ikernel` loads the
   injector into SpringBoard and the apps, and into the daemons a tweak's filter names
   under `Executables`. The same `fwprep job -packages` lists those names in

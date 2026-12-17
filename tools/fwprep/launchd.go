@@ -798,15 +798,22 @@ func jobCmd(args []string) error {
 	if err := syncTweakDaemons(*root, *packages && !isWatch(*root)); err != nil {
 		fmt.Fprintf(os.Stderr, "fwprep: cannot list the daemons tweaks ask for: %v\n", err)
 	}
-	// The packages' IOKit services too, before what may fail: a boot without packages has none.
-	if err := syncPackageServices(*root, *packages && !isWatch(*root)); err != nil {
+	// The packages' IOKit services too, before what may fail: a boot without packages has
+	// none, nor any of the firmware's jobs such a service brought back.
+	restored, err := syncPackageServices(*root, *packages && !isWatch(*root))
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "fwprep: cannot list the packages' IOKit services: %v\n", err)
 		if !*packages {
 			packagesErr = errors.Join(packagesErr, fmt.Errorf("the packages' IOKit services are still listed: %w", err))
 		}
 	}
+	if len(restored) == 0 {
+		if err := syncRestoredJobs(*root, nil); err != nil {
+			packagesErr = errors.Join(packagesErr, fmt.Errorf("jobs a package brought back are still registered: %w", err))
+		}
+	}
 	stageErr := stageSystemApps(*root)
-	jobErr := disableDaemons(filepath.Join(*root, "private/var/db/com.apple.xpc.launchd"), isWatch(*root))
+	jobErr := disableDaemonsBut(filepath.Join(*root, "private/var/db/com.apple.xpc.launchd"), isWatch(*root), restored)
 	if jobErr == nil {
 		jobErr = pruneLaunchdCache(*root)
 	}
@@ -828,6 +835,13 @@ func jobCmd(args []string) error {
 	}
 	if err := ensureOwnJobs(*root); err != nil {
 		return err
+	}
+	// Once the cache is whole and made of the firmware's again, where it had to be: the jobs
+	// packages' services bring back.
+	if len(restored) > 0 {
+		if err := syncRestoredJobs(*root, restored); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot bring back the jobs of the packages' IOKit services: %v\n", err)
+		}
 	}
 	// After the cache is whole: a package's job must not keep the system's from being made.
 	// (Taking them out was done first, and again here costs a look at the cache.)
