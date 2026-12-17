@@ -27,6 +27,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <linux/futex.h>
+#include <new>
 
 #include "avc.h"
 #include "commpage.h"
@@ -34,6 +35,7 @@
 #include "isa_compat.h"
 #include "kevent.h"
 #include "loader.h"
+#include "lock.h"
 #include "log.h"
 #include "memobj.h"
 #include "proc.h"
@@ -122,11 +124,10 @@ struct Retired {
 constexpr int kMaxRetired = 256;
 Retired g_retired[kMaxRetired];
 int g_nretired = 0;
-std::atomic<int> g_retired_lock{0};
+Lock g_retired_lock;
 
 struct RetiredHold {
-  RetiredHold() { while (g_retired_lock.exchange(1, std::memory_order_acquire)) sched_yield(); }
-  ~RetiredHold() { g_retired_lock.store(0, std::memory_order_release); }
+  Hold h{g_retired_lock};
 };
 
 bool thread_gone(int32_t tid) { return syscall(SYS_tgkill, getpid(), tid, 0) != 0 && errno == ESRCH; }
@@ -867,7 +868,7 @@ void thread_retire() {
 void threads_retired_reset() {
   // After fork: the list's lock may have been held by a thread that is not here. The
   // blocks listed are threads' of the parent, gone here: the next new threads take them.
-  g_retired_lock.store(0);
+  new (&g_retired_lock) Lock();
   // The threads of the parent but this one are not here.
   for (auto& slot : g_live)
     if (slot.load() != g_tls_th) slot.store(nullptr);
@@ -1149,6 +1150,130 @@ bool probe_hit(ucontext_t* uc) {
   return false;
 }
 
+namespace {
+
+bool parse_maps_range(const char* line, uint64_t* lo_out, uint64_t* hi_out) {
+  auto parse_hex = [](const char*& p, uint64_t* out) -> bool {
+    uint64_t v = 0;
+    bool any = false;
+    while (*p) {
+      char c = *p;
+      uint64_t d = 0;
+      if (c >= '0' && c <= '9') d = static_cast<uint64_t>(c - '0');
+      else if (c >= 'a' && c <= 'f') d = static_cast<uint64_t>(10 + c - 'a');
+      else if (c >= 'A' && c <= 'F') d = static_cast<uint64_t>(10 + c - 'A');
+      else break;
+      v = (v << 4) | d;
+      any = true;
+      ++p;
+    }
+    *out = v;
+    return any;
+  };
+  const char* p = line;
+  if (!parse_hex(p, lo_out) || *p != '-') return false;
+  ++p;
+  return parse_hex(p, hi_out) && (*p == ' ' || *p == '\t');
+}
+
+bool is_tweak_dylib_path(const char* path, const char** base_out) {
+  if (!path) return false;
+  if (strstr(path, "/MobileSubstrate/DynamicLibraries/") == nullptr &&
+      strstr(path, "/TweakInject/") == nullptr) {
+    return false;
+  }
+  size_t len = strlen(path);
+  if (len <= 6 || strcmp(path + len - 6, ".dylib") != 0) return false;
+  const char* base = strrchr(path, '/');
+  base = base ? base + 1 : path;
+  static const char* const kInfra[] = {
+      "TweakInject.dylib",    "libinjector.dylib",      "libellekit.dylib",
+      "libsubstrate.dylib",   "CydiaSubstrate.dylib",   "MobileSafety.dylib",
+      "libhooker.dylib",      "libsubstitute.dylib",    "Substitute.dylib",
+      "SubstrateLoader.dylib","SubstrateInserter.dylib","libobjc-trampolines.dylib",
+      "libSandy.dylib",       "libSandySupport.dylib",
+  };
+  for (const char* inf : kInfra)
+    if (strcmp(base, inf) == 0) return false;
+  *base_out = base;
+  return true;
+}
+
+void identify_tweak_culprit(uint64_t pc, uint64_t lr, uint64_t fp) {
+  if (!proc::tweak_injected(proc::self_pid())) return;
+  uint64_t addrs[66];
+  int naddrs = 0;
+  addrs[naddrs++] = pc & 0x0000007FFFFFFFFFull;
+  addrs[naddrs++] = lr & 0x0000007FFFFFFFFFull;
+  for (int i = 0; i < 64 && vm::in_guest(fp) && (fp & 7) == 0; ++i) {
+    uint64_t pair[2] = {};
+    if (!read_guest(fp, pair, sizeof pair)) break;
+    addrs[naddrs++] = pair[1] & 0x0000007FFFFFFFFFull;
+    if (pair[0] <= fp) break;
+    fp = pair[0];
+  }
+
+  int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return;
+
+  int best_idx = 9999;
+  char best_name[128] = {};
+  char loaded[240] = {};
+  size_t loaded_len = 0;
+
+  char buf[1024];
+  char line[512];
+  size_t linelen = 0;
+  auto process_line = [&]() {
+    line[linelen] = 0;
+    uint64_t lo = 0, hi = 0;
+    if (!parse_maps_range(line, &lo, &hi)) return;
+    const char* p = strchr(line, '/');
+    if (!p) return;
+    const char* base = nullptr;
+    if (!is_tweak_dylib_path(p, &base)) return;
+    for (int i = 0; i < naddrs; ++i) {
+      if (addrs[i] >= lo && addrs[i] < hi && i < best_idx) {
+        best_idx = i;
+        snprintf(best_name, sizeof best_name, "%s", base);
+        break;
+      }
+    }
+    if (strstr(loaded, base) == nullptr && loaded_len + strlen(base) + 3 < sizeof loaded) {
+      if (loaded_len > 0) {
+        loaded[loaded_len++] = ',';
+        loaded[loaded_len++] = ' ';
+      }
+      size_t bl = strlen(base);
+      memcpy(loaded + loaded_len, base, bl);
+      loaded_len += bl;
+      loaded[loaded_len] = 0;
+    }
+  };
+  for (ssize_t n; (n = read(fd, buf, sizeof buf)) > 0;) {
+    for (ssize_t i = 0; i < n; ++i) {
+      if (buf[i] == '\n') {
+        process_line();
+        linelen = 0;
+      } else if (linelen + 1 < sizeof line) {
+        line[linelen++] = buf[i];
+      }
+    }
+  }
+  if (linelen > 0) process_line();
+  close(fd);
+
+  if (best_name[0]) {
+    logf("ikernel: crash backtrace matched tweak %s (frame %d)", best_name, best_idx);
+    proc::note_tweak_culprit(best_name, true);
+  } else if (loaded[0]) {
+    logf("ikernel: crash with loaded tweaks: %s", loaded);
+    proc::note_tweak_culprit(loaded, false);
+  }
+}
+
+}  // namespace
+
 void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
   auto& m = uc->uc_mcontext;
   if (sig == SIGTRAP || sig == SIGSEGV) kevent::dump_recent();
@@ -1161,6 +1286,7 @@ void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
          (unsigned long long)(i + 2 < 31 ? m.regs[i + 2] : 0), i + 3,
          (unsigned long long)(i + 3 < 31 ? m.regs[i + 3] : 0));
   log_guest_frames(m.regs[29]);
+  identify_tweak_culprit(m.pc, m.regs[30], m.regs[29]);
   log_crash_messages();
 }
 
@@ -1350,13 +1476,18 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
     else __atomic_fetch_or(&g_pending_guest_sigs, bit, __ATOMIC_RELEASE);
     return;
   }
-  // A write into memory that is being made shareable: it waited, and goes again.
-  if (sig == SIGSEGV && vm::write_held(reinterpret_cast<uint64_t>(si->si_addr))) return;
-  // Lazily realize a cross-task mach_vm_map / mach_vm_remap published into this task.
-  if (sig == SIGSEGV && memobj::on_remote_fault(reinterpret_cast<uint64_t>(si->si_addr))) return;
-  // A write into a write-protected CoW snapshot range: restore writability and retry.
-  if (sig == SIGSEGV &&
-      memobj::handle_write_fault(sig, si->si_code, pc, reinterpret_cast<uint64_t>(si->si_addr))) return;
+  if (sig == SIGSEGV) {
+    // Preserve host errno if a synchronous fault happens inside a kernel syscall helper.
+    const int saved_errno = errno;
+    const uint64_t faddr = reinterpret_cast<uint64_t>(si->si_addr);
+    // A write into memory that is being made shareable: it waited, and goes again.
+    // Lazily realize a cross-task mach_vm_map / mach_vm_remap published into this task.
+    // A write into a write-protected CoW snapshot range: restore writability and retry.
+    const bool handled = vm::write_held(faddr) || memobj::on_remote_fault(faddr) ||
+                         memobj::handle_write_fault(sig, si->si_code, pc, faddr);
+    errno = saved_errno;
+    if (handled) return;
+  }
   // A fault accessing a guest word in store32 or cas32 returns -1.
   if ((sig == SIGSEGV || sig == SIGBUS) &&
       pc >= reinterpret_cast<uint64_t>(idroid_guest_word_fault_lo) &&

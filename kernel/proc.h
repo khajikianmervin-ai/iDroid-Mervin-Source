@@ -37,6 +37,10 @@ void record_exec_image(const char* guest_path, char* canonical_out, size_t canon
 
 // The guest process is ending (exit or a fatal signal): release its kernel objects.
 void on_exit(int status);
+// Records a suspected culprit tweak .dylib from a SpringBoard crash backtrace (or loaded list)
+// so the safe-mode fallback notice can report which tweak to remove in Sileo.
+void note_tweak_culprit(const char* dylib_name, bool from_backtrace);
+
 // Does not return on a thread of a process that another of its threads is ending.
 void stay_if_ending();
 
@@ -95,6 +99,22 @@ bool is_protected_daemon(const char* path);
 // shed early under ZRAM swap pressure (12-35% MemAvailable) without disrupting interactive
 // extensions such as Share.appex or Folder.appex.
 bool is_early_shed_appex(const char* path);
+// When the guest sheds under host memory pressure, by how much memory the host has: below
+// each level of MemAvailable (a share of MemTotal) a wider set of processes is shed. Each is
+// floored at a size in bytes, so where memory is ample nothing changes, and on an 8 GB phone
+// (about 7.5 GB of MemTotal, 12% being under 0.9 GB) the guest starts giving memory back
+// while Android still has some. Interactive extensions keep their level whatever the host.
+struct ShedLevels {
+  long ondemand_pct;     // below it, idle on-demand extensions (widgets, posters) whatever
+                         // their number (12% where memory is ample, 1.2 GB at least)
+  long interactive_pct;  // below it, interactive extensions too (Share.appex, Folder.appex): 12%
+  long severe_pct;       // below it, WebKit helpers and non-core daemons (6%, 600 MB at least,
+                         // but always under interactive_pct: 11% at most)
+};
+ShedLevels shed_levels(long total_kb);
+// The tier a guest process at path is shed in with pct% of host memory available (0 first,
+// then 1), or -1 when it is not shed at that level.
+int shed_tier(const char* path, long pct, const ShedLevels& levels);
 // Whether tier-0 early-shed .appex extensions should be shed given /proc/meminfo counters
 // and the current live early-shed .appex count (accounts for Android ZRAM swap pressure).
 bool should_shed_tier0(long total_kb, long avail_kb, long swap_total_kb, long swap_free_kb,
@@ -176,6 +196,8 @@ bool assumed_identity();
 extern const char* g_guest_env[16];
 extern bool g_guest_env_all[16];
 extern int g_nguest_env;
+extern bool g_sileo_enabled;  // read-only boot decision for the installer
+extern bool g_tweaks_enabled;
 // --refresh HZ, as the variable Core Animation reads its display's beat from (null: none):
 // added to the environment of every program.
 extern const char* g_panel_env;
@@ -194,6 +216,8 @@ int32_t asid_of_pid(int32_t pid);
 // Whether a sandbox profile has been applied to a process (at spawn, or by itself).
 void set_sandboxed();
 bool sandboxed(int32_t pid);
+// Whether the managed opt-in ElleKit tweak injector was applied to this process by ikernel.
+bool tweak_injected(int32_t pid);
 // The sandbox data container path of a process (empty if uncontainerized).
 void set_container(int32_t pid, const char* path);
 bool container_of_pid(int32_t pid, char* out, size_t cap);

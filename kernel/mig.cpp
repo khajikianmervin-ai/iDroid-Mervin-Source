@@ -657,7 +657,9 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
   int32_t buf[128];
   // XNU osfmk/kern/ipc_tt.c & task.c: a restricted task_name port may only query basic
   // task_info flavors (not TASK_DYLD_INFO, special ports, VM ops, or task state changes).
-  if (kind == Kobj::kTaskName && rq.id != gen::MIG_task_info_from_user) {
+  // mach_port_extract_right on one is KERN_INVALID_TASK, below, as XNU answers.
+  if (kind == Kobj::kTaskName && rq.id != gen::MIG_task_info_from_user &&
+      rq.id != gen::MIG_mach_port_extract_right) {
     n = r.simple(KERN_INVALID_ARGUMENT);
     return 0;
   }
@@ -1359,8 +1361,17 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
     case gen::MIG_mach_port_extract_right: {
       // (name, msgt_name) -> the right, taken from the caller's space as a message would
       // (MOVE_RECEIVE, MAKE_SEND, COPY_SEND, ...) and handed back in the reply.
+      // Another task's: the right comes into this space first (Firefox's IPC broker takes its
+      // content processes' ports this way, ipc_channel_posix.cc BrokerExtractSendRight).
+      // A task name port's or a thread's: KERN_INVALID_TASK, as XNU's space conversion fails.
+      // This task's own: checked, then taken by the reply as it stands.
       uint32_t name = arg<uint32_t>(rq, 0), disp = arg<uint32_t>(rq, 4);
-      if (static_cast<int>(rq.kobj_data) != ipc::current_task()) { n = r.simple(KERN_INVALID_ARGUMENT); return 0; }
+      if (kind != Kobj::kTask) { n = r.simple(16 /*KERN_INVALID_TASK*/); return 0; }
+      if (int kr = ipc::port_extract_right(static_cast<int>(rq.kobj_data), rq.kobj_pid, name, disp,
+                                           &name, &disp)) {
+        n = r.simple(kr);
+        return 0;
+      }
       n = r.ports(&name, &disp, 1);
       return 0;
     }
@@ -1425,14 +1436,22 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       return 0;
     }
     case gen::MIG_mach_port_get_context_from_user: {
-      // (name) -> context (this task's own ports)
+      // (name) -> context (this task's own ports: another task's names are other ports here)
+      if (kind == Kobj::kTask && static_cast<int>(rq.kobj_data) != ipc::current_task()) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
       uint64_t ctx = 0;
       int kr = ipc::port_get_context(arg<uint32_t>(rq, 0), &ctx);
       n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, &ctx, 8);
       return 0;
     }
     case gen::MIG_mach_port_set_context: {
-      // (name: u32, context: u64 at offset 4 after NDR)
+      // (name: u32, context: u64 at offset 4 after NDR); this task's own ports, as above
+      if (kind == Kobj::kTask && static_cast<int>(rq.kobj_data) != ipc::current_task()) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
       n = r.simple(ipc::port_set_context(arg<uint32_t>(rq, 0), arg<uint64_t>(rq, 4)));
       return 0;
     }

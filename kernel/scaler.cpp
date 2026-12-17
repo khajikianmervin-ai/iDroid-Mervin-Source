@@ -362,6 +362,33 @@ struct PlaneCopy {
   int x0, x1, y0;  // its texels [x0, x1) of rows y0 + row
   Walk walk[2];    // in the source's planes (one for an RGB source)
   bool read[2];    // which source planes it reads
+
+  // Y'CbCr to RGB without a quarter turn (in particular, a detached video
+  // layer). Each source plane stays on one sample row across the output row.
+  // Choose the depth once, and keep the walks and layouts local to the loop.
+  template <bool ten>
+  void yuv_to_rgb(int first, int last) const {
+    const Plane luma = s->pl[0], chroma = s->pl[1], out = d->pl[0];
+    const Walk y = walk[0], uv = walk[1];
+    const Format dst = d->f;
+    const Csc matrix = *k;
+    static constexpr int at[2] = {0, 1};
+    for (int row = first; row < last; ++row) {
+      uint8_t* q = out.p + uint64_t(y0 + row) * out.stride + 4 * x0;
+      int64_t lx = y.x0 + y.dyx * row, cx = uv.x0 + uv.dyx * row;
+      const int32_t ly = int32_t(y.y0 + y.dyy * row), cy = int32_t(uv.y0 + uv.dyy * row);
+      for (int x = x0; x < x1; ++x, q += 4) {
+        uint32_t in[3];
+        sample(luma, int32_t(lx), ly, at, 1, ten, in);
+        sample(chroma, int32_t(cx), cy, at, 2, ten, in + 1);
+        lx += y.dxx, cx += uv.dxx;
+        q[dst.r] = code8(apply(matrix, 0, in));
+        q[dst.g] = code8(apply(matrix, 1, in));
+        q[dst.b] = code8(apply(matrix, 2, in));
+        q[dst.a] = 255;  // Y'CbCr is opaque, even when laid over another layer.
+      }
+    }
+  }
 };
 
 void copy_rows(void* ctx, int first, int last) {
@@ -369,6 +396,11 @@ void copy_rows(void* ctx, int first, int last) {
   const Image& s = *c.s;
   const Image& d = *c.d;
   const Csc& k = *c.k;
+  if (s.yuv() && !d.yuv() && !c.walk[0].dxy && !c.walk[1].dxy) {
+    if (s.ten()) c.yuv_to_rgb<true>(first, last);
+    else c.yuv_to_rgb<false>(first, last);
+    return;
+  }
   const Plane& out = d.pl[c.plane];
   static constexpr int kYuvAt[2] = {0, 1};
   const int rgb_at[4] = {s.f.r, s.f.g, s.f.b, s.f.a};
