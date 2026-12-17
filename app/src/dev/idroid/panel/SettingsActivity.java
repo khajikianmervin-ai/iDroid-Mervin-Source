@@ -1427,7 +1427,10 @@ public final class SettingsActivity extends Activity {
             ui.switchRow(cpu, getString(R.string.settings_cpu_rendering),
                     Device.current(this).words(getString(R.string.settings_cpu_rendering_detail)).toString(), true,
                     (button, checked) -> Gpu.chooseCpu(this, checked));
-            ui.footer(cpu, Device.current(this).words(getString(R.string.display_next_boot)));
+            // What it takes on an iPhone: 2x (Kernel.boot) and Reduce Transparency
+            // (Locales.reduceTransparency); the quality row above stays the GPU's.
+            ui.footer(cpu, Device.current(this) == Device.PHONE ? getString(R.string.settings_cpu_rendering_lighter)
+                    : Device.current(this).words(getString(R.string.display_next_boot)));
         }
         g = group(null);
         ui.switchRow(g, getString(R.string.settings_performance),

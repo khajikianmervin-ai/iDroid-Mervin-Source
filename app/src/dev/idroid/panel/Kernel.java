@@ -160,24 +160,20 @@ final class Kernel {
         boolean camera = device != Device.PHONE || !safe && panelPrefs.getBoolean(CameraLink.ENABLED, true);
         boolean sileoSetting = !safe && device == Device.PHONE
                 && panelPrefs.getBoolean(SileoBootstrap.ENABLED + device.model, false);
-        PhoneDisplay display = null;
+        PhoneDisplay display = null, lighter = null;
         String macPanelSpec = null;
         if (device == Device.PHONE) {
             android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);
             int quality = prefs.getInt(PhoneDisplay.SCALE, 3);
+            int points = prefs.getInt(PhoneDisplay.WIDTH, 390);
             try {
-                display = Device.phoneDisplay(c, prefs.getInt(PhoneDisplay.WIDTH, 390), quality).effective(extra);
+                display = Device.phoneDisplay(c, points, quality).effective(extra);
+                // Drawn on the CPU, every pixel is the processor's to draw and the link's to
+                // carry: the same layout at 2x has 4/9 of 3x's. --phone-display in
+                // ikernel.args still decides either.
+                lighter = Device.phoneDisplay(c, points, 2).effective(extra);
             } catch (IllegalArgumentException e) {
                 return launchFailed(c, boot, "Invalid phone display option", e);
-            }
-            // Use the resolved scale, including Battery Saver and command-line overrides.
-            // A pre-upgrade installation may have an untracked cache at either scale.
-            int scale = display == null ? 3 : display.scale;
-            int previous = prefs.getInt("boot-scale", 0);
-            if (previous != scale) {
-                if (PhoneDisplay.refreshScale(root, previous, scale))
-                    prefs.edit().putInt("boot-scale", scale).commit();
-                else Log.w(TAG, "could not refresh MobileGestalt scale");
             }
         } else if (device == Device.MAC) {
             int[] geom = Device.macPanelGeometry(c);
@@ -199,7 +195,7 @@ final class Kernel {
             prepThread.start();
             Runnable awaitPrep = () -> BootWait.joinUninterruptibly(prepThread);
             try {
-                gpu = Gpu.start(c, home, display, camera, awaitPrep);
+                gpu = Gpu.start(c, home, display, lighter, camera, awaitPrep);
             } finally {
                 awaitPrep.run();
             }
@@ -208,12 +204,7 @@ final class Kernel {
         boolean tweaks = sileo && panelPrefs.getBoolean(SileoBootstrap.TWEAKS_ENABLED + device.model, false);
         if (sileo && !extra.contains("--sileo")) cmd.add("--sileo");
         if (tweaks && !extra.contains("--tweaks")) cmd.add("--tweaks");
-        if (device == Device.PHONE) {
-            if (display != null && !extra.contains("--phone-display")) {
-                cmd.add("--phone-display");
-                cmd.add(display.spec());
-            }
-        } else if (device == Device.MAC) {
+        if (device == Device.MAC) {
             cmd.add("--panel");
             cmd.add(macPanelSpec);
             cmd.add("--touch-rotate");
@@ -231,9 +222,28 @@ final class Kernel {
             return State.FAILED;
         }
         cmd.addAll(gpu);
+        if (device == Device.PHONE) {
+            // The picture drawn on the CPU is the lighter one (Gpu.start gave a host for the
+            // wallpapers the same). Use the resolved scale, including Battery Saver and
+            // command-line overrides. A pre-upgrade installation may have an untracked cache
+            // at either scale.
+            if (cpuDisplay) display = lighter;
+            android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);
+            int scale = display == null ? 3 : display.scale;
+            int previous = prefs.getInt("boot-scale", 0);
+            if (previous != scale) {
+                if (PhoneDisplay.refreshScale(root, previous, scale))
+                    prefs.edit().putInt("boot-scale", scale).commit();
+                else Log.w(TAG, "could not refresh MobileGestalt scale");
+            }
+            if (display != null && !extra.contains("--phone-display")) {
+                cmd.add("--phone-display");
+                cmd.add(display.spec());
+            }
+        }
         if (cpuDisplay) {
-            // Drawn on the CPU there are no GPU options, --refresh included: Settings' refresh
-            // rate is passed here, so that it holds for either way of drawing.
+            // Drawn on the CPU there are no GPU options, --refresh included: at most ikernel's
+            // default 60, whatever the screen allows, or Settings' refresh rate where lower.
             int limited = Gpu.limitedRate(c);
             if (limited > 0) {
                 cmd.add("--refresh");
@@ -259,6 +269,7 @@ final class Kernel {
         int beforeExtra = cmd.size();
         cmd.addAll(extra);
         boolean requestsGpu = BootStats.requestsGpu(cmd);
+        if (device.ios()) Locales.reduceTransparency(c, root, cpuDisplay);
         if (program.isEmpty()) cmd.add("/sbin/launchd"); else cmd.addAll(program);
         File ended = new File(home, "ikernel.reboot");
         ended.delete();  // what an earlier system said as it ended

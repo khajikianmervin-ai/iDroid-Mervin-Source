@@ -16,7 +16,7 @@ import java.util.Locale;
 
 /**
  * This device's languages, region, clock format, appearance and text size, motion
- * and bold text settings for iOS, before
+ * and bold text settings for iOS, and Reduce Transparency where the CPU draws it, before
  * each boot: `fwprep locale` (tools/fwprep/locale.go) writes the ones Android has changed
  * since it last wrote them, so a choice made in iOS's own Settings stays until Android's
  * changes. Without it iOS runs on UTC, in US English.
@@ -74,10 +74,42 @@ final class Locales {
             cmd.add(night == Configuration.UI_MODE_NIGHT_YES ? "yes" : "no");
         }
         accessibility(host, cmd);
+        run(cmd, ProcessBuilder.Redirect.to(new File(root.getParentFile(), "fwprep-locale.log")));
+    }
+
+    /**
+     * iOS's Reduce Transparency where this boot draws on the CPU (`cpu`), undone back on the
+     * GPU: on the CPU each blur and glass material behind the Dock, folders, Control Center,
+     * notifications and the keyboard is drawn pixel by pixel. Not Android's setting, and known
+     * only once the GPU's host has started, after apply() ran beside it: `fwprep locale` again
+     * for it alone, only where its stamp says otherwise (as fwprep itself decides: a "no" is
+     * written only over a "yes" of this), so most boots start no process for it. Like the rest
+     * it can be turned off in iOS's Settings, and stays off.
+     */
+    static void reduceTransparency(Context c, File root, boolean cpu) {
+        File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
+        if (!fwprep.exists()) return;
+        String last = "";
+        try {
+            byte[] raw = java.nio.file.Files.readAllBytes(new File(root, "private/var/idroid/locale.json").toPath());
+            last = new org.json.JSONObject(new String(raw, java.nio.charset.StandardCharsets.UTF_8))
+                    .optString("reducetransparency", "");
+        } catch (IOException | org.json.JSONException e) {
+            // No stamp yet, or one fwprep will write again.
+        }
+        String want = cpu ? "yes" : "no";
+        if (want.equals(last) || !cpu && !"yes".equals(last)) return;
+        List<String> cmd = new ArrayList<>();
+        java.util.Collections.addAll(cmd, fwprep.getPath(), "locale", "-root", root.getPath(),
+                "-reducetransparency", want);
+        run(cmd, ProcessBuilder.Redirect.appendTo(new File(root.getParentFile(), "fwprep-locale.log")));
+    }
+
+    private static void run(List<String> cmd, ProcessBuilder.Redirect log) {
         try {
             Process p = new ProcessBuilder(cmd)
                     .redirectErrorStream(true)
-                    .redirectOutput(new File(root.getParentFile(), "fwprep-locale.log"))
+                    .redirectOutput(log)
                     .start();
             if (!BootWait.exited(p, 15)) p.destroy();
             else if (p.exitValue() != 0) Log.w(TAG, "fwprep locale failed (files/fwprep-locale.log)");

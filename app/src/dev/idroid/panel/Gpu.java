@@ -147,19 +147,21 @@ final class Gpu {
     /**
      * Starts the host and returns ikernel's options for a boot that draws with it; none
      * where there is no host to start. See attempts() for driver and compositor selection.
+     * `lighter`: the iPhone's picture where the CPU draws it (Probe.cpuRendering), the one a
+     * host for the wallpapers alone is told of.
      */
-    static List<String> start(Context c, File home, PhoneDisplay display, boolean enableCamera) {
-        return start(c, home, display, enableCamera, null);
+    static List<String> start(Context c, File home, PhoneDisplay display, PhoneDisplay lighter, boolean enableCamera) {
+        return start(c, home, display, lighter, enableCamera, null);
     }
 
     /**
-     * Same as {@link #start(Context, File, PhoneDisplay, boolean)}, running {@code beforeOptions}
+     * Same as {@link #start(Context, File, PhoneDisplay, PhoneDisplay, boolean)}, running {@code beforeOptions}
      * (if non-null) before selecting the panel mode when it comes from the guest identity file
      * (iPad), and otherwise after gpu-host is listening and before inspecting root state
      * (wallpaper cache and camera provider) so guest preparation can overlap Vulkan startup.
      */
-    static List<String> start(Context c, File home, PhoneDisplay display, boolean enableCamera,
-            Runnable beforeOptions) {
+    static List<String> start(Context c, File home, PhoneDisplay display, PhoneDisplay lighter,
+            boolean enableCamera, Runnable beforeOptions) {
         if (!supportsHost()) return Collections.emptyList();
         String libs = c.getApplicationInfo().nativeLibraryDir;
         File host = new File(libs, HOST);
@@ -193,14 +195,15 @@ final class Gpu {
                 // the driver's, so that they can change them. Production boots omit -v.
                 List<String> cmd = a.command(c, host);
                 cmd.addAll(hostFlags(home));
+                PhoneDisplay drawn = a.probe.cpuRendering() ? lighter : display;
                 // The pictures are the guest's panel (--mode): the app lays the panel out by
                 // them, and the identity says what the guest was told to draw. A watch's stay the
                 // iPhone's, as its case is sized from the watch's own (PanelView, WatchCase).
                 if (device == Device.MAC) {
                     int[] geom = Device.macPanelGeometry(c);
                     Collections.addAll(cmd, "--mode", geom[0] + "x" + geom[1]);
-                } else if (display != null) {
-                    Collections.addAll(cmd, "--mode", display.mode());
+                } else if (drawn != null) {
+                    Collections.addAll(cmd, "--mode", drawn.mode());
                 } else if (device != Device.WATCH) {
                     int[] panel = panel(home);
                     if (panel != null)
