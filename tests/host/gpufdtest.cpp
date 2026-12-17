@@ -681,11 +681,25 @@ int main() {
     guard_worker.join(); plain_worker.join(); disp_worker.join(); client_worker.join(); ram_worker.join();
     gpu::reset_on_exec();
     const bool drained = private_fds() == std::vector<int>{rfd} && is_priv_cloexec(rfd) && !has_low_fd(baseline);
+
+    // An in-flight surface_gone across reset_on_exec() must finish cleanly and close its socket on return.
+    state->in_gone.store(false, std::memory_order_release);
+    state->hold_gone.store(true, std::memory_order_release);
+    bool gone_ok = false;
+    std::thread gone_worker([&] { gone_ok = gpu::surface_gone(77); });
+    const bool reached_gone = wait_flag(state->in_gone);
+    auto during_gone = private_fds();
+    gpu::reset_on_exec();
+    state->hold_gone.store(false, std::memory_order_release);
+    gone_worker.join();
+    const bool gone_closed_after = reached_gone && gone_ok && during_gone.size() == 2 &&
+                                   private_fds() == std::vector<int>{rfd} && !has_low_fd(baseline);
+
     int rfd2 = -1; uint64_t rsz2 = 0;
     const bool works_after = gpu::surface_ram(&rfd2, &rsz2) && rfd2 == rfd && is_priv_cloexec(rfd2) &&
                              gpu::present_surface(6) && gpu::open(gpu::kBundleClient) == 0 &&
                              call_rgfx() == 0 && gpu::event_port_open() == 42 && !has_low_fd(baseline);
-    return drained && works_after &&
+    return drained && gone_closed_after && works_after &&
            guard_ops.load(std::memory_order_relaxed) >= 20 &&
            plain_ops.load(std::memory_order_relaxed) >= 5 &&
            disp_ops.load(std::memory_order_relaxed) >= 5 &&

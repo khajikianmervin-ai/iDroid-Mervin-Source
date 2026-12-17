@@ -1078,8 +1078,8 @@ void reset_on_exec() {
       }
       g_plain.clear();
     }
-    // In-flight plain calls still own their socket and close it on return.
-    for (int fd : g_plain_all) shutdown(fd, SHUT_RDWR);
+    // Let in-flight clientless calls (such as kSurfaceGone) finish; bumping the generation
+    // makes give_plain() close their sockets on return instead of pooling them.
     g_plain_generation++;
   }
   // Keep g_ram_fd open and tracked across in-place execve: it is the global surface RAM
