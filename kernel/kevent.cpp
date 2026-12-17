@@ -2065,10 +2065,7 @@ int fd_closed(int fd) {
   return 0;
 }
 
-void reset_after_fork(bool exec) {
-  new (&g_lock) Lock();
-  g_kev_wakes = nullptr;
-  g_busy_waiters = 0;
+static void reset_queues(bool exec) {
   for (auto& w : g_sock_connecting)
     if (w) w = 0;
   // Spawn file actions can replace inherited descriptors without fd_closed.
@@ -2085,7 +2082,12 @@ void reset_after_fork(bool exec) {
     if (g_knotes[i].used) {
       // A fork child inherited pointers owned by its parent. An exec
       // drops the calling process's own watches while retaining its PID.
-      if (exec && g_knotes[i].exit_watch) proc::unwatch_exit(g_knotes[i].exit_watch);
+      if (exec && g_knotes[i].exit_watch) {
+        proc::unwatch_exit(g_knotes[i].exit_watch);
+        g_knotes[i].exit_watch = nullptr;
+      }
+      if (exec && g_knotes[i].in_epoll)
+        epoll_ctl(g_epoll, EPOLL_CTL_DEL, static_cast<int>(g_knotes[i].kev.ident), nullptr);
       if (g_knotes[i].edge_fd >= 0) close(g_knotes[i].edge_fd);
       g_knotes[i] = {};
     }
@@ -2120,10 +2122,25 @@ void reset_after_fork(bool exec) {
     g_kq_end = 0;
   }
   g_workq_kq = -1;
+  g_wl_watch_armed = false;
+}
+
+void reset_after_fork() {
+  new (&g_lock) Lock();
+  g_kev_wakes = nullptr;
+  g_busy_waiters = 0;
+  reset_queues(false);
   if (g_epoll >= 0) close(g_epoll);
   g_epoll = -1;
   g_threads_started = false;
-  g_wl_watch_armed = false;
+}
+
+void reset_after_exec() {
+  // Host helpers survive exec. Keep their lock, threads and epoll instance.
+  // proc_main and EV_DELETE must finish accessing each watch before removal.
+  KevHold hold;
+  reset_queues(true);
+  kick_timers();
 }
 
 void wake_timers() { kick_timers(); }

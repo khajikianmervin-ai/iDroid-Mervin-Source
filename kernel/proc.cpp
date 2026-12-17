@@ -180,6 +180,7 @@ struct Table {
   Helper* helpers;
   bool subreaper;
   ExitWatch* watches;
+  shm::Lock cleanup_lock;
   Transfers transfers;
   shm::Lock lock;
   std::atomic<uint32_t> events;  // bumped on every exec, fork and exit (EVFILT_PROC)
@@ -243,9 +244,9 @@ int take_task(Proc& p) {
   return p.task;
 }
 
-// After collection only pid 1 walks the watch list and destroys IPC
-// resources. A disposable waiter cannot be killed midway through dropping
-// inherited rights, leaving a second owner to repeat those mutations.
+// Leave a durable record until both IPC and watch retirement complete.
+// The initial process handles teardown while alive. Standalone programs
+// can leave descendants behind when the initial process itself exits.
 void retire(Proc& p) {
   p.cleanup_pending = true;
   p.used = false;
@@ -253,8 +254,22 @@ void retire(Proc& p) {
 
 void finish_cleanup(int slot, int task, int32_t pid) {
   if (g_self != 0) {
-    shm::wake_all(&g->procs[0].child_events);
-    return;
+    shm::Hold h(g->lock);
+    Proc& initial = g->procs[0];
+    if (!initial.exited && self().parent_slot == 0 && ::getppid() != initial.host_pid)
+      initial.exited = true;  // reparented after an unreported host death
+    if (!initial.exited) {
+      shm::wake_all(&initial.child_events);
+      return;
+    }
+  }
+  // Serialize the handoff with in-flight cleanup and with other survivors.
+  // Never acquire this lock with the process table locked.
+  shm::Hold cleanup(g->cleanup_lock);
+  {
+    shm::Hold h(g->lock);
+    const Proc& p = g->procs[slot];
+    if (p.pid != pid || (p.task_gone && !p.cleanup_pending)) return;
   }
   ipc::task_destroy(task, pid);
   shm::Hold h(g->lock);
@@ -617,7 +632,7 @@ int wait_helper(int pid, int* status, bool nohang) {
 void unwatch_exit(ExitWatch* watch) {
   shm::Hold h(g->lock);
   for (auto** link = &g->watches; *link; link = &(*link)->next) {
-    if (*link != watch) continue;
+    if (*link != watch || (*link)->owner != self().pid) continue;
     *link = watch->next;
     shm::free(watch);
     return;
@@ -1104,13 +1119,30 @@ void on_exit(int status) {
       if (g_self == 0) {
         p.exited = true;
         task = take_task(p);
+        for (auto& survivor : g->procs)
+          if (survivor.used && !survivor.exited) shm::wake_all(&survivor.child_events);
       } else {
         // Leave IPC intact until the parent confirms host death. A SIGKILL
         // during teardown here could interrupt shared IPC mutations.
         wake_parent(p);
       }
     }
-    if (task >= 0) ipc::task_destroy(task, self().pid);
+    if (task >= 0) {
+      // Drain work already handed off before publishing the exit.
+      // New arrivals now perform their own serialized teardown.
+      for (int k = 1; k < kMaxProcs; ++k) {
+        int t, pid;
+        {
+          shm::Hold h(g->lock);
+          const Proc& child = g->procs[k];
+          if (!child.cleanup_pending && !(child.used && child.exited && !child.task_gone)) continue;
+          t = child.task;
+          pid = child.pid;
+        }
+        finish_cleanup(k, t, pid);
+      }
+      ipc::task_destroy(task, self().pid);
+    }
     uint32_t expected = 0;
     if (self().spawn_state.compare_exchange_strong(expected, 2, std::memory_order_release))
       shm::futex_wake_all(&self().spawn_state);
@@ -1430,7 +1462,7 @@ static bool poll_children(bool* exiting = nullptr) {
     for (int k = 1; k < kMaxProcs; ++k) {
       Proc& p = g->procs[k];
       if (p.cleanup_pending) {
-        if (g_self == 0) retired[nretired++] = {k, p.task, p.pid};
+        if (g_self == 0 || g->procs[0].exited) retired[nretired++] = {k, p.task, p.pid};
         continue;
       }
       if (!p.used) continue;
@@ -2157,7 +2189,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   stay_if_ending();
   threads::kill_others();
   threads::reset_after_fork();
-  kevent::reset_after_fork(/*exec=*/true);
+  kevent::reset_after_exec();
   gpu::reset_after_fork();
   iosurface::reset_after_fork();
   iokit::reset_after_fork();

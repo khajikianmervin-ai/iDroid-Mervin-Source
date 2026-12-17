@@ -6,6 +6,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <sys/file.h>
+#include <thread>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -146,7 +147,7 @@ Child reserve_child(bool pending, int parent_slot = 0) {
   return c;
 }
 Child child(bool pending, bool report_before_gate, int report = 17 << 8, int code = 17) {
-  Child c = reserve_child(pending);
+  Child c = reserve_child(pending, p::g_self);
   int ready[2], go[2];
   check(pipe(ready) == 0 && pipe(go) == 0, "pipes");
   c.host = ::fork();
@@ -389,19 +390,36 @@ void exit_knote() {
           out.data == 6, "actual NOTE_EXITSTATUS after collection");
     check(!p::g->watches, "one-shot watch released");
   }
-  // Reset in a single-threaded copy, as exec does after ending the other
-  // threads. The fork reset must leave a parent's handle alone.
+  // A fork reset must leave the parent's handle alone. Exec uses the
+  // original lock while the process watcher and a deleter are live.
   Event watch{1, -5, 0x41, 0x84000000u}, out{};
   idroid::trap::Ctx ctx{};
   uint64_t args[] = {queue.v0, reinterpret_cast<uint64_t>(&watch), 1,
                      reinterpret_cast<uint64_t>(&out), 1, 0, 0, 0};
   check(!k::kevent(ctx, 369, args).err && p::g->watches, "watch before reset");
-  for (bool exec : {false, true}) {
-    pid_t copy = ::fork();
-    check(copy >= 0, "reset test fork");
-    if (!copy) { k::reset_after_fork(exec); _exit(0); }
-    int st;
-    check(waitpid(copy, &st, 0) == copy && !st && (p::g->watches == nullptr) == exec, "watch ownership on reset");
+  pid_t copy = ::fork();
+  check(copy >= 0, "reset test fork");
+  if (!copy) { k::reset_after_fork(); _exit(0); }
+  int st;
+  check(waitpid(copy, &st, 0) == copy && !st && p::g->watches, "fork retained parent watch");
+  k::reset_after_exec();
+  check(!p::g->watches, "exec removed the old image's watch");
+  for (int i = 0; i < 16; ++i) {
+    queue = k::kqueue_create();
+    args[0] = queue.v0;
+    watch.flags = 0x41;
+    check(!queue.err && !k::kevent(ctx, 369, args).err && p::g->watches, "re-register after exec");
+    std::atomic<bool> go{false};
+    watch.flags = 0x42;  // EV_DELETE | EV_RECEIPT
+    std::thread deleter([&] {
+      while (!go.load(std::memory_order_acquire)) sched_yield();
+      k::kevent(ctx, 369, args);  // may already be closed
+    });
+    go.store(true, std::memory_order_release);
+    shm::wake_all(&p::g->events);
+    k::reset_after_exec();
+    deleter.join();
+    check(!p::g->watches, "exec racing delete releases the watch once");
   }
   puts("ok real NOTE_EXITSTATUS and watch ownership on fork and exec");
 }
@@ -459,6 +477,30 @@ void initial_exit() {
       while (getppid() == p::g->procs[0].host_pid) usleep(1000);
       check(p::g->procs[0].exited && !ipc::port_type(name, &type) && (type & ipc::TYPE_DEAD_NAME),
             "dead initial task port in surviving child");
+      alarm(8);
+      uint32_t right = ipc::port_allocate(1);
+      check(right && !ipc::port_insert_right(right, right, 20) &&
+            !ipc::special_port_set(c.task, 4, right) && !ipc::registered_set(c.task, 0, right),
+            "survivor special and registered ports");
+      retained_port = ipc::entry(right)->port;
+      baseline_refs = ipc::g->ports[retained_port].srights;
+      int previous = -1;
+      for (int i = 0; i < 3; ++i) {
+        Child next = child(false, false);
+        if (previous >= 0) check(previous == next.slot, "survivor reuses released slot");
+        previous = next.slot;
+        refs(baseline_refs + 2);
+        uint32_t port = ipc::task_port_name(next.task, next.pid);
+        byte(next.go, true); close(next.go);
+        int status;
+        check(!wait_guest(next.pid, 0, &status).err && status == (17 << 8), "survivor waits for child");
+        const auto& slot = p::g->procs[next.slot];
+        check(!slot.used && !slot.cleanup_pending && ipc::pid_of_task(next.task) == -1,
+              "survivor released slot and task");
+        check(port && !ipc::port_type(port, &type) && (type & ipc::TYPE_DEAD_NAME),
+              "survivor saw child's dead task port");
+        refs(baseline_refs);
+      }
       _exit(0);
     }
     close(ready[1]);
