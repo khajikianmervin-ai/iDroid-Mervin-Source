@@ -1,0 +1,8 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="mac_features_heading">macOS features</string>
+    <string name="mac_feature_software_update">Software Update</string>
+    <string name="mac_feature_software_update_on">Keeps the update daemons available so xcode-select --install can install Command Line Tools and softwareupdate can list updates</string>
+    <string name="mac_feature_software_update_off">Off: the update daemons are pruned to save memory and boot time; xcode-select --install and softwareupdate do not work</string>
+    <string name="mac_features_footer">Changes take effect the next time macOS starts.</string>
+</resources>

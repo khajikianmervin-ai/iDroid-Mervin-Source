@@ -1243,6 +1243,19 @@ public final class SettingsActivity extends Activity {
                         button.post(this::render);
                     });
         }
+        if (current == Device.MAC) {
+            LinearLayout macGroup = group(getString(R.string.mac_features_heading));
+            android.content.SharedPreferences macPrefs = getSharedPreferences(MacFeatures.PREFS, MODE_PRIVATE);
+            boolean updateOn = macPrefs.getBoolean(MacFeatures.SOFTWARE_UPDATE, true);
+            ui.switchRow(macGroup, getString(R.string.mac_feature_software_update),
+                    getString(updateOn ? R.string.mac_feature_software_update_on
+                            : R.string.mac_feature_software_update_off),
+                    updateOn, (button, checked) -> {
+                        macPrefs.edit().putBoolean(MacFeatures.SOFTWARE_UPDATE, checked).apply();
+                        button.post(this::render);
+                    });
+            ui.footer(macGroup, getString(R.string.mac_features_footer));
+        }
         g = group(getString(R.string.settings_advanced));
         String customSerial = Kernel.serial(this);
         String serialDetail = customSerial != null

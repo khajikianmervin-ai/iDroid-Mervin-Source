@@ -904,7 +904,7 @@ func TestCachePatchesAreRefreshedOnce(t *testing.T) {
 			}
 		}
 		for i := 0; i < 2; i++ {
-			if err := refreshMacCachePatches(root); err != nil {
+			if err := refreshMacCachePatches(root, nil); err != nil {
 				t.Fatalf("macOS cache=%v: %v", hasCache, err)
 			}
 		}
@@ -1646,7 +1646,7 @@ func TestPrepareMacOSDataUmaskAndLaunchAgents(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := repairMacOSData(root); err != nil {
+	if err := repairMacOSData(root, nil); err != nil {
 		t.Fatalf("repairMacOSData: %v", err)
 	}
 	rawGP, err := os.ReadFile(gpPath)
@@ -2034,7 +2034,7 @@ func TestRefreshMacLaunchdRestoresChronodFromOrig(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := refreshMacLaunchd(root); err != nil {
+	if err := refreshMacLaunchd(root, nil); err != nil {
 		t.Fatalf("refreshMacLaunchd: %v", err)
 	}
 	if b, err := os.ReadFile(filepath.Join(root, "System/Library/xpc/.launchd.pruned")); err != nil ||
@@ -2067,6 +2067,160 @@ func TestRefreshMacLaunchdRestoresChronodFromOrig(t *testing.T) {
 	}
 	if services, _ := job["MachServices"].(map[string]any); services == nil {
 		t.Fatal("chronod lost its MachServices")
+	}
+}
+
+// macOS features turned off in iDroid Settings are pruned from the cache and job directories
+// like the disabled lists; turning one off marks the prune stamp so the next boot re-prunes.
+func TestMacSoftwareUpdateFeature(t *testing.T) {
+	root := t.TempDir()
+	for _, rel := range []string{
+		"System/Library/CoreServices",
+		"System/Library/xpc",
+		"System/Library/LaunchDaemons",
+		"System/Library/LaunchDaemons.orig",
+		"System/Library/LaunchAgents",
+		"System/Library/LaunchAgents.orig",
+	} {
+		if err := os.MkdirAll(filepath.Join(root, rel), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sysVer, err := plist.Marshal(map[string]any{"ProductName": "macOS"}, plist.XMLFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "System/Library/CoreServices/SystemVersion.plist"), sysVer, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	const updated = "com.apple.softwareupdated"
+	const assetd = "com.apple.mobileassetd"
+	const notify = "com.apple.SoftwareUpdateNotificationManager"
+	const flight = "com.apple.airportd"
+	jobFor := func(label string) map[string]any {
+		return map[string]any{
+			"Label": label, "RunAtLoad": true, "KeepAlive": true,
+			"LaunchEvents": map[string]any{"com.apple.notifyd.matching": map[string]any{}},
+			"MachServices": map[string]any{label: true},
+		}
+	}
+	orig := map[string]any{"LaunchDaemons": map[string]any{}}
+	lds := orig["LaunchDaemons"].(map[string]any)
+	for _, label := range []string{updated, assetd, flight} {
+		key := "/System/Library/LaunchDaemons/" + label + ".plist"
+		lds[key] = jobFor(label)
+		b, err := plist.Marshal(jobFor(label), plist.XMLFormat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "System/Library/LaunchDaemons.orig/"+label+".plist"), b, 0o444); err != nil {
+			t.Fatal(err)
+		}
+	}
+	agentKey := "/System/Library/LaunchAgents/" + notify + ".plist"
+	lds[agentKey] = jobFor(notify)
+	agentBytes, err := plist.Marshal(jobFor(notify), plist.XMLFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "System/Library/LaunchAgents.orig/"+notify+".plist"), agentBytes, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePlist(filepath.Join(root, "System/Library/xpc/launchd.plist.orig"), orig); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePlist(filepath.Join(root, "System/Library/xpc/launchd.plist"),
+		map[string]any{"LaunchDaemons": map[string]any{}}); err != nil {
+		t.Fatal(err)
+	}
+
+	readJobs := func() map[string]any {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(root, "System/Library/xpc/launchd.plist"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc map[string]any
+		if _, err := plist.Unmarshal(raw, &doc); err != nil {
+			t.Fatal(err)
+		}
+		return doc["LaunchDaemons"].(map[string]any)
+	}
+	checkPresent := func(present bool) {
+		t.Helper()
+		jobs := readJobs()
+		for _, label := range []string{updated, assetd, notify} {
+			key := "/System/Library/LaunchDaemons/" + label + ".plist"
+			if label == notify {
+				key = "/System/Library/LaunchAgents/" + label + ".plist"
+			}
+			job, ok := jobs[key].(map[string]any)
+			if present != ok {
+				t.Errorf("%s in cache = %t, want %t", label, ok, present)
+			}
+			if present && ok {
+				if job["MachServices"] == nil {
+					t.Errorf("%s lost its Mach services", label)
+				}
+				for _, k := range []string{"RunAtLoad", "KeepAlive", "LaunchEvents"} {
+					if _, on := job[k]; on {
+						t.Errorf("%s keeps %s when kept on demand", label, k)
+					}
+				}
+			}
+		}
+		flightKey := "/System/Library/LaunchDaemons/" + flight + ".plist"
+		airport, ok := jobs[flightKey].(map[string]any)
+		if !ok {
+			t.Error("airportd missing from the cache")
+		} else {
+			if airport["MachServices"] == nil {
+				t.Error("airportd lost its Mach services when kept on demand")
+			}
+			for _, k := range []string{"RunAtLoad", "KeepAlive", "LaunchEvents"} {
+				if _, on := airport[k]; on {
+					t.Errorf("airportd keeps %s when kept on demand", k)
+				}
+			}
+		}
+		if _, err := os.Stat(filepath.Join(root, "System/Library/LaunchDaemons/"+flight+".plist")); err != nil {
+			t.Errorf("airportd file missing: %v", err)
+		}
+		for _, rel := range []string{
+			"System/Library/LaunchDaemons/" + updated + ".plist",
+			"System/Library/LaunchDaemons/" + assetd + ".plist",
+			"System/Library/LaunchAgents/" + notify + ".plist",
+		} {
+			_, err := os.Stat(filepath.Join(root, rel))
+			if present != (err == nil) {
+				t.Errorf("%s present = %t, want %t", rel, err == nil, present)
+			}
+		}
+	}
+
+	if err := jobCmd([]string{"-root", root}); err != nil {
+		t.Fatalf("jobCmd default: %v", err)
+	}
+	checkPresent(true)
+	stampPath := filepath.Join(root, "System/Library/xpc/.launchd.pruned")
+	if b, err := os.ReadFile(stampPath); err != nil || string(b) != macLaunchdPruneVersion {
+		t.Fatalf("default stamp = %q (%v), want %q", b, err, macLaunchdPruneVersion)
+	}
+
+	if err := jobCmd([]string{"-root", root, "-mac-feature-off", "software-update"}); err != nil {
+		t.Fatalf("jobCmd feature off: %v", err)
+	}
+	checkPresent(false)
+	if b, err := os.ReadFile(stampPath); err != nil || string(b) == macLaunchdPruneVersion {
+		t.Fatalf("feature-off stamp = %q (%v), must differ from %q", b, err, macLaunchdPruneVersion)
+	}
+
+	if err := jobCmd([]string{"-root", root}); err != nil {
+		t.Fatalf("jobCmd feature back on: %v", err)
+	}
+	checkPresent(true)
+	if b, err := os.ReadFile(stampPath); err != nil || string(b) != macLaunchdPruneVersion {
+		t.Fatalf("restored stamp = %q (%v), want %q", b, err, macLaunchdPruneVersion)
 	}
 }
 
@@ -3159,7 +3313,7 @@ func TestPruneMacSystemLibraryTreeState(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := applyMacLaunchdPruning(root); err != nil {
+	if err := applyMacLaunchdPruning(root, nil); err != nil {
 		t.Fatalf("applyMacLaunchdPruning: %v", err)
 	}
 	raw, err := os.ReadFile(cache)

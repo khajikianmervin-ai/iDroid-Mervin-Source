@@ -1465,7 +1465,7 @@ func imageAddresses(main string, names []string) ([]uint64, error) {
 
 const macCachePatchVersion = "mac-4\n" // mac-1: libmalloc fallback; mac-2: .resolve/33, umask perms, 8-bit FB, LaunchAgents prune; mac-3: HW cursor (CAUseSWCursor=false); mac-4: admin group darwin
 
-func refreshMacCachePatches(root string) error {
+func refreshMacCachePatches(root string, off macFeatureOff) error {
 	if !isMac(root) {
 		return nil
 	}
@@ -1490,7 +1490,7 @@ func refreshMacCachePatches(root string) error {
 	if err := patchCache(dir); err != nil {
 		return err
 	}
-	if err := repairMacOSData(root); err != nil {
+	if err := repairMacOSData(root, off); err != nil {
 		return err
 	}
 	if err := os.MkdirAll(filepath.Dir(stamp), 0o755); err != nil {

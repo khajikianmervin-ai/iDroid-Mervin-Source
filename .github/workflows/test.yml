@@ -182,6 +182,7 @@ jobs:
             tests/host/SileoBootstrapTest.java \
             app/src/dev/idroid/panel/PosterCache.java tests/android/PosterCacheTest.java \
             app/src/dev/idroid/panel/MacDesktop.java tests/android/MacDesktopTest.java \
+            app/src/dev/idroid/panel/MacFeatures.java tests/android/MacFeaturesTest.java \
             app/src/dev/idroid/panel/ScrollPacing.java tests/android/ScrollPacingTest.java \
             app/src/dev/idroid/panel/MacKeyMap.java tests/android/MacKeyMapTest.java \
             tests/host/MacKeyMapCharTest.java \
@@ -212,7 +213,7 @@ jobs:
             app/src/dev/idroid/panel/UpdateSite.java app/src/dev/idroid/panel/UpdateFeed.java \
             tests/android/UpdateSiteTest.java tests/android/UpdateFeedTest.java \
             app/src/dev/idroid/panel/NetworkSummary.java tests/host/NetworkSummaryTest.java
-          for cls in SileoBootstrapTest PhoneDisplayTest PosterCacheTest MacDesktopTest ScrollPacingTest MacKeyMapTest \
+          for cls in SileoBootstrapTest PhoneDisplayTest PosterCacheTest MacDesktopTest MacFeaturesTest ScrollPacingTest MacKeyMapTest \
                      ExternalTrackpadTest AvcProtocolTest TorchLinkTest FirmwareChunkLogTest \
                      FirmwareConnectionsTest IpaSpaceTest IpaPayloadTest \
                      InstallJobsTest MotionAxesTest BundleAssetsTest FirmwareRangeTest PanelOutboxTest VolumeKeysTest \

@@ -13,7 +13,7 @@ Add a row to the page it belongs to, beside its peers.
 
 | Page | Examples | When to show it |
 | --- | --- | --- |
-| Device (`device`) | Switch system, safe mode, watch charger, serial number, download connections, Sileo, delete a system | All devices. Safe mode and Sileo only on iPhone, charger only on Watch |
+| Device (`device`) | Switch system, safe mode, watch charger, serial number, download connections, Sileo, macOS features, delete a system | All devices. Safe mode and Sileo only on iPhone, charger only on Watch, macOS features only on Mac |
 | Display and graphics (`display`) | Interface size, rendering quality, cutout, brightness, refresh rate, performance overlay, advanced graphics | All devices. Size, quality and cutout only on iPhone. Driver choices only in builds carrying Turnip |
 | Navigation and input (`controls`) | Quick actions, floating button, picture in picture, Android bars, iPad zoom, Mac touch input | iPhone, iPad and Mac. Check PiP support and the Android version for the respective controls |
 | Apps and files (`apps`) | Install an IPA, install history, iDroid Assistant, clipboard, shared Android folder | iPhone and iPad. Clipboard only on iPhone |

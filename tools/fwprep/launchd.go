@@ -840,6 +840,8 @@ func jobCmd(args []string) error {
 	fl := flag.NewFlagSet("job", flag.ExitOnError)
 	root := fl.String("root", "", "the root")
 	packages := fl.Bool("packages", false, "register the launch daemons of the rootless bootstrap's packages")
+	var featureOff macFeatureOffFlag
+	fl.Var(&featureOff, "mac-feature-off", "turn off a macOS feature from iDroid Settings (repeatable)")
 	fl.Parse(args)
 	if *root == "" || fl.NArg() != 0 {
 		usage()
@@ -849,10 +851,11 @@ func jobCmd(args []string) error {
 	// job (after cache repairs, which may re-prune launchd from .orig), and the login
 	// background and password hint for older roots.
 	if isMac(*root) {
-		if err := refreshMacLaunchd(*root); err != nil {
+		off := featureOff.off
+		if err := refreshMacLaunchd(*root, off); err != nil {
 			return err
 		}
-		if err := refreshMacCachePatches(*root); err != nil {
+		if err := refreshMacCachePatches(*root, off); err != nil {
 			return err
 		}
 		if err := ensureMacDNSJob(*root); err != nil {
