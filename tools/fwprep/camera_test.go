@@ -246,7 +246,9 @@ func TestCameraPadProfile(t *testing.T) {
 	if err := os.WriteFile(module, []byte("provider"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(caps, []byte(`{"Back Camera":{"width":4096,"height":3072},"Front Camera":{"width":3840,"height":2160}}`), 0644); err != nil {
+	// A telephoto-equipped host must not break the iPad path: no D27 sensor files
+	// exist here, and no telephoto device belongs in the J310 profile.
+	if err := os.WriteFile(caps, []byte(`{"Back Camera":{"width":4096,"height":3072},"Front Camera":{"width":3840,"height":2160},"Back Telephoto Camera":{"width":4096,"height":3072,"DisplayZoom":3.2}}`), 0644); err != nil {
 		t.Fatal(err)
 	}
 	for boot := 0; boot < 2; boot++ {
@@ -276,5 +278,79 @@ func TestCameraPadProfile(t *testing.T) {
 		if got := strings.Join(found, ","); got != "Back Camera=5,Front Camera=7" {
 			t.Fatalf("boot %d: devices %s", boot, got)
 		}
+	}
+}
+
+// Video formats follow the continuous stream's size: a legacy inventory (still size only)
+// is capped at 720p, and only a 4K continuous stream advertises UHD30.
+func TestCameraVideoFormatsFromContinuousSize(t *testing.T) {
+	device := map[string]any{"uniqueName": "Back Camera", "MultiStream": map[string]any{
+		"AVCaptureSessionPresets": map[string]any{"Common": map[string]any{}, "Photo": map[string]any{}, "High": map[string]any{}}}}
+	formatsFor := func(lens cameraLens) map[string]any {
+		b, err := plist.Marshal(map[string]any{"AVCaptureDevices": []any{device}}, plist.BinaryFormat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := configureCameraProfile(b, map[string]cameraLens{"Back Camera": lens})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got struct{ AVCaptureDevices []map[string]any }
+		if _, err := plist.Unmarshal(out, &got); err != nil {
+			t.Fatal(err)
+		}
+		return got.AVCaptureDevices[0]["MultiStream"].(map[string]any)["AVCaptureDeviceFormats"].(map[string]any)
+	}
+	legacy := formatsFor(cameraLens{Width: 4096, Height: 3072})
+	if _, ok := legacy["UHD30"]; ok {
+		t.Error("a legacy 12 MP inventory advertises UHD30")
+	}
+	if _, ok := legacy["1080p30"]; ok {
+		t.Error("a legacy inventory without continuous dimensions advertises 1080p30")
+	}
+	if _, ok := legacy["720p30"]; !ok {
+		t.Error("the legacy inventory lost the conservative 720p30")
+	}
+	uhd := formatsFor(cameraLens{Width: 4096, Height: 3072, VideoWidth: 3840, VideoHeight: 2160})
+	if _, ok := uhd["UHD30"]; !ok {
+		t.Error("a 4K continuous stream does not advertise UHD30")
+	}
+	small := formatsFor(cameraLens{Width: 4096, Height: 3072, VideoWidth: 640, VideoHeight: 480})
+	if _, ok := small["720p30"]; ok {
+		t.Error("a 640x480 continuous stream advertises 720p30")
+	}
+	if v, ok := small["Video"]; !ok {
+		t.Error("a small continuous stream has no video format of its own")
+	} else if dims := v.(map[string]any); fmt.Sprint(dims["Width"]) != "640" || fmt.Sprint(dims["Height"]) != "480" {
+		t.Errorf("the small stream's format is %vx%v, want 640x480", dims["Width"], dims["Height"])
+	}
+
+	// The bridge captures at 30 fps: a 60 fps preset is left out of the menu entirely.
+	sixtyPresets := func(lens cameraLens) map[string]any {
+		b, err := plist.Marshal(map[string]any{"AVCaptureDevices": []any{map[string]any{
+			"uniqueName": "Back Camera",
+			"MultiStream": map[string]any{"AVCaptureSessionPresets": map[string]any{
+				"Common": map[string]any{}, "Photo": map[string]any{},
+				"High": map[string]any{}, "High60": map[string]any{}}}}},
+		}, plist.BinaryFormat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := configureCameraProfile(b, map[string]cameraLens{"Back Camera": lens})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got struct{ AVCaptureDevices []map[string]any }
+		if _, err := plist.Unmarshal(out, &got); err != nil {
+			t.Fatal(err)
+		}
+		return got.AVCaptureDevices[0]["MultiStream"].(map[string]any)["AVCaptureSessionPresets"].(map[string]any)
+	}
+	noSixty := sixtyPresets(cameraLens{Width: 1920, Height: 1080, VideoWidth: 1920, VideoHeight: 1080})
+	if _, ok := noSixty["High60"]; ok {
+		t.Error("a 60 fps preset survived into the profile")
+	}
+	if _, ok := noSixty["High"]; !ok {
+		t.Error("the 30 fps High preset was lost with the 60 fps one")
 	}
 }

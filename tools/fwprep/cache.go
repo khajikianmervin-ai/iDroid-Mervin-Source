@@ -7,9 +7,11 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,6 +19,7 @@ import (
 	"runtime"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -52,10 +55,14 @@ type codePatch struct {
 	cpuApp      bool   // gate on the app's Metal device, not the window server's
 	phone       bool   // only on the known phone cache, plus the known pad if alsoPad
 	alsoPad     bool   // the same target verified in padCacheUUID
+	camera      bool   // generated from the camera inventory: transitions are kept in its state file
+	unpatch     bool   // restore the firmware's own words (an override the inventory no longer has)
 	addr        uint64
 	expect      []uint32
 	words       []uint32
-	sum         string // the SHA-256, in hex, of the bytes that words replaces
+	previous    []uint32 // an earlier generated form, accepted instead of the sum's original bytes
+	original    []uint32 // the firmware's own words, proven by the GPU restore file (legacy roots)
+	sum         string   // the SHA-256, in hex, of the bytes that words replaces
 }
 
 func branch(from, to uint64) uint32 { return 0x14000000 | uint32(((to-from)>>2)&0x3FFFFFF) }
@@ -213,6 +220,276 @@ var codePatches = []codePatch{
 		words: []uint32{0xD00DE828, 0xF9468500}},
 	{addr: layeredIconPC, phone: true, sum: "cbd3a71db7e0779fa7444a14bd29b2471c807d579adf0220b5f9013ff69ca85d",
 		words: layeredIconCache()},
+}
+
+// CameraUI's lens capability getters are patched from the phone's camera inventory
+// (camera-capabilities.json beside the root, written by CameraLink.capabilities): the display
+// zoom factors follow the phone's lenses, and the telephoto/triple camera patches are made
+// only where the phone has that lens.
+type cameraPatchParams struct {
+	present      bool // an inventory exists (even a wide-only one: the video-menu patch applies)
+	ultra        bool
+	ultraDisplay float64
+	tele         bool
+	teleDisplay  float64
+}
+
+// activeCameraPatchParams is the inventory the next selectCodePatches uses.
+var activeCameraPatchParams cameraPatchParams
+
+// cameraPatchSignature is the inventory's part of the cache-patch version stamp; empty where
+// there is no inventory. Presence alone changes the selection (the 720p30 menu fix applies
+// to a wide-only phone too), so a wide-only inventory stamps as well.
+func cameraPatchSignature(p cameraPatchParams) string {
+	if !p.present {
+		return ""
+	}
+	s := "|camera"
+	if p.ultra {
+		s += fmt.Sprintf("|u%g", p.ultraDisplay)
+	}
+	if p.tele {
+		s += fmt.Sprintf("|t%g", p.teleDisplay)
+	}
+	return s
+}
+
+// readCameraPatchParams reads the display zoom factors CameraLink put in the inventory
+// (DisplayZoom: the ultra wide's ratio and the telephoto's shown step relative to the wide
+// camera). No inventory: no camera patches.
+func readCameraPatchParams(root string) cameraPatchParams {
+	return parseCameraInventory(filepath.Join(filepath.Dir(root), "camera-capabilities.json"))
+}
+
+func parseCameraInventory(path string) cameraPatchParams {
+	var p cameraPatchParams
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return p
+	}
+	var lenses map[string]struct {
+		DisplayZoom *float64 `json:"DisplayZoom"`
+	}
+	if err := json.Unmarshal(data, &lenses); err != nil {
+		return p
+	}
+	p.present = true
+	if l, ok := lenses["Back Ultra Wide Camera"]; ok && l.DisplayZoom != nil && *l.DisplayZoom > 0 {
+		p.ultra, p.ultraDisplay = true, *l.DisplayZoom
+	}
+	if l, ok := lenses["Back Telephoto Camera"]; ok && l.DisplayZoom != nil && *l.DisplayZoom > 0 {
+		p.tele, p.teleDisplay = true, *l.DisplayZoom
+	}
+	return p
+}
+
+// cameraInventoryOverride is cacheCmd's -camera-inventory file: the inventory of a
+// standalone cache directory that belongs to no prepared root.
+var cameraInventoryOverride string
+
+// cameraPatchParamsForCacheDir resolves the inventory for every layout the cache patches
+// are applied in: a prepared root's System cache, plain or Cryptex (the inventory lives
+// beside the root), and a standalone directory (the explicit override, or the file in or
+// beside the cache directory). Every patching path uses this one resolution, so the
+// patches applied always match the inventory refreshCachePatches stamps for.
+func cameraPatchParamsForCacheDir(dir string) cameraPatchParams {
+	if cameraInventoryOverride != "" {
+		return parseCameraInventory(cameraInventoryOverride)
+	}
+	const cacheSuffix = "/System/Library/Caches/com.apple.dyld"
+	const cryptexSuffix = "/private/preboot/Cryptexes/OS"
+	if d := filepath.ToSlash(dir); strings.HasSuffix(d, cacheSuffix) {
+		root := strings.TrimSuffix(d, cacheSuffix)
+		root = strings.TrimSuffix(root, cryptexSuffix)
+		return readCameraPatchParams(root)
+	}
+	for _, p := range []string{filepath.Join(dir, "camera-capabilities.json"),
+		filepath.Join(filepath.Dir(dir), "camera-capabilities.json")} {
+		if _, err := os.Stat(p); err == nil {
+			return parseCameraInventory(p)
+		}
+	}
+	return cameraPatchParams{}
+}
+
+// cameraPatchState is what a generated CameraUI patch replaced and what it became: an
+// inventory change or removal moves between the two without needing the firmware again.
+type cameraPatchState struct {
+	Orig []uint32 `json:"orig"`
+	Curr []uint32 `json:"curr"`
+}
+
+// cameraWritten is the pre-patch content of this patchCache run's camera patches.
+var cameraWritten = map[uint64][]uint32{}
+
+// cameraPatchesSkipped is set when a generated CameraUI set could not be verified: the
+// transition is not complete, so no state is recorded and no stamp is written for it.
+var cameraPatchesSkipped bool
+
+const cameraPatchStateFile = "idroid-camera-patches.json"
+
+func readCameraPatchState(dir string) (string, map[uint64]cameraPatchState) {
+	state := map[uint64]cameraPatchState{}
+	data, err := os.ReadFile(filepath.Join(dir, cameraPatchStateFile))
+	if err != nil {
+		return "", state
+	}
+	var envelope struct {
+		UUID    string                      `json:"uuid"`
+		Patches map[string]cameraPatchState `json:"patches"`
+	}
+	if err := json.Unmarshal(data, &envelope); err != nil {
+		return "", state
+	}
+	for k, v := range envelope.Patches {
+		if addr, err := strconv.ParseUint(k, 16, 64); err == nil {
+			state[addr] = v
+		}
+	}
+	return envelope.UUID, state
+}
+
+func writeCameraPatchState(dir string, state map[uint64]cameraPatchState) error {
+	path := filepath.Join(dir, cameraPatchStateFile)
+	if len(state) == 0 {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return nil
+	}
+	raw := map[string]cameraPatchState{}
+	for addr, st := range state {
+		raw[fmt.Sprintf("%x", addr)] = st
+	}
+	data, err := json.Marshal(map[string]any{"uuid": activeCacheUUID, "patches": raw})
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(path, data)
+}
+
+// cameraCapabilityPatches returns the CameraUI patches for a phone with those lenses.
+// CAMCaptureCapabilities fills the camera app's lens support and display zoom factors from
+// the model's hardware capabilities (the dual-camera iPhone14,7 profile reports no
+// telephoto), so the Camera app never offers a zoom step past the wide camera even where
+// AVFoundation enumerates the phone's telephoto. The capability getters are redirected to
+// inventory-derived values, and the zoom control's mode selectors are steered so Photo and
+// both video frame rates take the emulated triple-camera zoom points and switch physical
+// lenses continuously while sliding:
+//
+//	-[CAMCaptureCapabilities isBackTelephotoSupported] -> return true
+//	-[CAMCaptureCapabilities isBackTripleCameraSupported] -> return true
+//	-[CAMCaptureCapabilities superWideDisplayZoomFactor] -> branch to a stub
+//	-[CAMCaptureCapabilities telephotoDisplayZoomFactor] -> branch to a stub
+//
+// The two display zoom stubs are `ldr d0, literal; ret; .quad <display zoom>`, in the
+// first 32 bytes of -[CAMApplication runSwitchCamerasTestWithTestPlan:options:] (a UI
+// test-plan entry point the Camera app never runs): the ultra wide stub first, the
+// telephoto's second. The emulated triple's maximum zoom stubs read the caller's raw
+// telephoto relative factor, scale it by the wide-dual switch-over factor and a literal,
+// and return the product, which puts the emulated set's maximum display at the single
+// telephoto device's own maximum. Every target is identified by the SHA-256 of the bytes
+// each patch replaces; the replacement words below are this repository's own.
+func cameraCapabilityPatches(p cameraPatchParams) []codePatch {
+	if !p.present {
+		return nil
+	}
+	const (
+		slotAddr     = 0x1BF2AA4DC // -[CAMApplication runSwitchCamerasTestWithTestPlan:options:]
+		superWidePtr = 0x1BF1E27F8 // -[CAMCaptureCapabilities superWideDisplayZoomFactor]
+		telephotoPtr = 0x1BF3D1DB0 // -[CAMCaptureCapabilities telephotoDisplayZoomFactor]
+		backTelePtr  = 0x1BF3D1DA0 // -[CAMCaptureCapabilities isBackTelephotoSupported]
+		triplePtr    = 0x1BF20D6CC // -[CAMCaptureCapabilities isBackTripleCameraSupported]
+		defaultZoom  = 0x1BF3CF3D4 // -[CAMCaptureCapabilities defaultZoomFactorForMode:device:videoConfiguration:captureOrientation:videoStabilizationStrength:videoEncodingBehavior:customLens:outputToExternalStorage:isTrueVideo:frontRearSimultaneousVideoEnabled:prefersHDR10BitVideo:smartFramingFieldOfView:overrodeWithForcedZoomValue:]
+	)
+	stub := func(v float64) []uint32 {
+		bits := math.Float64bits(v)
+		return []uint32{0x5C000040, 0xD65F03C0, uint32(bits), uint32(bits >> 32)}
+	}
+	dead := []uint32{0xD65F03C0, 0xD503201F, 0xD503201F, 0xD503201F}
+	patches := []codePatch{}
+	if p.ultra || p.tele {
+		words := make([]uint32, 0, 8)
+		if p.ultra {
+			words = append(words, stub(p.ultraDisplay)...)
+		} else {
+			words = append(words, dead...)
+		}
+		if p.tele {
+			words = append(words, stub(p.teleDisplay)...)
+		} else {
+			words = append(words, dead...)
+		}
+		patches = append(patches, codePatch{
+			addr:  slotAddr,
+			sum:   "ac6119d9de96283e19e3dd61266b837bc7ec317212b47ed137b8ad415eb8e5bc",
+			words: words,
+		})
+	}
+	if p.ultra {
+		patches = append(patches, codePatch{
+			addr:  superWidePtr,
+			sum:   "18d470deca55f53a9f7139b3439516c4834bce1836ef43acfa7c1374f48f1800",
+			words: []uint32{branch(superWidePtr, slotAddr)},
+		})
+	}
+	if p.tele {
+		patches = append(patches,
+			codePatch{addr: backTelePtr,
+				sum:   "8dfbefec539824f6c3360e7d4936644b988246091769912831eaf856d2117733",
+				words: []uint32{0x52800020, 0xD65F03C0}},
+			codePatch{addr: telephotoPtr,
+				sum:   "86bb84e2c986791517474e4c9d66405c59e7d57fb66b00433d2d7792dac9ce55",
+				words: []uint32{branch(telephotoPtr, slotAddr+16)}},
+			// Photo mode's dial stays inside one physical lens because the emulated
+			// triple-zoom check refuses early for a supported triple. Send the mode and
+			// camera-position test to a stub that answers "not triple" for Photo on the
+			// back camera only and tail calls the original check otherwise: Photo then
+			// takes the emulated-triple zoom points and switches lenses as the dial
+			// crosses the stops.
+			codePatch{addr: 0x1BF2B3830,
+				sum:   "74f90e19ffa09b86ffbacdde480d65abc8808b40cd187b1048118ced6bc958b5",
+				words: []uint32{0x97FFDB47}},
+			codePatch{addr: 0x1BF2AA54C,
+				sum:   "20e7df5ffce9a785492b31673fb332b45a9be5db1e05e32b1a175d52b18cf792",
+				words: []uint32{0x35000082, 0x35000063, 0x52800000, 0xD65F03C0, 0x1438E1F5}},
+			// Video 30 fps is considered triple-camera supported, so its check refuses
+			// earlier still. Answer "not triple" for Video on the back camera and tail
+			// call the original otherwise: 30/24 fps then take the emulated-triple path
+			// like 60 fps. Slo-mo and spatial (the other modes) keep the original check.
+			codePatch{addr: 0x1BF2442DC,
+				sum:   "6a92e302bf01299aaab7c1af0f02625340bedb918587ba0cc483888a9ffaebfa",
+				words: []uint32{0x140198A1}},
+			codePatch{addr: 0x1BF2AA560,
+				sum:   "0f938c600f8003295c5fbb837cc6d982404713abf2f724c19a6ff2dca362e443",
+				words: []uint32{0xF100047F, 0x54000061, 0x52800000, 0xD65F03C0, 0x1438E154}},
+		)
+	}
+	if p.ultra && p.tele {
+		// This synthesized triple-camera capability set makes the default back-camera
+		// zoom fall on the wide-dual switch-over value (2x). Return 1.0, the wide
+		// camera's native factor, so the Camera app opens at 1x: fmov d0,#1.0; ret.
+		patches = append(patches, codePatch{
+			addr:  defaultZoom,
+			sum:   "33d616f9f5b8cb9d6a3bf723795ce65945796486185e48b3d8481b6024a710d6",
+			words: []uint32{0x1E6E1000, 0xD65F03C0},
+		})
+	}
+	// iOS 26 CameraUI drops 720p30 (raw video configuration 6) from the format menu when
+	// the device supports 4K30, unless the stored preference is already 720p30. The
+	// menu's case 6 ends by comparing the stored video configuration with 6; keep the
+	// option selectable so the menu offers 720p30, 1080p30 and 4K30 together:
+	// mov w25, #1; nop. Independent of the secondary lenses: a wide-only phone whose
+	// stream reaches 4K hits the same CameraUI behavior.
+	patches = append(patches, codePatch{
+		addr:  0x1BF326BC8,
+		sum:   "3c816572e3ed4c734f785d00c933e94ac57d2c712bb564142098f7e81849d960",
+		words: []uint32{0x52800039, 0xD503201F},
+	})
+	for i := range patches {
+		patches[i].camera = true
+	}
+	return patches
 }
 
 const posterPC = 0x222D56470
@@ -716,7 +993,13 @@ var restoreForGPUByCache = map[string]bool{
 }
 
 // selectCodePatches chooses the patches for the cache in dir, for the calls that follow.
+// activeCacheUUID is the cache selectCodePatches last identified ("" where unknown): the
+// camera patch state is valid for that cache alone.
+var activeCacheUUID string
+
 func selectCodePatches(dir string) {
+	activeCameraPatchParams = cameraPatchParamsForCacheDir(dir)
+	activeCacheUUID = ""
 	activePatches = nil // those for the iPhone's cache alone only once it is known to be that
 	for _, p := range codePatches {
 		if !p.phone {
@@ -736,6 +1019,7 @@ func selectCodePatches(dir string) {
 		return
 	}
 	id := fmt.Sprintf("%x", uuid)
+	activeCacheUUID = id
 	if id == phoneCacheUUID {
 		activePatches = codePatches
 	} else if id == padCacheUUID {
@@ -753,6 +1037,10 @@ func selectCodePatches(dir string) {
 			replaced.words = map[uint64]uint32{}
 			replaced.Unlock()
 		}
+	}
+	// The CameraUI patches are the phone cache's alone, like the codePatches marked phone.
+	if id == phoneCacheUUID {
+		activePatches = append(activePatches, cameraCapabilityPatches(activeCameraPatchParams)...)
 	}
 }
 
@@ -978,9 +1266,13 @@ func applyCodePatches(b []byte) (int, error) {
 	}
 	var todo []located
 	done := 0
+	skipCamera := false
 	for i := range activePatches {
 		p := &activePatches[i]
 		if p.cpuSubcache != "" {
+			continue
+		}
+		if p.camera && skipCamera {
 			continue
 		}
 		for _, m := range maps {
@@ -996,13 +1288,40 @@ func applyCodePatches(b []byte) (int, error) {
 				same = same && le.Uint32(b[off+uint64(i)*4:]) == w
 			}
 			if !same {
-				for i, w := range p.expect {
-					if have := le.Uint32(b[off+uint64(i)*4:]); have != w {
-						return 0, fmt.Errorf("patch at %#x: found %#x, not %#x", p.addr, have, w)
+				// A generated patch's earlier form is a valid base too: an inventory
+				// change rewrites it without the firmware's original bytes.
+				generated := len(p.previous) > 0
+				if generated {
+					for i, w := range p.previous {
+						if le.Uint32(b[off+uint64(i)*4:]) != w {
+							generated = false
+							break
+						}
 					}
 				}
-				if have := sha256.Sum256(b[off : off+uint64(len(p.words))*4]); p.sum != "" && hex.EncodeToString(have[:]) != p.sum {
-					return 0, fmt.Errorf("patch at %#x: not the code it was made for", p.addr)
+				if !generated && len(p.original) == 0 {
+					ok := true
+					for i, w := range p.expect {
+						if have := le.Uint32(b[off+uint64(i)*4:]); have != w {
+							ok = false
+							break
+						}
+					}
+					if ok {
+						have := sha256.Sum256(b[off : off+uint64(len(p.words))*4])
+						ok = p.sum == "" || hex.EncodeToString(have[:]) == p.sum
+					}
+					if !ok {
+						if p.camera {
+							// An unverifiable generated patch (a root patched by an older
+							// build, with no restore file either): the whole CameraUI set
+							// stays as found, so a stub's dependents never point at stale
+							// code, and the boot's other updates still run.
+							skipCamera = true
+							break
+						}
+						return 0, fmt.Errorf("patch at %#x: not the code it was made for", p.addr)
+					}
 				}
 				todo = append(todo, located{p, off})
 			}
@@ -1010,8 +1329,26 @@ func applyCodePatches(b []byte) (int, error) {
 			break
 		}
 	}
+	if skipCamera {
+		kept := todo[:0]
+		for _, l := range todo {
+			if !l.p.camera {
+				kept = append(kept, l)
+			}
+		}
+		todo = kept
+		cameraPatchesSkipped = true
+		fmt.Fprintln(os.Stderr, "fwprep: CameraUI patches left as found (no verified original)")
+	}
 	replaced.Lock()
 	for _, l := range todo {
+		if l.p.camera {
+			old := make([]uint32, len(l.p.words))
+			for i := range old {
+				old[i] = le.Uint32(b[l.off+uint64(i)*4:])
+			}
+			cameraWritten[l.p.addr] = old
+		}
 		for i, w := range l.p.words {
 			if replaced.uuid != "" {
 				replaced.words[l.p.addr+uint64(i)*4] = le.Uint32(b[l.off+uint64(i)*4:])
@@ -1212,8 +1549,97 @@ func mapFile(path string, fn func(b []byte) error) error {
 }
 
 // patchCache makes the code patches alone, in a prepared cache: for a patch added since.
+// legacyCameraOriginals reads the firmware's words the GPU restore file kept for this
+// cache: a root patched before the camera state file existed still has its originals here.
+func legacyCameraOriginals(dir string) map[uint64]uint32 {
+	words := map[uint64]uint32{}
+	b, err := os.ReadFile(filepath.Join(dir, restoreFile))
+	if err != nil {
+		return words
+	}
+	lines := strings.Split(string(b), "\n")
+	if len(lines) == 0 || lines[0] != "uuid "+activeCacheUUID {
+		return map[uint64]uint32{}
+	}
+	for _, l := range lines[1:] {
+		var a uint64
+		var w uint32
+		if n, _ := fmt.Sscanf(l, "%x %x", &a, &w); n == 2 {
+			words[a] = w
+		}
+	}
+	return words
+}
+
+// cameraPatchTransitions attaches the previous generated state to the selected camera
+// patches and queues restores for overrides the inventory dropped, returning the state
+// recordCameraPatchState folds the run into.
+func cameraPatchTransitions(dir string) map[uint64]cameraPatchState {
+	cameraPatchesSkipped = false
+	uuid, state := readCameraPatchState(dir)
+	if uuid != activeCacheUUID {
+		// Another firmware's state in this directory: neither a base nor something to
+		// restore, or unrelated instructions would be overwritten.
+		state = map[uint64]cameraPatchState{}
+	}
+	cameraWritten = map[uint64][]uint32{}
+	covered := map[uint64]bool{}
+	legacy := legacyCameraOriginals(dir)
+	for i := range activePatches {
+		if !activePatches[i].camera {
+			continue
+		}
+		covered[activePatches[i].addr] = true
+		if st, ok := state[activePatches[i].addr]; ok {
+			activePatches[i].previous = st.Curr
+		} else if len(legacy) > 0 {
+			// A root patched before the state file existed: the restore file proves the
+			// firmware's own words, so any generated form is a valid base.
+			orig := make([]uint32, len(activePatches[i].words))
+			for j := range orig {
+				orig[j] = legacy[activePatches[i].addr+4*uint64(j)]
+			}
+			activePatches[i].original = orig
+		}
+	}
+	for addr, st := range state {
+		if !covered[addr] && len(st.Orig) > 0 {
+			// Restore only from the exact generated form (expect), never over other content.
+			activePatches = append(activePatches, codePatch{addr: addr, expect: st.Curr, words: st.Orig, previous: st.Curr, camera: true, unpatch: true})
+		}
+	}
+	return state
+}
+
+// recordCameraPatchState writes the run's generated camera state, keeping the firmware's
+// original words from the first patch.
+func recordCameraPatchState(dir string, state map[uint64]cameraPatchState) error {
+	if cameraPatchesSkipped {
+		return nil // the old state still describes what is on the device
+	}
+	newState := map[uint64]cameraPatchState{}
+	for _, p := range activePatches {
+		if !p.camera || p.unpatch {
+			continue
+		}
+		orig := cameraWritten[p.addr]
+		if len(p.original) > 0 {
+			orig = p.original // the restore file's, for a root patched before the state file
+		}
+		if st, ok := state[p.addr]; ok {
+			orig = st.Orig // the firmware's words, from the first patch
+		}
+		if len(orig) == 0 {
+			continue // patched before the state file existed: the original is unknown
+		}
+		newState[p.addr] = cameraPatchState{Orig: orig, Curr: p.words}
+	}
+	return writeCameraPatchState(dir, newState)
+}
+
 func patchCache(dir string) error {
 	selectCodePatches(dir)
+	state := cameraPatchTransitions(dir)
 	all, err := filepath.Glob(filepath.Join(dir, "dyld_shared_cache_arm64e*"))
 	if err != nil {
 		return err
@@ -1232,6 +1658,9 @@ func patchCache(dir string) error {
 			return fmt.Errorf("%s: %w", filepath.Base(p), err)
 		}
 	}
+	if err := recordCameraPatchState(dir, state); err != nil {
+		return err
+	}
 	return saveRestoreFiles(dir)
 }
 
@@ -1240,7 +1669,7 @@ func patchCache(dir string) error {
 // each version of the list (a patch already made is left). The Data volume is not touched.
 const (
 	watchCachePatchVersion = "2\n"       // 1: the empty face gallery; 2: appsRestoreFile
-	phoneCachePatchVersion = "phone-8\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search; 8: Clock and Calendar bases
+	phoneCachePatchVersion = "phone-9\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search; 8: Clock and Calendar bases; 9: three-lens CameraUI defaults (1x zoom), the 720p30 menu fix and the emulated triple zoom for photo and 30 fps video from the camera inventory
 )
 
 func refreshCachePatches(root string) error {
@@ -1269,6 +1698,9 @@ func refreshCachePatches(root string) error {
 	}
 	if err := patchCache(dir); err != nil {
 		return err
+	}
+	if cameraPatchesSkipped {
+		return nil // no stamp for a transition that did not happen: the next boot retries
 	}
 	if err := os.MkdirAll(filepath.Dir(stamp), 0o755); err != nil {
 		return err

@@ -600,6 +600,7 @@ final class Gpu {
         Collections.addAll(o, "--system-env", "RB_DISABLE_GPU=1",
                 "--system-env", "CA_DISABLE_COMPUTE_BLUR=1",
                 "--system-env", "CA_DISABLE_BACKDROP_COMPUTE=1",
+                "--system-env", "CA_DISABLE_GPU_PATH_FILLER=1",
                 "--system-env", "CA_DISABLE_COMPUTE_COPY_BASE_MIP=1",
                 "--system-env", "CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR=1");
         // iOS draws as often as this screen refreshes, up to the rate the system allows.

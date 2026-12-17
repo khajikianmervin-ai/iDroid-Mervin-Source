@@ -60,13 +60,21 @@ adb shell "sh $M/kill-fast.sh; host() { grep -q gpu-host /proc/\$1/cmdline 2>/de
 # takes 4.5 ms. A fling past the Home Screen's last page blurs the screen several times a frame:
 # one frame in seven took over 16 ms, one in twenty with the render passes, the same picture;
 # disabling backdrop compute similarly avoids heavy compute dispatch bursts on mobile GPUs.
+# And Core Animation's GPU path filler off: a vector path (the format menu's selection dot,
+# the video flash icon's slash when off) is filled by its path_* fragment shaders into the
+# layer pass's two memoryless scratch colours (RGBA16F and R32F, read in place) and blitted
+# into the layer; on the Adreno 750 that pass shows the path in only about 4 to 7 per cent
+# of frames, a one-frame flicker. Filled on the CPU instead, the dot and the slash are
+# drawn in every frame (419 of 419, 715 of 715) at the same frame rate; measured on the
+# Xiaomi 14 Pro (Snapdragon 8 Gen 3), 2026-12-16.
+GPU="--gpu $SOCKET --gpu-not cameracaptured --system-env CA_DISABLE_PRECOMPILED_PIPELINES=1 --system-env CA_DISABLE_COMPRESSED_CG_IMAGES=1 --system-env RB_DISABLE_GPU=1 --system-env CA_DISABLE_COMPUTE_BLUR=1 --system-env CA_DISABLE_BACKDROP_COMPUTE=1 --system-env CA_DISABLE_GPU_PATH_FILLER=1 --system-env CA_DISABLE_COMPUTE_COPY_BASE_MIP=1 --system-env CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR=1"
+
 # Its variable blurs (under the Dock, App Library and Control Center) the same way: their copy
 # of the base mip and their downsample are kernels with 32 by 32 and 16 by 32 tiles in an
 # imageblock, and on a Mali-G715 (Pixel 9) one such pass took 9 to 16 ms. Paging the Home
 # Screen into App Library and opening Control Center gave the compositor 194 and 198 command
 # buffers over 16.7 ms in two runs, all but one of them with such a kernel; 33 and 31 with the
 # render passes, the same picture.
-GPU="--gpu $SOCKET --gpu-not cameracaptured --system-env CA_DISABLE_PRECOMPILED_PIPELINES=1 --system-env CA_DISABLE_COMPRESSED_CG_IMAGES=1 --system-env RB_DISABLE_GPU=1 --system-env CA_DISABLE_COMPUTE_BLUR=1 --system-env CA_DISABLE_BACKDROP_COMPUTE=1 --system-env CA_DISABLE_COMPUTE_COPY_BASE_MIP=1 --system-env CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR=1"
 if [ "${1:-}" = --sw ]; then GPU=; shift; fi
 # iOS draws as often as this device's screen refreshes at its fastest (REFRESH=60 for the
 # rate a phone of this model has): with the GPU, where a frame is cheap enough for it.
