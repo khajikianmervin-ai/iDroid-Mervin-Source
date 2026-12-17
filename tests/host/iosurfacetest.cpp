@@ -1140,6 +1140,46 @@ int main() {
             "selector 10 reply carries matching seed and OSSerializeBinary value");
       check(kv_get(id, "Missing", reply) == 0 && reply.empty(), "selector 10 returns empty for missing key");
 
+      // A reference must name a complete object, not the array being parsed.
+      std::string unfinished = kv_hdr(id);
+      push_u32(unfinished, 0xd3u);
+      push_u32(unfinished, 0x82000002u);
+      push_u32(unfinished, 12u << 24);
+      push_str_tok(unfinished, 8, true, "Incomplete");
+      const uint32_t before_invalid = st_word(0x20);
+      check(iosurface::method(9, {}, unfinished, nullptr, out, reply) != 0 &&
+            st_word(0x20) == before_invalid, "reject unfinished attachment without changing the seed");
+
+      // An array of repeated data references must fit after expansion.
+      std::string oversized = kv_hdr(id);
+      push_u32(oversized, 0xd3u);
+      push_u32(oversized, 0x82000002u);
+      push_u32(oversized, (2u << 24) | 16u);
+      push_u32(oversized, (10u << 24) | (1u << 20));
+      oversized.append(1u << 20, 'x');
+      for (int i = 1; i < 16; ++i)
+        push_u32(oversized, (i == 15 ? 0x80000000u : 0u) | (12u << 24) | 2u);
+      push_str_tok(oversized, 8, true, "OverBudget");
+      const uint32_t before_oversized = st_word(0x20);
+      check(iosurface::method(9, {}, oversized, nullptr, out, reply) ==
+                static_cast<int32_t>(0xe00002c2) &&
+            st_word(0x20) == before_oversized, "reject over-budget attachment without changing the seed");
+
+      // A completed reference still has to fit at the point it is expanded.
+      std::string deep = kv_hdr(id);
+      push_u32(deep, 0xd3u);
+      push_u32(deep, 0x82000002u);
+      push_u32(deep, (2u << 24) | 2u);
+      for (int i = 0; i < 7; ++i)
+        push_u32(deep, (i ? 0x80000000u : 0u) | (2u << 24) | 1u);
+      push_u32(deep, 0x80000000u | (11u << 24) | 1u);
+      for (int i = 0; i < 10; ++i) push_u32(deep, 0x80000000u | (2u << 24) | 1u);
+      push_u32(deep, 0x80000000u | (12u << 24) | 2u);
+      push_str_tok(deep, 8, true, "TooDeep");
+      const uint32_t before_deep = st_word(0x20);
+      check(iosurface::method(9, {}, deep, nullptr, out, reply) != 0 &&
+            st_word(0x20) == before_deep, "reject over-depth reference expansion without changing the seed");
+
       // Dict set_value with shared kOSSerializeObject (type 12) reference survives removing first key.
       std::string set_dict = kv_hdr(id);
       push_u32(set_dict, 0x000000d3u);

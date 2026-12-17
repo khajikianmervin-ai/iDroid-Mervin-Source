@@ -161,9 +161,10 @@ func TestDNSJob(t *testing.T) {
 // v12 intelligentroutingd and generativeexperiencesd, v13 kept the iPad's fairplayd.A2, v14
 // the App Store's daemons, v15 duetexpertd and mobileassetd, v16 the Apple Account, iCloud
 // and Find My services, v17 bookassetd, v18 the Wallet and Screen Time widgets' data
-// services, v19 dmd (which ScreenTimeAgent connects to), and v22 searchd and rapportd.
+// services, v19 dmd (which ScreenTimeAgent connects to), v22 searchd and rapportd, and v23
+// kept lskdd.
 func TestJobRepruneOldRoot(t *testing.T) {
-	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", "p1-2-v16\n", "p1-2-v17\n", "p1-2-v18\n", "p1-2-v19\n", "p1-2-v20\n", "p1-2-v21\n", "p1-2-v22\n", ""} {
+	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", "p1-2-v16\n", "p1-2-v17\n", "p1-2-v18\n", "p1-2-v19\n", "p1-2-v20\n", "p1-2-v21\n", "p1-2-v22\n", "p1-2-v23\n", ""} {
 		name := strings.TrimSpace(stamp)
 		if name == "" {
 			name = "unstamped"
@@ -282,6 +283,9 @@ func repruneRoot(t *testing.T, stamp string, fresh bool) {
 	const fairplay = "com.apple.fairplayd.A2"
 	original[jobKey(fairplay)] = map[string]any{
 		"Label": fairplay, "MachServices": map[string]any{"com.apple.fairplayd.versioned": true}}
+	const lskdd = "com.apple.lskdd"
+	original[jobKey(lskdd)] = map[string]any{
+		"Label": lskdd, "MachServices": map[string]any{"com.apple.lskdd.xpc": true}}
 	const poster = "/System/Library/ExtensionKit/Extensions/CollectionsPoster.appex"
 	cache := filepath.Join(xpc, "launchd.plist")
 	firmware := map[string]any{
@@ -341,6 +345,9 @@ func repruneRoot(t *testing.T, stamp string, fresh bool) {
 	if jobs[jobKey(fairplay)] != nil {
 		t.Error("fairplayd.A2 still holds its Mach services")
 	}
+	if jobs[jobKey(lskdd)] != nil {
+		t.Error("lskdd still holds its Mach services")
+	}
 	if _, ok := doc["AppExtensions"].(map[string]any)[poster]; !ok {
 		t.Error("poster extension still pruned")
 	}
@@ -359,6 +366,9 @@ func repruneRoot(t *testing.T, stamp string, fresh bool) {
 	}
 	if disabled[fairplay] != true {
 		t.Error("fairplayd.A2 not in disabled.plist")
+	}
+	if disabled[lskdd] != true {
+		t.Error("lskdd not in disabled.plist")
 	}
 	if !fresh && disabled["com.example.kept"] != true {
 		t.Error("unrelated disabled override was lost")
@@ -539,7 +549,7 @@ func TestCachePatchesAreRefreshedOnce(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(old), 0755); err != nil {
 		t.Fatal(err)
 	}
-	for _, previous := range []string{"phone-1\n", "phone-2\n", "phone-3\n", "phone-4\n", "phone-5\n", "phone-6\n"} {
+	for _, previous := range []string{"phone-1\n", "phone-2\n", "phone-3\n", "phone-4\n", "phone-5\n", "phone-6\n", "phone-7-library\n", "phone-7-bases\n"} {
 		if err := os.WriteFile(old, []byte(previous), 0644); err != nil {
 			t.Fatal(err)
 		}
@@ -1064,6 +1074,71 @@ func TestSearchdAndRapportdReenabled(t *testing.T) {
 	pruneLaunchdDocFor(watchDoc, true)
 	if len(watchDoc["LaunchDaemons"].(map[string]any)) != 0 {
 		t.Errorf("watchOS kept searchd/rapportd in launchd.plist: %#v", watchDoc["LaunchDaemons"])
+	}
+}
+
+// lskdd relies on SEP FairPlay and crash-loops without it, so it stays disabled and stripped
+// from launchd.plist so launchd never holds com.apple.lskdd.xpc open.
+func TestLskddDisabled(t *testing.T) {
+	const label = "com.apple.lskdd"
+	found := false
+	for _, l := range launchdDisabledLabels {
+		if l == label {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("%s missing from launchdDisabledLabels", label)
+	}
+
+	root := t.TempDir()
+	xpc := filepath.Join(root, "System/Library/xpc")
+	if err := os.MkdirAll(xpc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const key = "/System/Library/LaunchDaemons/com.apple.lskdd.plist"
+	cache := filepath.Join(xpc, "launchd.plist")
+	if err := writePlist(cache, map[string]any{
+		"LaunchDaemons": map[string]any{
+			key: map[string]any{
+				"Label":        label,
+				"MachServices": map[string]any{"com.apple.lskdd.xpc": true},
+			},
+		},
+		"AppExtensions": map[string]any{},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := pruneLaunchdCache(root); err != nil {
+		t.Fatalf("pruneLaunchdCache: %v", err)
+	}
+	raw, err := os.ReadFile(cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if _, err := plist.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc["LaunchDaemons"].(map[string]any)[key] != nil {
+		t.Errorf("%s was not stripped from launchd.plist", label)
+	}
+
+	db := filepath.Join(root, "private/var/db/com.apple.xpc.launchd")
+	if err := disableDaemons(db, false); err != nil {
+		t.Fatalf("disableDaemons: %v", err)
+	}
+	raw, err = os.ReadFile(filepath.Join(db, "disabled.plist"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var disabled map[string]any
+	if _, err := plist.Unmarshal(raw, &disabled); err != nil {
+		t.Fatal(err)
+	}
+	if disabled[label] != true {
+		t.Errorf("%s not marked disabled in disabled.plist", label)
 	}
 }
 

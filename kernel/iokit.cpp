@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -559,6 +560,12 @@ void add_virtual_services() {
     v.s = s;
     return v;
   };
+  auto flag = [](bool b) {
+    Value v;
+    v.t = Value::kBool;
+    v.b = b;
+    return v;
+  };
   Node n;
   n.name = n.cls = "RgfxAccelerator";
   n.chain = {"RgfxAccelerator", "IOGPU", gpu::kServiceClass, "IOGraphicsAccelerator2",
@@ -567,7 +574,10 @@ void add_virtual_services() {
                   {"IOProviderClass", str("IOResources")},
                   {"IOMatchCategory", str(gpu::kServiceClass)},
                   {"MetalPluginName", str("reims-graphics")},
-                  {"MetalPluginClassName", str("RgfxMetalDevice")}};
+                  {"MetalPluginClassName", str("RgfxMetalDevice")},
+                  {"IOGLESBundleName", str("AppleMetalGLRenderer")},
+                  {"IOGLESMetalBundleName", str("AppleMetalGLRenderer")},
+                  {"IOGLESDefaultUseMetal", flag(true)}};
   publish(std::move(n));
 }
 
@@ -1490,7 +1500,8 @@ struct SwapLayer {
   // A reference to the surface from SwapEnd until the swap is off the glass, as the display
   // takes one: the compositor may let go of a video's frame once it has given it.
   std::shared_ptr<void> held;
-  bool ycbcr = false;  // the surface is YCbCr the scaler reads: a video's frames
+  bool ycbcr = false;        // the surface is YCbCr the scaler reads: a video's frames
+  bool presentable = false;  // valid_picture_layout() held when the layer was pinned
 };
 struct Swap {
   uint32_t id = 0;
@@ -1499,7 +1510,7 @@ struct Swap {
   std::vector<SwapEvent> waits, signals;
   uint64_t queued_ns = 0;  // when SwapEnd gave it, CLOCK_MONOTONIC: the host times the frame from it
   bool blank = false;      // no swap: the panel is turned off, and shows no surface
-  bool held = false;       // temporary IOSurface ref held across queue wait for eventless swaps
+  bool held = false;       // extra queue reference if no layer holds the eventless swap's surface
 };
 // How long a swap waits for its picture before it is shown as it is.
 constexpr uint32_t kSwapWaitMs = 1000;
@@ -1895,10 +1906,18 @@ void swap_end(Swap swap) {
   }
   bool presentable_surface = false;
   if (swap.surface && is_eventless_swap(swap)) {
-    iosurface::Props lay;
-    void* base = nullptr;
-    swap.held = iosurface::hold(swap.surface, &lay, &base);
-    presentable_surface = swap.held && valid_picture_layout(lay);
+    const auto held_layer = std::find_if(swap.layers.begin(), swap.layers.end(),
+                                         [&](const SwapLayer& l) { return l.surface == swap.surface && l.held; });
+    if (held_layer != swap.layers.end()) {
+      // A layer's reference moves with the swap and outlives presentation. Only pin the
+      // surface again for a short state without layers or if its layer hold failed.
+      presentable_surface = held_layer->presentable;
+    } else {
+      iosurface::Props lay;
+      void* base = nullptr;
+      swap.held = iosurface::hold(swap.surface, &lay, &base);
+      presentable_surface = swap.held && valid_picture_layout(lay);
+    }
   }
   swap.queued_ns = frames_now_ns();
   // Eventless swaps return immediately from SwapEnd; drop superseded older ones
@@ -3886,6 +3905,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               if (iosurface::hold(id, &lp, &base)) {
                 layer.held = std::shared_ptr<void>(base, [id](void*) { iosurface::unhold(id); });
                 layer.ycbcr = lp.plane_count != 0 && scaler::knows(lp);
+                layer.presentable = valid_picture_layout(lp);
               }
               swap.layers.push_back(layer);
             }

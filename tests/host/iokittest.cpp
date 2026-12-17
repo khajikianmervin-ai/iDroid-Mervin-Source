@@ -46,10 +46,11 @@ char g_exe_path[1024] = {};
 
 static int g_thread_spawns = 0;
 static bool g_run_host_threads = false;
-int create_host_thread(pthread_t* tid, const pthread_attr_t* attr, void* (*fn)(void*), void* arg) {
+int create_host_thread(pthread_t* thread, const pthread_attr_t* attr, void* (*fn)(void*), void* arg) {
   ++g_thread_spawns;
-  if (g_run_host_threads) return pthread_create(tid, attr, fn, arg);
-  return 0;
+  if (g_run_host_threads) return pthread_create(thread, attr, fn, arg);
+  // Give the caller a thread it can detach, but leave swaps queued for inspection.
+  return pthread_create(thread, attr, [](void*) -> void* { return nullptr; }, nullptr);
 }
 
 namespace vm {
@@ -189,6 +190,8 @@ static uint8_t g_fake_cursor_bgra[128 * 128 * 4];
 static uint8_t g_fake_desktop_bgra[64 * 64 * 4];
 
 namespace iosurface {
+static int desktop_refs = 0;
+static bool fail_next_desktop_hold = false;
 bool hold(uint32_t id, Props* out, void** base) {
   if (!out || !base) return false;
   if (id == 9) {
@@ -205,6 +208,8 @@ bool hold(uint32_t id, Props* out, void** base) {
     return true;
   }
   if (id == 7) {
+    if (std::exchange(fail_next_desktop_hold, false)) return false;
+    ++desktop_refs;
     *out = Props{};
     out->width = 64;
     out->height = 64;
@@ -240,6 +245,10 @@ bool hold(uint32_t id, Props* out, void** base) {
   return false;
 }
 void unhold(uint32_t id) {
+  if (id == 7) {
+    --desktop_refs;
+    return;
+  }
   if (id >= kSwapSurfBase && id < kSwapSurfBase + kSwapSurfCount) {
     g_swap_surf_holds[id - kSwapSurfBase].fetch_sub(1, std::memory_order_acq_rel);
     std::lock_guard<std::mutex> lock(g_swap_test_lock);
@@ -859,8 +868,12 @@ int main() {
   auto sendSwap = [&](const uint32_t ids[5], const int32_t dst[4], uint32_t mask) {
     std::string inband(0x2d0, '\0');
     memcpy(&inband[0x98], ids, 20);
-    memcpy(&inband[0x11c], dst, 16);
-    memcpy(&inband[0x14c], &mask, 4);
+    if (dst) {
+      memcpy(&inband[0x11c], dst, 16);
+      memcpy(&inband[0x14c], &mask, 4);
+    } else {
+      inband.resize(0xac);  // short state: surface IDs only, no rectangles or mask
+    }
     std::string req;
     put32(req, 5);  // SwapEnd
     put32(req, 0);  // 0 input scalars
@@ -913,6 +926,23 @@ int main() {
   expect("SwapEnd cursor hide", sendSwap(h_ids, zero_dst, 2), 0);
   expect("cursor hide did not re-present desktop", g_changed_calls, 2);
   expect("cursor hidden", g_cursor_rec.visible ? 1 : 0, 0);
+  // Isolate the undrained queue. Each eventless desktop swap keeps one reference
+  // while it waits (coalescing releases the superseded swap's reference), even if
+  // its state is short or only another layer was pinned.
+  pid_t child = fork();
+  if (child == 0) {
+    gpu::available = true;
+    const int start = iosurface::desktop_refs;
+    if (sendSwap(d_ids, zero_dst, 1) || iosurface::desktop_refs != start + 1) _exit(1);
+    if (sendSwap(d_ids, nullptr, 0) || iosurface::desktop_refs != start + 1) _exit(2);
+    const uint32_t other_layer[5] = {6, 7, 0, 9, 0};
+    iosurface::fail_next_desktop_hold = true;
+    if (sendSwap(other_layer, zero_dst, 1) || iosurface::desktop_refs != start + 1) _exit(3);
+    _exit(0);
+  }
+  int status = 0;
+  expect("eventless SwapEnd pins the queued surface once",
+         child > 0 && waitpid(child, &status, 0) == child && status == 0, 1);
   g_test_mac = false;
 
   // Eventless swaps queued on show_swaps (e.g. macOS WindowServer with active GPU host)
@@ -1021,7 +1051,7 @@ int main() {
         if (holds_of(s) != 0) all_dropped = false;
       }
       check_child("superseded eventless swaps released holds immediately", all_dropped);
-      check_child("latest queued eventless swap keeps its holds", holds_of(110) == 2);
+      check_child("latest queued eventless swap keeps its hold", holds_of(110) == 1);
       unblock();
       check_child("latest eventless swap 110 presented after resume", wait_front(110));
       check_child("previous front surface 100 released", holds_of(100) == 0);
@@ -1035,7 +1065,7 @@ int main() {
       check_child("enqueue eventless swap 114", sendFrame(114, 114) == 0);
       check_child("evented swap 112 preserved in queue", holds_of(112) == 1);
       check_child("superseded eventless swap 113 released immediately", holds_of(113) == 0);
-      check_child("latest eventless swap 114 queued", holds_of(114) == 2);
+      check_child("latest eventless swap 114 queued", holds_of(114) == 1);
       unblock();
       check_child("eventless swap 114 presented after evented swap 112", wait_front(114));
 
@@ -1044,7 +1074,7 @@ int main() {
       check_child("enqueue blocker swap 115", sendFrame(115, 115) == 0);
       check_child("show_swaps blocked on surface 115", wait_blocked());
       check_child("enqueue eventless swap 116", sendFrame(116, 116) == 0);
-      check_child("queued swap 116 held before blank", holds_of(116) == 2);
+      check_child("queued swap 116 held before blank", holds_of(116) == 1);
       check_child("RequestPowerChange(0) blanks queue", sendPower(0) == 0);
       check_child("swaps_blank dropped queued eventless swap 116 immediately", holds_of(116) == 0);
       unblock();
@@ -1057,7 +1087,7 @@ int main() {
       check_child("show_swaps blocked on surface 118", wait_blocked());
       check_child("enqueue eventless swap 119", sendFrame(119, 119) == 0);
       check_child("enqueue evented swap 120", sendFrame(120, 120, 0x3001) == 0);
-      check_child("queued eventless swap 119 preserved before evented swap 120", holds_of(119) == 2);
+      check_child("queued eventless swap 119 preserved before evented swap 120", holds_of(119) == 1);
       check_child("evented swap 120 queued", holds_of(120) == 1);
       unblock();
       check_child("evented swap 120 presented after eventless swap 119", wait_front(120));
@@ -1067,7 +1097,7 @@ int main() {
       check_child("enqueue evented swap 121", sendFrame(121, 121, 0x3002, 42) == 0);
       check_child("show_swaps blocked on evented swap 121", wait_blocked());
       check_child("enqueue eventless swap 122", sendFrame(122, 122) == 0);
-      check_child("queued eventless swap 122 held before blank", holds_of(122) == 2);
+      check_child("queued eventless swap 122 held before blank", holds_of(122) == 1);
       check_child("RequestPowerChange(0) blanks queue after evented swap", sendPower(0) == 0);
       check_child("swaps_blank dropped eventless swap 122", holds_of(122) == 0);
       unblock();
@@ -1088,7 +1118,7 @@ int main() {
       check_child("enqueue valid eventless swap 124", sendFrame(124, 124) == 0);
       check_child("enqueue missing surface swap 999", sendFrame(125, 999) == 0);
       check_child("enqueue invalid-layout surface swap", sendFrame(126, kInvalidLayoutSurf) == 0);
-      check_child("valid swap 124 preserved behind missing and invalid-layout swaps", holds_of(124) == 2);
+      check_child("valid swap 124 preserved behind missing and invalid-layout swaps", holds_of(124) == 1);
       unblock();
       check_child("valid swap 124 presented after resume", wait_front(124));
       {

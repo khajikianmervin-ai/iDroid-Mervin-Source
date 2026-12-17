@@ -57,13 +57,12 @@ struct Msg {
   Msg* next;
   uint32_t bits;
   uint32_t id;
-  uint32_t dest_right;
   uint32_t reply_port;
-  uint8_t reply_right;
   uint32_t dest_send_port;  // destination port whose srights ref this message owns (0 if none)
   uint64_t io_notifier;  // the weak notifier reference carried by an IOKit callback
-  bool starts_io_interest;  // the first descriptor owns the registration right
   uint32_t ndesc;
+  uint8_t dest_right, reply_right;
+  bool starts_io_interest;  // the first descriptor owns the registration right
   Desc* descs;
   uint8_t* body;
   uint32_t body_len;
@@ -72,7 +71,21 @@ struct Msg {
   uint32_t sender_ruid, sender_rgid;  // real, at send time
   int32_t sender_auid;                // audit user id at send time
   int32_t sender_asid;                // audit session id at send time
+
+  // A short MIG reply, a port notification or a timer expiry fits in the same arena
+  // block as the message. Avoid taking a second size-class lock under the IPC lock.
+  uint8_t small_body[24];
+
+  void init_body(uint32_t len) {
+    body_len = len;
+    body = len <= sizeof small_body ? small_body : static_cast<uint8_t*>(shm::alloc_raw(len));
+  }
+
+  void free_body() {
+    if (body && body != small_body) shm::free(body);
+  }
 };
+static_assert(sizeof(Msg) <= 112);  // shm's 128-byte class includes a 16-byte header
 
 struct NotifyRef {
   uint32_t port;
@@ -623,8 +636,7 @@ void notify(NotifyRef r, uint32_t msgid, uint32_t value) {
   Msg* m = shm::make<Msg>();
   m->id = msgid;
   m->dest_right = R_SEND_ONCE;
-  m->body_len = 12;
-  m->body = static_cast<uint8_t*>(shm::alloc(12));
+  m->init_body(12);
   static const uint8_t kNdr[8] = {0, 0, 0, 0, 1, 0, 0, 0};
   memcpy(m->body, kNdr, 8);
   memcpy(m->body + 8, &value, 4);
@@ -781,7 +793,7 @@ void destroy_msg(Msg* m) {
     }
   }
   shm::free(m->descs);
-  shm::free(m->body);
+  m->free_body();
   shm::free(m);
 }
 
@@ -959,12 +971,22 @@ void kill_port(uint32_t id, bool wake_self) {
 // This process's timer ports, by id: the timer thread looks at these and not at the whole
 // port table, which it would walk with the lock held at every arming (a run loop arms
 // its timer at every turn; the table is megabytes). Under g->lock. A port that ended, or
-// that is another's by now, leaves the list when the thread next meets it. Past the
-// array's end the thread walks the table as before.
+// that is another's by now, leaves the list when the thread next meets it. On overflow
+// the next scan walks the table and rebuilds the list if the live timers fit again.
 constexpr uint32_t kTimerList = 256;
+constexpr uint32_t kRebuildTimers = kTimerList + 1;
 uint32_t g_timers[kTimerList];
 uint32_t g_ntimers = 0;
-bool g_timers_all = false;
+bool g_timers_by_id = false;
+
+void track_timer(uint32_t id) {
+  // After overflow, retain the table order for simultaneous expiries. Rebuild
+  // rather than append when a recycled or transferred ID arrives out of order.
+  if (g_ntimers < kTimerList && (!g_timers_by_id || !g_ntimers || g_timers[g_ntimers - 1] < id))
+    g_timers[g_ntimers++] = id;
+  else
+    g_ntimers = kRebuildTimers;
+}
 
 // Inserts a right to port `id` into task t; returns the name.
 uint32_t insert_in(int t, uint32_t id, uint8_t right) {
@@ -994,10 +1016,7 @@ uint32_t insert_in(int t, uint32_t id, uint8_t right) {
     e->recv = true;
     p.recv_task = t;
     hook_on_arrival(p, id, t, n);
-    if (p.kind == Kind::kTimer && t == g_task) {
-      if (g_ntimers < kTimerList) g_timers[g_ntimers++] = id;
-      else g_timers_all = true;
-    }
+    if (p.kind == Kind::kTimer && t == g_task) track_timer(id);
     ILOG(kLoad, "ipc: receive right of port %u arrives in task %d (pid %d) as %#x (queued %u)", id, t,
          g->tasks[t].pid, n, p.count);
   }
@@ -1225,9 +1244,8 @@ uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t l
     destroy_msg(m);
     return MACH_SEND_INVALID_DATA;
   }
-  m->body_len = static_cast<uint32_t>(end - p);
-  if (m->body_len) {
-    m->body = static_cast<uint8_t*>(shm::alloc_raw(m->body_len));
+  if (p != end) {
+    m->init_body(static_cast<uint32_t>(end - p));
     memcpy(m->body, p, m->body_len);
   }
   *out = m;
@@ -1247,7 +1265,7 @@ void free_msg_storage(Msg* m) {
     }
   }
   if (m->descs) shm::free(m->descs);
-  if (m->body) shm::free(m->body);
+  m->free_body();
   shm::free(m);
 }
 
@@ -1595,8 +1613,9 @@ bool timer_look(uint32_t id, uint64_t now, uint64_t* next) {
   if (p.deadline <= now) {
     p.armed = false;
     Msg* m = shm::make<Msg>();
-    m->body_len = 24;  // mk_timer_expire_msg_t: header + 3 x uint64
-    m->body = static_cast<uint8_t*>(shm::alloc(24));
+    // mk_timer_expire_msg_t: header + 3 x uint64, zeroed by shm::make above.
+    static_assert(sizeof(Msg::small_body) >= 24);
+    m->init_body(24);
     m->dest_right = R_SEND;
     enqueue(id, m);
   } else if (p.deadline < *next) {
@@ -1617,14 +1636,17 @@ void* timer_main(void*) {
     {
       IpcHold h;
       uint64_t now = commpage::absolute_time();
-      if (g_timers_all) {
-        for (uint32_t id = 1; id < g->port_hi; ++id) timer_look(id, now, &next);
-      } else {
-        uint32_t kept = 0;
-        for (uint32_t k = 0; k < g_ntimers; ++k)
-          if (timer_look(g_timers[k], now, &next)) g_timers[kept++] = g_timers[k];
-        g_ntimers = kept;
+      const bool rebuild = g_ntimers == kRebuildTimers;
+      if (rebuild) g_timers_by_id = true;
+      const uint32_t count = rebuild ? g->port_hi - 1 : g_ntimers;
+      uint32_t kept = 0;
+      for (uint32_t k = 0; k < count; ++k) {
+        const uint32_t id = rebuild ? k + 1 : g_timers[k];
+        if (!timer_look(id, now, &next)) continue;
+        if (kept < kTimerList) g_timers[kept] = id;
+        ++kept;
       }
+      g_ntimers = kept > kTimerList ? kRebuildTimers : kept;
       g_timer_next_deadline = next;
       if (next != UINT64_MAX) {
         has_next = true;
@@ -1636,7 +1658,7 @@ void* timer_main(void*) {
     }
     struct timespec ts, *tp = nullptr;
     if (has_next) {
-      // The scan above (a whole port table under g_timers_all) or preemption may have taken
+      // The scan above (the whole port table on overflow) or preemption may have taken
       // time: sleep only for what is left now, and look again at once if nothing is.
       uint64_t now = commpage::absolute_time();
       if (next <= now) continue;
@@ -1836,7 +1858,7 @@ void become_task(int t) {
   g_timer_wake_mono_ns = UINT64_MAX;
   g_watch_started = false;
   g_ntimers = 0;
-  g_timers_all = false;
+  g_timers_by_id = false;
 }
 
 void task_destroy(int t, int32_t pid) {
@@ -2058,6 +2080,18 @@ int registered_set(int t, int which, uint32_t name) {
   drop_send(g->tasks[t].registered[which]);
   g->tasks[t].registered[which] = id;
   return 0;
+}
+
+// Count live objects, not just names: a send right may be in transit.
+bool audit_session_has_port(int32_t asid) {
+  IpcHold h;
+  for (uint32_t i = 1; i < g->port_hi; ++i) {
+    const Port& p = g->ports[i];
+    if (p.used && p.alive && p.kind == Kind::kKobj && p.kobj == mig::Kobj::kAuditSession &&
+        static_cast<int32_t>(p.kobj_data) == asid)
+      return true;
+  }
+  return false;
 }
 
 uint32_t kobject_port(mig::Kobj kind, uint64_t data) {
@@ -3169,8 +3203,7 @@ bool io_interest_notify(uint64_t key, uint32_t msg_id, const void* body, uint32_
   m->descs[0].type = 0;
   m->descs[0].port = service;
   m->descs[0].right = R_SEND;
-  m->body_len = size;
-  m->body = static_cast<uint8_t*>(shm::alloc_raw(size));
+  m->init_body(size);
   memcpy(m->body, body, size);
   if (notifier.interest_active) {
     notifier.interest_queued = true;
@@ -3363,11 +3396,10 @@ int mk_timer_arm(uint32_t name, uint64_t deadline) {
     if (!e || g->ports[e->port].kind != Kind::kTimer) return 4;
     // A timer whose receive right another task put into this one's space (mach_port_insert_right)
     // is not in this process's list yet.
-    bool listed = g_timers_all;
-    for (uint32_t k = 0; k < g_ntimers && !listed; ++k) listed = g_timers[k] == e->port;
-    if (!listed) {
-      if (g_ntimers < kTimerList) g_timers[g_ntimers++] = e->port;
-      else g_timers_all = true;
+    if (g->ports[e->port].recv_task == g_task) {
+      bool listed = g_ntimers == kRebuildTimers;
+      for (uint32_t k = 0; k < g_ntimers && !listed; ++k) listed = g_timers[k] == e->port;
+      if (!listed) track_timer(e->port);
     }
     g->ports[e->port].deadline = deadline;
     g->ports[e->port].armed = true;

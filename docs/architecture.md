@@ -204,7 +204,7 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   right edge is Android's for this, so an iOS app's own swipe from that edge (Safari's
   forward) does not reach it.
   macOS uses native touchscreen input by default, including app-supported multi-finger
-  gestures. **Settings → macOS touch input** can switch to **Trackpad** without rebooting.
+  gestures. **Settings → Navigation and input → macOS touch input** can switch to **Trackpad** without rebooting.
   When macOS is shown on an external display, the device running the app acts as a trackpad
   regardless of this setting.
 - **Motion sensors (`MotionSensors.java`).** Android's accelerometer, gyroscope and

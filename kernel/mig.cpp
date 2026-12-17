@@ -514,9 +514,9 @@ uint32_t task_info(int32_t pid, int32_t flavor, int32_t* out, uint32_t cap) {
       if (cap < 8) return 0;
       proc::Cred cr{};
       if (pid < 0 || !proc::cred_of_pid(pid, &cr)) return 0;
-      int32_t asid = proc::asid_of_pid(pid);
-      int32_t v[8] = {trap::audit_auid_of(asid), static_cast<int32_t>(cr.euid), static_cast<int32_t>(cr.egid),
-                      static_cast<int32_t>(cr.ruid), static_cast<int32_t>(cr.rgid), pid, asid, 1};
+      auto audit = trap::audit_identity_of_pid(pid);
+      int32_t v[8] = {audit.auid, static_cast<int32_t>(cr.euid), static_cast<int32_t>(cr.egid),
+                      static_cast<int32_t>(cr.ruid), static_cast<int32_t>(cr.rgid), pid, audit.asid, 1};
       memcpy(out, v, 32);
       return 8;
     }
@@ -784,6 +784,30 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       ILOG(kLoad, "task_set_special_port task %llu which %d name %#x", (unsigned long long)rq.kobj_data,
            arg<int32_t>(rq, 0), name);
       n = r.simple(ipc::special_port_set(static_cast<int>(rq.kobj_data), arg<int32_t>(rq, 0), name));
+      return 0;
+    }
+    case gen::MIG_task_threads_from_user: {
+      // task_threads(task) -> act_list (an OOL array of send rights, one to each thread),
+      // act_listCnt. Only this process's own threads are known, as for thread_suspend: another
+      // task's get KERN_INVALID_ARGUMENT. An app that scans its own threads (by their names,
+      // against a debugger or an injected library) does not check the result: with no routine
+      // it went on with an array that was never filled in.
+      if (kind != Kobj::kTask || static_cast<int>(rq.kobj_data) != ipc::current_task()) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      constexpr uint32_t kMaxThreads = 1024;
+      static thread_local uint32_t names[kMaxThreads];
+      static thread_local LiveThread live[kMaxThreads];
+      uint32_t count = 0;
+      uint32_t found = live_threads(live, kMaxThreads);
+      for (uint32_t i = 0; i < found; ++i) {
+        // A new send right each time, as XNU makes them; the reply moves them to the caller.
+        uint32_t name = ipc::kobject_copyout_send(live[i].key, Kobj::kThread);
+        if (name) names[count++] = name;
+      }
+      ILOG(kTrap, "  task_threads task %llu -> %u of %u threads", (unsigned long long)rq.kobj_data, count, found);
+      n = r.ool_ports(names, count, MACH_MSG_TYPE_MOVE_SEND, &count, 4);
       return 0;
     }
     case gen::MIG_task_info_from_user: {

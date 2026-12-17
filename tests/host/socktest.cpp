@@ -20,6 +20,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -301,10 +302,56 @@ static void necp_monitor() {
   test_root = "/";
 }
 
+// Connect to a port held but not listening. Each attempt leaves one real
+// ECONNREFUSED for Darwin SO_ERROR, even if the caller asks for only a byte.
+static void pending_error() {
+  int server = socket(AF_INET, SOCK_STREAM, 0);
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  socklen_t size = sizeof addr;
+  if (server < 0 || bind(server, reinterpret_cast<sockaddr*>(&addr), size) ||
+      getsockname(server, reinterpret_cast<sockaddr*>(&addr), &size)) {
+    check("SO_ERROR setup", false);
+    if (server >= 0) close(server);
+    return;
+  }
+  auto once = [&](uint64_t dst, uint32_t len, int error = 0) {
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    if (fd < 0) return false;
+    pollfd p{fd, POLLOUT, 0};
+    bool ready = connect(fd, reinterpret_cast<sockaddr*>(&addr), size) == -1 && errno == EINPROGRESS &&
+                 poll(&p, 1, 2000) == 1 && (p.revents & POLLERR);
+    auto get = [&](uint64_t value, uint64_t length) {
+      return call(B_getsockopt, {static_cast<uint64_t>(fd), 0xffff, 0x1007, value, length}).err;
+    };
+    // A failed length read precedes consumption. A failed value write follows it.
+    bool ok = ready && get(G(kData), 0) == darwin::EFAULT_;
+    *P<uint32_t>(kLen) = len;
+    *P<int>(kData) = -1;
+    ok = ok && get(dst, G(kLen)) == error;
+    int expected = -1, refused = darwin::ECONNREFUSED_;
+    uint32_t used = dst ? std::min<uint32_t>(len, sizeof refused) : 0;
+    if (!error) memcpy(&expected, &refused, used);
+    ok = ok && *P<uint32_t>(kLen) == (error ? len : used) && *P<int>(kData) == expected;
+    *P<uint32_t>(kLen) = sizeof(int);
+    ok = ok && !get(G(kData), G(kLen)) && !*P<int>(kData);
+    close(fd);
+    return ok;
+  };
+  check("SO_ERROR zero length consumes", once(G(kData), 0));
+  check("SO_ERROR short translated prefix", once(G(kData), 1) && once(G(kData), 2) && once(G(kData), 3));
+  check("SO_ERROR full and oversized", once(G(kData), 4) && once(G(kData), 8));
+  check("SO_ERROR null value consumes", once(0, 4));
+  check("SO_ERROR copyout fault consumes", once(1, 8, darwin::EFAULT_));
+  close(server);
+}
+
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
   if (!guest_map()) return 1;
   necp_monitor();
+  pending_error();
 
   // A listener on the loopback and one connection to it.
   trap::Sys r = call(B_socket, {2, SOCK_STREAM, 0});

@@ -551,7 +551,10 @@ int main() {
       uint64_t data = 0;
       check(name != 0 && ipc::kobject_of(name, &data) == kind && data == 123,
             "handle kobject created with expected kind and data");
+      check(ipc::audit_session_has_port(123) == (kind == mig::Kobj::kAuditSession),
+            "only a live session port pins its audit session");
       check(ipc::port_deallocate(name) == 0, "handle kobject first deallocate succeeds");
+      check(!ipc::audit_session_has_port(123), "last session right releases its pin");
       check(ipc::kobject_of(name) == mig::Kobj::kNone, "handle kobject invalid after deallocate");
       check(ipc::port_deallocate(name) != 0, "handle kobject name removed from namespace");
       check(ipc::port_space_basic_info(ipc::current_task(), tsz, inuse_after) &&
@@ -611,6 +614,67 @@ int main() {
     check(ipc::port_space_basic_info(ipc::current_task(), tsz, inuse_after) &&
               inuse_after == inuse_before,
           "teardown leaves caller namespace intact");
+  }
+
+  // A session's only send right can outlive every task-space name while queued.
+  // Reclaiming the audit table must count that object until receive/deallocate or
+  // destruction of the queue releases it.
+  {
+    const int orig = ipc::current_task();
+    uint32_t bridge = ipc::port_allocate(1);
+    auto move_session = [&](uint32_t name) {
+      uint8_t msg[24] = {};
+      uint32_t bits = 20 /*MAKE_SEND*/ | (17u /*MOVE_SEND*/ << 8);
+      uint32_t size = sizeof msg;
+      memcpy(msg, &bits, 4);
+      memcpy(msg + 4, &size, 4);
+      memcpy(msg + 8, &bridge, 4);
+      memcpy(msg + 12, &name, 4);
+      trap::Ctx ctx{};
+      ipc::MsgArgs args{};
+      args.options = 1;
+      args.bits = bits;
+      args.send_size = size;
+      args.remote = bridge;
+      args.local = name;
+      args.buf = reinterpret_cast<uint64_t>(msg);
+      return ipc::mach_msg(ctx, args) == ipc::MACH_MSG_SUCCESS;
+    };
+
+    uint32_t pin = ipc::kobject_port(mig::Kobj::kAuditSession, 789);
+    check(ipc::port_mod_refs(pin, 0 /*SEND*/, 1) == 0 && ipc::port_deallocate(pin) == 0 &&
+              ipc::audit_session_has_port(789),
+          "another send uref still pins the audit session");
+    check(move_session(pin) && ipc::kobject_of(pin) == mig::Kobj::kNone &&
+              ipc::audit_session_has_port(789),
+          "the only session right pins its session while queued without a name");
+    uint8_t received[64] = {};
+    uint32_t size = 0, name = 0;
+    check(ipc::receive_into(bridge, 2, reinterpret_cast<uint64_t>(received), sizeof received, &size) == 0,
+          "receive the queued session right");
+    memcpy(&name, received + 8, 4);
+    uint64_t asid = 0;
+    check(ipc::kobject_of(name, &asid) == mig::Kobj::kAuditSession && asid == 789 &&
+              ipc::audit_session_has_port(789),
+          "a received session right still pins the same session");
+    check(ipc::port_deallocate(name) == 0 && !ipc::audit_session_has_port(789),
+          "last received session right releases the pin");
+
+    pin = ipc::kobject_port(mig::Kobj::kAuditSession, 790);
+    check(move_session(pin) && ipc::audit_session_has_port(790), "queue a second session right");
+    check(ipc::port_destroy(orig, bridge) == 0 && !ipc::audit_session_has_port(790),
+          "destroying an undelivered message releases its session pin");
+
+    int peer = ipc::task_create_for_spawn(302, orig);
+    check(peer >= 0, "create task holding an audit session right");
+    if (peer >= 0) {
+      ipc::become_task(peer);
+      ipc::kobject_port(mig::Kobj::kAuditSession, 791);
+      ipc::become_task(orig);
+      check(ipc::audit_session_has_port(791), "another task's right pins its session");
+      ipc::task_destroy(peer, 302);
+      check(!ipc::audit_session_has_port(791), "task teardown releases its session pin");
+    }
   }
 
   // ipc::port_destroy (MIG 3205 mach_port_destroy): destroys all rights for a name.
@@ -1056,6 +1120,34 @@ int main() {
     ipc::mk_timer_destroy(t2);
   }
 
+  // Overflow the timer list. The tail must still fire while it doesn't fit, then
+  // survive a rebuild, including when it is unarmed during that scan.
+  {
+    uint32_t timers[258];
+    for (auto& t : timers) t = ipc::mk_timer_create();
+    auto fires = [](uint32_t t) {
+      if (ipc::mk_timer_arm(t, g_test_abs_time.load())) return false;
+      uint8_t buf[128];
+      trap::Ctx ctx{};
+      ipc::MsgArgs m{};
+      m.options = 2 | 0x100;  // MACH_RCV_MSG | MACH_RCV_TIMEOUT
+      m.buf = reinterpret_cast<uint64_t>(buf);
+      m.rcv_size = sizeof buf;
+      m.rcv_name = t;
+      m.timeout_ms = 1000;
+      return ipc::mach_msg(ctx, m) == ipc::MACH_MSG_SUCCESS && !ipc::peek(t, nullptr);
+    };
+    check(fires(timers[257]) && fires(timers[256]), "timer ports past the list still fire");
+    ipc::mk_timer_destroy(timers[0]);
+    ipc::mk_timer_destroy(timers[1]);
+    check(fires(timers[2]) && fires(timers[257]), "unarmed timer survives timer list rebuild");
+    for (int i = 2; i < 257; ++i) ipc::mk_timer_destroy(timers[i]);
+    uint32_t added = ipc::mk_timer_create();
+    check(fires(added) && fires(timers[257]), "new and surviving timers fire after churn");
+    ipc::mk_timer_destroy(added);
+    ipc::mk_timer_destroy(timers[257]);
+  }
+
   // Destination send-right accounting (p.srights) across mach_msg, kernel_send,
   // MACH_RCV_TOO_LARGE, copyin_msg failure, kill_port, and synthetic kernel messages.
   {
@@ -1077,6 +1169,7 @@ int main() {
       memcpy(buf + 8, &dest, 4);
       memcpy(buf + 12, &local, 4);
       memcpy(buf + 20, &msgid, 4);
+      memset(buf + 24, static_cast<int>(body_bytes), body_bytes);
       trap::Ctx ctx{};
       ipc::MsgArgs a{};
       a.options = 1;  // MACH_SEND_MSG
@@ -1112,6 +1205,24 @@ int main() {
       }
       return r;
     };
+
+    // Mix inline and separately allocated bodies in a queue. Neither may refer back
+    // to the sender's buffer, or get freed twice on normal receive or port death.
+    {
+      uint32_t p = ipc::port_allocate(1);
+      for (uint32_t len : {12u, 24u, 28u})
+        check(send_msg(p, 20, len, 0, 0, len) == 0, "queue patterned body");
+      for (uint32_t len : {12u, 24u, 28u}) {
+        uint8_t raw[128], expected[28];
+        memset(expected, static_cast<int>(len), len);
+        uint32_t size = 0;
+        check(ipc::receive_into(p, 2, reinterpret_cast<uint64_t>(raw), sizeof raw, &size) == 0 &&
+                  size == 24 + len && !memcmp(raw + 24, expected, len),
+              "queued body survives sender buffer reuse");
+      }
+      check(send_msg(p, 20, 1, 0, 0, 24) == 0 && send_msg(p, 20, 2, 0, 0, 28) == 0 &&
+                ipc::port_destruct(p, 0, 0) == 0, "release unread bodies on port death");
+    }
 
     // 1. COPY_SEND, MAKE_SEND, and MOVE_SEND all release their destination send right on receive,
     //    so mps_srights returns to 0 and NO_SENDERS armed afterwards fires immediately.
@@ -1349,7 +1460,10 @@ int main() {
           if (ipc::peek(t, &sz) && sz > 0) { fired = true; break; }
           usleep(2000);
         }
-        check(fired && recv_nonblock(t, 128) == 0, "receive mk_timer expiry");
+        uint8_t raw[128], zero[24] = {};
+        uint32_t size = 0;
+        check(fired && ipc::receive_into(t, 2, reinterpret_cast<uint64_t>(raw), sizeof raw, &size) == 0 &&
+                  size == 48 && !memcmp(raw + 24, zero, sizeof zero), "receive zero-filled mk_timer expiry");
       }
       check(recv_status(t, st) && st[6] == 1 && recv_nonblock(np, 128) == ipc::MACH_RCV_TIMED_OUT,
             "mk_timer expiries do not decrement p.srights");
