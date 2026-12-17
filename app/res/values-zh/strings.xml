@@ -210,9 +210,15 @@
     <string name="settings_nav_bar">安卓导航栏</string>
     <string name="settings_nav_bar_on">始终显示在屏幕下方，从底部边缘上滑总是交给 iOS</string>
     <string name="settings_nav_bar_off">隐藏；从底部边缘滑动可能会让它重新出现</string>
+    <string name="settings_status_room">为安卓状态栏下拉留出空间</string>
+    <string name="settings_status_room_on">顶部留出一条给安卓，从 iOS 顶部边缘开始的滑动和点按更不容易被安卓抢走</string>
+    <string name="settings_status_room_off">画面铺满到顶部边缘；安卓的状态栏下拉可能抢走那里的滑动和点按</string>
     <string name="location_access">Android 定位权限</string>
     <string name="location_allowed">已允许。还需在客体系统中为各应用授权。</string>
     <string name="location_denied">未允许。如需在地图中定位，请点按此处，进入“权限 → 位置信息”，允许仅在使用 iDroid 时访问。</string>
+    <string name="settings_audio_effects">系统音效</string>
+    <string name="settings_audio_effects_on">让客体音频走普通混音路径，使设备有机会应用系统音效（如杜比全景声 / 空间音频，视设备与耳机支持而定），可能提升音质；若发现铃声与振动不同步可关闭</string>
+    <string name="settings_audio_effects_off">低延迟路径（默认），保持铃声与振动同步</string>
     <string name="settings_camera">iPhone 相机</string>
     <string name="settings_camera_detail">不使用相机时可关闭此功能，减少内存和 GPU 占用。下次启动 iOS 时生效。</string>
     <string name="camera_permission_off">请在 Android 的 iDroid 应用设置中允许使用相机。</string>
@@ -223,6 +229,11 @@
     <string name="stop_on_remove">划掉任务时关闭 iOS</string>
     <string name="stop_on_remove_detail">从安卓最近任务中划掉 iPhone 会结束当前会话，未保存的内容可能丢失。仅返回桌面会继续运行。</string>
     <string name="settings_pip_off">返回安卓桌面时，将 %1$s 放到后台</string>
+    <string name="settings_island">顶部遮挡</string>
+    <string name="settings_island_off">关闭</string>
+    <string name="settings_island_island">灵动岛</string>
+    <string name="settings_island_notch">刘海</string>
+    <string name="settings_island_note">仅外观: 在面板上绘制刘海或灵动岛。客系统的安全区域和灵动岛交互不受影响。</string>
     <string name="settings_watch_charger">手表放在充电器上</string>
     <string name="settings_watch_charger_on">随手机充电，闲置时进入床头钟模式</string>
     <string name="settings_watch_charger_off">戴在手上，使用电池</string>
@@ -368,4 +379,15 @@
     <string name="safemode_body_culprit">启用插件后 SpringBoard 反复崩溃，已临时禁用插件。\n\n疑似插件：%1$s\n\n请打开 Sileo 卸载该插件，然后注销桌面。</string>
     <string name="safemode_body_loaded">启用插件后 SpringBoard 反复崩溃，已临时禁用插件。\n\n已加载插件：%1$s\n\n请打开 Sileo 卸载不兼容的插件，然后注销桌面。</string>
     <string name="safemode_body_unknown">启用插件后 SpringBoard 反复崩溃，已临时禁用插件。\n\n请打开 Sileo 卸载最近安装的插件，然后注销桌面。</string>
+    <string name="settings_privilege">特权桥接底座（Shizuku / Root）</string>
+    <string name="settings_privilege_help">可选的增强后端，通过 Shizuku 或 Direct Root 提供免限频 Wi-Fi 扫描与特权 Wi-Fi 状态读取；关闭或未授权时始终回落到标准 Android SDK。</string>
+    <string name="settings_priv_mode_off">关闭（标准 Android SDK）</string>
+    <string name="settings_priv_mode_auto">自动（优先已授权 Shizuku 或直连 Root）</string>
+    <string name="settings_priv_mode_shizuku">仅 Shizuku</string>
+    <string name="settings_priv_mode_root">仅直连 Root</string>
+    <string name="settings_priv_status_off">已关闭 · 标准 Android SDK</string>
+    <string name="settings_priv_status_root">已就绪（直连 Root）</string>
+    <string name="settings_priv_status_shizuku_root">已就绪（Shizuku Root）</string>
+    <string name="settings_priv_status_shizuku_adb">已就绪（Shizuku ADB）</string>
+    <string name="settings_priv_status_waiting">%1$s · 点击连接或切换模式</string>
 </resources>

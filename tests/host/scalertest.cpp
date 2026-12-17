@@ -234,6 +234,40 @@ int main() {
   expect(converts(k420v, 126, 128, 200, 243, 70, 128), "420v Cr+72 by BT.601");
   expect(converts(k420v, 126, 200, 128, 128, 100, 255), "420v Cb+72 by BT.601");
 
+  // A video layer placed over an inset. Scale each 2x2 block to one pixel:
+  // Cr+72 and Cb+72 on the first row, black and white below. Mirror it.
+  for (uint32_t format : {k420v, kX420}) {
+    const iosurface::Props s = yuv(4, 4, format), d = bgra(6, 4);
+    std::vector<uint8_t> sm(s.alloc_size), dm(d.alloc_size, 0xab);
+    const int bytes = s.planes[0].bytes_per_element;
+    auto set = [bytes](uint8_t* q, uint8_t code) {
+      if (bytes == 1) q[0] = code;
+      else q[0] = 0, q[1] = code;  // Four times the 8-bit level, in the high ten bits.
+    };
+    for (int y = 0; y < 4; ++y)
+      for (int x = 0; x < 4; ++x)
+        set(sm.data() + y * s.planes[0].bytes_per_row + x * bytes, y < 2 ? 126 : (x < 2 ? 16 : 235));
+    for (int y = 0; y < 2; ++y)
+      for (int x = 0; x < 2; ++x) {
+        uint8_t* uv = sm.data() + s.planes[1].offset + y * s.planes[1].bytes_per_row + x * 2 * bytes;
+        set(uv, !y && x ? 200 : 128);
+        set(uv + bytes, !y && !x ? 200 : 128);
+      }
+    scaler::copy(s, sm.data(), {0, 0, 4, 4}, d, dm.data(), {2, 1, 2, 2}, scaler::kMirrorX, true);
+    int px[4];
+    auto pixel = [&](int x, int y, int r, int g, int b) {
+      rgba_at(d, dm, x, y, px);
+      return near(px, r, g, b) && px[3] == 255;
+    };
+    bool ok = pixel(2, 1, 128, 100, 255) && pixel(3, 1, 243, 70, 128) &&
+              pixel(2, 2, 255, 255, 255) && pixel(3, 2, 0, 0, 0);
+    for (size_t i = 0; i < dm.size(); ++i) {
+      const size_t row = i / d.bytes_per_row, x = i % d.bytes_per_row;
+      if (row < 1 || row > 2 || x < 8 || x >= 16) ok = ok && dm[i] == 0xab;
+    }
+    expect(ok, format == k420v ? "420v over the inset is opaque" : "x420 over the inset is opaque");
+  }
+
   // RGB to Y'CbCr and back keeps a colour.
   {
     const iosurface::Props a = bgra(64, 32), y = yuv(64, 32, k420v);

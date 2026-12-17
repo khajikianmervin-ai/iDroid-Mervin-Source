@@ -2980,6 +2980,22 @@ uint64_t num_of(const Value& d, const char* key) {
   return v && v->t == Value::kNumber ? v->integer() : 0;
 }
 
+// Plane extended-pixel counts are non-negative 32-bit values; reject negative or out-of-range
+// numbers before narrowing so upper bits are never silently truncated.
+bool ext_pixels_of(const Value& d, const char* key, uint32_t* out) {
+  const Value* v = d.get(key);
+  if (!v || v->t != Value::kNumber) return true;
+  if (v->is_float()) {
+    double r = v->real();
+    if (!(r >= 0.0) || r > static_cast<double>(INT32_MAX)) return false;
+    *out = static_cast<uint32_t>(r);
+    return true;
+  }
+  if (v->num > static_cast<uint64_t>(INT32_MAX)) return false;
+  *out = static_cast<uint32_t>(v->num);
+  return true;
+}
+
 bool surface_props(const std::string& ser, iosurface::Props* p) {
   Value d;
   if (!parse_matching(ser, &d) || d.t != Value::kDict) return false;
@@ -3004,12 +3020,20 @@ bool surface_props(const std::string& ser, iosurface::Props* p) {
         o.base = bv->integer();
         o.has_base = true;
       }
-      o.offset = num_of(pl, "IOSurfacePlaneOffset");
+      if (const Value* ov = pl.get("IOSurfacePlaneOffset"); ov && ov->t == Value::kNumber) {
+        o.offset = ov->integer();
+        o.has_offset = true;
+      }
       o.bytes_per_row = num_of(pl, "IOSurfacePlaneBytesPerRow");
       o.size = num_of(pl, "IOSurfacePlaneSize");
       o.bytes_per_element = static_cast<uint16_t>(num_of(pl, "IOSurfacePlaneBytesPerElement"));
       o.element_width = static_cast<uint8_t>(num_of(pl, "IOSurfacePlaneElementWidth"));
       o.element_height = static_cast<uint8_t>(num_of(pl, "IOSurfacePlaneElementHeight"));
+      if (!ext_pixels_of(pl, "IOSurfacePlaneExtendedPixelsOnLeft", &o.ext_left) ||
+          !ext_pixels_of(pl, "IOSurfacePlaneExtendedPixelsOnRight", &o.ext_right) ||
+          !ext_pixels_of(pl, "IOSurfacePlaneExtendedPixelsOnTop", &o.ext_top) ||
+          !ext_pixels_of(pl, "IOSurfacePlaneExtendedPixelsOnBottom", &o.ext_bottom))
+        return false;
     }
   }
   return true;
@@ -3551,6 +3575,16 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       uint64_t ool_addr = rd.u64();
       uint64_t ool_out = rd.u64();
       uint64_t ool_written = 0;
+      auto method_reply = [&](const void* data, uint32_t size, const std::vector<uint64_t>& values) {
+        // Swaps and GPU calls take this path every frame. Reserve both counts, the padded
+        // in-band result, the scalars and the OOL size once, after the method sized its reply.
+        const size_t padded = (size_t{size} + 3) & ~size_t{3};
+        out.payload.reserve(4 + padded + 4 + 8 * scalar_out + 8);
+        out.inband(data, size);
+        out.u32(scalar_out);
+        if (scalar_out) out.append(values.data(), 8 * scalar_out);
+        out.u64(ool_written);
+      };
       if (event_port) {
         if (scalar_out > 16) scalar_out = 16;
         std::vector<uint64_t> oscal(scalar_out);
@@ -3561,10 +3595,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           out.ret = r;
           return true;
         }
-        out.inband(nullptr, 0);
-        out.u32(scalar_out);
-        for (uint32_t k = 0; k < scalar_out; ++k) out.u64(oscal[k]);
-        out.u64(0);  // ool_output_size
+        method_reply(nullptr, 0, oscal);
         return true;
       }
       const Connection cn = *conn;
@@ -3974,10 +4005,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         out.ret = kIOReturnUnsupported;
         return true;
       }
-      out.inband(obytes.data(), inband_out);
-      out.u32(scalar_out);
-      for (uint32_t k = 0; k < scalar_out; ++k) out.u64(oscal[k]);
-      out.u64(ool_written);  // ool_output_size
+      method_reply(obytes.data(), inband_out, oscal);
       return true;
     }
     default:

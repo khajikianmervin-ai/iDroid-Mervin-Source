@@ -31,6 +31,7 @@ EXPECTED_HOST_ORDER = [
     "sensorstest",
     "msgtest",
     "memobjtest",
+    "identitytest",
     "iokittest",
     "scalertest",
     "signtest",
@@ -57,6 +58,7 @@ EXPECTED_HOST_ORDER = [
     "inocachetest",
     "procpathtest",
     "fchmodexttest",
+    "displayrefreshtest",
     "workqtest",
     "locktest",
 ]

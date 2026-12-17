@@ -36,6 +36,7 @@ final class Kernel {
     private static final String AVC_DECODER = "--avc-decoder";
     private static final String HEVC_DECODER = "--hevc-decoder";
     private static VideoDecoderLink video;  // owned by this boot, not by an Activity
+    private static boolean shuttingDown;  // terminal for this app process, guarded by Kernel.class
     private static volatile int generation;  // one more for each boot, to tell a watcher its boot is gone
     private static final Object bootLock = new Object();  // a boot beginning and a watcher reporting do not cross
 
@@ -62,10 +63,12 @@ final class Kernel {
 
     /** Boots iOS unless it is running already (from this or an earlier app process). */
     static synchronized State boot(Context c) {
+        if (shuttingDown) return State.FAILED;
         return boot(c, false);
     }
 
     static synchronized State safeBoot(Context c) throws IOException {
+        if (shuttingDown) return State.FAILED;
         if (Device.current(c) != Device.PHONE || !hasFirmware(c) || Setup.needed(c))
             throw new IOException(c.getString(R.string.safe_setup));
         if (DownloadService.running())
@@ -82,18 +85,32 @@ final class Kernel {
 
     private static State boot(Context c, boolean safe) {
         if (!hasFirmware(c)) return State.NO_FIRMWARE;
-        if (process != null && process.isAlive()) return State.RUNNING;
+        if (process != null && process.isAlive()) {
+            if (Device.current(c).ios()) WifiLink.start(c);
+            return State.RUNNING;
+        }
         gpuRequired = false;
         ExitReport.finish();
         NetworkLink.start(c, home(c));
         AndroidFolder.start(c, Device.current(c));
-        if (panelAnswers(c)) {
+        // A surviving guest child can still answer the panel after launchd was killed.
+        // Only trust the socket when we have no launchd handle (an earlier app process).
+        if (process == null && panelAnswers(c)) {
             Device current = Device.current(c);
             if (current == Device.MAC) activeMacPanelSpec = savedMacPanelSpec(c);
             if ((current == Device.PHONE || current == Device.MAC) && video == null)
                 video = VideoDecoderLink.reattach(home(c));
+            if (current.ios()) {
+                final int reattachBoot;
+                synchronized (bootLock) {
+                    reattachBoot = ++generation;
+                }
+                WifiLink.start(c);
+                watchReattached(c.getApplicationContext(), reattachBoot);
+            }
             return State.RUNNING;
         }
+        WifiLink.stop();
         synchronized (bootLock) {
             killAll();  // what is left of a boot that no longer serves the panel
             ++generation;  // a watcher of the last boot's end belongs to that one, not this
@@ -249,6 +266,7 @@ final class Kernel {
             activeMacPanelSpec = macPanelSpec;
             saveMacPanelSpec(c, macPanelSpec);
             Log.i(TAG, "booted: " + ikernel);
+            if (device.ios()) WifiLink.start(c);
             watchEnd(c.getApplicationContext(), process, ended, thisBoot);
             return State.RUNNING;
         } catch (IOException e) {
@@ -388,7 +406,7 @@ final class Kernel {
      */
     static synchronized void switchTo(Context c, Device d) {
         BackgroundService.stop();
-        if (!d.ios()) WifiLink.stop();
+        WifiLink.stop();
         ExitReport.finish();
         killAll();
         stats = null;
@@ -441,7 +459,10 @@ final class Kernel {
      */
     static synchronized boolean deleteSystem(Context c, Device d) {
         AndroidFolder.stop(d);
-        if (d == Device.current(c)) switchTo(c, d);
+        if (d == Device.current(c)) {
+            WifiLink.stop();
+            switchTo(c, d);
+        }
         File home = d.home(c), trash = trash(c);
         trash.mkdirs();
         boolean moved = true;
@@ -596,28 +617,123 @@ final class Kernel {
                 closeVideo();  // includes an unexpected exit, with no reboot marker
             }
             boolean restart;
+            boolean unexpectedExit = false;
+            boolean staleReattachedExit = false;
             synchronized (bootLock) {
-                if (boot != generation) return;  // a later boot owns the marker and the screen
-                String how = null;
-                try {
-                    how = new String(java.nio.file.Files.readAllBytes(ended.toPath()),
-                            java.nio.charset.StandardCharsets.US_ASCII).trim();
-                } catch (IOException e) {
-                    // none: the status says it, or the system ended otherwise
+                if (boot != generation) {  // a later boot or reattach owns the screen
+                    staleReattachedExit = true;
+                    restart = false;
+                } else {
+                    String how = null;
+                    try {
+                        how = new String(java.nio.file.Files.readAllBytes(ended.toPath()),
+                                java.nio.charset.StandardCharsets.US_ASCII).trim();
+                    } catch (IOException e) {
+                        // none: the status says it, or the system ended otherwise
+                    }
+                    ended.delete();
+                    int status = p.exitValue();
+                    if ("restart".equals(how) || (how == null && status == RESTART_STATUS)) restart = true;
+                    else if ("halt".equals(how) || (how == null && status == HALT_STATUS)) restart = false;
+                    else {
+                        unexpectedExit = true;
+                        restart = false;
+                    }
+                    if (!unexpectedExit) {
+                        ++generation;  // this boot's end is no failure
+                        Log.i(TAG, "iOS ended itself: " + (restart ? "restart" : "shut down"));
+                    }
                 }
-                ended.delete();
-                int status = p.exitValue();
-                if ("restart".equals(how) || (how == null && status == RESTART_STATUS)) restart = true;
-                else if ("halt".equals(how) || (how == null && status == HALT_STATUS)) restart = false;
-                else return;  // killed, crashed, or stopped by the app: the boot watcher's to report
-                ++generation;  // this boot's end is no failure
-                Log.i(TAG, "iOS ended itself: " + (restart ? "restart" : "shut down"));
+            }
+            if (staleReattachedExit) {
+                boolean stillCurrentProcess;
+                synchronized (Kernel.class) {
+                    stillCurrentProcess = (process == p);
+                    if (stillCurrentProcess) process = null;
+                }
+                if (stillCurrentProcess) WifiLink.stop();
+                return;
+            }
+            if (unexpectedExit) {
+                report(boot, WifiLink::stop);
+                return;  // killed, crashed, or stopped by the app: the boot watcher's to report
             }
             shutdown();
             EndListener l = onEnd;
             if (l != null) l.onEnd(restart);
             else if (restart) boot(c);
         }, "ikernel-end");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private static long procStartTime(int pid) {
+        try {
+            String stat = new String(java.nio.file.Files.readAllBytes(new File("/proc/" + pid + "/stat").toPath()),
+                    java.nio.charset.StandardCharsets.US_ASCII);
+            int rparen = stat.lastIndexOf(')');
+            if (rparen < 0 || rparen + 2 >= stat.length()) return -1L;
+            String[] fields = stat.substring(rparen + 2).trim().split("\\s+");
+            return fields.length > 19 ? Long.parseLong(fields[19]) : -1L;
+        } catch (Exception ignored) {
+            return -1L;
+        }
+    }
+
+    private static long[] findInitialIkernelIdentity() {
+        File[] all = new File("/proc").listFiles();
+        if (all == null) return null;
+        int selfUid = android.os.Process.myUid();
+        int bestPid = -1;
+        long bestStart = Long.MAX_VALUE;
+        for (File f : all) {
+            try {
+                int pid = Integer.parseInt(f.getName());
+                if (Os.stat(f.getPath()).st_uid != selfUid) continue;
+                if (!exePath(Os.readlink(f + "/exe")).endsWith("/libikernel.so")) continue;
+                long st = procStartTime(pid);
+                if (st >= 0 && st < bestStart) {
+                    bestStart = st;
+                    bestPid = pid;
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return bestPid > 0 ? new long[] { bestPid, bestStart } : null;
+    }
+
+    private static boolean initialIkernelAlive(int pid, long startTime) {
+        try {
+            if (procStartTime(pid) != startTime) return false;
+            return exePath(Os.readlink("/proc/" + pid + "/exe")).endsWith("/libikernel.so");
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private static void watchReattached(Context app, int boot) {
+        final long[] identity = findInitialIkernelIdentity();
+        Thread t = new Thread(() -> {
+            while (true) {
+                android.os.SystemClock.sleep(1000);
+                synchronized (bootLock) {
+                    if (boot != generation || process != null) return;
+                }
+                if (identity != null) {
+                    if (initialIkernelAlive((int) identity[0], identity[1])) continue;
+                } else if (panelAnswers(app)) {
+                    continue;
+                }
+                synchronized (Kernel.class) {
+                    synchronized (bootLock) {
+                        if (boot != generation || process != null) return;
+                        ++generation;
+                    }
+                    WifiLink.stop();
+                    return;
+                }
+            }
+        }, "ikernel-reattach-watch");
         t.setDaemon(true);
         t.start();
     }
@@ -814,6 +930,7 @@ final class Kernel {
      * reclaim all of iDroid's memory.
      */
     static synchronized void shutdownAll() {
+        shuttingDown = true;  // watchEnd may already have accepted a restart under bootLock
         synchronized (bootLock) { ++generation; }  // a watcher's end belongs to this boot, not a failure
         shutdown();
     }

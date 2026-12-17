@@ -503,6 +503,125 @@ bool layout_rows(uint64_t width, uint64_t height, uint64_t ew, uint64_t eh, uint
   return lead <= size && min_extent <= size - lead;
 }
 
+// The video formats IOSurface lays out itself as two planes: luma, then chroma.
+bool biplanar_format(uint32_t format) {
+  return format == 0x34323076 || format == 0x34323066 ||  // 420v 420f
+         format == 0x78343230 || format == 0x78663230;    // x420 xf20
+}
+
+// Element byte size for planar formats whose creator omits IOSurfacePlaneBytesPerElement.
+uint16_t plane_format_bpe(uint32_t format, uint32_t plane) {
+  if (biplanar_format(format)) {
+    bool ten = (format >> 24) == 'x';
+    if (plane == 0) return ten ? 2 : 1;
+    if (plane == 1) return ten ? 4 : 2;
+  } else if (format == 0x62336138 /*b3a8*/) {
+    if (plane == 0) return 4;
+    if (plane == 1) return 1;
+  }
+  return 0;
+}
+
+// Validates and derives one plane's stride, base/offset, and backing size, accounting for
+// extended border pixels around the visible width x height region.
+bool layout_plane(Plane& pl, uint32_t pixel_format, uint32_t plane_index, uint64_t row_align,
+                  uint64_t at, bool first, uint64_t& plane_end, uint64_t& plane_backed) {
+  if (!pl.element_width) pl.element_width = 1;
+  if (!pl.element_height) pl.element_height = 1;
+  bool bytes_known = pl.bytes_per_element != 0;
+  if (!pl.bytes_per_element) {
+    if (uint16_t inferred = plane_format_bpe(pixel_format, plane_index)) {
+      pl.bytes_per_element = inferred;
+      bytes_known = true;
+    } else {
+      pl.bytes_per_element = 1;
+    }
+  }
+
+  if (pl.ext_left > INT32_MAX || pl.ext_right > INT32_MAX ||
+      pl.ext_top > INT32_MAX || pl.ext_bottom > INT32_MAX) return false;
+  const uint64_t ext_w = uint64_t{pl.ext_left} + pl.ext_right;
+  const uint64_t ext_h = uint64_t{pl.ext_top} + pl.ext_bottom;
+  if (ext_w > INT32_MAX || ext_h > INT32_MAX) return false;
+  if ((ext_w || ext_h) && (!pl.width || !pl.height)) return false;
+
+  uint64_t total_w, total_h;
+  if (__builtin_add_overflow(pl.width, ext_w, &total_w)) return false;
+  if (__builtin_add_overflow(pl.height, ext_h, &total_h)) return false;
+
+  const uint64_t ew = pl.element_width, eh = pl.element_height, bpe = pl.bytes_per_element;
+  const uint64_t total_cols = total_w / ew + (total_w % ew != 0);
+  const uint64_t total_rows = total_h / eh + (total_h % eh != 0);
+  uint64_t total_row_bytes;
+  if (__builtin_mul_overflow(total_cols, bpe, &total_row_bytes)) return false;
+
+  const bool stride_given = pl.bytes_per_row != 0;
+  if (!stride_given) {
+    if (total_row_bytes > UINT64_MAX - (row_align - 1)) return false;
+    pl.bytes_per_row = align(total_row_bytes, row_align);
+  } else {
+    if (total_rows && (bytes_known || ext_w) && pl.bytes_per_row < total_row_bytes) return false;
+    if (!bytes_known) total_row_bytes = pl.bytes_per_row;
+  }
+  const uint64_t stride = pl.bytes_per_row;
+
+  uint64_t total_extent;
+  if (__builtin_mul_overflow(total_rows, stride, &total_extent)) return false;
+
+  uint64_t top_bytes, left_bytes, top_lead;
+  if (__builtin_mul_overflow(pl.ext_top / eh, stride, &top_bytes)) return false;
+  if (__builtin_mul_overflow(pl.ext_left / ew, bpe, &left_bytes)) return false;
+  if (pl.ext_left && left_bytes >= stride) return false;
+  if (__builtin_add_overflow(top_bytes, left_bytes, &top_lead)) return false;
+
+  const bool offset_given = pl.has_offset || pl.offset != 0;
+  if (pl.has_base) {
+    if (!offset_given) {
+      if (__builtin_add_overflow(pl.base, top_lead, &pl.offset)) return false;
+    } else if (pl.offset < pl.base || pl.offset - pl.base < top_lead) {
+      return false;
+    }
+  } else if (offset_given) {
+    if (pl.offset < top_lead) return false;
+    pl.base = pl.offset - top_lead;
+  } else {
+    if (!first && at > UINT64_MAX - (row_align - 1)) return false;
+    pl.base = first ? 0 : align(at, row_align);
+    if (__builtin_add_overflow(pl.base, top_lead, &pl.offset)) return false;
+  }
+  const uint64_t lead = pl.offset - pl.base;
+
+  const uint64_t vis_rows = pl.height / eh + (pl.height % eh != 0);
+  uint64_t vis_extent;
+  if (__builtin_mul_overflow(vis_rows, stride, &vis_extent)) return false;
+
+  if (!pl.size) {
+    const uint64_t extra_lead = lead - top_lead;
+    if (extra_lead > UINT64_MAX - total_extent) return false;
+    pl.size = total_extent + extra_lead;
+  } else {
+    const uint64_t min_total_extent = total_rows ? (total_rows - 1) * stride + total_row_bytes : 0;
+    if (pl.size < min_total_extent) return false;
+
+    const uint64_t vis_right_w = pl.width + pl.ext_right;
+    const uint64_t vis_bottom_h = pl.height + pl.ext_bottom;
+    const uint64_t vis_right_cols = vis_right_w / ew + (vis_right_w % ew != 0);
+    const uint64_t vis_bottom_rows = vis_bottom_h / eh + (vis_bottom_h % eh != 0);
+    const uint64_t vis_right_bytes =
+        (bytes_known || !stride_given) ? vis_right_cols * bpe : stride - left_bytes;
+    const uint64_t min_from_offset = vis_bottom_rows ? (vis_bottom_rows - 1) * stride + vis_right_bytes : 0;
+    if (lead > pl.size || min_from_offset > pl.size - lead) return false;
+  }
+
+  if (pl.base > (1ull << 31) || pl.size > (1ull << 31) - pl.base) return false;
+  if (total_extent > (1ull << 31) - pl.base) return false;
+  if (pl.offset > (1ull << 31) || vis_extent > (1ull << 31) - pl.offset) return false;
+
+  plane_end = pl.base + pl.size;
+  plane_backed = std::max(pl.base + std::max(pl.size, total_extent), pl.offset + vis_extent);
+  return true;
+}
+
 // Maps surface id here (or adds a reference to its mapping): its own file, or with `in_ram`
 // its part of the surface RAM from `ram_at`.
 bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_ram = false, uint64_t ram_at = 0) {
@@ -658,6 +777,11 @@ void reply(const Props& p, uint32_t id, const Local& l, std::vector<uint8_t>& ou
     u16(o + 0x30, pl.bytes_per_element);
     b[o + 0x32] = pl.element_width;
     b[o + 0x33] = pl.element_height;
+    // Plane record stores extended pixels in right, bottom, left, top order.
+    u32(o + 0x88, pl.ext_right);
+    u32(o + 0x8c, pl.ext_bottom);
+    u32(o + 0x90, pl.ext_left);
+    u32(o + 0x94, pl.ext_top);
   }
 }
 
@@ -830,6 +954,8 @@ void compress_normalize(Props& p) {
           if (!pl.height) pl.height = p.height;
           pl.base = 0;
           pl.has_base = false;
+          pl.has_offset = false;
+          pl.ext_left = pl.ext_right = pl.ext_top = pl.ext_bottom = 0;
           pl.offset = 0;
           pl.bytes_per_row = 0;
           pl.size = 0;
@@ -845,10 +971,17 @@ void compress_normalize(Props& p) {
   }
 }
 
-// The video formats IOSurface lays out itself as two planes: luma, then chroma.
-bool biplanar_format(uint32_t format) {
-  return format == 0x34323076 || format == 0x34323066 ||  // 420v 420f
-         format == 0x78343230 || format == 0x78663230;    // x420 xf20
+// Whether two planes' full-stride backing ranges overlap.
+bool planes_overlap(const Props& p, const uint64_t (&backed_end)[4]) {
+  for (uint32_t i = 0; i < p.plane_count; ++i)
+    for (uint32_t j = i + 1; j < p.plane_count; ++j) {
+      const Plane& a = p.planes[i];
+      const Plane& b = p.planes[j];
+      if (backed_end[i] > a.base && backed_end[j] > b.base &&
+          a.base < backed_end[j] && b.base < backed_end[i])
+        return true;
+    }
+  return false;
 }
 
 // layout() with the strides and plane offsets it derives aligned to `row_align`.
@@ -869,31 +1002,20 @@ bool layout_at(Props& p, uint64_t row_align) {
   uint64_t backed = 0;
   if (p.plane_count) {
     p.offset = 0;  // top-level IOSurfaceOffset applies only to non-planar surfaces
-    uint64_t at = 0;
+    uint64_t next_at = 0, min_alloc = 0;
+    uint64_t backed_end[4]{};
     for (uint32_t i = 0; i < p.plane_count; ++i) {
-      Plane& pl = p.planes[i];
-      if (!pl.element_width) pl.element_width = 1;
-      if (!pl.element_height) pl.element_height = 1;
-      const bool bytes_known = pl.bytes_per_element != 0;
-      if (!pl.bytes_per_element) pl.bytes_per_element = 1;
-      if (pl.has_base) {
-        if (!pl.offset) pl.offset = pl.base;
-        if (pl.base > pl.offset) return false;
-      } else {
-        if (!pl.offset && i) pl.offset = align(at, row_align);
-        pl.base = pl.offset;
-      }
-      const uint64_t lead = pl.offset - pl.base;
-      uint64_t extent;
-      if (!layout_rows(pl.width, pl.height, pl.element_width, pl.element_height, pl.bytes_per_element,
-                       row_align, bytes_known, lead, pl.bytes_per_row, pl.size, extent)) return false;
-      if (pl.base > (1ull << 31) || pl.size > (1ull << 31) - pl.base) return false;
-      if (pl.offset > (1ull << 31) || extent > (1ull << 31) - pl.offset) return false;
-      at = std::max(at, pl.base + pl.size);
-      backed = std::max(backed, std::max(pl.base + pl.size, pl.offset + extent));
+      uint64_t plane_end, plane_backed;
+      if (!layout_plane(p.planes[i], p.pixel_format, i, row_align, next_at, i == 0, plane_end, plane_backed))
+        return false;
+      backed_end[i] = plane_backed;
+      min_alloc = std::max(min_alloc, plane_end);
+      next_at = std::max(next_at, plane_backed);
+      backed = std::max(backed, plane_backed);
     }
-    if (!p.alloc_size) p.alloc_size = at;
-    if (p.alloc_size < at) return false;
+    if (planes_overlap(p, backed_end)) return false;
+    if (!p.alloc_size) p.alloc_size = min_alloc;
+    if (p.alloc_size < min_alloc) return false;
     if (!p.bytes_per_row) p.bytes_per_row = p.planes[0].bytes_per_row;
     if (!p.bytes_per_element) p.bytes_per_element = p.planes[0].bytes_per_element;
   } else {
@@ -922,17 +1044,6 @@ bool layout_at(Props& p, uint64_t row_align) {
   return true;
 }
 
-// Whether two of the planes laid out share bytes.
-bool planes_overlap(const Props& p) {
-  for (uint32_t i = 0; i < p.plane_count; ++i)
-    for (uint32_t j = i + 1; j < p.plane_count; ++j) {
-      const Plane& a = p.planes[i];
-      const Plane& b = p.planes[j];
-      if (a.size && b.size && a.base < b.base + b.size && b.base < a.base + a.size) return true;
-    }
-  return false;
-}
-
 }  // namespace
 
 // Fills in what the creator left out, the way IOSurface derives it. Where the GPU's host takes
@@ -946,24 +1057,29 @@ bool layout(Props& p) {
   const uint64_t host = gpu::surface_row_alignment();
   if (host > kRowAlign) {
     Props wide = p;
-    if (layout_at(wide, host) && !planes_overlap(wide)) {
+    if (layout_at(wide, host)) {
       p = wide;
       return true;
     }
   }
-  if (layout_at(p, kRowAlign) && !planes_overlap(p)) return true;
+  if (layout_at(p, kRowAlign)) return true;
   // A video surface whose creator's plane geometry does not lay out: IOSurface's own two
   // planes for the format back it instead, and the reply tells the creator the layout it got.
   // The creator's size still has to hold them (layout_at checks it), so a short one is
   // refused as before.
   if (!biplanar_format(asked.pixel_format) || !asked.plane_count) return false;
+  // Do not silently drop extended-pixel plane metadata or bypass validation on invalid counts.
+  for (uint32_t i = 0; i < asked.plane_count && i < 4; ++i) {
+    const Plane& pl = asked.planes[i];
+    if (pl.ext_left || pl.ext_right || pl.ext_top || pl.ext_bottom) return false;
+  }
   Props derived = asked;
   derived.plane_count = 0;
   derived.bytes_per_row = 0;
   derived.bytes_per_element = 0;
   derived.offset = 0;
   for (Plane& pl : derived.planes) pl = {};
-  if (!layout_at(derived, kRowAlign) || planes_overlap(derived)) return false;
+  if (!layout_at(derived, kRowAlign)) return false;
   p = derived;
   return true;
 }
