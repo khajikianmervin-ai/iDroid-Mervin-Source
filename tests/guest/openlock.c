@@ -68,6 +68,10 @@ static void denied_truncate(void) {
   assert(fd >= 0 && write(fd, "old", 3) == 3);
   struct flock l = {.l_type = F_RDLCK, .l_whence = SEEK_SET};
   assert(!fcntl(fd, F_SETLK, &l));
+  assert(!flock(fd, LOCK_SH));
+  void *map = mmap(NULL, getpagesize(), PROT_READ, MAP_PRIVATE, fd, 0);
+  assert(map != MAP_FAILED && !memcmp(map, "old", 3));
+  assert(!munmap(map, getpagesize()) && !flock(fd, LOCK_UN));
   int rc = open(path, O_RDONLY | O_EXLOCK | O_TRUNC);
   if (rc >= 0) {
     // A privileged local runner may override host file permissions.
@@ -182,6 +186,10 @@ static void full_table(int reader, char *path, int source) {
   assert(child >= 0);
   if (!child) {
     alarm(30);
+    char name[] = "/tmp/full-map.XXXXXX";
+    int file = mkstemp(name), spare[6];
+    assert(file >= 0 && write(file, "old", 3) == 3 && !flock(file, LOCK_SH));
+    for (int i = 0; i < 6; ++i) assert((spare[i] = dup(source)) >= 0);
     pthread_t thread;
     assert(!pthread_create(&thread, NULL, writer, path));
     usleep(100000);
@@ -189,6 +197,19 @@ static void full_table(int reader, char *path, int source) {
     assert(errno == EMFILE);
     assert(!flock(reader, LOCK_UN));
     assert(!pthread_join(thread, NULL) && opened < 0 && open_error == EMFILE);
+    // The reply socket was just released. Fill the table again for mmap.
+    int last = -1, extra;
+    while ((extra = dup(source)) >= 0) last = extra;
+    assert(last >= 0 && errno == EMFILE);
+    void *map = mmap(NULL, getpagesize(), PROT_READ, MAP_SHARED, file, 0);
+    assert(map != MAP_FAILED && !close(file));
+    close(last);  // space in the high range for the next private receiver
+    for (int i = 0; i < 6; ++i) close(spare[i]);
+    int next = open(name, O_RDWR | O_EXLOCK | O_NONBLOCK);
+    assert(next >= 0 && !memcmp(map, "old", 3));
+    close(next);
+    unlink(name);
+    munmap(map, getpagesize());
     _exit(0);
   }
   int status;
@@ -197,6 +218,31 @@ static void full_table(int reader, char *path, int source) {
   assert(pread(reader, data, 3, 0) == 3 && !memcmp(data, "old", 3));
   assert(!flock(reader, LOCK_SH | LOCK_NB));
   puts("full descriptor table: ok");
+}
+
+static void *map_loop(void *arg) {
+  int fd = *(int *)arg;
+  for (int i = 0; i < 512; ++i) {
+    void *map = mmap(NULL, getpagesize(), PROT_READ, MAP_PRIVATE, fd, 0);
+    assert(map != MAP_FAILED && !memcmp(map, "keep", 4));
+    assert(!munmap(map, getpagesize()));
+  }
+  return NULL;
+}
+
+static void probe_race(int source) {
+  int slot = dup(source);
+  assert(slot >= 0 && !close(slot));
+  pthread_t thread;
+  assert(!pthread_create(&thread, NULL, map_loop, &source));
+  for (int i = 0; i < 1024; ++i) {
+    char data[4];
+    assert(dup2(source, slot) == slot);
+    assert(pread(slot, data, 4, 0) == 4 && !memcmp(data, "keep", 4));
+    assert(!close(slot));
+  }
+  assert(!pthread_join(thread, NULL));
+  puts("mmap and descriptor replacement: ok");
 }
 
 static void record_lock(int fd, const char *path, int source) {
@@ -286,6 +332,7 @@ int main(int argc, char **argv) {
   assert(reader >= 0 && source >= 0);
   unlink(other);
   assert(write(reader, "old", 3) == 3 && write(source, "keep", 4) == 4);
+  probe_race(source);
   record_lock(reader, path, source);
   assert(flock(reader, LOCK_SH) == 0);
   interrupted(reader, path);

@@ -726,22 +726,24 @@ int linux_prot(uint64_t p) { return static_cast<int>(p & 7); }
 // A Linux file mapping pins the description that owns flock, even after the
 // last close. XNU releases the open lock at last close (abi/openlock). Ask
 // the kernel about the actual description, including dup and fork aliases.
-bool mapped_flock(int fd) {
-  if (fd < 0) return false;
+enum class MappingLock { None, Held, Unknown };
+
+MappingLock mapped_flock(int fd) {
   char path[64];
   snprintf(path, sizeof path, "/proc/self/fdinfo/%d", fd);
   int info = open(path, O_RDONLY | O_CLOEXEC);
-  if (info < 0) return false;
+  if (info < 0) return MappingLock::Unknown;
   char buf[1024];
   size_t keep = 0;
-  bool found = false;
+  MappingLock found = MappingLock::Unknown;
   for (;;) {
     ssize_t n = read(info, buf + keep, sizeof buf - keep);
     if (n < 0 && errno == EINTR) continue;
+    if (!n) found = MappingLock::None;
     if (n <= 0) break;
     size_t len = keep + n;
     if (std::string_view(buf, len).find(" FLOCK ") != std::string_view::npos) {
-      found = true;
+      found = MappingLock::Held;
       break;
     }
     keep = len < 6 ? len : 6;
@@ -754,7 +756,8 @@ bool mapped_flock(int fd) {
 struct MapRequest {
   void* addr;
   size_t len;
-  int prot, flags, mode;
+  int prot, flags, mode, source;
+  bool probe;
   off_t offset;
   char path[64];
 };
@@ -764,16 +767,38 @@ struct MapRequest {
 // until this child exits, and the clone uses only host syscalls.
 int map_reopened(void* arg) {
   const auto& r = *static_cast<MapRequest*>(arg);
+  // Only the clone's private table is affected. Provide a scratch slot
+  // even if every descriptor in the parent is occupied.
+  close(r.source == 0 ? 1 : 0);
+  if (r.probe && mapped_flock(r.source) == MappingLock::None)
+    return mmap(r.addr, r.len, r.prot, r.flags, r.source, r.offset) == MAP_FAILED ? errno : 0;
   int fd = open(r.path, r.mode | O_NONBLOCK);
+  if (fd < 0 && errno == EACCES && r.mode == O_RDWR && !(r.prot & PROT_WRITE))
+    fd = open(r.path, O_RDONLY | O_NONBLOCK);
   if (fd < 0) return errno;
   return mmap(r.addr, r.len, r.prot, r.flags, fd, r.offset) == MAP_FAILED ? errno : 0;
 }
 
+Lock& fd_slot(int fd);
+
 void* map_file(void* addr, size_t len, int prot, int flags, int fd, off_t off) {
-  if (!mapped_flock(fd)) return mmap(addr, len, prot, flags, fd, off);
+  if (fd < 0) return mmap(addr, len, prot, flags, fd, off);
+  // Keep the probe, access check and clone on the same description.
+  Hold slot(fd_slot(fd));
+  MappingLock ownership;
+  {
+    // Protect the probe slot from guest close/dup2 and fork from allocation
+    // through release. Never keep this guard across mmap or clone.
+    Hold guard(g_open_lock);
+    ownership = mapped_flock(fd);
+  }
+  if (ownership == MappingLock::None) return mmap(addr, len, prot, flags, fd, off);
   int status = fcntl(fd, F_GETFL);
   if (status < 0) return MAP_FAILED;
-  MapRequest request{addr, len, prot, flags, status & O_ACCMODE, off, {}};
+  int mode = status & O_ACCMODE;
+  if (mode == O_WRONLY || (status & O_PATH)) return mmap(addr, len, prot, flags, fd, off);
+  if (flags & MAP_PRIVATE) mode = O_RDONLY;
+  MapRequest request{addr, len, prot, flags, mode, fd, ownership == MappingLock::Unknown, off, {}};
   snprintf(request.path, sizeof request.path, "/proc/self/fd/%d", fd);
   alignas(16) char stack[16384];
   int pid = clone(map_reopened, stack + sizeof stack, CLONE_VM | CLONE_VFORK, &request);
@@ -821,7 +846,7 @@ Sys do_mmap(const uint64_t* a) {
   // changes, then given the asked protection; only the file's own bytes are scanned.
   const bool code = !anon && !(flags & d::MAP_SHARED_) && (prot & PROT_EXEC);
   void* r = map_file(reinterpret_cast<void*>(addr), len, code ? prot | PROT_WRITE : prot, lflags,
-                 anon ? -1 : fd, anon ? 0 : off);
+                     anon ? -1 : fd, anon ? 0 : off);
   if (r == MAP_FAILED) {
     int e = errno;
     if (!(flags & d::MAP_FIXED_)) vm::release(addr, len);
