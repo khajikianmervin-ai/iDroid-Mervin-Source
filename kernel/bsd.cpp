@@ -773,8 +773,11 @@ int map_reopened(void* arg) {
   if (r.probe && mapped_flock(r.source) == MappingLock::None)
     return mmap(r.addr, r.len, r.prot, r.flags, r.source, r.offset) == MAP_FAILED ? errno : 0;
   int fd = open(r.path, r.mode | O_NONBLOCK);
-  if (fd < 0 && errno == EACCES && r.mode == O_RDWR && !(r.prot & PROT_WRITE))
-    fd = open(r.path, O_RDONLY | O_NONBLOCK);
+  // An existing descriptor may retain access that a new open cannot get
+  // (e.g. restrictive umask). Never reduce a shared mapping's maximum
+  // protection or change inode permissions. Keep the original mapping
+  // semantics, including Linux's retained flock, if reopening is denied.
+  if (fd < 0 && errno == EACCES) fd = r.source;
   if (fd < 0) return errno;
   return mmap(r.addr, r.len, r.prot, r.flags, fd, r.offset) == MAP_FAILED ? errno : 0;
 }

@@ -71,6 +71,13 @@ static void denied_truncate(void) {
   assert(!flock(fd, LOCK_SH));
   void *map = mmap(NULL, getpagesize(), PROT_READ, MAP_PRIVATE, fd, 0);
   assert(map != MAP_FAILED && !memcmp(map, "old", 3));
+  assert(!munmap(map, getpagesize()));
+  map = mmap(NULL, getpagesize(), PROT_READ, MAP_SHARED, fd, 0);
+  assert(map != MAP_FAILED && !mprotect(map, getpagesize(), PROT_READ | PROT_WRITE));
+  *(volatile char *)map = 'X';
+  char byte;
+  assert(pread(fd, &byte, 1, 0) == 1 && byte == 'X');
+  *(volatile char *)map = 'o';
   assert(!munmap(map, getpagesize()) && !flock(fd, LOCK_UN));
   int rc = open(path, O_RDONLY | O_EXLOCK | O_TRUNC);
   if (rc >= 0) {
