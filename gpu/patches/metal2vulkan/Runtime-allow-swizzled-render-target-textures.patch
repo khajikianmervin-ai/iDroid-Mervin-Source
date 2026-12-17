@@ -1,0 +1,916 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: eepytofu <100450669+eepytofu@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 18:47:49 +0700
+Subject: [PATCH] Runtime: allow swizzled render-target textures
+
+Metal allows creating swizzled textures with RenderTarget usage (only
+ShaderWrite is rejected), which iOS apps such as QQMusic use for
+R8Unorm ShaderRead | RenderTarget textures. Previously own_checks
+refused any swizzled descriptor with RenderTarget usage, returning
+Refused(TextureSwizzleWithWrites) and leaving the texture unusable.
+
+Allow RenderTarget usage alongside a non-default swizzle in own_checks
+while keeping ShaderWrite (and TextureBuffer) refusals unchanged. When
+creating a sampled image view with a non-identity component mapping over
+an image whose actual VkImageCreateInfo::usage (made_usage) carries
+attachment or storage bits, chain VkImageViewUsageCreateInfo restricting
+the sampled view to SAMPLED | ATTACHMENT_FEEDBACK_LOOP_EXT intersected
+with made_usage so view overrides never exceed made_usage on in-place
+linear or surface-plane images. Record post-AFBC info.usage in
+Image::made_usage, pass swapchain.image_usage into Made::views for
+drawable textures, and guard the non-in-place framebuffer fetch fallback
+with !texture.swizzled() so [[color(n)]] never reads through a swizzled
+sampled view.
+
+Upstream-Status: Pending
+Signed-off-by: eepytofu <100450669+eepytofu@users.noreply.github.com>
+---
+ .../src/render_encoder.rs                     |   1 +
+ .../metal2vulkan-runtime/src/tests/labels.rs  |   1 +
+ .../src/tests/sampled_view.rs                 | 434 +++++++++++++++++-
+ .../src/tests/two_plane_targets.rs            |  10 +-
+ crates/metal2vulkan-runtime/src/texture.rs    | 147 ++++--
+ 5 files changed, 547 insertions(+), 46 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index e5a3b1785086c4b5e555802b652a57532177446b..eab566aaa71ba7cefe881721e6c31acb79e0c21b 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -5893,6 +5893,7 @@ impl RenderCommandEncoder {
+                 && target.stand_in.is_none()
+                 && target.ycbcr.is_none()
+                 && texture.attachment_reads()
++                && !texture.swizzled()
+                 && texture.base() == [a.level, a.layer]
+                 && texture.second_resource_id().index != 0
+                 && (self.pass.targets())
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index 0dbbbad9d4ed21100d159848355ed1a5c21b2fa7..277cfd08cfc255c5109c679023c15ebdc7e08b63 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -1026,6 +1026,7 @@ labels! {
+     SurfaceTogether = "surface_together",
+     SurfaceViews = "surface_views",
+     SwizzledKernels = "swizzled_kernels",
++    SwizzledRenderTarget = "swizzled_render_target",
+     SynchronizeOverManaged = "synchronize_over_managed",
+     TakeSplit = "take_split",
+     TextureAccesses = "texture_accesses",
+diff --git a/crates/metal2vulkan-runtime/src/tests/sampled_view.rs b/crates/metal2vulkan-runtime/src/tests/sampled_view.rs
+index aae5e725d673d320ca653df20c90b1506e8d21b2..33ebfa349ade91b96cd45d9ceeb373267daee7e1 100644
+--- a/crates/metal2vulkan-runtime/src/tests/sampled_view.rs
++++ b/crates/metal2vulkan-runtime/src/tests/sampled_view.rs
+@@ -15,9 +15,10 @@
+ //! sampled view.
+ 
+ use super::listed_tests::profile;
+-use super::{checked, form};
++use super::{checked, form, own_checks, sampled_view_usage, texel_shape};
+ use crate::{
+-    Error, Gap, PixelFormat, TextureDescriptor, TextureFormatCause, TextureType, TextureUsage,
++    Error, Gap, PixelFormat, Refusal, TextureDescriptor, TextureFormatCause, TextureSwizzle,
++    TextureSwizzleChannels, TextureType, TextureUsage,
+ };
+ use metal2vulkan::device::{Device, DeviceDescription, DeviceProfile};
+ 
+@@ -109,3 +110,432 @@ fn a_compressed_texture_with_render_target_usage_keeps_its_sampled_view() {
+         assert!(plan.attachment_word.is_none());
+     }
+ }
++
++/// Swizzled 2D textures allow render-target usage (attachment views use the identity swizzle while
++/// sampled views carry the swizzle), while shader-write and unknown usages remain refused and
++/// texture buffers keep their existing refusal.
++#[test]
++fn swizzled_render_target_passes_own_checks_while_shader_write_stays_refused() {
++    let swizzle = TextureSwizzleChannels {
++        red: TextureSwizzle::Red,
++        green: TextureSwizzle::Red,
++        blue: TextureSwizzle::Red,
++        alpha: TextureSwizzle::One,
++    };
++
++    for usage in [
++        TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET,
++        TextureUsage::RENDER_TARGET,
++    ] {
++        let mut d = TextureDescriptor::new(TextureType::Type2D, PixelFormat::R8Unorm, 66, 66);
++        d.usage = usage;
++        d.swizzle = swizzle;
++        let (_, taken) = own_checks(&d).expect("swizzled render target");
++        assert_eq!(taken, usage);
++    }
++
++    for usage in [
++        TextureUsage::SHADER_WRITE,
++        TextureUsage::SHADER_READ | TextureUsage::SHADER_WRITE,
++        TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET | TextureUsage::SHADER_WRITE,
++        TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET | TextureUsage::BLOCK_WRITES_ONLY,
++        TextureUsage::empty(),
++    ] {
++        let mut d = TextureDescriptor::new(TextureType::Type2D, PixelFormat::R8Unorm, 66, 66);
++        d.usage = usage;
++        d.swizzle = swizzle;
++        assert!(
++            matches!(
++                own_checks(&d),
++                Err(Error::Refused(Refusal::TextureSwizzleWithWrites))
++            ),
++            "{usage:?} should stay refused"
++        );
++    }
++
++    // Texture buffers still refuse swizzled render-target and shader-write descriptors.
++    for usage in [TextureUsage::RENDER_TARGET, TextureUsage::SHADER_WRITE] {
++        let mut d = TextureDescriptor::new(TextureType::TextureBuffer, PixelFormat::R32Uint, 4, 1);
++        d.usage = usage;
++        d.swizzle = swizzle;
++        assert!(
++            matches!(
++                texel_shape(&d),
++                Err(Error::Refused(Refusal::TextureSwizzleWithWrites))
++            ),
++            "texture buffer {usage:?} should stay refused"
++        );
++    }
++}
++
++/// A swizzled sampled view over an image with attachment or storage usage narrows its
++/// `VkImageViewUsageCreateInfo` to `SAMPLED | ATTACHMENT_FEEDBACK_LOOP_EXT`, while identity
++/// mappings and read-only images keep `own` untouched.
++#[test]
++fn swizzled_sampled_view_strips_attachment_and_storage_usages() {
++    use ash::vk::{ComponentMapping, ComponentSwizzle as C, ImageUsageFlags as U};
++
++    let identity_default = ComponentMapping::default();
++    let identity_explicit = ComponentMapping {
++        r: C::R,
++        g: C::G,
++        b: C::B,
++        a: C::A,
++    };
++    let swizzled = ComponentMapping {
++        r: C::R,
++        g: C::R,
++        b: C::R,
++        a: C::ONE,
++    };
++
++    let rt_usage =
++        U::TRANSFER_SRC | U::TRANSFER_DST | U::SAMPLED | U::COLOR_ATTACHMENT | U::INPUT_ATTACHMENT;
++    assert_eq!(
++        sampled_view_usage(rt_usage, None, identity_default).map(U::as_raw),
++        None
++    );
++    assert_eq!(
++        sampled_view_usage(rt_usage, None, identity_explicit).map(U::as_raw),
++        None
++    );
++    assert_eq!(
++        sampled_view_usage(rt_usage, None, swizzled).map(U::as_raw),
++        Some(U::SAMPLED.as_raw())
++    );
++
++    let feedback_usage = rt_usage | U::ATTACHMENT_FEEDBACK_LOOP_EXT | U::STORAGE;
++    assert_eq!(
++        sampled_view_usage(feedback_usage, None, swizzled).map(U::as_raw),
++        Some((U::SAMPLED | U::ATTACHMENT_FEEDBACK_LOOP_EXT).as_raw())
++    );
++
++    let read_only = U::TRANSFER_SRC | U::TRANSFER_DST | U::SAMPLED;
++    assert_eq!(
++        sampled_view_usage(read_only, None, swizzled).map(U::as_raw),
++        None
++    );
++
++    let own = Some(U::SAMPLED | U::COLOR_ATTACHMENT);
++    assert_eq!(
++        sampled_view_usage(feedback_usage, own, identity_default).map(U::as_raw),
++        own.map(U::as_raw)
++    );
++    assert_eq!(
++        sampled_view_usage(feedback_usage, own, swizzled).map(U::as_raw),
++        Some(U::SAMPLED.as_raw())
++    );
++}
++
++/// `sampled_view_usage` intersects `own` with `made_usage` and never emits `SAMPLED` or
++/// `ATTACHMENT_FEEDBACK_LOOP_EXT` missing from `made_usage` (such as on in-place linear buffer or
++/// surface-plane images whose `made_usage` stripped feedback-loop or sampled bits, or optimal 2D
++/// colour images where `avoid_optimal_color_afbc` added `STORAGE` to `made_usage`).
++#[test]
++fn sampled_view_usage_never_exceeds_made_usage() {
++    use ash::vk::{ComponentMapping, ComponentSwizzle as C, ImageUsageFlags as U};
++
++    let identity = ComponentMapping::default();
++    let swizzled = ComponentMapping {
++        r: C::R,
++        g: C::R,
++        b: C::R,
++        a: C::ONE,
++    };
++    let restricted =
++        U::COLOR_ATTACHMENT | U::DEPTH_STENCIL_ATTACHMENT | U::INPUT_ATTACHMENT | U::STORAGE;
++
++    // `made_usage` lacks `ATTACHMENT_FEEDBACK_LOOP_EXT`, while `own` (derived from `Image::usage`)
++    // still carries it.
++    let made_no_loop = U::TRANSFER_SRC | U::TRANSFER_DST | U::SAMPLED | U::COLOR_ATTACHMENT;
++    for own in [
++        Some(U::SAMPLED | U::ATTACHMENT_FEEDBACK_LOOP_EXT),
++        Some(U::SAMPLED | U::ATTACHMENT_FEEDBACK_LOOP_EXT | U::COLOR_ATTACHMENT),
++    ] {
++        assert_eq!(
++            sampled_view_usage(made_no_loop, own, swizzled).map(U::as_raw),
++            Some(U::SAMPLED.as_raw())
++        );
++    }
++    assert_eq!(
++        sampled_view_usage(
++            made_no_loop,
++            Some(U::SAMPLED | U::ATTACHMENT_FEEDBACK_LOOP_EXT),
++            identity,
++        )
++        .map(U::as_raw),
++        Some(U::SAMPLED.as_raw())
++    );
++
++    // `made_usage` lacks `SAMPLED` (e.g. a render-target-only linear image), even when `own`
++    // carries `SAMPLED` or `ATTACHMENT_FEEDBACK_LOOP_EXT`.
++    let made_no_sampled = U::TRANSFER_SRC | U::TRANSFER_DST | U::COLOR_ATTACHMENT;
++    for own in [
++        None,
++        Some(U::SAMPLED),
++        Some(U::SAMPLED | U::ATTACHMENT_FEEDBACK_LOOP_EXT),
++        Some(U::SAMPLED | U::COLOR_ATTACHMENT),
++    ] {
++        for (label, components) in [("identity", identity), ("swizzled", swizzled)] {
++            assert_eq!(
++                sampled_view_usage(made_no_sampled, own, components).map(U::as_raw),
++                None,
++                "own={:?} components={label}",
++                own.map(U::as_raw)
++            );
++        }
++    }
++
++    // `avoid_optimal_color_afbc` adds `STORAGE` to `made_usage` on a `ShaderRead` image: a swizzled
++    // sampled view strips `STORAGE` while an identity view keeps `None`.
++    let made_afbc = U::TRANSFER_SRC | U::TRANSFER_DST | U::SAMPLED | U::STORAGE;
++    assert_eq!(
++        sampled_view_usage(made_afbc, None, identity).map(U::as_raw),
++        None
++    );
++    assert_eq!(
++        sampled_view_usage(made_afbc, None, swizzled).map(U::as_raw),
++        Some(U::SAMPLED.as_raw())
++    );
++
++    // Subset and restriction invariants across all combinations.
++    for made in [
++        made_no_loop,
++        made_no_sampled,
++        made_afbc,
++        made_no_loop | U::ATTACHMENT_FEEDBACK_LOOP_EXT | U::INPUT_ATTACHMENT,
++    ] {
++        for own in [
++            None,
++            Some(U::SAMPLED),
++            Some(U::SAMPLED | U::ATTACHMENT_FEEDBACK_LOOP_EXT),
++            Some(U::SAMPLED | U::COLOR_ATTACHMENT | U::ATTACHMENT_FEEDBACK_LOOP_EXT),
++            Some(U::COLOR_ATTACHMENT),
++        ] {
++            for (is_swizzled, components) in [(false, identity), (true, swizzled)] {
++                if let Some(view_usage) = sampled_view_usage(made, own, components) {
++                    assert!(view_usage.contains(U::SAMPLED));
++                    assert_eq!((view_usage & !made).as_raw(), 0);
++                    if is_swizzled {
++                        assert!(!view_usage.intersects(restricted));
++                    }
++                }
++            }
++        }
++    }
++}
++
++#[cfg(any(m2v_gpu, m2v_cpu_icd))]
++mod on_device {
++    use crate::tests::command::on_device::each_device;
++    use crate::tests::draw::on_device::{
++        descriptor, examples, pass, read, run, target, vertices, Buffers, CONSTEXPR, SIDE,
++    };
++    use crate::tests::labels::Label;
++    use crate::{
++        ClearColor, Error, IndexClass, MemoryClass, PixelFormat, PrimitiveType, ScissorRect,
++        StorageMode, TextureDescriptor, TextureSwizzle, TextureSwizzleChannels, TextureType,
++        TextureUsage,
++    };
++
++    /// Rendering into a swizzled `R8Unorm` `ShaderRead | RenderTarget` texture stores texels
++    /// unswizzled through its identity attachment view and reads them through its swizzle (and a
++    /// swizzled view's combined swizzle) when sampled; swizzled and sRGB views of buffer-backed
++    /// linear render targets also build and sample cleanly under their `made_usage`.
++    #[test]
++    fn every_device_renders_into_and_samples_a_swizzled_render_target() {
++        let Some(library) = examples() else {
++            return;
++        };
++        let r8_draw = descriptor(&library, "colored_fragment", PixelFormat::R8Unorm);
++        let rgba_sample = descriptor(&library, "sampled_fragment", PixelFormat::RGBA8Unorm);
++        each_device(Label::SwizzledRenderTarget, |name, _, device| {
++            (device.grant_indices(IndexClass::Texture, 4096, 16))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            (device.grant_indices(IndexClass::Sampler, 1, 4))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            let draw_state = (device
++                .new_render_pipeline_state(&r8_draw, crate::tests::no_constexpr_samplers))
++            .unwrap_or_else(|error| panic!("{name}: {error}"));
++            let sample_state = (device
++                .new_render_pipeline_state(&rgba_sample, |_| Ok(vec![CONSTEXPR])))
++            .unwrap_or_else(|error| panic!("{name}: {error}"));
++
++            let broadcast = TextureSwizzleChannels {
++                red: TextureSwizzle::Red,
++                green: TextureSwizzle::Red,
++                blue: TextureSwizzle::Red,
++                alpha: TextureSwizzle::One,
++            };
++            let mut td =
++                TextureDescriptor::new(TextureType::Type2D, PixelFormat::R8Unorm, SIDE, SIDE);
++            td.usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
++            td.storage_mode = StorageMode::Shared;
++            td.swizzle = broadcast;
++            let swizzled_rt = (device.new_texture(&td, Some(4096)))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++
++            let mut buffers = Buffers::new(&device);
++            let (positions, colors) = vertices(&device, &mut buffers);
++            let queue = device.new_command_queue(4).expect("a queue");
++            let ok = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
++
++            // Clear red to 0.2 (51) while green/blue carry distinct values, then draw white (255)
++            // over the top half (`0..SIDE / 2`): the attachment view uses identity components so
++            // R8_UNORM stores 255 in the top half and 51 in the bottom half.
++            let mut r8_pass = pass(&swizzled_rt, None);
++            r8_pass.color_attachments[0].clear_color = ClearColor::new(0.2, 0.6, 0.8, 1.0);
++            let cb = queue.command_buffer().expect("a command buffer");
++            let mut enc = (cb.render_command_encoder(&r8_pass))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            ok(enc.set_render_pipeline_state(&draw_state));
++            ok(enc.set_vertex_buffer(Some(&positions), 0, 0));
++            ok(enc.set_vertex_buffer(Some(&colors), 0, 1));
++            enc.set_scissor_rect(ScissorRect {
++                x: 0,
++                y: 0,
++                width: u64::from(SIDE),
++                height: u64::from(SIDE / 2),
++            });
++            ok(enc.draw_primitives(PrimitiveType::Triangle, 6, 3, 1, 0));
++            enc.end_encoding();
++            run(name, &cb);
++
++            let half = (SIDE * (SIDE / 2)) as usize;
++            let want_r8 = [vec![255u8; half], vec![51u8; half]].concat();
++            assert_eq!(
++                read(&swizzled_rt, 1),
++                want_r8,
++                "{name}: unswizzled R8 bytes"
++            );
++
++            let sample_into = |source: &crate::Texture| {
++                let out = target(
++                    &device,
++                    PixelFormat::RGBA8Unorm,
++                    TextureUsage::RENDER_TARGET,
++                );
++                let cb = queue.command_buffer().expect("a command buffer");
++                let mut enc = (cb.render_command_encoder(&pass(&out, None)))
++                    .unwrap_or_else(|error| panic!("{name}: {error}"));
++                ok(enc.set_render_pipeline_state(&sample_state));
++                ok(enc.set_vertex_buffer(Some(&positions), 0, 0));
++                ok(enc.set_vertex_buffer(Some(&colors), 0, 1));
++                ok(enc.set_fragment_texture(Some(source), 0));
++                ok(enc.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
++                enc.end_encoding();
++                run(name, &cb);
++                read(&out, 4)
++            };
++
++            let want_sampled: Vec<u8> = want_r8.iter().flat_map(|&r| [r, r, r, 255]).collect();
++            assert_eq!(
++                sample_into(&swizzled_rt),
++                want_sampled,
++                "{name}: sampled through (R, R, R, 1)"
++            );
++
++            // A swizzled view combines `[0, R, A, 1]` over `[R, R, R, 1]` into `[0, R, 1, 1]`.
++            let view_swizzle = TextureSwizzleChannels {
++                red: TextureSwizzle::Zero,
++                green: TextureSwizzle::Red,
++                blue: TextureSwizzle::Alpha,
++                alpha: TextureSwizzle::One,
++            };
++            let swizzled_view = (swizzled_rt.new_texture_view_with_swizzle(
++                PixelFormat::R8Unorm,
++                TextureType::Type2D,
++                0..1,
++                0..1,
++                view_swizzle,
++                Some(4097),
++            ))
++            .unwrap_or_else(|error| panic!("{name}: swizzled view: {error}"));
++            let want_view: Vec<u8> = want_r8.iter().flat_map(|&r| [0, r, 255, 255]).collect();
++            assert_eq!(
++                sample_into(&swizzled_view),
++                want_view,
++                "{name}: sampled through combined view swizzle"
++            );
++
++            // Buffer-backed linear render targets (`laid_over` where linear tiling fits) also build
++            // swizzled and sRGB views without exceeding `made_usage`.
++            let row = u64::from(SIDE) * 4;
++            let pitch_align = (device.minimum_linear_texture_alignment(PixelFormat::RGBA8Unorm))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            let pitch = row.next_multiple_of(pitch_align);
++            let at = 65_536u64;
++            let len = u64::from(SIDE) * pitch;
++            let block = (device.take_block(MemoryClass::Shared, at + len))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            let buf = (device.new_buffer(block.id, at, len, None))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++
++            let mut over_rt =
++                TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, SIDE, SIDE);
++            over_rt.usage = TextureUsage::RENDER_TARGET;
++            let rt_tex = (buf.new_texture(&over_rt, Some(4098), 0, pitch))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            let _rt_view = (rt_tex.new_texture_view_with_swizzle(
++                PixelFormat::RGBA8Unorm,
++                TextureType::Type2D,
++                0..1,
++                0..1,
++                broadcast,
++                Some(4099),
++            ))
++            .unwrap_or_else(|error| panic!("{name}: over RT swizzled view: {error}"));
++
++            over_rt.usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
++            let read_rt = (buf.new_texture(&over_rt, Some(4100), 0, pitch))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            let mut over_pass = pass(&read_rt, None);
++            over_pass.color_attachments[0].clear_color = ClearColor::new(0.4, 0.2, 0.8, 1.0);
++            let cb = queue.command_buffer().expect("a command buffer");
++            let enc = (cb.render_command_encoder(&over_pass))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            enc.end_encoding();
++            run(name, &cb);
++
++            let read_rt_view = (read_rt.new_texture_view_with_swizzle(
++                PixelFormat::RGBA8Unorm,
++                TextureType::Type2D,
++                0..1,
++                0..1,
++                broadcast,
++                Some(4101),
++            ))
++            .unwrap_or_else(|error| panic!("{name}: over ShaderRead|RT swizzled view: {error}"));
++            let _srgb_rt_view = (read_rt.new_texture_view_with_swizzle(
++                PixelFormat::RGBA8UnormSRGB,
++                TextureType::Type2D,
++                0..1,
++                0..1,
++                broadcast,
++                Some(4102),
++            ))
++            .unwrap_or_else(|error| {
++                panic!("{name}: over ShaderRead|RT swizzled sRGB view: {error}")
++            });
++            let _identity_srgb_rt_view = (read_rt.new_texture_view_with_swizzle(
++                PixelFormat::RGBA8UnormSRGB,
++                TextureType::Type2D,
++                0..1,
++                0..1,
++                TextureSwizzleChannels::DEFAULT,
++                Some(4103),
++            ))
++            .unwrap_or_else(|error| {
++                panic!("{name}: over ShaderRead|RT identity sRGB view: {error}")
++            });
++            let want_over: Vec<u8> = [102u8, 102, 102, 255].repeat((SIDE * SIDE) as usize);
++            assert_eq!(
++                sample_into(&read_rt_view),
++                want_over,
++                "{name}: over ShaderRead|RT sampled through swizzled view"
++            );
++
++            println!("{name}: swizzled R8Unorm render target rendered and sampled");
++        });
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/tests/two_plane_targets.rs b/crates/metal2vulkan-runtime/src/tests/two_plane_targets.rs
+index 740199c44615c96627b96c54ac0f49c6eb033948..2390b7d69b73f5c009f95d58cf58fcdc5cab6150 100644
+--- a/crates/metal2vulkan-runtime/src/tests/two_plane_targets.rs
++++ b/crates/metal2vulkan-runtime/src/tests/two_plane_targets.rs
+@@ -365,7 +365,8 @@ mod on_device {
+     /// A texture of the format is 2D, and one that shaders read is unswizzled, at its make and in
+     /// the heap's answer: a function's read takes its alpha from the plane at a 2D image's sites
+     /// into the alpha lane. A 2D array is the format's gap; a swizzled one that shaders read is
+-    /// `TwoPlaneGap::Swizzle`; a swizzled render target is Metal's own refusal, before the plane's.
++    /// `TwoPlaneGap::Swizzle` (including alongside render-target usage); shader-write usage with a
++    /// swizzle is Metal's own refusal, before the plane's.
+     #[test]
+     fn every_device_refuses_a_read_two_plane_texture_of_another_type_or_swizzle() {
+         use crate::{Gap, Refusal, TwoPlaneGap};
+@@ -396,10 +397,15 @@ mod on_device {
+             let cause = TwoPlaneGap::Swizzle;
+             refused(&d, Gap::TwoPlaneUse { cause });
+             d.usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
++            refused(&d, Gap::TwoPlaneUse { cause });
++            d.usage = TextureUsage::SHADER_READ | TextureUsage::SHADER_WRITE;
+             let made = device.new_texture_for_views(&d).map(|_| ());
+             let metal = Refusal::TextureSwizzleWithWrites;
+             let ours = matches!(&made, Err(crate::Error::Refused(r)) if *r == metal);
+-            assert!(ours, "{name}: a swizzled render target: made {made:?}");
++            assert!(
++                ours,
++                "{name}: a swizzled shader-write texture: made {made:?}"
++            );
+             println!("{name}: a read two-plane texture of another type or swizzle is refused");
+         });
+     }
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..4bed084e9855bb60db88c541f7248324482c1aad 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -724,8 +724,9 @@ pub(crate) struct Image {
+     format: vk::Format,
+     usage: vk::ImageUsageFlags,
+     view_formats: Vec<vk::Format>,
+-    /// The usage the image was made with, which its views of its own format take: where `usage`
+-    /// is its plan's, a linear image in place over a buffer was made with its plan's linear usage.
++    /// The usage the image was made with (`VkImageCreateInfo::usage`, or the swapchain's or
++    /// surface's), which its views of its own format take when no `VkImageViewUsageCreateInfo`
++    /// overrides it.
+     made_usage: vk::ImageUsageFlags,
+     /// The image is cube-compatible ([`Plan`]'s `cube`), so a cube view takes six of its layers.
+     cube: bool,
+@@ -834,6 +835,7 @@ struct Resolved {
+     image: vk::Image,
+     backing: Backing,
+     bytes: u64,
++    usage: vk::ImageUsageFlags,
+     view: vk::ImageView,
+ }
+ 
+@@ -1368,20 +1370,21 @@ impl Image {
+     /// shadow.
+     ///
+     /// Err: [`Error::Vulkan`] where the image cannot be made or bound; [`Error::Quiesced`].
+-    fn shadow(&self) -> Result<Option<vk::Image>, Error> {
++    fn shadow(&self) -> Result<Option<(vk::Image, vk::ImageUsageFlags)>, Error> {
+         let Some(shadowing) = &self.shadowing else {
+             return Ok(None);
+         };
+         let mut shadow = lock(&shadowing.shadow);
+         if let Some(made) = &*shadow {
+-            return Ok(Some(made.image));
++            return Ok(Some((made.image, made.made_usage)));
+         }
+         let core = &self.core;
+         let (d, shape, plan) = &shadowing.made;
+         // SAFETY: the device is live, and the texture's plan checked the shadow's usage against
+         // its image format query for the shape (`plan`).
+-        let (image, backing, bytes, _, _) = unsafe { make(core, d, shape, plan, Bind::Pooled) }
+-            .map_err(|unmade| unmade.error(d))?;
++        let (image, backing, bytes, made_usage, _, _) =
++            unsafe { make(core, d, shape, plan, Bind::Pooled) }
++                .map_err(|unmade| unmade.error(d))?;
+         core.counters.rise(Gauge::Shadows);
+         core.counters.rise_by(Gauge::ShadowBytes, bytes);
+         let made = Arc::new(Image {
+@@ -1400,7 +1403,7 @@ impl Image {
+             format: plan.image_format(),
+             usage: plan.usage,
+             view_formats: plan.view_formats.clone(),
+-            made_usage: plan.image_usage(),
++            made_usage,
+             cube: plan.cube,
+             stand_ins: None,
+             first: vk::ImageLayout::UNDEFINED,
+@@ -1415,7 +1418,7 @@ impl Image {
+         });
+         core.work.home(core, &made)?;
+         *shadow = Some(made);
+-        Ok(Some(image))
++        Ok(Some((image, made_usage)))
+     }
+ }
+ 
+@@ -2111,8 +2114,8 @@ impl Device {
+         // checked against the format (`VUID-VkSwapchainCreateInfoKHR-imageFormat-01778`).
+         let mut made = Made::default();
+         // SAFETY: the image is the device's and bound (the caller's contract), of the plan's
+-        // format, and has the plan's usage.
+-        let views = unsafe { made.views(core, image, &shape, &plan, plan.usage) };
++        // format, and has the swapchain's usage, which includes the plan's.
++        let views = unsafe { made.views(core, image, &shape, &plan, swapchain.image_usage) };
+         if views.is_err() {
+             // SAFETY: nothing else holds the views; `made` holds no image.
+             unsafe { made.destroy(core) };
+@@ -2470,7 +2473,8 @@ impl Device {
+             // SAFETY: as above.
+             made = unsafe { make(core, &d, &shape, &plan, Bind::Pooled) };
+         }
+-        let (image, backing, bytes, sampled, storage) = made.map_err(|unmade| unmade.error(&d))?;
++        let (image, backing, bytes, made_usage, sampled, storage) =
++            made.map_err(|unmade| unmade.error(&d))?;
+         // The import's range the image's memory is: its bytes from its place.
+         let imported = acquired.map(|(buffer, offset)| Imported {
+             buffer,
+@@ -2592,10 +2596,7 @@ impl Device {
+                 (false, _) => plan.image_usage(),
+             },
+             view_formats: plan.view_formats.clone(),
+-            made_usage: match laid_over {
+-                true => plan.linear_usage(),
+-                false => plan.image_usage(),
+-            },
++            made_usage,
+             cube: plan.cube,
+             stand_ins: None,
+             first,
+@@ -3996,13 +3997,13 @@ fn usage_taken(d: &TextureDescriptor) -> TextureUsage {
+     }
+ }
+ 
+-/// The checks a texture's own descriptor takes, Metal's: [`checked`]'s, and a swizzle only of
+-/// read usage. With the shape and the usage taken.
++/// The checks a texture's own descriptor takes: [`checked`]'s, and no shader-write usage with a
++/// swizzle. Render-target usage is allowed alongside a swizzle: attachment views use the identity
++/// swizzle so render passes store texels unswizzled while sampled reads apply the swizzle. With
++/// the shape and the usage taken.
+ fn own_checks(d: &TextureDescriptor) -> Result<(Shape, TextureUsage), Error> {
+     let (shape, usage) = checked(d)?;
+-    if d.swizzle != TextureSwizzleChannels::DEFAULT
+-        && usage.intersects(TextureUsage::SHADER_WRITE | TextureUsage::RENDER_TARGET)
+-    {
++    if d.swizzle != TextureSwizzleChannels::DEFAULT && usage.contains(TextureUsage::SHADER_WRITE) {
+         return Err(Error::Refused(Refusal::TextureSwizzleWithWrites));
+     }
+     Ok((shape, usage))
+@@ -4856,6 +4857,45 @@ fn storage_view_type(view_type: vk::ImageViewType) -> vk::ImageViewType {
+     }
+ }
+ 
++/// Whether `components` maps every channel to itself (`IDENTITY` or its own channel).
++fn is_identity_components(components: vk::ComponentMapping) -> bool {
++    use vk::ComponentSwizzle as C;
++    matches!(components.r, C::IDENTITY | C::R)
++        && matches!(components.g, C::IDENTITY | C::G)
++        && matches!(components.b, C::IDENTITY | C::B)
++        && matches!(components.a, C::IDENTITY | C::A)
++}
++
++/// The `VkImageViewUsageCreateInfo` override for a sampled view of an image created with
++/// `made_usage`: intersects `own` with `made_usage` so a view override never names a bit missing
++/// from `VkImageCreateInfo::usage`, and when `components` is non-identity over an effective usage
++/// with attachment or storage bits, narrows the view's usage to
++/// `SAMPLED | ATTACHMENT_FEEDBACK_LOOP_EXT`.
++fn sampled_view_usage(
++    made_usage: vk::ImageUsageFlags,
++    own: Option<vk::ImageUsageFlags>,
++    components: vk::ComponentMapping,
++) -> Option<vk::ImageUsageFlags> {
++    if !made_usage.contains(vk::ImageUsageFlags::SAMPLED) {
++        return None;
++    }
++    let restricted = vk::ImageUsageFlags::COLOR_ATTACHMENT
++        | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
++        | vk::ImageUsageFlags::INPUT_ATTACHMENT
++        | vk::ImageUsageFlags::STORAGE;
++    let own = own.map(|own| own & made_usage);
++    let effective = own.unwrap_or(made_usage);
++    let sampled_only = effective
++        & (vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT);
++    if !is_identity_components(components) && effective.intersects(restricted) {
++        sampled_only
++            .contains(vk::ImageUsageFlags::SAMPLED)
++            .then_some(sampled_only)
++    } else {
++        own.filter(|own| own.contains(vk::ImageUsageFlags::SAMPLED))
++    }
++}
++
+ /// An image view of `range` of `image`, of `view_type` and `format`, with `components`, and with
+ /// `usage` where its format is another than the image's (`VkImageViewUsageCreateInfo`: the image's
+ /// usage that the format's features hold), else the image's. Timed in
+@@ -4914,12 +4954,13 @@ fn whole(aspects: vk::ImageAspectFlags) -> vk::ImageSubresourceRange {
+     }
+ }
+ 
+-/// The image, its memory and the memory's bytes, and its views (the sampled view and the storage
+-/// view).
++/// The image, its memory and the memory's bytes, the usage it was made with, and its views (the
++/// sampled view and the storage view).
+ type Objects = (
+     vk::Image,
+     Backing,
+     u64,
++    vk::ImageUsageFlags,
+     Option<vk::ImageView>,
+     Option<vk::ImageView>,
+ );
+@@ -5028,7 +5069,7 @@ fn second_plane(
+     size_within(shape.extent, shape.layers, &properties)?;
+     // SAFETY: the device is live, and its image format query makes the plan's image over the
+     // shape.
+-    let (image, backing, bytes, sampled, _) =
++    let (image, backing, bytes, made_usage, sampled, _) =
+         unsafe { make(core, d, shape, plan, bind) }.map_err(|unmade| unmade.error(d))?;
+     core.counters.rise(Gauge::Textures);
+     let plane = Arc::new(Image {
+@@ -5047,7 +5088,7 @@ fn second_plane(
+         format,
+         usage: plan.usage,
+         view_formats: Vec::new(),
+-        made_usage: plan.image_usage(),
++        made_usage,
+         cube: false,
+         stand_ins: None,
+         first: vk::ImageLayout::UNDEFINED,
+@@ -6064,7 +6105,7 @@ impl Made {
+         // SAFETY: the image is bound, of the plan's format, and has `info`'s usage.
+         let usage = info.usage;
+         let (sampled, storage) = unsafe { self.views(core, image, shape, plan, usage) }?;
+-        Ok((image, backing, requirements.size, sampled, storage))
++        Ok((image, backing, requirements.size, usage, sampled, storage))
+     }
+ 
+     /// Makes `image`'s views of `plan`: its sampled view, where it has one and the image's
+@@ -6094,9 +6135,15 @@ impl Made {
+             Ok::<_, Error>(view)
+         };
+         let sampled = match plan.sampled {
+-            Some((components, aspect)) if usage.contains(vk::ImageUsageFlags::SAMPLED) => Some(
+-                view(shape.view_type, (plan.format, own), components, aspect)?,
+-            ),
++            Some((components, aspect)) if usage.contains(vk::ImageUsageFlags::SAMPLED) => {
++                let sampled_usage = sampled_view_usage(usage, own, components);
++                Some(view(
++                    shape.view_type,
++                    (plan.format, sampled_usage),
++                    components,
++                    aspect,
++                )?)
++            }
+             _ => None,
+         };
+         // A texture written through its storage alias has no storage view here: its alias's views
+@@ -7300,7 +7347,9 @@ impl Texture {
+                 alias.format == image.format || image.view_formats.contains(&alias.format)
+             })
+             .filter(|_| image.usage.contains(vk::ImageUsageFlags::STORAGE));
+-        if !usable.contains(vk::ImageUsageFlags::SAMPLED) {
++        if !usable.contains(vk::ImageUsageFlags::SAMPLED)
++            || !image.made_usage.contains(vk::ImageUsageFlags::SAMPLED)
++        {
+             plan.sampled = None;
+         }
+         if reached(d.pixel_format, usage) != index.is_some() {
+@@ -7316,14 +7365,23 @@ impl Texture {
+             base_array_layer: base[1],
+             layer_count: shape.layers,
+         };
+-        let image = inner.imaged().image;
++        let made_usage = image.made_usage;
++        let image = image.image;
+         let make = |(components, aspect, role): (_, _, vk::ImageUsageFlags)| {
+             let stored = role == vk::ImageUsageFlags::STORAGE;
+             let view_type = match stored {
+                 true => storage_view_type(shape.view_type),
+                 false => shape.view_type,
+             };
+-            let (format, usage) = (plan.format, views_usage.map(|usage| usage & role));
++            let usage = match stored {
++                true => views_usage.map(|usage| usage & role),
++                false => sampled_view_usage(
++                    made_usage,
++                    views_usage.map(|usage| usage & role),
++                    components,
++                ),
++            };
++            let format = plan.format;
+             // SAFETY: the image is bound, lists the view's format, has the view's usage, and holds
+             // the range: the texture's levels and layers hold the view's.
+             unsafe {
+@@ -7355,6 +7413,7 @@ impl Texture {
+             .filter(|_| own_plane && plan.read);
+         let plane = planes.zip(plan.second_of(&d).and_then(|second| second.sampled));
+         let plane_view = |(plane, (components, aspect)): (&Arc<Image>, _)| {
++            let usage = sampled_view_usage(plane.made_usage, None, components);
+             // SAFETY: the plane is bound, of its format, with the sampled usage where shaders read
+             // the texture, and holds the texture's levels and layers, the view's among them.
+             let view = unsafe {
+@@ -7365,7 +7424,7 @@ impl Texture {
+                     plane.format,
+                     components,
+                     range(aspect),
+-                    None,
++                    usage,
+                 )
+             };
+             view.map(|view| (view, plane.home))
+@@ -8076,12 +8135,13 @@ pub(crate) trait TextureObject {
+         let (Some(at), Some(index)) = (&self.object().shadow, self.object().index) else {
+             return Ok(None);
+         };
+-        let Some(shadow) = self.object().imaged().shadow()? else {
++        let Some((shadow, shadow_usage)) = self.object().imaged().shadow()? else {
+             return Ok(None);
+         };
+         let mut view = lock(&at.view);
+         if view.is_none() {
+             let core = &self.object().core;
++            let own = (self.object().views_usage).map(|_| vk::ImageUsageFlags::SAMPLED);
+             // SAFETY: the shadow is bound, of the image's format, levels and layers, which hold
+             // the sampled view's range, and of the sampled usage.
+             let made = unsafe {
+@@ -8092,7 +8152,7 @@ pub(crate) trait TextureObject {
+                     self.object().format,
+                     at.components,
+                     at.range,
+-                    (self.object().views_usage).map(|_| vk::ImageUsageFlags::SAMPLED),
++                    sampled_view_usage(shadow_usage, own, at.components),
+                 )
+             }?;
+             *view = Some(made);
+@@ -8314,12 +8374,12 @@ pub(crate) trait TextureObject {
+         }
+         let core = &object.core;
+         let mut kept = lock(&resolving.image);
+-        let (view, image) = match &*kept {
+-            Some(made) => (made.view, made.image),
++        let (view, image, view_usage) = match &*kept {
++            Some(made) => (made.view, made.image, made.usage),
+             None => {
+                 // SAFETY: the device is live, and the texture's plan checked the image's usage
+                 // against its image format query for the shape (`Plan::resolves`).
+-                let (image, backing, bytes, _, _) =
++                let (image, backing, bytes, usage, _, _) =
+                     unsafe { make(core, d, shape, plan, Bind::Pooled) }
+                         .map_err(|unmade| unmade.error(d))?;
+                 core.counters.rise(Gauge::ResolveImages);
+@@ -8329,6 +8389,7 @@ pub(crate) trait TextureObject {
+                     image,
+                     backing,
+                     bytes,
++                    usage,
+                     view: vk::ImageView::null(),
+                 };
+                 let range = vk::ImageSubresourceRange {
+@@ -8345,7 +8406,7 @@ pub(crate) trait TextureObject {
+                 made.view =
+                     unsafe { image_view(core, image, kind, plan.format, identity, range, None) }?;
+                 let made = kept.insert(made);
+-                (made.view, made.image)
++                (made.view, made.image, made.usage)
+             }
+         };
+         let attachment = Attachment {
+@@ -8365,7 +8426,7 @@ pub(crate) trait TextureObject {
+             word: None,
+             samples: vk::SampleCountFlags::TYPE_1,
+             linear: false,
+-            view_usage: plan.image_usage(),
++            view_usage,
+         };
+         let texel = u64::from(unit.bytes);
+         let copy = ResolveCopy {
+@@ -8417,8 +8478,9 @@ pub(crate) trait TextureObject {
+             }));
+         }
+         // SAFETY: the device is live, and the plan was checked against its image format query.
+-        let (image, backing, bytes, _, _) = unsafe { make(core, &d, &shape, &plan, Bind::Pooled) }
+-            .map_err(|unmade| unmade.error(&d))?;
++        let (image, backing, bytes, _, _, _) =
++            unsafe { make(core, &d, &shape, &plan, Bind::Pooled) }
++                .map_err(|unmade| unmade.error(&d))?;
+         core.counters.rise(Gauge::PlaneStandIns);
+         core.counters.rise_by(Gauge::PlaneStandInBytes, bytes);
+         let mut stand_in = StandIn {
+@@ -9865,6 +9927,7 @@ impl Buffer {
+         let mapped = (plan.second_of(d).and_then(|second| second.sampled)).filter(|_| read);
+         let element = match (mapped, image.sampled) {
+             (Some((components, aspect)), Some(_)) => {
++                let usage = sampled_view_usage(image.made_usage, None, components);
+                 // SAFETY: the alpha plane's image is bound, of its format, of one level and
+                 // layer, with the sampled usage.
+                 let view = unsafe {
+@@ -9875,7 +9938,7 @@ impl Buffer {
+                         image.format,
+                         components,
+                         whole(aspect),
+-                        None,
++                        usage,
+                     )
+                 }?;
+                 Some(view)
