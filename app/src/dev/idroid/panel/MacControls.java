@@ -501,7 +501,7 @@ final class MacControls extends FrameLayout {
         if (down) {
             int ch = e.getUnicodeChar();
             if (ch >= 0x20 && ch <= 0x7E) {
-                typeChar((char) ch);
+                tapCharKey(MacKeyMap.charKey((char) ch));
                 return true;
             }
         }
@@ -556,11 +556,10 @@ final class MacControls extends FrameLayout {
     }
 
     private void typeText(CharSequence text) {
-        for (int i = 0; i < text.length(); i++) typeChar(text.charAt(i));
+        for (int i = 0; i < text.length(); i++) tapCharKey(MacKeyMap.charKey(text, i));
     }
 
-    private void typeChar(char c) {
-        int key = MacKeyMap.charKey(c);
+    private void tapCharKey(int key) {
         if (key != 0) tapHid(MacKeyMap.charUsage(key), MacKeyMap.charShifted(key));
     }
 

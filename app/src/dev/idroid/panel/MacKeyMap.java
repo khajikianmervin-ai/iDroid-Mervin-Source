@@ -182,6 +182,13 @@ final class MacKeyMap {
         0x34, 0x37, 0x1D,
     };
 
+    /** One text commit may use CRLF for a single line break. */
+    static int charKey(CharSequence text, int index) {
+        char c = text.charAt(index);
+        if (c == '\n' && index > 0 && text.charAt(index - 1) == '\r') return 0;
+        return charKey(c);
+    }
+
     /** The usage of the key charKey answers with. */
     static int charUsage(int key) {
         return key & 0xFFFF;
