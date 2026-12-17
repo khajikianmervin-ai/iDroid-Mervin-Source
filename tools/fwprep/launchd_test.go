@@ -293,6 +293,12 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 			"RunAtLoad": true, "KeepAlive": true, "LaunchEvents": map[string]any{}}
 		overrides[label] = true
 	}
+	alertDaemons := []string{"com.apple.remindd", "com.apple.mobiletimerd"}
+	for _, label := range alertDaemons {
+		original[jobKey(label)] = map[string]any{
+			"Label": label, "MachServices": map[string]any{label + ".example": true},
+			"RunAtLoad": true, "KeepAlive": true, "LaunchEvents": map[string]any{}}
+	}
 	const fairplay = "com.apple.fairplayd.A2"
 	original[jobKey(fairplay)] = map[string]any{
 		"Label": fairplay, "MachServices": map[string]any{"com.apple.fairplayd.versioned": true}}
@@ -368,6 +374,13 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 		want := map[string]any{"Label": label, "MachServices": map[string]any{label + ".example": true}}
 		if got := jobs[jobKey(label)]; !reflect.DeepEqual(got, want) {
 			t.Errorf("%s job = %#v, want its Mach services only on demand", label, got)
+		}
+	}
+	for _, label := range alertDaemons {
+		want := map[string]any{"Label": label, "MachServices": map[string]any{label + ".example": true},
+			"RunAtLoad": true}
+		if got := jobs[jobKey(label)]; !reflect.DeepEqual(got, want) {
+			t.Errorf("%s job = %#v, want its RunAtLoad and Mach services, no KeepAlive or LaunchEvents", label, got)
 		}
 	}
 	if jobs[installerJobKey] == nil {
@@ -2995,6 +3008,4 @@ func TestAlertDaemonsStartWithTheSystem(t *testing.T) {
 			t.Errorf("%s is disabled", l)
 		}
 	}
-	// A root on the previous stamp is pruned again, so the flags come back to it.
-	repruneRoot(t, "p1-2-v22\n", false)
 }
