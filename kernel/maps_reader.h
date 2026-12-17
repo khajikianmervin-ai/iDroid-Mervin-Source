@@ -112,18 +112,32 @@ inline std::atomic<bool>& procmap_query_enabled() {
   return enabled;
 }
 
+// Single thread-local scratch block shared across all template specializations of
+// try_procmap_query / scan_maps_text / scan_maps_fd and host_region().
+struct MapsScratch {
+  char chunk[32 << 10];
+  char line_buf[4160];
+  char name_buf[4160];
+};
+
+inline MapsScratch& maps_scratch() {
+  static thread_local MapsScratch s;
+  return s;
+}
+
 // Streams VMAs on an open `/proc/*/maps` fd starting at the VMA covering or following `addr`.
-// Uses Linux 6.11+ PROCMAP_QUERY ioctl (O(log VMA) maple-tree lookup in kernel) when
-// available and permitted by SELinux, falling back automatically to fast text scanning.
-// Returns true if PROCMAP_QUERY handled the query (whether or not a VMA matched); false
-// means the caller should scan the fd as text from offset 0.
-template <typename Visit>
-bool try_procmap_query(int fd, uint64_t addr, Visit&& visit, uint64_t extra_flags = 0,
-                       bool need_name = true) {
+// Returns true if PROCMAP_QUERY completed the walk (visitor returned false or ENOENT).
+// Returns false if PROCMAP_QUERY is unavailable or failed mid-walk (e.g. E2BIG on a long VMA
+// name), setting `*resume_at` to the next unvisited address so callers can seamlessly resume
+// with scan_maps_text() without replaying already-visited VMAs.
+template <typename Visit, typename IoctlFn>
+bool try_procmap_query_with(int fd, uint64_t addr, Visit&& visit, uint64_t extra_flags,
+                            bool need_name, uint64_t* resume_at, IoctlFn&& do_ioctl) {
+  if (resume_at) *resume_at = addr;
   if (!procmap_query_enabled().load(std::memory_order_relaxed)) return false;
-  static thread_local char name_buf[4160];
+  char* name_buf = maps_scratch().name_buf;
+  constexpr size_t kNameCap = sizeof(maps_scratch().name_buf);
   uint64_t cur = addr;
-  bool any_ok = false;
   for (;;) {
     struct procmap_query q{};
     q.size = sizeof(q);
@@ -131,12 +145,12 @@ bool try_procmap_query(int fd, uint64_t addr, Visit&& visit, uint64_t extra_flag
     q.query_addr = cur;
     if (need_name) {
       q.vma_name_addr = reinterpret_cast<uint64_t>(name_buf);
-      q.vma_name_size = static_cast<uint32_t>(sizeof(name_buf));
+      q.vma_name_size = static_cast<uint32_t>(kNameCap);
       name_buf[0] = '\0';
     }
     int r;
     do {
-      r = ioctl(fd, PROCMAP_QUERY, &q);
+      r = do_ioctl(fd, &q);
     } while (r < 0 && errno == EINTR);
     if (r < 0) {
       if (errno == ENOENT) return true;
@@ -144,20 +158,18 @@ bool try_procmap_query(int fd, uint64_t addr, Visit&& visit, uint64_t extra_flag
           errno == EACCES || errno == EPERM) {
         procmap_query_enabled().store(false, std::memory_order_relaxed);
       }
-      // If a later iteration hit E2BIG after already visiting earlier VMAs, do not replay
-      // earlier VMAs via text fallback; only fall back cleanly before any visit.
-      return any_ok;
+      if (resume_at) *resume_at = cur;
+      return false;
     }
-    any_ok = true;
     const char* name = "";
     if (need_name) {
       const size_t nsz = q.vma_name_size;
       if (nsz == 0) {
         name_buf[0] = '\0';
-      } else if (nsz < sizeof(name_buf)) {
+      } else if (nsz < kNameCap) {
         name_buf[nsz] = '\0';
       } else {
-        name_buf[sizeof(name_buf) - 1] = '\0';
+        name_buf[kNameCap - 1] = '\0';
       }
       name = name_buf;
     }
@@ -171,13 +183,25 @@ bool try_procmap_query(int fd, uint64_t addr, Visit&& visit, uint64_t extra_flag
   }
 }
 
+template <typename Visit>
+bool try_procmap_query(int fd, uint64_t addr, Visit&& visit, uint64_t extra_flags = 0,
+                       bool need_name = true, uint64_t* resume_at = nullptr) {
+  return try_procmap_query_with(
+      fd, addr, visit, extra_flags, need_name, resume_at,
+      [](int f, struct procmap_query* q) { return ioctl(f, PROCMAP_QUERY, q); });
+}
+
 // Fast text scan of an open `/proc/*/maps` fd, skipping lines with `hi <= min_hi` after
 // parsing only the address range and using memchr('\n') over 32 KiB reads.
 template <typename Visit>
 void scan_maps_text(int fd, uint64_t min_hi, Visit&& visit, bool need_name = true) {
-  static thread_local char chunk[32 << 10];
-  static thread_local char line_buf[4160];
-  static thread_local char name_buf[4160];
+  MapsScratch& scratch = maps_scratch();
+  char* chunk = scratch.chunk;
+  char* line_buf = scratch.line_buf;
+  char* name_buf = scratch.name_buf;
+  constexpr size_t kChunkCap = sizeof(scratch.chunk);
+  constexpr size_t kLineCap = sizeof(scratch.line_buf);
+  constexpr size_t kNameCap = sizeof(scratch.name_buf);
   size_t carried = 0;
   bool done = false;
 
@@ -190,7 +214,7 @@ void scan_maps_text(int fd, uint64_t min_hi, Visit&& visit, bool need_name = tru
     const char* path = "";
     if (need_name && pe > pb) {
       size_t plen = static_cast<size_t>(pe - pb);
-      if (plen >= sizeof(name_buf)) plen = sizeof(name_buf) - 1;
+      if (plen >= kNameCap) plen = kNameCap - 1;
       memcpy(name_buf, pb, plen);
       name_buf[plen] = '\0';
       path = name_buf;
@@ -199,7 +223,7 @@ void scan_maps_text(int fd, uint64_t min_hi, Visit&& visit, bool need_name = tru
   };
 
   while (!done) {
-    ssize_t got = read(fd, chunk, sizeof(chunk));
+    ssize_t got = read(fd, chunk, kChunkCap);
     if (got < 0) {
       if (errno == EINTR) continue;
       break;
@@ -210,7 +234,7 @@ void scan_maps_text(int fd, uint64_t min_hi, Visit&& visit, bool need_name = tru
     if (carried) {
       const char* nl = static_cast<const char*>(memchr(cur, '\n', static_cast<size_t>(end - cur)));
       const size_t piece = nl ? static_cast<size_t>(nl - cur) : static_cast<size_t>(end - cur);
-      const size_t room = sizeof(line_buf) - 1 - carried;
+      const size_t room = kLineCap - 1 - carried;
       const size_t copy = piece < room ? piece : room;
       if (copy) {
         memcpy(line_buf + carried, cur, copy);
@@ -225,7 +249,7 @@ void scan_maps_text(int fd, uint64_t min_hi, Visit&& visit, bool need_name = tru
       const char* nl = static_cast<const char*>(memchr(cur, '\n', static_cast<size_t>(end - cur)));
       if (!nl) {
         const size_t rem = static_cast<size_t>(end - cur);
-        const size_t copy = rem < sizeof(line_buf) - 1 ? rem : sizeof(line_buf) - 1;
+        const size_t copy = rem < kLineCap - 1 ? rem : kLineCap - 1;
         memcpy(line_buf, cur, copy);
         carried = copy;
         break;
@@ -238,12 +262,14 @@ void scan_maps_text(int fd, uint64_t min_hi, Visit&& visit, bool need_name = tru
 }
 
 // Queries an open `/proc/*/maps` fd for VMAs ending above `min_hi`, using PROCMAP_QUERY
-// when available and falling back to fast memchr-based text scanning otherwise.
+// when available and resuming via fast memchr-based text scanning if PROCMAP_QUERY is
+// unavailable or fails partway through.
 template <typename Visit>
 void scan_maps_fd(int fd, uint64_t min_hi, Visit&& visit, uint64_t extra_flags = 0,
                   bool need_name = true) {
-  if (try_procmap_query(fd, min_hi, visit, extra_flags, need_name)) return;
-  scan_maps_text(fd, min_hi, visit, need_name);
+  uint64_t resume_at = min_hi;
+  if (try_procmap_query(fd, min_hi, visit, extra_flags, need_name, &resume_at)) return;
+  scan_maps_text(fd, resume_at, visit, need_name);
 }
 
 class MapsReader {

@@ -76,10 +76,12 @@ pid_t fork_guest() {
   vm::before_fork();
   trap::codesign_before_fork();
   trap::open_before_fork();
+  kevent::before_fork();
   probes_before_fork();
   pid_t child = ::fork();
   const int saved_errno = errno;
   probes_after_fork();
+  kevent::after_fork(child == 0);
   trap::open_after_fork(child == 0);
   trap::codesign_after_fork(child == 0);
   vm::after_fork();

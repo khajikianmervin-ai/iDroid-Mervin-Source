@@ -168,7 +168,25 @@ auto& g_wl_seq = g_t->wl_seq;
 auto& g_wl_waiters = g_t->wl_waiters;
 auto& g_knotes = g_t->knotes;
 std::vector<int> g_replacing;  // one entry per concurrent dup2/dup3, under g_lock
-std::vector<int> g_edge_fds;   // live edge_fd duplicates owned by knotes, closed on reset_after_fork
+// Fork-safe tracking of live edge_fd duplicates owned by knotes (closed in reset_after_fork).
+// Protected by leaf lock g_edge_lock (ordered inside g_lock and acquired across fork_guest())
+// so a concurrent fork() never observes an untracked duplicate or half-mutated container.
+Lock g_edge_lock;
+int g_edge_fds[kMaxKnotes];
+int g_edge_fd_count = 0;
+
+void track_edge_fd_locked(int fd) {
+  if (g_edge_fd_count < kMaxKnotes) g_edge_fds[g_edge_fd_count++] = fd;
+}
+
+void untrack_edge_fd_locked(int fd) {
+  for (int i = 0; i < g_edge_fd_count; ++i) {
+    if (g_edge_fds[i] == fd) {
+      g_edge_fds[i] = g_edge_fds[--g_edge_fd_count];
+      return;
+    }
+  }
+}
 // One past the highest knote slot this process has used (slots are handed out lowest
 // first, so the used ones sit at the bottom): what a scan of the table has to cover. The
 // table is megabytes; a process has tens to hundreds of knotes.
@@ -556,7 +574,8 @@ int register_edge(int i, int fd) {
   return arm_edge(i, fd, EPOLL_CTL_ADD);
 }
 
-int watch_edge(int i) {
+int watch_edge(int i, int replace_fd = -1) {
+  Hold eh(g_edge_lock);
   int fd = fcntl(static_cast<int>(g_knotes[i].kev.ident), F_DUPFD_CLOEXEC, kEdgeFdMin);
   if (fd < 0) return d::err(errno);
   int err = register_edge(i, fd);
@@ -564,21 +583,20 @@ int watch_edge(int i) {
     close(fd);
     return err;
   }
-  g_edge_fds.push_back(fd);
+  track_edge_fd_locked(fd);
+  if (replace_fd >= 0) {
+    epoll_ctl(g_epoll, EPOLL_CTL_DEL, replace_fd, nullptr);
+    untrack_edge_fd_locked(replace_fd);
+  }
   return 0;
 }
 
 void unwatch_edge(Knote& k) {
+  Hold eh(g_edge_lock);
   const int fd = k.edge_fd;
   epoll_ctl(g_epoll, EPOLL_CTL_DEL, fd, nullptr);
   close(fd);
-  for (size_t i = 0; i < g_edge_fds.size(); ++i) {
-    if (g_edge_fds[i] == fd) {
-      g_edge_fds[i] = g_edge_fds.back();
-      g_edge_fds.pop_back();
-      break;
-    }
-  }
+  untrack_edge_fd_locked(fd);
   k.edge_fd = -1;
   k.edge_token = 0;
 }
@@ -2088,8 +2106,7 @@ int fd_closed(int fd) {
     for (int i = 0; i < g_knote_end; ++i) {
       auto& k = g_knotes[i];
       if (!k.used || k.edge_fd != fd) continue;
-      if (int err = watch_edge(i)) return err;
-      epoll_ctl(g_epoll, EPOLL_CTL_DEL, fd, nullptr);
+      if (int err = watch_edge(i, fd)) return err;
       break;
     }
   }
@@ -2115,8 +2132,16 @@ int fd_closed(int fd) {
   return 0;
 }
 
+void before_fork() { g_edge_lock.lock(); }
+
+void after_fork(bool child) {
+  if (child) new (&g_edge_lock) Lock();
+  else g_edge_lock.unlock();
+}
+
 void reset_after_fork() {
   new (&g_lock) Lock();
+  new (&g_edge_lock) Lock();
   g_kev_wakes = nullptr;
   g_busy_waiters = 0;
   for (auto& w : g_sock_connecting)
@@ -2129,8 +2154,8 @@ void reset_after_fork() {
   g_timer_wake_mono_ns = UINT64_MAX;
   for (auto& w : g_ever_tracked_fd)
     if (w.load(std::memory_order_relaxed)) w.store(0, std::memory_order_relaxed);
-  for (int fd : g_edge_fds) close(fd);
-  g_edge_fds.clear();
+  for (int i = 0; i < g_edge_fd_count; ++i) close(g_edge_fds[i]);
+  g_edge_fd_count = 0;
   const pid_t pid = getpid();
   const bool forked = (pid != g_tables_pid);
   g_tables_pid = pid;

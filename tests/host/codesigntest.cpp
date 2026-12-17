@@ -329,20 +329,45 @@ int main() {
     check(strcmp(sig.ident, "com.example.ondemand") == 0 && strcmp(sig.team, "ONDEMAND1") == 0 &&
               sig.ents_len == 8 + strlen(xml),
           "keep_superblob=false keeps ident, team, and entitlements");
-    check(!sig.has_cdhash && sig.cd_pending && !cp::ensure_cdhash(&sig, -1),
-          "ensure_cdhash requires fd when superblob is not retained");
+    check(!sig.has_cdhash && sig.cd_pending &&
+              cp::ensure_cdhash_status(&sig, -1) == cp::CdhashResult::kIoError &&
+              !sig.has_cdhash && sig.cd_pending,
+          "ensure_cdhash_status reports kIoError on missing fd and preserves cd_pending");
+    int empty_fd = make_memfd({});
+    check(empty_fd >= 0 &&
+              cp::ensure_cdhash_status(&sig, empty_fd) == cp::CdhashResult::kIoError &&
+              !sig.has_cdhash && sig.cd_pending,
+          "ensure_cdhash_status reports kIoError on truncated fd and preserves cd_pending");
+    uint8_t* fail_sb = nullptr;
+    int io_err = 0;
+    check(!cp::read_superblob(empty_fd, sig, &fail_sb, &io_err) && fail_sb == nullptr && io_err == EIO,
+          "read_superblob reports EIO on truncated fd instead of ENOENT");
+    if (empty_fd >= 0) close(empty_fd);
     uint8_t want_sha[32];
     cp::sha256(cd.data(), cd.size(), want_sha);
-    check(cp::ensure_cdhash(&sig, fd) && sig.has_cdhash && !sig.cd_pending &&
-              memcmp(sig.cdhash, want_sha, 20) == 0,
+    check(cp::ensure_cdhash_status(&sig, fd) == cp::CdhashResult::kOk && sig.has_cdhash &&
+              !sig.cd_pending && memcmp(sig.cdhash, want_sha, 20) == 0,
           "ensure_cdhash reads CodeDirectory from fd and matches SHA-256");
     uint8_t* raw_sb = nullptr;
-    check(cp::read_superblob(fd, sig, &raw_sb) && raw_sb != nullptr &&
+    check(cp::read_superblob(fd, sig, &raw_sb, &io_err) && raw_sb != nullptr &&
               memcmp(raw_sb, sb.data(), sb.size()) == 0,
           "read_superblob reads exact embedded CS_SuperBlob on demand");
     free(raw_sb);
     if (fd >= 0) close(fd);
     cp::free_parsed_sig(&sig);
+
+    // Confirm SHA-1-only image returns kAbsent (not kIoError) even when fd == -1.
+    auto cd_sha1 = build_codedir(0x20400, 1, "com.example.sha1only", true, nullptr, false);
+    auto sb_sha1 = build_superblob({{0, cd_sha1}});
+    int fd1 = make_memfd(build_thin_macho(sb_sha1));
+    cp::ParsedSig sig1{};
+    check(fd1 >= 0 && cp::parse_macho_signature(fd1, &sig1, /*eager_cdhash=*/false,
+                                                /*keep_superblob=*/false),
+          "SHA-1-only keep_superblob=false parse succeeds");
+    if (fd1 >= 0) close(fd1);
+    check(cp::ensure_cdhash_status(&sig1, -1) == cp::CdhashResult::kAbsent,
+          "ensure_cdhash_status distinguishes absent SHA-256 CodeDirectory from I/O error");
+    cp::free_parsed_sig(&sig1);
   }
 
   printf("codesigntest: %s\n", failures == 0 ? "PASS" : "FAIL");

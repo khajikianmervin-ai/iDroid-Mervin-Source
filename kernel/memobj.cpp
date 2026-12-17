@@ -609,8 +609,6 @@ struct MapInfo {
   char path[path::kMax];
 };
 
-thread_local char g_maps_chunk[64 << 10];
-
 // Streams host mappings from the first one intersecting or following addr.
 template <typename Visit>
 void visit_maps(uint64_t addr, Visit visit, bool need_name = true) {
@@ -869,6 +867,7 @@ int zero_mappings(uint64_t lo, uint64_t hi) {
     }
     return !kr && at < hi;
   });
+  if (!kr && at < hi) return kKernInvalidAddress;
   return kr;
 }
 
@@ -1083,17 +1082,19 @@ bool host_region(uint64_t at, Region* out) {
     }
     snap.regs.clear();
     MapsReader reader(0, glo, ghi);
+    char* chunk = maps_scratch().chunk;
+    constexpr size_t kChunkCap = sizeof(maps_scratch().chunk);
     bool done = false;
     bool read_err = false;
     while (!done) {
-      const ssize_t got = read(fd, g_maps_chunk, sizeof g_maps_chunk);
+      const ssize_t got = read(fd, chunk, kChunkCap);
       if (got < 0) {
         if (errno == EINTR) continue;
         read_err = true;
         break;
       }
       if (got == 0) break;
-      done = reader.take_all(g_maps_chunk, static_cast<size_t>(got),
+      done = reader.take_all(chunk, static_cast<size_t>(got),
                              [&](uint64_t lo, uint64_t hi, uint64_t off, int prot, bool shared) {
                                snap.regs.push_back({lo, hi, off, prot, shared});
                              });

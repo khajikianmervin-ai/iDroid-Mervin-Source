@@ -6,6 +6,7 @@
 
 #include <unistd.h>
 
+#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -114,51 +115,103 @@ inline void free_parsed_sig(ParsedSig* s) {
   s->cd_pending = false;
 }
 
+inline bool pread_all(int fd, void* buf, size_t len, uint64_t off) {
+  auto* dst = static_cast<uint8_t*>(buf);
+  size_t done = 0;
+  while (done < len) {
+    ssize_t n = pread(fd, dst + done, len - done, static_cast<off_t>(off + done));
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    if (n == 0) {
+      errno = EIO;
+      return false;
+    }
+    done += static_cast<size_t>(n);
+  }
+  return true;
+}
+
+enum class CdhashResult {
+  kOk,       // s->cdhash populated (s->has_cdhash == true)
+  kAbsent,   // image has no SHA-256 CodeDirectory
+  kIoError,  // deferred read from fd failed (caller should propagate error, not all-zero hash)
+};
+
 // Computes the SHA-256 CDHash lazily when parse_macho_signature() was called with
 // eager_cdhash=false. When keep_superblob=false, callers pass an open `fd` to the image
 // so the CodeDirectory can be read on demand without retaining the whole superblob in RAM.
-inline bool ensure_cdhash(ParsedSig* s, int fd = -1) {
-  if (!s) return false;
-  if (s->has_cdhash) return true;
+inline CdhashResult ensure_cdhash_status(ParsedSig* s, int fd = -1) {
+  if (!s) return CdhashResult::kAbsent;
+  if (s->has_cdhash) return CdhashResult::kOk;
   if (!s->cd_pending || s->cd_len == 0 || s->cd_len > kMaxSigBytes) {
     s->cd_pending = false;
-    return false;
+    return CdhashResult::kAbsent;
   }
   uint8_t digest[32];
   if (s->superblob) {
     if (s->cd_off > s->superblob_len || s->cd_len > s->superblob_len - s->cd_off) {
       s->cd_pending = false;
-      return false;
+      return CdhashResult::kAbsent;
     }
     sha256(s->superblob + s->cd_off, s->cd_len, digest);
   } else {
-    if (fd < 0) return false;
+    if (fd < 0) {
+      errno = EBADF;
+      return CdhashResult::kIoError;
+    }
     uint8_t* buf = static_cast<uint8_t*>(malloc(s->cd_len));
-    if (!buf) return false;
-    bool ok = pread(fd, buf, s->cd_len, static_cast<off_t>(s->cd_file_off)) ==
-              static_cast<ssize_t>(s->cd_len);
+    if (!buf) {
+      errno = ENOMEM;
+      return CdhashResult::kIoError;
+    }
+    bool ok = pread_all(fd, buf, s->cd_len, s->cd_file_off);
+    const int saved_err = errno;
     if (ok) sha256(buf, s->cd_len, digest);
     free(buf);
-    if (!ok) return false;
+    if (!ok) {
+      errno = saved_err;
+      return CdhashResult::kIoError;
+    }
   }
   memcpy(s->cdhash, digest, 20);
   s->has_cdhash = true;
   s->cd_pending = false;
-  return true;
+  return CdhashResult::kOk;
+}
+
+inline bool ensure_cdhash(ParsedSig* s, int fd = -1) {
+  return ensure_cdhash_status(s, fd) == CdhashResult::kOk;
 }
 
 // Reads the embedded CS_SuperBlob on demand when keep_superblob=false.
-// Caller owns *out (free()).
-inline bool read_superblob(int fd, const ParsedSig& s, uint8_t** out) {
+// Caller owns *out (free()). On failure, sets *io_err (if non-null) to a Linux errno.
+inline bool read_superblob(int fd, const ParsedSig& s, uint8_t** out, int* io_err = nullptr) {
   if (!out) return false;
   *out = nullptr;
-  if (fd < 0 || s.superblob_len < 12 || s.superblob_len > kMaxSigBytes) return false;
+  if (s.superblob_len < 12 || s.superblob_len > kMaxSigBytes) {
+    if (io_err) *io_err = ENOENT;
+    return false;
+  }
+  if (fd < 0) {
+    if (io_err) *io_err = EBADF;
+    return false;
+  }
   uint8_t* buf = static_cast<uint8_t*>(malloc(s.superblob_len));
-  if (!buf) return false;
-  if (pread(fd, buf, s.superblob_len, static_cast<off_t>(s.superblob_file_off)) !=
-          static_cast<ssize_t>(s.superblob_len) ||
-      be32(buf) != 0xfade0cc0) {
+  if (!buf) {
+    if (io_err) *io_err = ENOMEM;
+    return false;
+  }
+  if (!pread_all(fd, buf, s.superblob_len, s.superblob_file_off)) {
+    const int e = errno ? errno : EIO;
     free(buf);
+    if (io_err) *io_err = e;
+    return false;
+  }
+  if (be32(buf) != 0xfade0cc0) {
+    free(buf);
+    if (io_err) *io_err = EIO;
     return false;
   }
   *out = buf;
@@ -191,20 +244,20 @@ inline bool parse_macho_signature(int fd, ParsedSig* s, bool eager_cdhash = true
   uint8_t h[32];
   uint64_t base = 0;
   bool ok = false;
-  if (pread(fd, h, 32, 0) != 32) return false;
+  if (!pread_all(fd, h, 32, 0)) return false;
   if (be32(h) == 0xCAFEBABE) {  // fat: pick arm64
     uint32_t n = be32(h + 4);
     bool found_arch = false;
     for (uint32_t i = 0; i < n && i < 8; ++i) {
       uint8_t a[20];
-      if (pread(fd, a, 20, 8 + i * 20) != 20) break;
+      if (!pread_all(fd, a, 20, 8 + i * 20)) break;
       if (be32(a) == 0x0100000C) {
         base = be32(a + 8);
         found_arch = true;
         if ((be32(a + 4) & 0xff) == 2) break;
       }
     }
-    if (!found_arch || pread(fd, h, 32, static_cast<off_t>(base)) != 32) return false;
+    if (!found_arch || !pread_all(fd, h, 32, base)) return false;
   }
   if (le32(h) != 0xFEEDFACF) return false;
 
@@ -213,7 +266,7 @@ inline bool parse_macho_signature(int fd, ParsedSig* s, bool eager_cdhash = true
   if (sz == 0 || sz > kMaxSigBytes) return false;
   uint8_t* cmds = static_cast<uint8_t*>(malloc(sz));
   if (!cmds) return false;
-  if (pread(fd, cmds, sz, static_cast<off_t>(base + 32)) == static_cast<ssize_t>(sz)) {
+  if (pread_all(fd, cmds, sz, base + 32)) {
     for (uint32_t i = 0, off = 0; i < ncmds && off + 8 <= sz; ++i) {
       uint32_t cmd = le32(cmds + off), csz = le32(cmds + off + 4);
       if (csz < 8 || csz > sz - off) break;
@@ -221,9 +274,7 @@ inline bool parse_macho_signature(int fd, ParsedSig* s, bool eager_cdhash = true
         uint32_t dataoff = le32(cmds + off + 8), datasize = le32(cmds + off + 12);
         if (datasize >= 12 && datasize <= kMaxSigBytes) {
           uint8_t* blob = static_cast<uint8_t*>(malloc(datasize));
-          if (blob &&
-              pread(fd, blob, datasize, static_cast<off_t>(base + dataoff)) ==
-                  static_cast<ssize_t>(datasize) &&
+          if (blob && pread_all(fd, blob, datasize, base + dataoff) &&
               be32(blob) == 0xfade0cc0) {
             uint32_t slen = be32(blob + 4);
             if (slen >= 12 && slen <= datasize) {

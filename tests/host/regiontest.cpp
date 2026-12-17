@@ -357,6 +357,56 @@ void test_parse_and_procmap_query() {
           /*need_name=*/false);
       close(tfd);
     }
+    // 3. Simulate a mid-walk E2BIG error on the second PROCMAP_QUERY ioctl (before munmap
+    //    so text_vmas matches live /proc/self/maps) and verify try_procmap_query_with returns
+    //    false with resume_at == first VMA end so text scanning resumes cleanly without
+    //    duplicating VMA #1 or skipping VMA #2/#3.
+    if (text_vmas.size() >= 3) {
+      const bool saved_enabled = procmap_query_enabled().load(std::memory_order_relaxed);
+      procmap_query_enabled().store(true, std::memory_order_relaxed);
+      const auto& v0 = text_vmas[0];
+      const auto& v1 = text_vmas[1];
+      const auto& v2 = text_vmas[2];
+      std::vector<std::pair<uint64_t, uint64_t>> seen;
+      auto visitor = [&](uint64_t lo, uint64_t hi, uint64_t, int, bool, const char*) {
+        seen.push_back({lo, hi});
+        return seen.size() < 3;
+      };
+      int calls = 0;
+      uint64_t resume_at = 0;
+      bool completed = try_procmap_query_with(
+          -1, v0.lo, visitor, 0, /*need_name=*/true, &resume_at,
+          [&](int, struct procmap_query* q) -> int {
+            if (calls++ == 0) {
+              q->vma_start = v0.lo;
+              q->vma_end = v0.hi;
+              q->vma_offset = v0.off;
+              q->vma_flags = ((v0.prot & PROT_READ) ? PROCMAP_QUERY_VMA_READABLE : 0) |
+                             ((v0.prot & PROT_WRITE) ? PROCMAP_QUERY_VMA_WRITABLE : 0) |
+                             ((v0.prot & PROT_EXEC) ? PROCMAP_QUERY_VMA_EXECUTABLE : 0) |
+                             (v0.shared ? PROCMAP_QUERY_VMA_SHARED : 0);
+              q->vma_name_size = 0;
+              return 0;
+            }
+            errno = E2BIG;
+            return -1;
+          });
+      bool resume_ok = !completed && resume_at == v0.hi && seen.size() == 1 &&
+                       seen[0] == std::make_pair(v0.lo, v0.hi);
+      if (resume_ok) {
+        int rfd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+        if (rfd >= 0) {
+          scan_maps_text(rfd, resume_at, visitor, /*need_name=*/true);
+          close(rfd);
+        }
+        resume_ok = seen.size() == 3 && seen[1] == std::make_pair(v1.lo, v1.hi) &&
+                    seen[2] == std::make_pair(v2.lo, v2.hi);
+      }
+      // E2BIG must NOT globally disable PROCMAP_QUERY.
+      resume_ok = resume_ok && procmap_query_enabled().load(std::memory_order_relaxed);
+      procmap_query_enabled().store(saved_enabled, std::memory_order_relaxed);
+      check(resume_ok, "mid-walk PROCMAP_QUERY E2BIG resumes via text scan without loss or duplication");
+    }
     munmap(anon, ps * 3);
     check(pq_ok, used_pq ? "try_procmap_query (active) agrees with /proc/self/maps"
                          : "try_procmap_query (fallback) agrees with /proc/self/maps");
