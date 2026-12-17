@@ -42,9 +42,11 @@ FileId file_id(const struct stat& st) {
           static_cast<int64_t>(st.st_mtim.tv_sec) * 1000000000 + st.st_mtim.tv_nsec};
 }
 
+constexpr size_t kGuestPathCap = 1024;  // Darwin MAXPATHLEN (guest paths only; matches g_exe_path)
+
 struct Sig : codesign_parse::ParsedSig {
   uint32_t hash;
-  char path[path::kMax];
+  char path[kGuestPathCap];
   FileId file;  // zero: nothing at the path
 };
 
@@ -88,7 +90,7 @@ int open_image(const proc::ExecImage& img, const FileId& want) {
 Sig* find(uint32_t h, const char* guest_path, const FileId& file) {
   for (int i = 0; i < g_count; ++i) {
     Sig& c = g_cache[i];
-    if (c.hash == h && c.file == file && strcmp(c.path, guest_path) == 0) return &c;
+    if (c.path[0] && c.hash == h && c.file == file && strcmp(c.path, guest_path) == 0) return &c;
   }
   return nullptr;
 }
@@ -124,7 +126,8 @@ const Sig* sig_of(const char* guest_path, const proc::ExecImage* img = nullptr) 
   codesign_parse::free_parsed_sig(&s);
   s = {};
   s.hash = h;
-  snprintf(s.path, sizeof s.path, "%s", guest_path);
+  const size_t path_len = strlen(guest_path);
+  if (path_len < sizeof s.path) memcpy(s.path, guest_path, path_len + 1);
   s.file = now;
   if (fd >= 0) {
     codesign_parse::parse_macho_signature(fd, &s);
