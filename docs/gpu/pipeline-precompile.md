@@ -49,9 +49,12 @@ files/gpu/precompile/
 
 **Entries are wire messages, not descriptors.** The guest's bundle sends each pipeline create
 as a `RENDER_PIPELINE_CREATE` or `COMPUTE_PIPELINE_CREATE` message, naming its libraries by
-object id. Once a create has compiled on the pool, the host keeps the message with its
-`seqno`, `obj_id` and library ids zeroed, and each library id's offset with the content key the
-device holds that library under (`decode::precompile_form`, beside `pipeline_key`, which zeroes
+object id. When a create is prepared, the host takes the message with its `seqno`, `obj_id` and
+library ids zeroed, and each library id's offset with the library that id names then: by the
+content key the device holds it under, or by its make where it is still being made. The ids are
+read there because the guest may release a library as soon as it has the pipeline's reply,
+which comes before the driver is done. Once the create has compiled on the pool, each make's key
+is read from its slot and the entry is kept (`decode::precompile_form`, beside `pipeline_key`, which zeroes
 the same fields for the keyed reflection answers). The entry is named by the SHA-256 of those
 bytes, so the same create made twice is kept once. A trailing first-seen time (milliseconds
 since the host started) orders the replay and is left out of the name.
@@ -69,10 +72,14 @@ come back every boot.
 Writes go through one writer thread (temporary file, then rename). A create costs the guest a
 lock and a hash, and nothing waits for a disk write.
 
-**Bounds.** At start and after each replay, blobs that no entry names and that are older than a
-week are removed. If entries and blobs together pass 128 MiB, the least recently used entries
-(by mtime, refreshed the first time a run makes the create again) go until 96 MiB is left,
-taking blobs that only they used with them.
+**Bounds.** The writer thread counts the bytes it writes, and prunes at its start, after each
+replay, and whenever a write takes the directory past 128 MiB. A prune removes blobs that no
+entry names and that are older than a week. If entries and blobs together still pass 128 MiB, it
+goes down to 96 MiB: first the other blobs no entry names, oldest first, but for those made in
+the last ten minutes (their create may still be compiling); then the least recently used entries
+(by mtime, refreshed the first time a run makes the create again), taking blobs that only they
+used with them. What a prune removes is taken out of the recording's in-memory indexes too, so a
+library or create seen again in the same run is written again.
 
 ## When replay runs
 
@@ -115,10 +122,17 @@ Throttling:
 - **The exit and resets.** Each entry is a making of the exit gate's, so the process's exit
   waits for it. Each store takes the reset gate, as every other store does.
 
-**Crash safety.** Before each entry, its name is written to `current`, and removed after. A host
+**Crash safety.** Inside the exit gate's admitted entry, before each create, its name is written
+to `current`, and removed after. A clean exit waits for both, and an entry the closing gate does
+not admit writes nothing, so only a create that ended the process leaves `current` behind. A host
 that starts and finds `current` quarantines that entry: it is deleted, its name goes to
 `quarantine`, and it is never kept or made again. An entry that is refused, fails, or whose
 library bytes are gone is deleted.
+
+**What counts as made.** A create counts as made only if the pipeline was made and its driver
+`finish` succeeded, as `GraphicsControl::store_made` judges a guest's create. One whose finish
+failed counts as skipped and is kept for a later replay: its draws would make what it left at
+encode, so it is no warm pipeline.
 
 ## License and clean-room constraints
 
@@ -132,7 +146,12 @@ library bytes are gone is deleted.
 ## What replay cannot cover
 
 - creates the guest has never made on this phone;
-- creates the runtime refuses or fails (the progress line counts them as skipped);
+- creates the runtime refuses or fails, or whose driver finish fails (the progress line counts
+  them as skipped);
+- compute pipelines' `VkPipeline`s on Android. `Android-defer-compute-pipeline-Vulkan-creation-to-fi.patch`
+  postpones each compute `VkPipeline` until its first dispatch, so replaying a compute create
+  warms its translation in the store but not the driver's cache. A compute entry counted as made
+  says only that the translation is warm;
 - pipelines the runtime makes later, at encode time, from a state it already made: variants for
   a render pass or own-inputs form decided only at the draw. These are made when first drawn, as
   before.
