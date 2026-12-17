@@ -36,6 +36,7 @@ HOST_TESTS="
   credtest
   fdtest
   waittest
+  rlimittest
   socktest
   stattest
   xattrtest
@@ -133,7 +134,7 @@ if [ -x "$CXX" ]; then
   # --gc-sections: each test calls into the kernel's own files and drops what it does not use.
   KFLAGS="--target=aarch64-linux-android33 -std=gnu++20 -O2 -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections -pthread"
   for k in bsd_aio bsd_fd bsd_fs bsd_lock bsd_net commpage counter cred darwin fileport hostlink \
-           iokit iosurface ipc kevent log memobj mig path proc scaler sem sensors shm signals \
+           iokit iosurface ipc kevent log memobj mig path proc rlimit scaler sem sensors shm signals \
            torch vm wifi; do
     # shellcheck disable=SC2086
     spawn "$CXX" $KFLAGS -c "kernel/$k.cpp" -o "$OBJ/$k.o"
@@ -146,6 +147,7 @@ if [ -x "$CXX" ]; then
   }
   link_test locktest       tests/host/locktest.cpp "$OBJ/commpage.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/bsd_lock.o" "$OBJ/proc.o" "$OBJ/darwin.o"
   link_test waittest       tests/host/waittest.cpp "$OBJ/shm.o" "$OBJ/counter.o"
+  link_test rlimittest     tests/host/rlimittest.cpp "$OBJ/rlimit.o"
   link_test semtest        tests/host/semtest.cpp "$OBJ/sem.o" "$OBJ/shm.o"
   link_test pathtest       tests/host/pathtest.cpp "$OBJ/path.o" "$OBJ/darwin.o"
   link_test credtest       tests/host/credtest.cpp "$OBJ/cred.o"
@@ -208,6 +210,11 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/fdtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/fdtest.cpp kernel/bsd_fd.cpp kernel/darwin.cpp kernel/path.cpp -o build/host/fdtest
+fi
+# rlimittest needs nothing of Android either.
+if [ "$TARGET" = local ] && [ ! -x build/host/rlimittest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/rlimittest.cpp kernel/rlimit.cpp -o build/host/rlimittest
 fi
 # socktest needs nothing of Android either.
 if [ "$TARGET" = local ] && [ ! -x build/host/socktest ]; then

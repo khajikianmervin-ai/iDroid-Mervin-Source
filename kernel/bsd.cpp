@@ -50,6 +50,7 @@
 #include "lock.h"
 #include "memobj.h"
 #include "path.h"
+#include "rlimit.h"
 #include "shm.h"
 #include "signals.h"
 #include "threads.h"
@@ -558,22 +559,6 @@ Sys do_mmap(const uint64_t* a) {
   ILOG(kVm, "mmap %#llx+%#llx prot %d flags %#x fd %d off %#llx", (unsigned long long)addr,
        (unsigned long long)len, prot, flags, fd, (unsigned long long)off);
   return Sys::ok(addr);
-}
-
-// Darwin rlimit resource numbers -> Linux.
-int rlimit_resource(uint64_t r) {
-  switch (r & 0xFFF) {
-    case 0: return RLIMIT_CPU;
-    case 1: return RLIMIT_FSIZE;
-    case 2: return RLIMIT_DATA;
-    case 3: return RLIMIT_STACK;
-    case 4: return RLIMIT_CORE;
-    case 5: return RLIMIT_AS;
-    case 6: return RLIMIT_MEMLOCK;
-    case 7: return RLIMIT_NPROC;
-    case 8: return RLIMIT_NOFILE;
-    default: return -1;
-  }
 }
 
 int fcntl_flags_from_linux(int l) {
@@ -2175,15 +2160,34 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       return Sys::ok(0, 0);
     }
     case B_getrlimit: case B_setrlimit: {
-      int r = rlimit_resource(a[0]);
+      // Darwin's resource number: _RLIMIT_POSIX_FLAG is bit 12, and the rest is one of
+      // RLIM_NLIMITS (XNU's getrlimit and dosetrlimit).
+      unsigned which = static_cast<unsigned>(a[0]) & ~0x1000u;
+      int r = rlimit::host_resource(which);
       if (r < 0) return Sys::fail(d::EINVAL_);
       struct rlimit rl;
       // Keep the host's RLIMIT_NOFILE intact: ikernel places internal descriptors (log,
       // inert control sockets, fileports) at high numbers (>= 900, 2000+), and lowering
       // the hard limit in an unprivileged process would permanently break them.
-      static std::atomic<uint64_t> g_nofile_cur{~0ull}, g_nofile_max{~0ull};
+      static std::atomic<uint64_t> g_nofile_cur{rlimit::kInfinity},
+          g_nofile_max{rlimit::kInfinity};
       if (n == B_setrlimit) {
         memcpy(&rl, gp<uint8_t>(a[1]), 16);
+        struct rlimit old;
+        uint64_t remembered = g_nofile_max.load(std::memory_order_relaxed);
+        if (r == RLIMIT_NOFILE && remembered != rlimit::kInfinity) {
+          old.rlim_max = remembered;
+        } else if (getrlimit(r, &old) != 0) {
+          return Sys::fail(d::err(errno));
+        }
+        // A soft limit above the hard one is EINVAL; raising the hard limit (or the soft
+        // one above it) is the superuser's, EPERM (XNU dosetrlimit).
+        switch (rlimit::check_set(rl.rlim_cur, rl.rlim_max, old.rlim_max,
+                                  proc::cred().euid == 0)) {
+          case rlimit::SetResult::kOk: break;
+          case rlimit::SetResult::kInvalid: return Sys::fail(d::EINVAL_);
+          case rlimit::SetResult::kPerm: return Sys::fail(d::EPERM_);
+        }
         if (r == RLIMIT_NOFILE) {
           g_nofile_cur.store(rl.rlim_cur, std::memory_order_relaxed);
           g_nofile_max.store(rl.rlim_max, std::memory_order_relaxed);
@@ -2194,7 +2198,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       }
       if (r == RLIMIT_NOFILE) {
         uint64_t cur = g_nofile_cur.load(std::memory_order_relaxed);
-        if (cur != ~0ull) {
+        if (cur != rlimit::kInfinity) {
           rl.rlim_cur = cur;
           rl.rlim_max = g_nofile_max.load(std::memory_order_relaxed);
           memcpy(gp<uint8_t>(a[1]), &rl, 16);
