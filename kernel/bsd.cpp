@@ -335,14 +335,21 @@ struct LockedOpen {
   }
 };
 
+// The caller holds the slot stripe. A live destination cannot be
+// allocated by recvmsg until close releases the slot (or dup atomically
+// replaces it). Never hold the open guard across its SO_LINGER wait.
+// For an empty slot, serialize the replacement with descriptor delivery.
 template<class F>
 int change_fd(int fd, F change) {
-  Hold hold(g_open_lock);
-  for (int pending : g_pending_opens) {
-    if (pending == fd) {
-      errno = EBADF;
-      return -1;
+  {
+    Hold hold(g_open_lock);
+    for (int pending : g_pending_opens) {
+      if (pending == fd) {
+        errno = EBADF;
+        return -1;
+      }
     }
+    if (fcntl(fd, F_GETFD) < 0) return change();
   }
   return change();
 }
@@ -391,6 +398,20 @@ int acquire_open(void* arg) {
     if (S_ISDIR(st.st_mode)) return EISDIR;
   }
   if (flock(fd, r.op | ((r.flags & O_NONBLOCK) ? LOCK_NB : 0))) return errno;
+  // O_RDONLY alone does not check write access. Do that here, after
+  // the lock wait and before sending anything to the caller. A failed
+  // open or a close here cannot remove the caller's POSIX record locks.
+  if ((r.flags & (O_ACCMODE | O_TRUNC)) == O_TRUNC) {
+    struct stat st;
+    if (fstat(fd, &st)) return errno;
+    if (S_ISREG(st.st_mode)) {
+      char path[64];
+      snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
+      int writable = open(path, O_WRONLY | O_NONBLOCK);
+      if (writable < 0) return errno;
+      close(writable);
+    }
+  }
   char byte = 0;
   iovec iov{&byte, 1};
   alignas(cmsghdr) char control[CMSG_SPACE(sizeof fd)]{};

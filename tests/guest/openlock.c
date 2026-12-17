@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include <arpa/inet.h>
 #include <assert.h>
+#include <time.h>
 #include <errno.h>
 #include <signal.h>
 #include <sys/mman.h>
@@ -56,18 +58,113 @@ static int sockets(void) {
   return count;
 }
 
+// A guest chmod widens host owner permissions; use the creation mask
+// to obtain a genuinely read-only inode for the helper's access check.
+static void denied_truncate(void) {
+  char path[] = "/tmp/readonly.XXXXXX";
+  mode_t old = umask(0222);
+  int fd = mkstemp(path);
+  umask(old);
+  assert(fd >= 0 && write(fd, "old", 3) == 3);
+  struct flock l = {.l_type = F_RDLCK, .l_whence = SEEK_SET};
+  assert(!fcntl(fd, F_SETLK, &l));
+  int rc = open(path, O_RDONLY | O_EXLOCK | O_TRUNC);
+  if (rc >= 0) {
+    // A privileged local runner may override host file permissions.
+    assert(geteuid() == 0);
+    close(rc);
+  } else {
+    assert(errno == EACCES);
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (!pid) {
+      l.l_type = F_WRLCK;
+      assert(!fcntl(fd, F_GETLK, &l));
+      _exit(l.l_type == F_RDLCK && l.l_pid == getppid() ? 0 : 1);
+    }
+    int status;
+    assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
+    char data[3];
+    assert(pread(fd, data, 3, 0) == 3 && !memcmp(data, "old", 3));
+    puts("denied truncate kept record lock: ok");
+  }
+  close(fd);
+  unlink(path);
+}
+
+static void *linger_close(void *ptr) {
+  assert(!close(*(int *)ptr));
+  return NULL;
+}
+
+static void independent_close(void) {
+  int listener = socket(AF_INET, SOCK_STREAM, 0);
+  assert(listener >= 0);
+  struct sockaddr_in addr = {.sin_len = sizeof addr, .sin_family = AF_INET,
+                             .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+  socklen_t n = sizeof addr;
+  int size = 4096;
+  assert(!setsockopt(listener, SOL_SOCKET, SO_RCVBUF, &size, sizeof size));
+  assert(!bind(listener, (struct sockaddr *)&addr, n) && !listen(listener, 1));
+  assert(!getsockname(listener, (struct sockaddr *)&addr, &n));
+  int client = socket(AF_INET, SOCK_STREAM, 0);
+  assert(client >= 0 && !connect(client, (struct sockaddr *)&addr, n));
+  int peer = accept(listener, NULL, NULL);
+  assert(peer >= 0);
+  struct linger linger = {1, 300}; // Darwin SO_LINGER is in hundredths.
+  assert(!setsockopt(client, SOL_SOCKET, SO_LINGER, &linger, sizeof linger));
+  assert(!fcntl(client, F_SETFL, O_NONBLOCK));
+  char data[16384] = {0};
+  while (write(client, data, sizeof data) > 0) {}
+  assert(errno == EWOULDBLOCK);
+  pthread_t thread;
+  assert(!pthread_create(&thread, NULL, linger_close, &client));
+  usleep(100000);
+  struct timespec begin, end;
+  clock_gettime(CLOCK_MONOTONIC, &begin);
+  assert(!close(listener));
+  clock_gettime(CLOCK_MONOTONIC, &end);
+  assert((end.tv_sec - begin.tv_sec) * 1000000000LL + end.tv_nsec - begin.tv_nsec < 2000000000LL);
+  close(peer);
+  assert(!pthread_join(thread, NULL));
+  puts("independent socket close: ok");
+}
+
+static void reject_right(int sock, int fd) {
+  char byte = 0;
+  struct iovec v = {&byte, 1};
+  union { struct cmsghdr hdr; char bytes[CMSG_SPACE(sizeof fd)]; } buf = {0};
+  struct msghdr msg = {.msg_iov = &v, .msg_iovlen = 1,
+                       .msg_control = &buf, .msg_controllen = sizeof buf};
+  struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+  c->cmsg_level = SOL_SOCKET;
+  c->cmsg_type = SCM_RIGHTS;
+  c->cmsg_len = CMSG_LEN(sizeof fd);
+  memcpy(CMSG_DATA(c), &fd, sizeof fd);
+  assert(sendmsg(sock, &msg, 0) < 0 && errno == EBADF);
+}
+
 static void mapped_reader(void) {
   char path[] = "/tmp/mapped.XXXXXX";
   int fd = mkstemp(path);
   assert(fd >= 0 && write(fd, "old", 3) == 3 && !flock(fd, LOCK_SH));
   void *map = mmap(NULL, getpagesize(), PROT_READ, MAP_SHARED, fd, 0);
   assert(map != MAP_FAILED);
+  int pair[2], free_slot[64];
+  assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+  // Probe unused slots around fileport::kPrivate, including the slot
+  // that the blocked writer will take for its reply.
+  for (int i = 0; i < 64; ++i) free_slot[i] = fcntl(2000 + i, F_GETFD) < 0;
   int before = sockets();
   alarm(10);
   pthread_t thread;
   assert(!pthread_create(&thread, NULL, writer, path));
   usleep(100000);
   assert(sockets() == before);
+  for (int i = 0; i < 64; ++i)
+    if (free_slot[i]) reject_right(pair[0], 2000 + i);
+  close(pair[0]);
+  close(pair[1]);
   assert(!munmap(map, getpagesize()) && !close(fd));
   assert(!pthread_join(thread, NULL) && opened >= 0);
   close(opened);
@@ -193,6 +290,8 @@ int main(int argc, char **argv) {
   assert(flock(reader, LOCK_SH) == 0);
   interrupted(reader, path);
   mapped_reader();
+  denied_truncate();
+  independent_close();
   full_table(reader, path, source);
   setexec_race(argv[0], path, source);
   int next = dup(source);
