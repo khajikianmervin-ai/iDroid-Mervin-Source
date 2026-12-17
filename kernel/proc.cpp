@@ -29,6 +29,8 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
+
+extern "C" __attribute__((visibility("hidden"))) int32_t g_fast_self_pid = 0;
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -564,6 +566,7 @@ void init_first(int32_t pid) {
   p.coalition_id[1] = 2;
   p.start_abstime = commpage::absolute_time();
   g_self = 0;
+  g_fast_self_pid = p.pid;
 }
 
 int32_t self_pid() { return self().pid; }
@@ -2222,6 +2225,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   if (!setexec) {
     g_self = pslot;
     claim_reservation_or_exit(pslot, pid);
+    g_fast_self_pid = g->procs[pslot].pid;
     ipc::become_task(slot);
     threads::reset_after_fork();
     g_ending.store(0, std::memory_order_relaxed);  // (another thread of the parent's may have begun to end it)
@@ -2404,6 +2408,7 @@ trap::Sys fork() {
   }
   g_self = pslot;
   claim_reservation_or_exit(pslot, pid);
+  g_fast_self_pid = g->procs[pslot].pid;
   ipc::become_task(slot);
   threads::reset_after_fork();
   g_ending.store(0, std::memory_order_relaxed);  // (another thread of the parent's may have begun to end it)

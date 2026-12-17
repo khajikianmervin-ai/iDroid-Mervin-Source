@@ -5,6 +5,7 @@
 
 #include <cstdlib>
 #include <pthread.h>
+#include <sys/prctl.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -127,6 +128,7 @@ struct Port {
   uint32_t nsets, cap_sets;
   uint32_t* members;
   uint32_t nmembers, cap_members;
+  uint32_t nonempty_members;  // port sets: number of members with head != nullptr
   // Send-once names (not in rev(t)[id]) that have an armed dn_notify on this port.
   SoDnRef* so_dn;
   uint32_t nso_dn, cap_so_dn;
@@ -599,8 +601,8 @@ void free_name(uint32_t name) { free_name_in(g_task, name); }
 void wake_watch(Task& t) {
   t.events.fetch_add(1, std::memory_order_release);
   if (t.waiters.load(std::memory_order_relaxed) > 0) {
-    if (g_wakes) g_wakes->push(&t.events);
-    else shm::futex_wake_all(&t.events);
+    if (g_wakes) g_wakes->push(&t.events, false);
+    else shm::futex_wake_one(&t.events);
   }
 }
 
@@ -687,12 +689,18 @@ bool in_set(const Port& p, uint32_t set_id) {
   return false;
 }
 
+inline void pset_bump_nonempty(Port& p, int delta) {
+  for (uint32_t i = 0; i < p.nsets; ++i)
+    g->ports[p.sets[i]].nonempty_members += static_cast<uint32_t>(delta);
+}
+
 // Port `id` leaves every set it is a member of.
 void leave_sets(uint32_t id) {
   Port& p = g->ports[id];
+  const bool nonempty = p.head != nullptr;
   for (uint32_t i = 0; i < p.nsets; ++i) {
     Port& s = g->ports[p.sets[i]];
-    list_remove(s.members, s.nmembers, id);
+    if (list_remove(s.members, s.nmembers, id) && nonempty) s.nonempty_members--;
   }
   list_free(p.sets, p.nsets, p.cap_sets);
 }
@@ -706,6 +714,7 @@ void destroy_set(uint32_t set_id, bool wake_self = true) {
     list_remove(m.sets, m.nsets, set_id);
   }
   list_free(s.members, s.nmembers, s.cap_members);
+  s.nonempty_members = 0;
   s.alive = false;
   set_recv_task(s, -1);
   s.hook_task = -1;
@@ -738,6 +747,7 @@ void destroy_msg(Msg* m);
 void drop_io_callbacks(uint32_t wake, uint64_t key) {
   if (!wake) return;
   Port& p = g->ports[wake];
+  const bool had_head = p.head != nullptr;
   Msg* prev = nullptr;
   for (Msg* m = p.head; m;) {
     Msg* next = m->next;
@@ -751,6 +761,7 @@ void drop_io_callbacks(uint32_t wake, uint64_t key) {
     }
     m = next;
   }
+  if (had_head && !p.head) pset_bump_nonempty(p, -1);
 }
 
 // Kernel objects that exist only as the handle a task holds (the kernel keeps no id of
@@ -934,17 +945,19 @@ void enqueue(uint32_t id, Msg* m) {
              m->id, m->sender_pid, m->descs[i].port, id, p.recv_task, static_cast<int>(p.kind));
   }
   m->next = nullptr;
+  const bool was_empty = !p.head;
   if (p.tail) p.tail->next = m;
   else p.head = m;
   p.tail = m;
   ++p.count;
+  if (was_empty) pset_bump_nonempty(p, +1);
   if ((p.count == 64 || p.count == 512) && log_on(Log::kMissing)) {
     int32_t rp = p.recv_task >= 0 && g->tasks[p.recv_task].used ? g->tasks[p.recv_task].pid : -1;
     logf("ikernel: port %u backlog %u (receiver pid %d task %d, hook task %d, in %u sets, last id %#x)", id, p.count, rp,
          p.recv_task, p.hook_task, p.nsets, m->id);
   }
-  wake(id);
-  for (uint32_t i = 0; i < p.nsets; ++i) wake(p.sets[i]);
+  wake(id, false);
+  for (uint32_t i = 0; i < p.nsets; ++i) wake(p.sets[i], false);
 }
 
 // The receive right is gone: queued messages are destroyed, names holding send rights
@@ -1001,12 +1014,14 @@ void kill_port(uint32_t id, bool wake_self) {
   // notification; take it before draining so queued send rights cannot fire it.
   NotifyRef ns = p.ns_notify;
   p.ns_notify = {};
+  const bool had_head = p.head != nullptr;
   while (Msg* m = p.head) {
     p.head = m->next;
     destroy_msg(m);
   }
   p.tail = nullptr;
   p.count = 0;
+  if (had_head) pset_bump_nonempty(p, -1);
   if (notify_alive(ns)) notify_send_once(ns.port);
   leave_sets(id);
   auto kill_entry = [&](uint32_t t, uint32_t idx, bool clear_reverse) {
@@ -1630,6 +1645,7 @@ uint32_t ready_port(uint32_t name, bool* bad) {
     // Only a member whose receive right is in the set's own space: a receive right that has
     // left takes its set membership with it (copyin), this is the guard behind that.
     Port& s = g->ports[e->port];
+    if (!s.nonempty_members) return 0;
     for (uint32_t i = 0; i < s.nmembers; ++i) {
       const Port& m = g->ports[s.members[i]];
       if (m.head && m.recv_task == s.recv_task) return s.members[i];
@@ -1709,22 +1725,24 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
             return MACH_RCV_TOO_LARGE;
           }
           p.head = m->next;
-          if (!p.head) p.tail = nullptr;
+          if (!p.head) {
+            p.tail = nullptr;
+            pset_bump_nonempty(p, -1);
+          }
           --p.count;
           destroy_msg(m);
           if (out_more) {
             bool more = p.head != nullptr;
-            if (!more && e->pset) {
-              const Port& s = g->ports[e->port];
-              for (uint32_t i = 0; i < s.nmembers; ++i)
-                if (g->ports[s.members[i]].head) { more = true; break; }
-            }
+            if (!more && e->pset) more = g->ports[e->port].nonempty_members > 0;
             *out_more = more;
           }
           return MACH_RCV_TOO_LARGE;
         }
         p.head = m->next;
-        if (!p.head) p.tail = nullptr;
+        if (!p.head) {
+          p.tail = nullptr;
+          pset_bump_nonempty(p, -1);
+        }
         --p.count;
         meta = prepare_copyout_msg(m, id);
         meta.size = msg_bytes;
@@ -1732,11 +1750,7 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
         got = m;
         if (out_more) {
           bool more = p.head != nullptr;
-          if (!more && e->pset) {
-            const Port& s = g->ports[e->port];
-            for (uint32_t i = 0; i < s.nmembers; ++i)
-              if (g->ports[s.members[i]].head) { more = true; break; }
-          }
+          if (!more && e->pset) more = g->ports[e->port].nonempty_members > 0;
           *out_more = more;
         }
       } else {
@@ -1827,6 +1841,7 @@ std::atomic<ReadyHook> g_hook{nullptr};
 std::atomic<ReadyBatchHook> g_batch_hook{nullptr};
 
 void* timer_main(void*) {
+  unsigned long cur_slack = 50000;
   while (true) {
     uint32_t seq = g_timer_seq.load(std::memory_order_acquire);
     uint64_t next = UINT64_MAX;
@@ -1862,6 +1877,12 @@ void* timer_main(void*) {
       uint64_t now = commpage::absolute_time();
       if (next <= now) continue;
       ns = abs_to_ns(next - now);
+      const unsigned long want_slack =
+          (ns >= 1'000'000'000ull) ? 10'000'000ul : (ns >= 100'000'000ull) ? 2'000'000ul : 50'000ul;
+      if (want_slack != cur_slack) {
+        prctl(PR_SET_TIMERSLACK, want_slack, 0, 0, 0);
+        cur_slack = want_slack;
+      }
       ts = {static_cast<time_t>(ns / 1000000000), static_cast<long>(ns % 1000000000)};
       tp = &ts;
     }
@@ -1958,7 +1979,11 @@ int new_task(int32_t pid) {
     if (tk.ever_used && tk.name_hi > 4096) {
       shm::zero(names(t), sizeof(Entry) * tk.name_hi);
     }
-    memset(static_cast<void*>(&tk), 0, sizeof tk);
+    // Only zero header and tail fields (skipping the 4 KiB ring[1024] which is dead while
+    // ring_head == ring_tail == 0).
+    memset(static_cast<void*>(&tk), 0, offsetof(Task, ring));
+    memset(reinterpret_cast<uint8_t*>(&tk) + offsetof(Task, ring_head), 0,
+           sizeof(Task) - offsetof(Task, ring_head));
     tk.used = true;
     tk.ever_used = true;
     tk.pid = pid;
@@ -3210,7 +3235,10 @@ int port_insert_member(uint32_t name, uint32_t pset) {
   if (in_set(p, s->port)) return 11;      // KERN_ALREADY_IN_SET
   list_add(set.members, set.nmembers, set.cap_members, e->port);
   list_add(p.sets, p.nsets, p.cap_sets, s->port);
-  if (p.head) wake(s->port);
+  if (p.head) {
+    set.nonempty_members++;
+    wake(s->port);
+  }
   return 0;
 }
 
@@ -3222,7 +3250,7 @@ int port_extract_member(uint32_t name, uint32_t pset) {
   Port& set = g->ports[s->port];
   Port& p = g->ports[e->port];
   if (!list_remove(p.sets, p.nsets, s->port)) return 12;  // KERN_NOT_IN_SET
-  list_remove(set.members, set.nmembers, e->port);
+  if (list_remove(set.members, set.nmembers, e->port) && p.head) set.nonempty_members--;
   return 0;
 }
 
@@ -3244,7 +3272,10 @@ int port_move_member(uint32_t member, uint32_t after) {
   if (!in_set(p, s->port)) {
     list_add(set.members, set.nmembers, set.cap_members, e->port);
     list_add(p.sets, p.nsets, p.cap_sets, s->port);
-    if (p.head) wake(s->port);
+    if (p.head) {
+      set.nonempty_members++;
+      wake(s->port);
+    }
   }
   return 0;
 }
@@ -3538,7 +3569,8 @@ uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_
 
 static __attribute__((noinline)) uint64_t serve_kobject_message(trap::Ctx& c, const MsgArgs& a,
                                                                 mig::Kobj kind, uint64_t kdata,
-                                                                int32_t kpid, uint8_t* buf) {
+                                                                int32_t kpid, uint8_t* buf,
+                                                                bool* direct_done) {
   mig::Request rq{a.bits, a.send_size, a.remote, a.local, a.voucher, a.id, buf + 24};
   rq.kobj_data = kdata;
   rq.kobj_pid = kpid;
@@ -3549,6 +3581,50 @@ static __attribute__((noinline)) uint64_t serve_kobject_message(trap::Ctx& c, co
   mig::serve(c, kind, rq, reply, sizeof reply, &rsize, &reply_notifier);
   ILOG(kTrap, "  kobject %d id %u -> reply %u", static_cast<int>(kind), a.id, rsize);
   uint32_t local_disp = (a.bits >> 8) & 0x1F;
+  // Direct synchronous kobject reply fast path: when the caller requests SEND|RCV on its
+  // own empty reply port (MAKE_SEND_ONCE) and the reply is a simple inline message with no
+  // notifier/complex descriptors, copy the reply + trailer directly into guest buf under
+  // one lock check, avoiding 2 extra global ipc::g->lock holds and 2 shm alloc/free cycles.
+  if ((a.options & 3) == 3 && a.local != 0 && a.local == a.rcv_name && rsize >= 24 &&
+      !reply_notifier && local_disp == 21 /*MACH_MSG_TYPE_MAKE_SEND_ONCE*/ &&
+      !log_on(Log::kTrap)) {
+    uint32_t rbits = 0, rid = 0;
+    memcpy(&rbits, reply, 4);
+    memcpy(&rid, reply + 20, 4);
+    const uint32_t tsize = trailer_size(a.options);
+    if (!(rbits & 0x80000000u) && rsize + tsize <= a.rcv_size) {
+      bool direct_ok = false;
+      uint32_t seqno = 0;
+      uint64_t ctx = 0;
+      {
+        IpcHold h;
+        Entry* le = entry(a.local);
+        if (le && !le->dead_urefs && le->recv && le->port != kDead) {
+          Port& dp = g->ports[le->port];
+          if (dp.used && dp.alive && dp.kind == Kind::kNormal && !dp.head) {
+            seqno = dp.seqno++;
+            ctx = dp.context;
+            direct_ok = true;
+          }
+        }
+      }
+      if (direct_ok) {
+        const uint32_t out_bits = (rbits & ~0x1F1Fu) | (static_cast<uint32_t>(R_SEND_ONCE) << 8);
+        uint32_t hdr[6] = {out_bits, rsize, 0, a.local, 0, rid};
+        memcpy(buf, hdr, 24);
+        if (rsize > 24) memcpy(buf + 24, reply + 24, rsize - 24);
+        uint8_t tr[68] = {};
+        memcpy(tr + 4, &tsize, 4);
+        memcpy(tr + 8, &seqno, 4);
+        int32_t audit[8] = {-1, 0, 0, 0, 0, 0, 100000, 1};
+        memcpy(tr + 20, audit, 32);
+        memcpy(tr + 52, &ctx, 8);
+        memcpy(buf + rsize, tr, tsize);
+        *direct_done = true;
+        return MACH_MSG_SUCCESS;
+      }
+    }
+  }
   if ((a.local && rsize) || reply_notifier) {
     uint64_t r = kernel_send(rsize ? a.local : 0, local_disp, reply, rsize, reply_notifier);
     if (r && a.local && rsize) {
@@ -3605,8 +3681,9 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
     deallocs.run();
     if (send_err) return send_err;
     if (kind != mig::Kobj::kNone) {
-      uint64_t reply_err = serve_kobject_message(c, a, kind, kdata, kpid, buf);
-      if (reply_err) return reply_err;
+      bool direct_done = false;
+      uint64_t reply_err = serve_kobject_message(c, a, kind, kdata, kpid, buf, &direct_done);
+      if (reply_err || direct_done) return reply_err;
     }
   }
   if (a.options & 2) {
@@ -3651,8 +3728,7 @@ void set_ready_hook(uint32_t name, ReadyHook hook, uint64_t cookie) {
     p.hook_cookie = cookie;
     p.hook_posted = false;
     ready = p.head != nullptr;
-    if (p.kind == Kind::kSet)
-      for (uint32_t i = 0; i < p.nmembers; ++i) ready |= g->ports[p.members[i]].head != nullptr;
+    if (p.kind == Kind::kSet) ready = p.nonempty_members > 0;
   }
   start_watch();
   if (ready) hook(cookie);
