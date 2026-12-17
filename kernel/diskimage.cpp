@@ -44,13 +44,6 @@ constexpr uint32_t kVolumeFlags = 0x1 | 0x8 | 0x10 | 0x1000 | 0x8000 | 0x200000;
 constexpr uint32_t kDontBrowse = 0x100000;
 constexpr int kMaxListed = 16;  // hdiutil info's and detach's look at the volumes attached
 
-// An attached volume's folder carries its attachment's token (random, hex) in this xattr, and
-// the list of attached volumes has it beside the folder's path: a boot removes a listed folder
-// only when it still carries that token, never another folder made at that place since (a
-// record an eject could not take out of the list). user.idroid.*: no guest lists it.
-constexpr char kMarkAttr[] = "user.idroid.volume";
-constexpr size_t kTokenBytes = 16;
-
 bool make_token(char* out, size_t cap) {
   unsigned char raw[kTokenBytes];
   if (cap < 2 * kTokenBytes + 1 || getrandom(raw, sizeof raw, 0) != static_cast<ssize_t>(sizeof raw)) return false;
@@ -509,7 +502,7 @@ const char* g_fwprep = nullptr;
     // The reservation is this attach's own (its fsid): publishing or cancelling it touches no
     // other slot.
     int32_t fsid = trap::add_volume(canonical, from.c_str(), name.c_str(), kVolumeFlags | (browse ? 0 : kDontBrowse),
-                                    img_guest, st.st_dev, st.st_ino, size, free, true);
+                                    img_guest, st.st_dev, st.st_ino, size, free, true, token);
     if (fsid == -2) {  // taken meanwhile: another place
       update_list(list, nullptr, target_host, true);
       continue;

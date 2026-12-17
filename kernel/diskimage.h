@@ -51,6 +51,15 @@ inline constexpr size_t kSourceMax = 128;
 inline constexpr char kAttachPrefix[] = ".idroid-attach-";
 inline constexpr char kDetachPrefix[] = ".idroid-detach-";
 
+// An attached volume's folder carries its attachment's token (random, hex) in this xattr, and
+// the list of attached volumes has it beside the folder's path: a boot removes a listed folder
+// only when it still carries that token, never another folder made at that place since (a
+// record an eject could not take out of the list). user.idroid.*: no guest lists it. The
+// mount table keeps the token of a reservation too (trap::add_volume): an attach killed after
+// moving its folder into place left a volume, which is mounted, not freed.
+inline constexpr char kMarkAttr[] = "user.idroid.volume";
+inline constexpr size_t kTokenBytes = 16;
+
 // Whether a guest path is one of those folders or in one.
 inline bool in_hidden_folder(const char* guest) {
   if (strncmp(guest, "/Volumes/", 9) != 0) return false;

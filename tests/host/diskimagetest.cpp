@@ -468,6 +468,62 @@ static void test_reattach_same_place(const std::string& top) {
         "and nothing is left reserved");
 }
 
+// An attach killed after moving its folder into place (before publishing it) left a volume:
+// it is mounted, read-only, and ejects, never a writable folder the next boot deletes. A
+// folder at the place that is not its (another token) does not count.
+static void test_killed_after_placing(const std::string& top) {
+  std::string volumes = top + "/root/Volumes", place = volumes + "/Placed";
+  const char* token = "0123456789abcdef0123456789abcdef";
+  pid_t child = fork();
+  if (child == 0) {
+    int r = trap::add_volume("/Volumes/Placed", "idroid-dmg:P", "P", 0x1, "/Users/u/Placed.dmg", 7, 90, 1 << 20, 0,
+                             true, token);
+    make_tree(place);
+    lsetxattr(place.c_str(), "user.idroid.volume", token, strlen(token), 0);
+    _exit(r >= 0 ? 0 : 1);
+  }
+  int status = 0;
+  waitpid(child, &status, 0);
+  check(WIFEXITED(status) && WEXITSTATUS(status) == 0, "an attach placed its folder and was killed");
+  check(darwin::is_read_only_host_path((place + "/new").c_str()), "its folder stays read-only");
+  char on[256];
+  check(trap::is_volume("/Volumes/Placed") && trap::volume_of_image(7, 90, on, sizeof on),
+        "and is mounted as the volume it is");
+  check(diskimage::detach("/Volumes/Placed", true) == 0 && !exists(place) && !trap::is_volume("/Volumes/Placed"),
+        "and ejects");
+
+  // Through a query first (hdiutil info), not a read-only check.
+  child = fork();
+  if (child == 0) {
+    int r = trap::add_volume("/Volumes/Placed", "idroid-dmg:P", "P", 0x1, "/Users/u/Placed.dmg", 7, 91, 1 << 20, 0,
+                             true, token);
+    make_tree(place);
+    lsetxattr(place.c_str(), "user.idroid.volume", token, strlen(token), 0);
+    _exit(r >= 0 ? 0 : 1);
+  }
+  waitpid(child, &status, 0);
+  std::vector<trap::AttachedVolume> vols(16);
+  int n = trap::list_volumes(vols.data(), 16), seen = 0;
+  for (int i = 0; i < n; ++i) seen += strcmp(vols[i].on, "/Volumes/Placed") == 0;
+  check(seen == 1, "a query lists it too");
+  check(diskimage::detach("/Volumes/Placed", true) == 0 && !exists(place), "and it ejects");
+
+  // Killed before placing: a folder there with another token is someone else's, writable.
+  child = fork();
+  if (child == 0) {
+    int r = trap::add_volume("/Volumes/Placed", "idroid-dmg:P", "P", 0x1, "/Users/u/Placed.dmg", 7, 92, 1 << 20, 0,
+                             true, token);
+    _exit(r >= 0 ? 0 : 1);
+  }
+  waitpid(child, &status, 0);
+  mkdir(place.c_str(), 0755);
+  lsetxattr(place.c_str(), "user.idroid.volume", "ffffffffffffffffffffffffffffffff", 32, 0);
+  check(!darwin::is_read_only_host_path((place + "/new").c_str()) && !trap::is_volume("/Volumes/Placed") &&
+            free_slots() == 8,
+        "a reservation killed before placing is freed, whatever folder is there");
+  rmdir(place.c_str());
+}
+
 // A live attach's reservation stays when its process cannot be told about: here a checker
 // that has no descriptor left to read /proc with.
 static void test_indeterminate_owner(const std::string& top) {
@@ -716,6 +772,7 @@ int main() {
   test_eject_cannot_move(top);
   test_stale_pending(top);
   test_reattach_same_place(top);
+  test_killed_after_placing(top);
   test_indeterminate_owner(top);
   test_eject_open_directory(top);
   std::string rm = std::string("rm -rf '") + top + "'";

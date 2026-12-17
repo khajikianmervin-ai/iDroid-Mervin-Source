@@ -95,6 +95,7 @@ struct Volume {
   char on[diskimage::kMountPointMax], from[diskimage::kSourceMax], name[256];  // mount point, f_mntfromname, the volume's own name
   // The attach a pending slot is the work of (its process: pid and start time): a slot whose
   // process is gone (killed in the middle) is freed (stale_pending).
+  char token[2 * diskimage::kTokenBytes + 1];  // its attachment's (kMarkAttr), "" for none
   int32_t owner_pid;
   uint64_t owner_start;
   char image[1024];                    // the image's guest path
@@ -1095,16 +1096,59 @@ void free_slot(Volume& v) {
   g_volumes->count.fetch_sub(1, std::memory_order_acq_rel);
   g_volumes->gen.fetch_add(1, std::memory_order_acq_rel);
 }
+
+// Whether a stale reservation's folder is in place: at its mount point, carrying its token.
+// Out of line (a path on the stack), errno kept.
+[[gnu::noinline]] bool placed(const Volume& v) {
+  if (!v.token[0]) return false;
+  int saved = errno;
+  char host[path::kMax], mark[2 * diskimage::kTokenBytes + 2];
+  bool yes = false;
+  size_t rl = path::root_len();
+  while (rl > 1 && path::root()[rl - 1] == '/') --rl;
+  if (rl + strlen(v.on) < sizeof host) {
+    snprintf(host, sizeof host, "%.*s%s", static_cast<int>(rl), path::root(), v.on);
+    ssize_t n = lgetxattr(host, diskimage::kMarkAttr, mark, sizeof mark - 1);
+    if (n > 0) {
+      mark[n] = 0;
+      yes = strcmp(mark, v.token) == 0;
+    }
+  }
+  errno = saved;
+  return yes;
+}
+
+// A stale reservation (stale_pending): its attach was killed. Before its folder moved into
+// place, nothing is left of it: freed. After, the volume is there (and listed, for the next
+// boot to remove): published, so it is mounted and read-only, and an eject takes it away, as
+// if the attach had ended. Under the lock.
+void settle(Volume& v) {
+  if (placed(v)) {
+    v.pending = false;
+    v.owner_pid = 0;
+    g_volumes->gen.fetch_add(1, std::memory_order_acq_rel);
+  } else {
+    free_slot(v);
+  }
+}
+
+// Every stale reservation settled, before a query: one whose attach was killed after placing
+// its folder is listed and found as the volume it is. Under the lock.
+void settle_stale() {
+  for (Volume& v : g_volumes->v)
+    if (stale_pending(v)) settle(v);
+}
 }  // namespace
 
 int add_volume(const char* on, const char* from, const char* name, uint32_t flags, const char* image,
-               uint64_t image_dev, uint64_t image_ino, uint64_t size, uint64_t free, bool pending) {
+               uint64_t image_dev, uint64_t image_ino, uint64_t size, uint64_t free, bool pending,
+               const char* token) {
   if (!g_volumes || strlen(on) >= sizeof Volume::on || strlen(from) >= sizeof Volume::from) return -1;
   int32_t fsid = -1;
   {
     shm::Hold h(g_volumes->lock);
     for (Volume& v : g_volumes->v) {
-      if (stale_pending(v)) free_slot(v);
+      if (stale_pending(v)) settle(v);
       // One volume or reservation per mount point: remove_volume finds it alone.
       if (v.used && strcmp(v.on, on) == 0) return -2;
     }
@@ -1124,6 +1168,7 @@ int add_volume(const char* on, const char* from, const char* name, uint32_t flag
       v.image_dev = image_dev;
       v.image_ino = image_ino;
       v.pending = pending;
+      if (token) snprintf(v.token, sizeof v.token, "%s", token);
       if (pending) {
         v.owner_pid = getpid();
         v.owner_start = self_start();
@@ -1184,6 +1229,7 @@ void hidden_folder_gone() {
 bool volume_of_image(uint64_t image_dev, uint64_t image_ino, char* on, size_t cap) {
   if (!g_volumes) return false;
   shm::Hold h(g_volumes->lock);
+  settle_stale();
   for (const Volume& v : g_volumes->v) {
     if (!v.used || v.pending || v.image_dev != image_dev || v.image_ino != image_ino) continue;
     snprintf(on, cap, "%s", v.on);
@@ -1195,6 +1241,7 @@ bool volume_of_image(uint64_t image_dev, uint64_t image_ino, char* on, size_t ca
 bool is_volume(const char* on) {
   if (!g_volumes) return false;
   shm::Hold h(g_volumes->lock);
+  settle_stale();
   for (const Volume& v : g_volumes->v)
     if (v.used && !v.pending && strcmp(v.on, on) == 0) return true;
   return false;
@@ -1204,6 +1251,7 @@ int list_volumes(AttachedVolume* out, int cap) {
   if (!g_volumes) return 0;
   int n = 0;
   shm::Hold h(g_volumes->lock);
+  settle_stale();
   for (const Volume& v : g_volumes->v) {
     if (!v.used || v.pending || n >= cap) continue;
     AttachedVolume& a = out[n++];
@@ -1240,10 +1288,11 @@ bool on_attached_volume(const char* host_path) {
   };
   for (Volume& v : g_volumes->v) {
     if (!v.used || !under(v.on)) continue;
-    // A reservation whose attach was cut short protects nothing any more.
+    // A reservation whose attach was cut short: freed, protecting nothing any more, or (its
+    // folder in place) mounted, read-only.
     if (stale_pending(v)) {
-      free_slot(v);
-      continue;
+      settle(v);
+      if (!v.used) continue;
     }
     return true;
   }

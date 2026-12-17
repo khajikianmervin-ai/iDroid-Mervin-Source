@@ -113,10 +113,14 @@ bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap,
 // mount table, is_volume, volume_of_image, list_volumes) until publish_volume with its fsid;
 // cancel_volume with it gives the slot back. Both only from the process that reserved it. A
 // reservation whose process is gone (an attach killed in the middle: no such process, or a
-// zombie) is freed by the next add_volume or read-only check that meets it; one whose process
+// zombie) is settled by the next add_volume or read-only check that meets it: freed, unless its
+// folder is in place already, carrying token (diskimage::kMarkAttr; the attach was killed
+// between moving it there and publishing it), then published: a volume mounted, read-only,
+// that an eject takes away, never a writable folder the next boot deletes. One whose process
 // cannot be told about (/proc unreadable) is kept.
 int add_volume(const char* on, const char* from, const char* name, uint32_t flags, const char* image,
-               uint64_t image_dev, uint64_t image_ino, uint64_t size, uint64_t free, bool pending = false);
+               uint64_t image_dev, uint64_t image_ino, uint64_t size, uint64_t free, bool pending = false,
+               const char* token = nullptr);
 bool publish_volume(int32_t fsid);
 bool cancel_volume(int32_t fsid);
 // The attached volumes (hdiutil info): at most cap of them, and how many.
