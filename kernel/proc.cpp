@@ -122,7 +122,7 @@ struct Proc {
   bool cleanup_pending;  // collected, invisible to lookup, slot reserved until task_destroy returns
   bool suspended_spawn;  // distinguish image startup from setpgid-only publication
   bool auto_collect;              // adopted orphan or abandoned spawn, never a guest wait target
-  bool exit_quiesced;            // on_exit has finished using the process slot
+  bool exit_ready;               // on_exit can hand off to a surviving process
   bool exit_reported;             // on_exit ran; host death is confirmed separately by the parent
   int32_t pid;
   int32_t ppid;
@@ -1115,72 +1115,59 @@ void on_exit(int status) {
       Proc& p = self();
       p.status = status;
       p.exit_reported = true;
-      // Only the initial process (including standalone programs) lacks a guest
-      // parent to retire its ports. Its surviving children can still watch them.
-      if (g_self == 0) {
-        p.exited = true;
-        task = take_task(p);
-        for (auto& survivor : g->procs)
-          if (survivor.used && !survivor.exited) shm::wake_all(&survivor.child_events);
-      } else {
-        // Leave IPC intact until the parent confirms host death. A SIGKILL
-        // during teardown here could interrupt shared IPC mutations.
-        wake_parent(p);
-      }
-    }
-    if (task >= 0) {
-      // Drain work already handed off before publishing the exit.
-      // New arrivals now perform their own serialized teardown.
-      for (int k = 1; k < kMaxProcs; ++k) {
-        int t, pid;
-        {
-          shm::Hold h(g->lock);
-          Proc& child = g->procs[k];
-          // A direct child can finish on_exit just before its parent.
-          // No guest waiter remains once the initial process exits.
-          if (child.used && child.exit_quiesced && child.parent_slot == 0) {
-            child.exited = true;
-            retire(child);
-          }
-          if (!child.cleanup_pending && !(child.used && child.exited && !child.task_gone)) continue;
-          t = child.task;
-          pid = child.pid;
-        }
-        finish_cleanup(k, t, pid);
-      }
-      ipc::task_destroy(task, self().pid);
+      if (g_self != 0) wake_parent(p);
     }
     uint32_t expected = 0;
     if (self().spawn_state.compare_exchange_strong(expected, 2, std::memory_order_release))
       shm::futex_wake_all(&self().spawn_state);
-    if (g_self == 0) shm::wake_all(&g->events);
     torch::on_process_exit();
-  }
-  // Drain sibling threads off shared locks right before _exit() ends the host process.
-  // Running this last avoids inverting against process-local locks taken above (such as
-  // torch::on_process_exit or fileport::port_gone).
-  shm::quiesce_others();
-  if (g && g_self != 0) {
-    int task, pid;
+
+    // Standalone descendants can outlive the initial process. Once it
+    // leaves, each exiting parent and child participates in the same
+    // handoff. The last of them to publish exit_ready sees both records,
+    // regardless of generation or slot order. A live parent still owns
+    // its child's wait status.
+    struct Pending { int slot, task, pid; };
+    static thread_local Pending pending[kMaxProcs];
+    int count = 0;
+    bool detached;
     {
       shm::Hold h(g->lock);
       Proc& p = self();
-      p.exit_quiesced = true;
-      // Standalone siblings can outlive their initial parent. Once that
-      // parent is gone Linux owns the host wait, but other guests can
-      // still hold watches and send rights. Pair with the drain above.
       Proc& initial = g->procs[0];
-      if (p.parent_slot == 0 && ::getppid() != initial.host_pid) initial.exited = true;
-      const Proc& parent = g->procs[p.parent_slot];
-      if (!initial.exited || (parent.used && parent.pid == p.ppid && !parent.exited)) return;
-      task = p.task;
-      pid = p.pid;
-      p.exited = true;
-      retire(p);
+      p.exit_ready = true;
+      if (g_self == 0) {
+        initial.exited = true;
+        task = take_task(initial);
+        for (auto& survivor : g->procs)
+          if (survivor.used && !survivor.exited) shm::wake_all(&survivor.child_events);
+      } else if (p.parent_slot == 0 && ::getppid() != initial.host_pid) {
+        initial.exited = true;
+      }
+      detached = initial.exited;
+      if (detached) {
+        for (int k = 1; k < kMaxProcs; ++k) {
+          Proc& child = g->procs[k];
+          if (child.used && child.exit_ready) {
+            const Proc& parent = g->procs[child.parent_slot];
+            if (!parent.used || parent.pid != child.ppid || parent.exited || parent.exit_ready) {
+              child.exited = true;
+              retire(child);
+            }
+          }
+          if (child.cleanup_pending || (child.used && child.exited && !child.task_gone))
+            pending[count++] = {k, child.task, child.pid};
+        }
+      }
     }
-    finish_cleanup(g_self, task, pid);
-    shm::wake_all(&g->events);
+    for (int k = 0; k < count; ++k)
+      finish_cleanup(pending[k].slot, pending[k].task, pending[k].pid);
+    if (task >= 0) ipc::task_destroy(task, self().pid);
+    if (detached) shm::wake_all(&g->events);
   }
+  // Fileport and other teardown callbacks can take process-local locks.
+  // Finish them before parking siblings that may still own those locks.
+  shm::quiesce_others();
 }
 
 // Host memory pressure as the guest's memorystatus level (kern.memorystatus_level,

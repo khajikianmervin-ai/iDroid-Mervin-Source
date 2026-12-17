@@ -6,6 +6,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <sys/file.h>
+#include <sys/socket.h>
 #include <thread>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -22,6 +23,8 @@ void kevent_request(bool) {}
 void workloop_request(uint64_t, int32_t) {}
 }
 namespace trap {
+void necp_duplicated(int, int, bool, bool) {}
+void net_fd_closed(int) {}
 bool necp_has_route_watch() { return false; }
 void necp_route_tick() {}
 void necp_route_event() {}
@@ -38,7 +41,7 @@ namespace torch {
 void on_process_exit() {}
 void release_process(int32_t) {}
 }
-namespace fileport { void collect() {} }
+
 namespace vm {
 int map_anon(uint64_t*, uint64_t, uint64_t, uint32_t, int) { fatal("unexpected mapping"); }
 }
@@ -91,7 +94,7 @@ extern "C" int __wrap_waitid(idtype_t type, id_t id, siginfo_t* si, int options)
 }
 
 // These resource kinds are not used here. Fail if a teardown unexpectedly reaches one.
-namespace idroid::fileport { void port_gone(uint64_t) { fatal("unexpected fileport"); } }
+
 namespace idroid::iosurface { void port_gone(uint32_t) { fatal("unexpected IOSurface"); } }
 namespace idroid::memobj { void port_gone(uint64_t) { fatal("unexpected memory entry"); } }
 namespace idroid::gpu { void event_port_gone(uint64_t) { fatal("unexpected GPU event"); } }
@@ -469,6 +472,33 @@ void guest_abort() {
   puts("ok wait4 and NOTE_EXITSTATUS preserve guest signals across normal host exit");
 }
 
+// A standalone survivor exits with a live socket fileport while another
+// thread copies it. The last right must be dropped before parking siblings.
+void exit_with_fileport() {
+  alarm(8);
+  namespace fp = idroid::fileport;
+  rlimit was{}, now{};
+  check(fp::raise_open_files(was, now), "fileport descriptor limit");
+  fp::init();
+  int pair[2];
+  check(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair), "survivor socketpair");
+  auto key = fp::keep(pair[0]);
+  check(key && ipc::kobject_port(idroid::mig::Kobj::kFileport, key), "live socket fileport");
+  close(pair[0]);
+  std::atomic<int> copies{0};
+  std::thread([&] {
+    for (;;) {
+      int fd = fp::copy(key);
+      if (fd < 0) break;
+      close(fd);
+      ++copies;
+    }
+  }).detach();
+  while (copies.load() < 10) sched_yield();
+  p::on_exit(31 << 8);
+  _exit(31);
+}
+
 // Run in a separate arena so the initial process really can exit first.
 void initial_exit() {
   pid_t initial = ::fork();
@@ -476,7 +506,29 @@ void initial_exit() {
   if (!initial) {
     shm::init(); p::init_first(100); ipc::init(100);
     Child c = reserve_child(false);
-    Child sibling = child(false, false, 31 << 8, 31);
+    Child sibling = reserve_child(false);
+    Child grand = reserve_child(false, sibling.slot);
+    int go[2];
+    check(!pipe(go), "sibling gate");
+    sibling.host = ::fork();
+    check(sibling.host >= 0, "sibling fork");
+    if (!sibling.host) {
+      p::g_self = sibling.slot; ipc::become_task(sibling.task);
+      byte(go[0], false);
+      pid_t host = ::fork();
+      check(host >= 0, "standalone grandchild");
+      if (!host) {
+        p::g_self = grand.slot; ipc::become_task(grand.task);
+        p::on_exit(23 << 8);
+        _exit(23);
+      }
+      grand.host = host;
+      { shm::Hold lock(p::g->lock); p::g->procs[grand.slot].host_pid = host; }
+      host_ended(grand);
+      // Do not consume the grandchild's guest wait status before exiting.
+      exit_with_fileport();
+    }
+    p::g->procs[sibling.slot].host_pid = sibling.host;
     int ready[2];
     check(pipe(ready) == 0, "standalone gate");
     pid_t watcher = ::fork();
@@ -499,14 +551,19 @@ void initial_exit() {
       check(sibling_port && p::event_state(sibling.pid, &execs, &forks, &exited, &final_status, &watch),
             "watch surviving sibling");
       auto seq = p::g->events.load();
-      byte(sibling.go, true); close(sibling.go);
+      uint32_t grand_port = ipc::task_port_name(grand.task, grand.pid);
+      p::ExitWatch* grand_watch = nullptr;
+      check(grand_port && p::event_state(grand.pid, &execs, &forks, &exited, &final_status, &grand_watch),
+            "watch the surviving sibling's child");
+      byte(go[1], true); close(go[1]);
       for (;;) {
         // The port can become a dead name just before finalization releases
         // the process slot. Wait for both before checking slot reuse.
         if (!p::event_state(sibling.pid, &execs, &forks, &exited, &final_status, &watch) &&
             !ipc::port_type(sibling_port, &type) && (type & ipc::TYPE_DEAD_NAME)) {
           shm::Hold lock(p::g->lock);
-          if (!p::g->procs[sibling.slot].cleanup_pending) break;
+          if (!p::g->procs[sibling.slot].cleanup_pending && !p::g->procs[grand.slot].used &&
+              !p::g->procs[grand.slot].cleanup_pending) break;
         }
         shm::wait(&p::g->events, seq, 100000000);
         seq = p::g->events.load();
@@ -514,6 +571,11 @@ void initial_exit() {
       check(final_status == (31 << 8) && ipc::pid_of_task(sibling.task) == -1,
             "sibling status and dead name after initial exit");
       p::unwatch_exit(watch);
+      check(!p::event_state(grand.pid, &execs, &forks, &exited, &final_status, &grand_watch) &&
+            final_status == (23 << 8) && !ipc::port_type(grand_port, &type) &&
+            (type & ipc::TYPE_DEAD_NAME) && ipc::pid_of_task(grand.task) == -1,
+            "grandchild status and dead name after surviving parent exit");
+      p::unwatch_exit(grand_watch);
       uint32_t right = ipc::port_allocate(1);
       check(right && !ipc::port_insert_right(right, right, 20) &&
             !ipc::special_port_set(c.task, 4, right) && !ipc::registered_set(c.task, 0, right),
@@ -547,13 +609,14 @@ void initial_exit() {
   int st;
   check(waitpid(initial, &st, 0) == initial && st == 0, "initial host exited normally");
   // The outer test process is a subreaper and inherits the watcher.
-  bool watched = false, watcher = false;
-  for (int i = 0; i < 2; ++i) {
+  bool watched = false, watcher = false, descendant = false;
+  for (int i = 0; i < 3; ++i) {
     check(waitpid(-1, &st, 0) > 0 && WIFEXITED(st), "surviving sibling exited");
+    descendant |= WEXITSTATUS(st) == 23;
     watched |= WEXITSTATUS(st) == 31;
     watcher |= WEXITSTATUS(st) == 0;
   }
-  check(watched && watcher, "survivor observed sibling exit and dead port");
+  check(watched && watcher && descendant, "survivor observed sibling and grandchild exit");
   puts("ok standalone initial process exits before task port watcher");
 }
 
