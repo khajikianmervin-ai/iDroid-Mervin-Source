@@ -146,6 +146,7 @@ struct Proc {
   char cwd[512];                  // process-wide virtual guest working directory (inherited)
   uint64_t coalition_id[2];       // resource (0) and jetsam (1) coalition ids (inherited)
   uint64_t start_abstime;         // mach_absolute_time when this process started
+  int32_t task_role;              // task_role_t, TASK_UNSPECIFIED (0) until set
   uint64_t tcp_rx_bytes, tcp_tx_bytes, tcp_rx_packets, tcp_tx_packets;
   uint64_t udp_rx_bytes, udp_tx_bytes, udp_rx_packets, udp_tx_packets;
 };
@@ -2575,6 +2576,54 @@ bool info_of_pid(int32_t pid, Info* out) {
   out->ppid = p->ppid;
   out->cred = p->cred;
   out->exited = p->exited;
+  return true;
+}
+
+// Task role of each PRIO_DARWIN_ROLE_* value, as XNU maps them.
+constexpr int32_t kRoleOfDarwinRole[] = {0 /*TASK_UNSPECIFIED*/, 1 /*FOREGROUND*/, 7 /*DEFAULT*/,
+                                         6 /*NONUI*/, 2 /*BACKGROUND*/, 5 /*THROTTLE*/, 8 /*DARWINBG*/};
+
+int32_t darwin_role_of_role(int32_t role) {
+  for (int32_t d = 0; d < 7; ++d)
+    if (kRoleOfDarwinRole[d] == role) return d;
+  return 0;
+}
+
+bool may_set_role(const Proc& target) {
+  const Cred& c = cred();
+  return c.euid == 0 || c.ruid == 0 || c.euid == target.cred.euid || c.ruid == target.cred.euid;
+}
+
+trap::Sys set_darwin_role(int32_t pid, int32_t darwin_role) {
+  if (darwin_role < 0 || darwin_role > 6) return trap::Sys::fail(d::EINVAL_);
+  shm::Hold h(g->lock);
+  Proc* p = pid ? by_pid(pid) : &self();
+  if (!p || p->exited) return trap::Sys::fail(d::ESRCH_);
+  if (!may_set_role(*p)) return trap::Sys::fail(d::EPERM_);
+  p->task_role = kRoleOfDarwinRole[darwin_role];
+  return trap::Sys::ok();
+}
+
+trap::Sys get_darwin_role(int32_t pid) {
+  shm::Hold h(g->lock);
+  Proc* p = pid ? by_pid(pid) : &self();
+  if (!p || p->exited) return trap::Sys::fail(d::ESRCH_);
+  return trap::Sys::ok(static_cast<uint64_t>(darwin_role_of_role(p->task_role)));
+}
+
+bool task_role_of_pid(int32_t pid, int32_t* role) {
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  if (!p || p->exited) return false;
+  *role = p->task_role;
+  return true;
+}
+
+bool set_task_role_of_pid(int32_t pid, int32_t role) {
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  if (!p || p->exited) return false;
+  p->task_role = role;
   return true;
 }
 

@@ -1988,10 +1988,16 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (a[0] && a[1] >= 5) memcpy(gp<char>(a[0]), "root", 5);
       *out = Sys::ok();
       return true;
-    case B_getpriority: *out = Sys::ok(0); return true;
+    case B_getpriority:
+      *out = a[0] == 6 ? proc::get_darwin_role(static_cast<int32_t>(a[1])) : Sys::ok(0);
+      return true;
     case B_setpriority:
       // (PRIO_DARWIN_THREAD, 0, PRIO_DARWIN_BG or 0): the calling thread's background state,
       // as the host's niceness (threads.h). Anything else is accepted and does nothing.
+      if (a[0] == 6) {  // PRIO_DARWIN_ROLE
+        *out = proc::set_darwin_role(static_cast<int32_t>(a[1]), static_cast<int32_t>(a[2]));
+        return true;
+      }
       if (a[0] == 3 && a[1] == 0) threads::qos_nice_background(a[2] & 0x1000);
       *out = Sys::ok();
       return true;

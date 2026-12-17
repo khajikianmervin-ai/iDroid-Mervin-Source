@@ -274,6 +274,11 @@ struct Info {
   bool exited;
 };
 bool info_of_pid(int32_t pid, Info* out);
+// A process's task role, set by RunningBoard (PRIO_DARWIN_ROLE) and read by task_policy_get.
+trap::Sys set_darwin_role(int32_t pid, int32_t darwin_role);
+trap::Sys get_darwin_role(int32_t pid);
+bool task_role_of_pid(int32_t pid, int32_t* role);
+bool set_task_role_of_pid(int32_t pid, int32_t role);
 trap::Sys suspend_resume(int32_t pid, bool suspend);
 // task_suspend/task_resume on a task port (MIG), by task index.
 int task_suspend_resume(int task, bool suspend);
