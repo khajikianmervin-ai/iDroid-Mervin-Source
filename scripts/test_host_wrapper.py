@@ -69,6 +69,7 @@ EXPECTED_HOST_ORDER = [
     "displaygatetest",
     "clipboardrestoretest",
     "coalitionpolicytest",
+    "systemeventtest",
     "gpuexittest",
     "workqtest",
     "locktest",

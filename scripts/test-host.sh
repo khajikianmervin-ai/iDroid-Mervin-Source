@@ -87,6 +87,7 @@ HOST_TESTS="
   displaygatetest
   clipboardrestoretest
   coalitionpolicytest
+  systemeventtest
   gpuexittest
 "
 
@@ -217,6 +218,7 @@ if [ -x "$CXX" ]; then
   link_test displaygatetest tests/host/displaygatetest.cpp
   link_test clipboardrestoretest tests/host/clipboardrestoretest.cpp
   link_test coalitionpolicytest tests/host/coalitionpolicytest.cpp "$OBJ/proc.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/commpage.o"
+  link_test systemeventtest tests/host/systemeventtest.cpp
   link_test gpuexittest    tests/host/gpuexittest.cpp "$OBJ/gpu.o"
   wait_pool
   rm -rf "$OBJ"
@@ -429,6 +431,11 @@ if [ "$TARGET" = local ] && [ ! -x build/host/coalitionpolicytest ]; then
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
     tests/host/coalitionpolicytest.cpp kernel/proc.cpp kernel/shm.cpp kernel/counter.cpp \
     kernel/commpage.cpp -o build/host/coalitionpolicytest
+fi
+# systemeventtest needs nothing of the kernel beyond its own header.
+if [ "$TARGET" = local ] && [ ! -x build/host/systemeventtest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/systemeventtest.cpp -o build/host/systemeventtest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/gpuexittest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \

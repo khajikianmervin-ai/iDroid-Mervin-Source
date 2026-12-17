@@ -556,17 +556,27 @@ See [docs/gpu/in-place-attachment-reads.md](../docs/gpu/in-place-attachment-read
 the full root-cause breakdown, standalone Vulkan reproducer table, compatibility
 invariants, and performance analysis.
 
-On devices without rasterization ordering, eligible single-sample triangle-list
-draws that use `[[color(n)]]`, or whose extended-range blend is computed in the
-shader, restart the render pass once before the first triangle. An in-pass barrier
-lets in-place reads see earlier triangles' writes.
+On devices without rasterization ordering, eligible single-sample draws that use
+`[[color(n)]]`, or whose extended-range blend is computed in the shader, restart
+the render pass once, then draw one instance at a time and, in a triangle list,
+one triangle at a time. An in-pass barrier lets in-place reads see earlier
+instances' and triangles' writes. Core Animation clears, fills and blits a path's
+coverage with instanced strips that read it in place: drawn whole, their instances
+race, and the magnifying glass of a Liquid Glass search field vanishes from whole
+frames.
 The restart is left out where the draw before, in the same rendering instance,
 was itself such a split draw: the in-pass barrier orders it as it orders the
-split's own triangles. On an Adreno 750 this removed 40 to 50% of the restarts
-Core Animation's material layers cause; the `reims-vgpu: passes over` line in the
-GPU host's log counts them.
-The workaround skips draws with visibility results and
-non-indexed draws whose vertex shader reads draw bases.
+split's own instances and triangles. On an Adreno 750 this removed 40 to 50% of
+the restarts Core Animation's material layers cause; the `reims-vgpu: passes over`
+line in the GPU host's log counts them.
+An eligible draw with nothing to split, such as a strip of one instance, restarts
+only after an ordinary draw in the same rendering instance: on the Adreno 750 the
+in-pass barrier alone does not always show it what that draw wrote.
+Draws with visibility results are excluded from both splitting and this restart
+workaround. A non-indexed draw whose vertex shader reads draw bases stays whole,
+but it can still restart the render pass after an ordinary draw if it meets the
+conditions above. Instances stay together where the vertex shader reads draw
+bases or a vertex buffer steps by other than one instance.
 
 ## Two-plane textures and buffer copies
 
