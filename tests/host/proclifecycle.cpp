@@ -421,7 +421,19 @@ void exit_knote() {
     deleter.join();
     check(!p::g->watches, "exec racing delete releases the watch once");
   }
-  puts("ok real NOTE_EXITSTATUS and watch ownership on fork and exec");
+  int pair[2];
+  check(!pipe(pair), "edge pipe");
+  watch = {static_cast<uint64_t>(pair[0]), -1, 0x61};  // EVFILT_READ, EV_ADD | EV_RECEIPT | EV_CLEAR
+  for (int i = 0; i < 3; ++i) {
+    queue = k::kqueue_create();
+    args[0] = queue.v0;
+    auto added = k::kevent(ctx, 369, args);
+    check(!queue.err && !added.err && added.v0 == 1 && (out.flags & 0x4000) && !out.data,
+          "EV_CLEAR on the same inherited pipe after exec");
+    k::reset_after_exec();
+  }
+  close(pair[0]); close(pair[1]);
+  puts("ok real NOTE_EXITSTATUS, watch ownership and persistent edge reset");
 }
 
 void guest_abort() {
@@ -464,6 +476,7 @@ void initial_exit() {
   if (!initial) {
     shm::init(); p::init_first(100); ipc::init(100);
     Child c = reserve_child(false);
+    Child sibling = child(false, false, 31 << 8, 31);
     int ready[2];
     check(pipe(ready) == 0, "standalone gate");
     pid_t watcher = ::fork();
@@ -478,6 +491,29 @@ void initial_exit() {
       check(p::g->procs[0].exited && !ipc::port_type(name, &type) && (type & ipc::TYPE_DEAD_NAME),
             "dead initial task port in surviving child");
       alarm(8);
+      uint32_t sibling_port = ipc::task_port_name(sibling.task, sibling.pid);
+      p::ExitWatch* watch = nullptr;
+      uint32_t execs, forks;
+      int32_t final_status = 0;
+      bool exited;
+      check(sibling_port && p::event_state(sibling.pid, &execs, &forks, &exited, &final_status, &watch),
+            "watch surviving sibling");
+      auto seq = p::g->events.load();
+      byte(sibling.go, true); close(sibling.go);
+      for (;;) {
+        // The port can become a dead name just before finalization releases
+        // the process slot. Wait for both before checking slot reuse.
+        if (!p::event_state(sibling.pid, &execs, &forks, &exited, &final_status, &watch) &&
+            !ipc::port_type(sibling_port, &type) && (type & ipc::TYPE_DEAD_NAME)) {
+          shm::Hold lock(p::g->lock);
+          if (!p::g->procs[sibling.slot].cleanup_pending) break;
+        }
+        shm::wait(&p::g->events, seq, 100000000);
+        seq = p::g->events.load();
+      }
+      check(final_status == (31 << 8) && ipc::pid_of_task(sibling.task) == -1,
+            "sibling status and dead name after initial exit");
+      p::unwatch_exit(watch);
       uint32_t right = ipc::port_allocate(1);
       check(right && !ipc::port_insert_right(right, right, 20) &&
             !ipc::special_port_set(c.task, 4, right) && !ipc::registered_set(c.task, 0, right),
@@ -511,7 +547,13 @@ void initial_exit() {
   int st;
   check(waitpid(initial, &st, 0) == initial && st == 0, "initial host exited normally");
   // The outer test process is a subreaper and inherits the watcher.
-  check(waitpid(-1, &st, 0) > 0 && st == 0, "survivor observed dead port");
+  bool watched = false, watcher = false;
+  for (int i = 0; i < 2; ++i) {
+    check(waitpid(-1, &st, 0) > 0 && WIFEXITED(st), "surviving sibling exited");
+    watched |= WEXITSTATUS(st) == 31;
+    watcher |= WEXITSTATUS(st) == 0;
+  }
+  check(watched && watcher, "survivor observed sibling exit and dead port");
   puts("ok standalone initial process exits before task port watcher");
 }
 
@@ -1092,7 +1134,13 @@ int main(int argc, char** argv) {
     fflush(stdout);
     pid_t pid = ::fork();
     check(pid >= 0, "fork note test");
-    if (!pid) { alarm(10); exit_knote(); fflush(stdout); _exit(0); }
+    if (!pid) {
+      alarm(10);
+      shm::init(); p::init_first(1); ipc::init(1);
+      exit_knote();
+      fflush(stdout);
+      _exit(0);
+    }
     int status;
     check(waitpid(pid, &status, 0) == pid && !status, "exit knote test");
   }

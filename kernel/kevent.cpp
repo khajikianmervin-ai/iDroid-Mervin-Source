@@ -2088,7 +2088,12 @@ static void reset_queues(bool exec) {
       }
       if (exec && g_knotes[i].in_epoll)
         epoll_ctl(g_epoll, EPOLL_CTL_DEL, static_cast<int>(g_knotes[i].kev.ident), nullptr);
-      if (g_knotes[i].edge_fd >= 0) close(g_knotes[i].edge_fd);
+      if (g_knotes[i].edge_fd >= 0) {
+        // The original fd can survive exec, keeping the epoll entry
+        // alive after close. A fork child must leave its parent's entry.
+        if (exec) unwatch_edge(g_knotes[i]);
+        else close(g_knotes[i].edge_fd);
+      }
       g_knotes[i] = {};
     }
     if (g_wl_waiters[i]) g_wl_waiters[i] = 0;

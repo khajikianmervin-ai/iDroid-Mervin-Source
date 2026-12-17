@@ -122,6 +122,7 @@ struct Proc {
   bool cleanup_pending;  // collected, invisible to lookup, slot reserved until task_destroy returns
   bool suspended_spawn;  // distinguish image startup from setpgid-only publication
   bool auto_collect;              // adopted orphan or abandoned spawn, never a guest wait target
+  bool exit_quiesced;            // on_exit has finished using the process slot
   bool exit_reported;             // on_exit ran; host death is confirmed separately by the parent
   int32_t pid;
   int32_t ppid;
@@ -1134,7 +1135,13 @@ void on_exit(int status) {
         int t, pid;
         {
           shm::Hold h(g->lock);
-          const Proc& child = g->procs[k];
+          Proc& child = g->procs[k];
+          // A direct child can finish on_exit just before its parent.
+          // No guest waiter remains once the initial process exits.
+          if (child.used && child.exit_quiesced && child.parent_slot == 0) {
+            child.exited = true;
+            retire(child);
+          }
           if (!child.cleanup_pending && !(child.used && child.exited && !child.task_gone)) continue;
           t = child.task;
           pid = child.pid;
@@ -1153,6 +1160,27 @@ void on_exit(int status) {
   // Running this last avoids inverting against process-local locks taken above (such as
   // torch::on_process_exit or fileport::port_gone).
   shm::quiesce_others();
+  if (g && g_self != 0) {
+    int task, pid;
+    {
+      shm::Hold h(g->lock);
+      Proc& p = self();
+      p.exit_quiesced = true;
+      // Standalone siblings can outlive their initial parent. Once that
+      // parent is gone Linux owns the host wait, but other guests can
+      // still hold watches and send rights. Pair with the drain above.
+      Proc& initial = g->procs[0];
+      if (p.parent_slot == 0 && ::getppid() != initial.host_pid) initial.exited = true;
+      const Proc& parent = g->procs[p.parent_slot];
+      if (!initial.exited || (parent.used && parent.pid == p.ppid && !parent.exited)) return;
+      task = p.task;
+      pid = p.pid;
+      p.exited = true;
+      retire(p);
+    }
+    finish_cleanup(g_self, task, pid);
+    shm::wake_all(&g->events);
+  }
 }
 
 // Host memory pressure as the guest's memorystatus level (kern.memorystatus_level,
