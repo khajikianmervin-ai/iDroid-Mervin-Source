@@ -1,0 +1,147 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="status_first_boot">Iniciando iOS por primera vez</string>
+    <string name="status_first_boot_detail">Esto tarda alrededor de un minuto. Los siguientes inicios serán más rápidos.</string>
+    <string name="status_failed">No se pudo iniciar iOS</string>
+    <string name="status_failed_detail">El registro está en files/ikernel.log</string>
+
+    <!-- The first-run guide (SetupActivity). -->
+    <string name="setup_step">Paso %1$d de %2$d</string>
+    <string name="next">Siguiente</string>
+    <string name="back">Atrás</string>
+    <string name="retry">Volver a comprobar</string>
+
+    <string name="welcome_title">Bienvenido a iDroid</string>
+    <string name="welcome_body">Con iDroid puedes ejecutar iOS, el sistema operativo del iPhone, dentro de esta aplicación.</string>
+    <string name="welcome_note">El firmware se descarga de los servidores de Apple y se prepara una sola vez. Mientras tanto, puedes salir de la aplicación. El software es de Apple. Al descargarlo, aceptas usarlo según los términos de la licencia de Apple.</string>
+    <string name="welcome_start">Empezar</string>
+    <string name="welcome_choose">Elige qué sistema ejecutar. Después puedes añadir otros en Ajustes.</string>
+    <string name="welcome_download">Descarga: %1$s</string>
+    <string name="welcome_installed">instalado</string>
+
+    <string name="device_title">Este dispositivo</string>
+    <string name="device_body">iOS se ejecuta directamente en el procesador de este dispositivo. Estos son los requisitos:</string>
+    <string name="device_cpu">Procesador</string>
+    <string name="device_cpu_ok">ARM de 64 bits con las instrucciones que usa iOS</string>
+    <string name="device_cpu_emulated">Faltan estas instrucciones: %1$s. Se emularán por software. Es posible que iOS tarde más en iniciarse.</string>
+    <string name="device_cpu_bad">Faltan estas instrucciones: %1$s. Este procesador no puede ejecutar iOS.</string>
+    <string name="device_cpu_not64">No es un procesador ARM de 64 bits. No puede ejecutar iOS.</string>
+    <string name="device_kernel">Kernel de Linux</string>
+    <string name="device_kernel_bad">%1$s: se necesita la versión %2$s o posterior. Es posible que una actualización del sistema la incluya.</string>
+    <string name="device_kernel_bad_pac">No se encontró un kernel con las funciones de PAC necesarias.</string>
+    <string name="device_memory">Memoria</string>
+    <string name="device_memory_supported">Se admiten %1$s. Recomendamos 8 GB.</string>
+    <string name="device_memory_experimental">La compatibilidad con %1$s es experimental. Activa la ampliación de memoria si está disponible. Si queda poca memoria, Android podría detener iOS.</string>
+    <string name="device_memory_low">%1$s: se recomiendan 8 GB. Es posible que iOS funcione lentamente o que Android lo detenga.</string>
+    <string name="device_storage">Espacio libre</string>
+    <string name="device_storage_ok">%1$s libres</string>
+    <string name="device_storage_low">%1$s libres. Se necesitan %2$s. Libera espacio y vuelve a comprobarlo.</string>
+    <string name="device_storage_local">%1$s libres. Hay espacio suficiente para instalar el sistema desde un archivo IPSW guardado en el teléfono. Para descargarlo se necesitan %2$s.</string>
+    <string name="device_storage_installed">%1$s libres (el firmware ya está instalado)</string>
+    <string name="device_unsupported">Este dispositivo no puede ejecutar iOS.</string>
+
+    <string name="gpu_title">Gráficos</string>
+    <string name="gpu_body">iOS usa la GPU de este dispositivo para generar los gráficos. Si la GPU no puede hacerlo, el dispositivo no es compatible.</string>
+    <string name="gpu_checking">Comprobando la GPU…</string>
+    <string name="gpu_ok">La GPU puede generar los gráficos de iOS.</string>
+    <string name="gpu_experimental">Compatibilidad experimental con la GPU (PanVK): puede generar los gráficos de iOS.</string>
+    <string name="gpu_pad_services">La CPU genera los gráficos de iPadOS. La GPU puede acelerar la visualización de los fondos de pantalla incluidos.</string>
+    <string name="gpu_services">La CPU genera los gráficos de iOS. La GPU puede acelerar la visualización de los fondos de pantalla incluidos y, si está instalado, el funcionamiento del proveedor de cámara.</string>
+    <string name="gpu_apps">La GPU puede generar los gráficos de las esferas y las aplicaciones del reloj. El procesador compone la imagen final.</string>
+    <string name="gpu_camera_unavailable">La cámara del iPhone necesita aceleración por GPU y no estará disponible.</string>
+    <string name="gpu_apps_device">La GPU puede generar los gráficos de las aplicaciones. El procesador compone la imagen final.</string>
+    <string name="gpu_no_host">Esta versión de la aplicación no admite el uso de la GPU. El procesador generará los gráficos de iOS.</string>
+    <string name="gpu_old_android">El renderizado por hardware requiere Android 11 o posterior. La CPU generará los gráficos de iOS.</string>
+    <string name="gpu_refused">La GPU no puede generar los gráficos de iOS. Se usará el procesador, que es más lento.</string>
+    <string name="gpu_detail_missing">No se registraron los detalles de la comprobación de la GPU.</string>
+    <string name="gpu_copy">Copiar</string>
+
+    <string name="background_title">Ejecución en segundo plano</string>
+    <string name="background_body">iOS usa cientos de procesos. Android solo permite 32 procesos secundarios por aplicación (el límite de «procesos fantasma»). Si no quitas ese límite, Android detendrá los procesos que lo superen e iOS dejará de funcionar.</string>
+    <string name="phantom_item">Límite de procesos secundarios</string>
+    <string name="phantom_off">Eliminado</string>
+    <string name="phantom_adb_confirmed">Eliminado con ADB (según indicaste)</string>
+    <string name="phantom_on">Límite sin verificar</string>
+    <string name="phantom_adb_verify">¿Ya usaste ADB? Comprueba el límite con el siguiente comando. Si aparece max_phantom_processes=2147483647, toca «%1$s» aunque siga apareciendo el aviso. De lo contrario, sigue los pasos para quitar el límite.</string>
+    <string name="phantom_not_needed">Esta versión de Android no tiene ese límite.</string>
+    <string name="phantom_how_settings">En Opciones de desarrollador, activa <b>Inhabilitar restricciones de procesos secundarios</b> y vuelve aquí.</string>
+    <string name="phantom_how_devoptions">Las opciones de desarrollador están ocultas. Abre <b>Información del teléfono</b> y toca siete veces <b>Número de compilación</b> (en algunos teléfonos, la versión del sistema operativo). Después, vuelve aquí.</string>
+    <string name="phantom_how_adb">En esta versión de Android solo puedes quitar el límite desde una computadora con ADB y la depuración por USB activada en el teléfono. Ejecuta estos comandos:</string>
+    <string name="phantom_how_adb_fallback">Si tu teléfono no tiene esa opción, usa ADB desde una computadora para quitar el límite:</string>
+    <string name="phantom_open_devoptions">Abrir Opciones de desarrollador</string>
+    <string name="phantom_open_about">Abrir Información del teléfono</string>
+    <string name="phantom_copy">Copiar comandos</string>
+    <string name="phantom_copied">Copiado</string>
+    <string name="phantom_did_adb">Ya usé ADB</string>
+    <string name="phantom_adb_xiaomi">En teléfonos Xiaomi, Redmi y POCO, activa primero <b>Depuración USB (Ajustes de seguridad)</b> en Opciones de desarrollador. De lo contrario, el teléfono rechazará el último comando.</string>
+    <string name="phantom_adb_note">La aplicación no puede leer el límite que establece ADB. Al reiniciar el dispositivo se puede perder el cambio. Si iOS se detiene después de reiniciar, vuelve a ejecutar los comandos.</string>
+    <string name="battery_item">Optimización de la batería</string>
+    <string name="battery_off">Desactivada para iDroid</string>
+    <string name="battery_on">Activada: Android podría detener la descarga o iOS en segundo plano</string>
+    <string name="battery_allow">Permitir la ejecución en segundo plano</string>
+    <string name="vendor_hint">En algunos teléfonos (Xiaomi, Huawei, OPPO, vivo…), también debes permitir que iDroid se inicie automáticamente y se ejecute en segundo plano en los ajustes de aplicaciones del sistema.</string>
+
+    <string name="firmware_title">Firmware de iOS</string>
+    <string name="firmware_body">%5$s %1$s (%2$s) para %3$s. Solo se descargarán de los servidores de Apple los componentes que usa iDroid (%4$s).</string>
+    <string name="firmware_installed">El firmware está instalado.</string>
+    <string name="firmware_metered">Esta conexión es de uso medido (por ejemplo, datos móviles). La descarga es de %1$s.</string>
+    <string name="firmware_download">Descargar</string>
+    <string name="firmware_pause">Pausar</string>
+    <string name="firmware_resume">Reanudar</string>
+    <string name="firmware_progress">%1$s de %2$s</string>
+    <string name="firmware_speed">%1$s/s · Tiempo restante estimado: %2$s</string>
+    <string name="firmware_connecting">Conectando con Apple…</string>
+    <string name="firmware_waiting">Se perdió la conexión. Se volverá a intentar en %1$d s…</string>
+    <string name="firmware_verifying">Verificando la descarga…</string>
+    <string name="firmware_paused">En pausa</string>
+    <string name="firmware_cancel">Cancelar la descarga</string>
+    <string name="firmware_cancel_detail">Se eliminará todo lo descargado hasta ahora (%1$s) y la descarga volverá a empezar desde cero.</string>
+    <string name="firmware_cancel_confirm">Eliminar</string>
+    <string name="firmware_error">Error en la descarga: %1$s</string>
+    <string name="firmware_no_space">No hay suficiente espacio libre</string>
+    <string name="firmware_downloaded">Firmware descargado y verificado.</string>
+    <string name="install_body">Ahora se descomprimirá y preparará el firmware en este dispositivo. Esto tardará unos minutos. Puedes salir de la aplicación. Mantén el dispositivo cargado.</string>
+    <string name="install_starting">Iniciando…</string>
+    <string name="install_system">Descomprimiendo el sistema</string>
+    <string name="install_cryptex">Descomprimiendo la caché compartida</string>
+    <string name="install_cache">Preparando la caché compartida</string>
+    <string name="install_registry">Registrando las características del hardware</string>
+    <string name="install_data">Creando el volumen de datos</string>
+    <string name="install_start">Preparar</string>
+    <string name="install_failed">Error al preparar el firmware: %1$s</string>
+    <string name="install_corrupt_download">Se eliminó un archivo de firmware descargado porque no superó la comprobación de integridad. Reanuda la descarga para reemplazarlo.</string>
+    <string name="install_corrupt_local">El archivo IPSW local no superó la comprobación de integridad. Selecciona otra copia del archivo IPSW o descarga el firmware.</string>
+    <string name="install_keep_open">Calculando el tiempo restante…</string>
+    <string name="time_left">Tiempo restante estimado: %1$s</string>
+    <string name="notification_title_install">Preparando el firmware de iOS</string>
+    <string name="firmware_delete">Eliminar la descarga</string>
+    <string name="staging_clean">Borrar instalación incompleta</string>
+    <string name="staging_title">¿Borrar la instalación incompleta de %1$s?</string>
+    <string name="staging_detail">Solo se eliminarán los archivos temporales descomprimidos. Puedes reanudar la descarga o volver a usar tu archivo IPSW local. Se conservarán los sistemas instalados y sus datos.</string>
+    <string name="staging_working">Eliminando los archivos temporales de instalación…</string>
+    <string name="staging_cleared">Se eliminaron los archivos temporales de instalación.</string>
+    <string name="staging_changed">Cambió el dispositivo seleccionado o su instalación. No se eliminó nada.</string>
+    <string name="staging_failed">Quedan algunos archivos temporales. Vuelve a intentar eliminarlos.</string>
+
+    <string name="first_boot_title">Primer inicio</string>
+    <string name="first_boot_body">Al iniciarse por primera vez, iOS crea el registro de aplicaciones y la pantalla de inicio. Esto tarda <b>alrededor de un minuto</b>. Los siguientes inicios serán más rápidos.\n\n• Mantén iDroid abierto y la pantalla encendida. No cierres iDroid desde la vista de aplicaciones recientes, ya que podrías interrumpir la configuración.\n• Conviene conectar el dispositivo al cargador por el uso intensivo del procesador.\n• El gesto de Android para volver atrás desde el borde izquierdo también funciona en iOS. Las teclas de volumen controlan el volumen del iPhone.</string>
+    <string name="first_boot_body_mac">Al iniciarse por primera vez, macOS muestra LoginWindow y prepara la sesión de escritorio. Esto tarda <b>alrededor de un minuto</b>. Los siguientes inicios serán más rápidos.\n\n• En LoginWindow, inicia sesión con la cuenta <b>darwin</b> y la contraseña inicial <b>darwin</b>.\n• De forma predeterminada, puedes tocar la pantalla directamente. Desliza hacia abajo o toca la pequeña pestaña del centro del borde superior para abrir la barra del Mac y alternar en cualquier momento entre el control táctil directo y el modo <b>Trackpad</b>. En este modo, mueve el puntero con un dedo, toca para hacer clic o mantén pulsado medio segundo y desliza para arrastrar. Usa dos dedos para hacer clic derecho o desplazarte.\n• Abre el teclado de Android y las teclas modificadoras del Mac desde la barra superior o con el botón flotante <b>⌨</b> de la esquina inferior derecha. Puedes ocultar el botón en Ajustes.\n• Mantén iDroid abierto y la pantalla encendida. Conviene conectar el dispositivo al cargador por el uso intensivo del procesador.</string>
+    <string name="first_boot_start">Iniciar iOS</string>
+    <string name="first_boot_no_firmware">El firmware aún no está instalado.</string>
+
+    <string name="seconds">menos de un minuto</string>
+    <string name="notification_channel">Descarga de firmware</string>
+    <string name="notification_title">Descargando el firmware de iOS</string>
+
+    <string name="local_open">Abrir archivo IPSW local</string>
+    <string name="local_install">Preparando el sistema desde un archivo IPSW local</string>
+    <string name="local_cancel">Cancelar la preparación</string>
+    <string name="local_hint">Selecciona el archivo IPSW original del iPhone 14 en el almacenamiento local. Puede que aún haya que solicitar claves a Apple, lo que consume pocos datos.</string>
+
+    <!-- Also used by the device and download controls in Settings. -->
+    <string name="settings_download_connections">Conexiones para descargar el firmware</string>
+    <string name="settings_download_connections_help">Los servidores de Apple limitan la velocidad de cada conexión. Por eso, se descargan varias partes del firmware a la vez. Si la red bloquea o ralentiza las descargas simultáneas, usa una sola conexión. Con menos conexiones se reduce el consumo de CPU, memoria y batería, pero la descarga puede tardar más. El cambio se aplicará al iniciar la próxima descarga. Si ya hay una en curso, ponla en pausa y reanúdala.</string>
+    <string name="settings_download_connections_one">1 conexión</string>
+    <string name="settings_download_connections_many">%1$d conexiones</string>
+    <string name="settings_device_busy">Se está descargando o instalando el firmware. Pausa la descarga o espera a que termine el proceso.</string>
+</resources>

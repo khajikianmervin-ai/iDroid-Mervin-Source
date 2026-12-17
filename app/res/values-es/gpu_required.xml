@@ -1,0 +1,14 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="gpu_required">iOS necesita una GPU que pueda generar sus gráficos y la de este dispositivo no puede hacerlo. Se conservará lo que ya está instalado.</string>
+    <string name="gpu_unsupported">La GPU no puede generar los gráficos de iOS. Este dispositivo no es compatible.</string>
+    <string name="gpu_required_before">En versiones anteriores, la aplicación usaba el procesador para generar los gráficos de iOS en este dispositivo sin consultarte. Ahora puedes elegir esa opción al final de esta página. Se conservará lo que ya está instalado.</string>
+    <string name="gpu_required_android">El renderizado por hardware requiere Android 11 o posterior. Este dispositivo no es compatible.</string>
+    <string name="gpu_required_build">Esta versión de la aplicación no admite el uso de la GPU.</string>
+    <string name="gpu_required_report">Para enviar un informe sobre la GPU de este dispositivo, copia los detalles que aparecen a continuación.</string>
+    <string name="gpu_cpu_anyway">Usar el renderizado por CPU de todos modos</string>
+    <string name="gpu_cpu_title">¿Usar el renderizado por CPU?</string>
+    <string name="gpu_cpu_detail">Este dispositivo no es compatible. Si el procesador genera los gráficos en lugar de la GPU, iOS funcionará a tirones, con pocos fotogramas por segundo. Algunas pantallas y aplicaciones no se mostrarán correctamente.\n\nEs una limitación prevista, no un error. No se investigarán los problemas de rendimiento o de visualización en este dispositivo.</string>
+    <string name="gpu_cpu_confirm">Usar de todos modos</string>
+    <string name="gpu_cpu_wait">Usar de todos modos (%1$d)</string>
+</resources>
