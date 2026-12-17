@@ -2,6 +2,7 @@
 // A tracking speed one process sets is what another reads back, as the Trackpad settings do.
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
+#include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/wait.h>
@@ -25,7 +26,9 @@ static int speed(void) {
 static int set_speed(int v) {
     io_service_t s = hid_system();
     CFNumberRef n = CFNumberCreate(NULL, kCFNumberIntType, &v);
-    kern_return_t r = IORegistryEntrySetCFProperty(s, CFSTR("HIDTrackpadAcceleration"), n);
+    // By name: the iOS SDK, which builds the guest tests, marks it unavailable.
+    kern_return_t (*set)(io_registry_entry_t, CFStringRef, CFTypeRef) = dlsym(RTLD_DEFAULT, "IORegistryEntrySetCFProperty");
+    kern_return_t r = set ? set(s, CFSTR("HIDTrackpadAcceleration"), n) : KERN_FAILURE;
     CFRelease(n);
     IOObjectRelease(s);
     return r;
