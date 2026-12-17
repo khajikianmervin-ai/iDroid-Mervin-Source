@@ -92,6 +92,9 @@ struct MockPort {
   uint64_t cookie = 0;
 };
 constexpr uint32_t kMaxMockPorts = 256;
+constexpr uint32_t kMockMsgSize = 24;
+constexpr uint64_t kMachRcvLarge = 0x4;
+constexpr uint64_t kMachRcvLargeIdentity = 0x8;
 static std::mutex g_ipc_mu;
 static MockPort g_ports[kMaxMockPorts];
 
@@ -145,20 +148,37 @@ void clear_ready_hook(uint32_t name, uint64_t cookie) {
 bool peek(uint32_t name, uint32_t* size, uint32_t* member) {
   std::lock_guard<std::mutex> g(g_ipc_mu);
   if (name >= kMaxMockPorts || g_ports[name].msgs <= 0) return false;
-  if (size) *size = 24;
+  if (size) *size = kMockMsgSize;
   if (member) *member = name;
   return true;
 }
 
-uint64_t receive_into(uint32_t name, uint64_t, uint64_t buf, uint32_t cap,
+uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t cap,
                       uint32_t* out_size, uint32_t* out_member, bool* out_more) {
   std::lock_guard<std::mutex> g(g_ipc_mu);
-  if (name >= kMaxMockPorts || g_ports[name].msgs <= 0) return MACH_RCV_TIMED_OUT;
-  --g_ports[name].msgs;
-  if (out_size) *out_size = 24;
+  if (name >= kMaxMockPorts || g_ports[name].msgs <= 0) {
+    if (out_more) *out_more = false;
+    return MACH_RCV_TIMED_OUT;
+  }
   if (out_member) *out_member = name;
+  if (!buf || cap < kMockMsgSize) {
+    if (options & kMachRcvLarge) {
+      // Match kernel/ipc.cpp under MACH_RCV_LARGE: keep message queued and report size.
+      if (buf && cap >= 8) std::memcpy(reinterpret_cast<uint8_t*>(buf) + 4, &kMockMsgSize, 4);
+      if (buf && (options & kMachRcvLargeIdentity) && cap >= 16)
+        std::memcpy(reinterpret_cast<uint8_t*>(buf) + 12, &name, 4);
+      if (out_size) *out_size = kMockMsgSize;
+      if (out_more) *out_more = true;
+      return MACH_RCV_TOO_LARGE;
+    }
+    --g_ports[name].msgs;
+    if (out_more) *out_more = g_ports[name].msgs > 0;
+    return MACH_RCV_TOO_LARGE;
+  }
+  --g_ports[name].msgs;
+  if (out_size) *out_size = kMockMsgSize;
   if (out_more) *out_more = g_ports[name].msgs > 0;
-  if (buf && cap >= 24) std::memset(reinterpret_cast<void*>(buf), 0, 24);
+  std::memset(reinterpret_cast<void*>(buf), 0, kMockMsgSize);
   return MACH_MSG_SUCCESS;
 }
 }  // namespace ipc
@@ -180,25 +200,35 @@ void check(bool ok, const char* what) {
   }
 }
 
-// Verifies the active-list structural invariant under g_lock and returns active length.
+// Verifies the circular active-list structural invariant under g_lock and returns active length.
 int check_active_invariants(int kq, int expected_active, const char* where) {
   KevHold h;
   const Kq& q = g_kqs[kq];
   int active_len = 0;
-  uint16_t prev = 0;
   bool bad = false;
-  for (uint16_t cur = q.active_head; cur; cur = g_knotes[cur - 1].active_next) {
-    if (cur > kMaxKnotes || ++active_len > kMaxKnotes) {
+  if (uint16_t head = q.active_head) {
+    if (head > kMaxKnotes) {
       bad = true;
-      break;
+    } else {
+      uint16_t cur = head;
+      uint16_t prev = g_knotes[head - 1].active_prev;
+      do {
+        if (!cur || cur > kMaxKnotes || ++active_len > kMaxKnotes) {
+          bad = true;
+          break;
+        }
+        const Knote& k = g_knotes[cur - 1];
+        if (!k.used || k.dying || !k.enabled || !k.active || !k.in_active || k.kq != kq ||
+            k.active_prev != prev || !k.active_next || k.active_next > kMaxKnotes ||
+            g_knotes[k.active_next - 1].active_prev != cur) {
+          bad = true;
+          break;
+        }
+        prev = cur;
+        cur = k.active_next;
+      } while (cur != head);
+      if (!bad && g_knotes[head - 1].active_prev != prev) bad = true;
     }
-    const Knote& k = g_knotes[cur - 1];
-    if (!k.used || k.dying || !k.enabled || !k.active || !k.in_active || k.kq != kq ||
-        k.active_prev != prev) {
-      bad = true;
-      break;
-    }
-    prev = cur;
   }
   int expected_from_kq = 0;
   for (uint16_t cur = q.knote_head; cur; cur = g_knotes[cur - 1].kq_next) {
@@ -257,7 +287,13 @@ void wait_active_len(int kq_slot, int want, int timeout_ms = 2000) {
     int len = 0;
     {
       KevHold h;
-      for (uint16_t cur = g_kqs[kq_slot].active_head; cur; cur = g_knotes[cur - 1].active_next) ++len;
+      if (uint16_t head = g_kqs[kq_slot].active_head) {
+        uint16_t cur = head;
+        do {
+          ++len;
+          cur = g_knotes[cur - 1].active_next;
+        } while (cur != head && len <= kMaxKnotes);
+      }
     }
     if (len == want) return;
     struct timespec ts = {0, 5000000};
@@ -283,9 +319,11 @@ void test_large_sparse_and_truncation() {
                static_cast<uint64_t>(i), {}};
     check(kevent64_call(kq_fd, &ch, 1, nullptr, 0, 0) == 0, "large: add user");
   }
+  uint8_t rcv_buf[64]{};
   for (int i = 0; i < kIdlePorts; ++i) {
     Event64 ch{static_cast<uint64_t>(1 + i), EVFILT_MACHPORT, EV_ADD, MACH_RCV_MSG, 0,
-               static_cast<uint64_t>(i), {}};
+               static_cast<uint64_t>(i),
+               {reinterpret_cast<uint64_t>(rcv_buf), sizeof(rcv_buf)}};
     check(kevent64_call(kq_fd, &ch, 1, nullptr, 0, 0) == 0, "large: add machport");
   }
   for (int i = 0; i < kIdlePipes; ++i) {
@@ -309,7 +347,11 @@ void test_large_sparse_and_truncation() {
   bool saw_user = false, saw_port = false, saw_read = false;
   for (int i = 0; i < n; ++i) {
     if (out[i].filter == EVFILT_USER && out[i].ident == 1037) saw_user = true;
-    if (out[i].filter == EVFILT_MACHPORT && out[i].ident == 42) saw_port = true;
+    if (out[i].filter == EVFILT_MACHPORT && out[i].ident == 42 &&
+        out[i].fflags == ipc::MACH_MSG_SUCCESS &&
+        out[i].ext[0] == reinterpret_cast<uint64_t>(rcv_buf) &&
+        out[i].ext[1] == ipc::kMockMsgSize)
+      saw_port = true;
     if (out[i].filter == EVFILT_READ && out[i].ident == static_cast<uint64_t>(pipes[17][0]) &&
         out[i].data == 3)
       saw_read = true;
@@ -442,26 +484,74 @@ void test_flags_and_mutations() {
   check(kevent64_call(kq_fd, &d2_ack, 1, nullptr, 0, 0) == 0, "dispatch2: owner delete");
   check_active_invariants(kq, 0, "dispatch2: cleaned up");
 
-  // EV_DELETE while active at middle, head, and tail of active list.
+  // EV_DELETE while active at middle, head, and tail of circular active list.
   for (uint64_t id = 10; id < 15; ++id) {
     Event64 a{id, EVFILT_USER, EV_ADD | EV_CLEAR, NOTE_TRIGGER, 0, 0, {}};
     check(kevent64_call(kq_fd, &a, 1, nullptr, 0, 0) == 0, "del-active: add");
   }
-  // Head-inserted active list order: [14, 13, 12, 11, 10]. Delete middle (12), head (14), tail (10).
+  // Tail-inserted active list order: [10, 11, 12, 13, 14]. Delete middle (12), head (10), tail (14).
   check_active_invariants(kq, 5, "del-active: 5 active");
-  for (uint64_t victim : {12ull, 14ull, 10ull}) {
+  for (uint64_t victim : {12ull, 10ull, 14ull}) {
     Event64 rm{victim, EVFILT_USER, EV_DELETE, 0, 0, 0, {}};
     check(kevent64_call(kq_fd, &rm, 1, nullptr, 0, 0) == 0, "del-active: delete");
+    check_active_invariants(kq, -1, "del-active: invariant after delete");
   }
   check_active_invariants(kq, 2, "del-active: 2 remain");
   Event64 rem[4]{};
   int nr = kevent64_call(kq_fd, nullptr, 0, rem, 4, 0);
-  check(nr == 2 && rem[0].ident == 13 && rem[1].ident == 11, "del-active: survivors 13 and 11");
+  check(nr == 2 && rem[0].ident == 11 && rem[1].ident == 13, "del-active: survivors 11 and 13");
   check_active_invariants(kq, 0, "del-active: drained");
 
+  // No starvation under nevents=1 when a level-triggered EV_DISPATCH event A is
+  // re-enabled on every kevent call while event B is pending.
+  Event64 starve_a{201, EVFILT_USER, EV_ADD | EV_DISPATCH, NOTE_TRIGGER, 0, 0, {}};
+  Event64 starve_b{202, EVFILT_USER, EV_ADD | EV_DISPATCH, NOTE_TRIGGER, 0, 0, {}};
+  check(kevent64_call(kq_fd, &starve_a, 1, nullptr, 0, 0) == 0, "fair-dispatch: add A");
+  check(kevent64_call(kq_fd, &starve_b, 1, nullptr, 0, 0) == 0, "fair-dispatch: add B");
+  check_active_invariants(kq, 2, "fair-dispatch: A and B active");
+  check(kevent64_call(kq_fd, nullptr, 0, &ev, 1, 0) == 1 && ev.ident == 201,
+        "fair-dispatch: 1st delivers A");
+  check_active_invariants(kq, 1, "fair-dispatch: B remains pending");
+  Event64 reen_a{201, EVFILT_USER, EV_ENABLE, 0, 0, 0, {}};
+  Event64 reen_b{202, EVFILT_USER, EV_ENABLE, 0, 0, 0, {}};
+  // Re-enabling A queues it at the tail behind B, so B is delivered next.
+  check(kevent64_call(kq_fd, &reen_a, 1, &ev, 1, 0) == 1 && ev.ident == 202,
+        "fair-dispatch: 2nd delivers B instead of starving it");
+  check_active_invariants(kq, 1, "fair-dispatch: A queued behind");
+  check(kevent64_call(kq_fd, &reen_b, 1, &ev, 1, 0) == 1 && ev.ident == 201,
+        "fair-dispatch: 3rd alternates back to A");
+  check(kevent64_call(kq_fd, &reen_a, 1, &ev, 1, 0) == 1 && ev.ident == 202,
+        "fair-dispatch: 4th alternates back to B");
+  check(kevent64_call(kq_fd, nullptr, 0, &ev, 1, 0) == 1 && ev.ident == 201,
+        "fair-dispatch: drain A");
+  check_active_invariants(kq, 0, "fair-dispatch: both disabled");
+  Event64 del_sa{201, EVFILT_USER, EV_DELETE, 0, 0, 0, {}};
+  Event64 del_sb{202, EVFILT_USER, EV_DELETE, 0, 0, 0, {}};
+  check(kevent64_call(kq_fd, &del_sa, 1, nullptr, 0, 0) == 0, "fair-dispatch: delete A");
+  check(kevent64_call(kq_fd, &del_sb, 1, nullptr, 0, 0) == 0, "fair-dispatch: delete B");
+
+  // Plain level-triggered event also round-robins behind pending work on nevents=1.
+  Event64 rr_a{203, EVFILT_USER, EV_ADD, NOTE_TRIGGER, 0, 0, {}};
+  Event64 rr_b{204, EVFILT_USER, EV_ADD | EV_CLEAR, NOTE_TRIGGER, 0, 0, {}};
+  check(kevent64_call(kq_fd, &rr_a, 1, nullptr, 0, 0) == 0, "fair-level: add A");
+  check(kevent64_call(kq_fd, &rr_b, 1, nullptr, 0, 0) == 0, "fair-level: add B");
+  check(kevent64_call(kq_fd, nullptr, 0, &ev, 1, 0) == 1 && ev.ident == 203,
+        "fair-level: 1st delivers A");
+  check_active_invariants(kq, 2, "fair-level: A requeued behind B");
+  check(kevent64_call(kq_fd, nullptr, 0, &ev, 1, 0) == 1 && ev.ident == 204,
+        "fair-level: 2nd delivers B");
+  check_active_invariants(kq, 1, "fair-level: A remains active");
+  Event64 del_rra{203, EVFILT_USER, EV_DELETE, 0, 0, 0, {}};
+  Event64 del_rrb{204, EVFILT_USER, EV_DELETE, 0, 0, 0, {}};
+  check(kevent64_call(kq_fd, &del_rra, 1, nullptr, 0, 0) == 0, "fair-level: delete A");
+  check(kevent64_call(kq_fd, &del_rrb, 1, nullptr, 0, 0) == 0, "fair-level: delete B");
+  check_active_invariants(kq, 0, "fair-level: cleaned up");
+
   // EV_ADD | EV_DISABLE on already-ready Mach port and EVFILT_USER(NOTE_TRIGGER), then EV_ENABLE.
+  uint8_t rcv_buf[64]{};
   ipc::mock_set_msgs(70, 1);
-  Event64 dis_port{70, EVFILT_MACHPORT, EV_ADD | EV_DISABLE, MACH_RCV_MSG, 0, 0, {}};
+  Event64 dis_port{70, EVFILT_MACHPORT, EV_ADD | EV_DISABLE, MACH_RCV_MSG, 0, 0,
+                   {reinterpret_cast<uint64_t>(rcv_buf), sizeof(rcv_buf)}};
   Event64 dis_user{71, EVFILT_USER, EV_ADD | EV_DISABLE | EV_CLEAR, NOTE_TRIGGER, 0, 0, {}};
   check(kevent64_call(kq_fd, &dis_port, 1, nullptr, 0, 0) == 0, "dis-add: port");
   check(kevent64_call(kq_fd, &dis_user, 1, nullptr, 0, 0) == 0, "dis-add: user");
@@ -473,7 +563,10 @@ void test_flags_and_mutations() {
   check(kevent64_call(kq_fd, &dis_user, 1, nullptr, 0, 0) == 0, "dis-add: enable user");
   check_active_invariants(kq, 2, "dis-add: both on active list");
   nr = kevent64_call(kq_fd, nullptr, 0, rem, 4, 0);
-  check(nr == 2, "dis-add: both delivered on enable");
+  check(nr == 2 && rem[0].ident == 70 && rem[0].fflags == ipc::MACH_MSG_SUCCESS &&
+            rem[0].ext[0] == reinterpret_cast<uint64_t>(rcv_buf) &&
+            rem[0].ext[1] == ipc::kMockMsgSize && rem[1].ident == 71,
+        "dis-add: both delivered on enable");
   check_active_invariants(kq, 0, "dis-add: both drained");
 
   // EV_DISABLE on a live Mach port, message arrives while disabled, then EV_ENABLE delivers it.
@@ -483,7 +576,10 @@ void test_flags_and_mutations() {
   check_active_invariants(kq, 0, "dis-mp: stays off active list while disabled");
   check(kevent64_call(kq_fd, nullptr, 0, &ev, 1, 0) == 0, "dis-mp: quiet while disabled");
   dis_port.flags = EV_ENABLE;
-  check(kevent64_call(kq_fd, &dis_port, 1, &ev, 1, 0) == 1 && ev.ident == 70,
+  check(kevent64_call(kq_fd, &dis_port, 1, &ev, 1, 0) == 1 && ev.ident == 70 &&
+            ev.fflags == ipc::MACH_MSG_SUCCESS &&
+            ev.ext[0] == reinterpret_cast<uint64_t>(rcv_buf) &&
+            ev.ext[1] == ipc::kMockMsgSize,
         "dis-mp: EV_ENABLE delivers arrival");
   check_active_invariants(kq, 0, "dis-mp: drained");
 
@@ -511,16 +607,49 @@ void test_flags_and_mutations() {
   close(sv[0]);
   close(sv[1]);
 
-  // EVFILT_MACHPORT already-ready on EV_ADD, multi-message (more=true -> false), and peek-only.
+  // EVFILT_MACHPORT already-ready on EV_ADD, multi-message (more=true -> false),
+  // undersized MACH_RCV_TOO_LARGE preservation, and peek-only.
   ipc::mock_set_msgs(80, 2);
-  Event64 mp_rcv{80, EVFILT_MACHPORT, EV_ADD, MACH_RCV_MSG, 0, 0, {}};
+  Event64 mp_rcv{80, EVFILT_MACHPORT, EV_ADD, MACH_RCV_MSG, 0, 0,
+                 {reinterpret_cast<uint64_t>(rcv_buf), sizeof(rcv_buf)}};
   check(kevent64_call(kq_fd, &mp_rcv, 1, nullptr, 0, 0) == 0, "mp-more: add already-ready");
   check_active_invariants(kq, 1, "mp-more: active immediately");
-  check(kevent64_call(kq_fd, nullptr, 0, &ev, 1, 0) == 1 && ev.ident == 80, "mp-more: msg 1");
+  check(kevent64_call(kq_fd, nullptr, 0, &ev, 1, 0) == 1 && ev.ident == 80 &&
+            ev.fflags == ipc::MACH_MSG_SUCCESS &&
+            ev.ext[0] == reinterpret_cast<uint64_t>(rcv_buf) &&
+            ev.ext[1] == ipc::kMockMsgSize,
+        "mp-more: msg 1");
   check_active_invariants(kq, 1, "mp-more: stays active while more=true");
-  check(kevent64_call(kq_fd, nullptr, 0, &ev, 1, 0) == 1 && ev.ident == 80, "mp-more: msg 2");
+  check(kevent64_call(kq_fd, nullptr, 0, &ev, 1, 0) == 1 && ev.ident == 80 &&
+            ev.fflags == ipc::MACH_MSG_SUCCESS &&
+            ev.ext[0] == reinterpret_cast<uint64_t>(rcv_buf) &&
+            ev.ext[1] == ipc::kMockMsgSize,
+        "mp-more: msg 2");
   check_active_invariants(kq, 0, "mp-more: removed once drained");
   check(kevent64_call(kq_fd, nullptr, 0, &ev, 1, 0) == 0, "mp-more: empty");
+
+  // Undersized MACH_RCV_MSG reports MACH_RCV_TOO_LARGE, keeps message queued and knote active.
+  uint8_t tiny_buf[8]{};
+  ipc::mock_set_msgs(82, 1);
+  Event64 mp_large{82, EVFILT_MACHPORT, EV_ADD, MACH_RCV_MSG, 0, 0,
+                   {reinterpret_cast<uint64_t>(tiny_buf), sizeof(tiny_buf)}};
+  check(kevent64_call(kq_fd, &mp_large, 1, &ev, 1, 0) == 1 && ev.ident == 82 &&
+            ev.fflags == ipc::MACH_RCV_TOO_LARGE && ev.ext[0] == 0 &&
+            ev.ext[1] == ipc::kMockMsgSize && ev.data == 82,
+        "mp-large: undersized returns MACH_RCV_TOO_LARGE");
+  uint32_t reported_need = 0;
+  std::memcpy(&reported_need, tiny_buf + 4, 4);
+  check(reported_need == ipc::kMockMsgSize, "mp-large: wrote needed size to header");
+  check_active_invariants(kq, 1, "mp-large: stays active while message preserved");
+  mp_large.ext[0] = reinterpret_cast<uint64_t>(rcv_buf);
+  mp_large.ext[1] = sizeof(rcv_buf);
+  check(kevent64_call(kq_fd, &mp_large, 1, &ev, 1, 0) == 1 && ev.ident == 82 &&
+            ev.fflags == ipc::MACH_MSG_SUCCESS &&
+            ev.ext[0] == reinterpret_cast<uint64_t>(rcv_buf) &&
+            ev.ext[1] == ipc::kMockMsgSize,
+        "mp-large: retry with full buffer drains preserved message");
+  check_active_invariants(kq, 0, "mp-large: removed once drained");
+  check(kevent64_call(kq_fd, nullptr, 0, &ev, 1, 0) == 0, "mp-large: empty after drain");
 
   ipc::mock_set_msgs(81, 1);
   Event64 mp_peek{81, EVFILT_MACHPORT, EV_ADD, 0, 0, 0, {}};

@@ -83,7 +83,7 @@ struct Knote {
   bool enabled;
   bool active;       // condition holds / fired and not yet delivered
   bool in_active;    // linked into g_kqs[kq].active_head
-  uint16_t active_prev, active_next;  // 1-based intrusive doubly-linked active list (0 = null)
+  uint16_t active_prev, active_next;  // 1-based circular active list (0 when unlinked)
   int64_t fired;     // timers: expirations; user: pending
   uint64_t deadline; // timers (mach absolute)
   uint64_t interval; // timers, in absolute ticks (0: one-shot)
@@ -115,7 +115,7 @@ struct Kq {
   std::atomic<uint32_t> waiters;
   uint32_t active_refs;  // active fd_closed()/kevent() calls holding this kq index
   uint16_t knote_head;   // 1-based head of knotes attached to this Kq (0 = empty)
-  uint16_t active_head;  // 1-based head of enabled+active knotes on this Kq (0 = empty)
+  uint16_t active_head;  // 1-based head of circular active knote list (0 = empty)
   uint64_t wl_id;    // workloops: the dynamic kqueue id (libdispatch's wlh)
   bool servicing;    // a workloop thread owns it
   uint32_t servicer; // that thread's port
@@ -383,26 +383,41 @@ inline void arm_wl_watchdog() {
   }
 }
 
-// Intrusive active list per Kq: contains all and only knotes with
-// used && !dying && enabled && active, kept in sync under g_lock.
+// Intrusive circular doubly-linked active list per Kq: contains all and only
+// knotes with used && !dying && enabled && active, kept in sync under g_lock.
+// Appends at the tail (before active_head) so newly active and re-enabled
+// knotes queue behind existing pending work.
 void active_list_add(int i) {
   Knote& k = g_knotes[i];
   if (k.in_active) return;
+  uint16_t id = static_cast<uint16_t>(i + 1);
   uint16_t head = g_kqs[k.kq].active_head;
-  k.active_prev = 0;
-  k.active_next = head;
-  if (head) g_knotes[head - 1].active_prev = static_cast<uint16_t>(i + 1);
-  g_kqs[k.kq].active_head = static_cast<uint16_t>(i + 1);
+  if (!head) {
+    k.active_prev = id;
+    k.active_next = id;
+    g_kqs[k.kq].active_head = id;
+  } else {
+    uint16_t tail = g_knotes[head - 1].active_prev;
+    k.active_prev = tail;
+    k.active_next = head;
+    g_knotes[tail - 1].active_next = id;
+    g_knotes[head - 1].active_prev = id;
+  }
   k.in_active = true;
 }
 
 void active_list_remove(int i) {
   Knote& k = g_knotes[i];
   if (!k.in_active) return;
+  uint16_t id = static_cast<uint16_t>(i + 1);
   uint16_t prev = k.active_prev, next = k.active_next;
-  if (prev) g_knotes[prev - 1].active_next = next;
-  else g_kqs[k.kq].active_head = next;
-  if (next) g_knotes[next - 1].active_prev = prev;
+  if (next == id) {
+    g_kqs[k.kq].active_head = 0;
+  } else {
+    g_knotes[prev - 1].active_next = next;
+    g_knotes[next - 1].active_prev = prev;
+    if (g_kqs[k.kq].active_head == id) g_kqs[k.kq].active_head = next;
+  }
   k.active_prev = 0;
   k.active_next = 0;
   k.in_active = false;
@@ -771,12 +786,16 @@ bool wl_watchdog_locked() {
     Kq& k = g_kqs[q];
     if (!k.used || !k.wl_id) { g_wl_stall[q] = 0; continue; }
     int ready = -1;
-    for (uint16_t cur = k.active_head; cur; cur = g_knotes[cur - 1].active_next) {
-      int i = cur - 1;
-      if (g_knotes[i].enabled && g_knotes[i].active && !g_knotes[i].busy) {
-        ready = i;
-        break;
-      }
+    if (uint16_t head = k.active_head) {
+      uint16_t cur = head;
+      do {
+        int i = cur - 1;
+        if (g_knotes[i].enabled && g_knotes[i].active && !g_knotes[i].busy) {
+          ready = i;
+          break;
+        }
+        cur = g_knotes[i].active_next;
+      } while (cur != head);
     }
     if (ready >= 0 || k.requested || k.servicing || k.owner || g_wl_stall[q] > 0) any_active = true;
     bool stalled = ready >= 0 && !k.requested && !k.servicing && !k.owner && !wl_lock_owner(q);
@@ -1546,7 +1565,14 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
     k.enabled = false;
     active_list_remove(i);
   } else {
-    sync_active(i);
+    if (k.used && !k.dying && k.enabled && k.active) {
+      // Round-robin: requeue a still-active knote at the tail so level-triggered
+      // or multi-message knotes do not starve other pending events.
+      active_list_remove(i);
+      active_list_add(i);
+    } else {
+      active_list_remove(i);
+    }
     if (k.kev.filter == EVFILT_READ || k.kev.filter == EVFILT_WRITE ||
         (k.kev.filter == EVFILT_SOCK && sock_can_arm(k))) {
       epoll_arm(i);
@@ -1581,13 +1607,17 @@ int collect(int kq, Kev* out, int max, uint64_t* data_top, uint64_t data_bottom,
   bool again;
   do {
     nc = 0;
-    for (uint16_t cur = g_kqs[kq].active_head; cur && nc < 128; cur = g_knotes[cur - 1].active_next) {
-      int i = cur - 1;
-      Knote& k = g_knotes[i];
-      if (!k.enabled || !k.active || k.busy) continue;
-      if (skip_wl && k.kev.filter == EVFILT_WORKLOOP) continue;
-      if (manager >= 0 && is_manager(k.kev.qos) != (manager == 1)) continue;
-      cands[nc++] = i;
+    if (uint16_t head = g_kqs[kq].active_head) {
+      uint16_t cur = head;
+      do {
+        int i = cur - 1;
+        Knote& k = g_knotes[i];
+        cur = k.active_next;
+        if (!k.enabled || !k.active || k.busy) continue;
+        if (skip_wl && k.kev.filter == EVFILT_WORKLOOP) continue;
+        if (manager >= 0 && is_manager(k.kev.qos) != (manager == 1)) continue;
+        cands[nc++] = i;
+      } while (cur != head && nc < 128);
     }
     int progress = 0;
     for (int ci = 0; ci < nc && n < max; ++ci) {
@@ -1848,12 +1878,10 @@ int apply_workloop(int kq, const Kev& c) {
       arm_wl_watchdog();
     }
   }
-  if (!q.owner && !q.servicing && !q.requested && !wl_lock_owner(kq)) {
+  if (q.active_head && !q.owner && !q.servicing && !q.requested && !wl_lock_owner(kq)) {
     // Ownership ended (or was never held): pending work gets a thread now.
-    if (q.active_head) {
-      q.requested = true;
-      threads::workloop_request(q.wl_id, q.wl_qos);
-    }
+    q.requested = true;
+    threads::workloop_request(q.wl_id, q.wl_qos);
   }
   if (stale) {
     // XNU: with NOTE_WL_IGNORE_ESTALE a stale change is dropped silently (no activation).
@@ -2000,12 +2028,10 @@ int workloop_collect(uint64_t id, uint64_t changes, int nchanges, uint64_t list,
   q.servicing = n > 0;
   q.servicer = n > 0 ? thread : 0;
   if (q.servicing) arm_wl_watchdog();
-  if (n == 0 && !q.requested && !q.owner && !wl_lock_owner(kq)) {
+  if (n == 0 && q.active_head && !q.requested && !q.owner && !wl_lock_owner(kq)) {
     // Work that arrived while it was being served gets a new thread.
-    if (q.active_head) {
-      q.requested = true;
-      threads::workloop_request(q.wl_id, q.wl_qos);
-    }
+    q.requested = true;
+    threads::workloop_request(q.wl_id, q.wl_qos);
   }
   memcpy(reinterpret_cast<void*>(list), evs, static_cast<size_t>(n) * 72);
   memcpy(reinterpret_cast<void*>(list - 8), &id, 8);  // kqueue_id_t before the list
@@ -2541,13 +2567,17 @@ trap::Sys kevent(trap::Ctx&, int which, const uint64_t* a) {
 
 static bool workq_pending_locked(bool manager) {
   if (g_workq_kq < 0) return false;
-  for (uint16_t cur = g_kqs[g_workq_kq].active_head; cur; cur = g_knotes[cur - 1].active_next) {
+  uint16_t head = g_kqs[g_workq_kq].active_head;
+  if (!head) return false;
+  uint16_t cur = head;
+  do {
     Knote& k = g_knotes[cur - 1];
     // Match collect(): a second worker cannot produce a busy knote. Asking
     // for one here can chain empty requests until the first lookup returns.
     if (k.enabled && k.active && !k.busy && is_manager(k.kev.qos) == manager)
       return true;
-  }
+    cur = k.active_next;
+  } while (cur != head);
   return false;
 }
 
