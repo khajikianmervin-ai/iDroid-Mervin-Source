@@ -103,7 +103,13 @@ static void denied_truncate(void) {
   unlink(path);
 }
 
-static void restrictive_mapping(void) {
+static void *close_thread(void *arg) {
+  assert(!close(*(int *)arg));
+  return NULL;
+}
+
+enum scenario { FORK_FIRST, MAP_FIRST, KILLED, SIMULTANEOUS };
+static void restrictive_mapping(enum scenario what) {
   char path[] = "/tmp/pinned.XXXXXX";
   int seed = mkstemp(path);
   assert(seed >= 0 && !close(seed) && !unlink(path));
@@ -111,44 +117,50 @@ static void restrictive_mapping(void) {
   int fd = open(path, O_CREAT | O_EXCL | O_RDWR | O_EXLOCK, 0600);
   umask(mask);
   assert(fd >= 0 && write(fd, "old", 3) == 3);
-  int alias = dup(fd);
-  assert(alias >= 0);
-  char *map = mmap(NULL, getpagesize(), PROT_READ, MAP_SHARED, fd, 0);
-  assert(map != MAP_FAILED && !mprotect(map, getpagesize(), PROT_READ | PROT_WRITE));
-  *map = 'X';
-  char byte;
-  assert(pread(fd, &byte, 1, 0) == 1 && byte == 'X');
-  assert(!close(fd));
-  assert(open(path, O_RDONLY | O_SHLOCK | O_NONBLOCK) < 0 && errno == EWOULDBLOCK);
-  int gate[2];
-  assert(!pipe(gate));
-  pid_t child = fork();
-  assert(child >= 0);
+  int alias = dup(fd), gate[2], status;
+  assert(alias >= 0 && !pipe(gate));
+  char *map = NULL, byte;
+  if (what != FORK_FIRST)
+    map = mmap(NULL, getpagesize(), PROT_READ, MAP_SHARED, fd, 0);
+  pid_t child = what == SIMULTANEOUS ? -1 : fork();
+  if (what != SIMULTANEOUS) assert(child >= 0);
   if (!child) {
     close(gate[1]);
     assert(read(gate[0], &byte, 1) == 1);
-    assert(!close(alias));
+    assert(!close(fd) && !close(alias));
     _exit(0);
   }
   close(gate[0]);
-  assert(!close(alias));
-  assert(open(path, O_RDONLY | O_SHLOCK | O_NONBLOCK) < 0 && errno == EWOULDBLOCK);
-  assert(write(gate[1], "x", 1) == 1);
+  if (what == FORK_FIRST)
+    map = mmap(NULL, getpagesize(), PROT_READ, MAP_SHARED, fd, 0);
+  assert(map != MAP_FAILED && !mprotect(map, getpagesize(), PROT_READ | PROT_WRITE));
+  *map = 'X';
+  assert(pread(fd, &byte, 1, 0) == 1 && byte == 'X');
+  if (what == KILLED) {
+    assert(!kill(child, SIGKILL));
+    assert(waitpid(child, &status, 0) == child && WIFSIGNALED(status));
+  }
+  if (what == SIMULTANEOUS) {
+    pthread_t t;
+    assert(!pthread_create(&t, NULL, close_thread, &alias));
+    assert(!close(fd) && !pthread_join(t, NULL));
+  } else {
+    assert(!close(fd));
+    assert(open(path, O_RDONLY | O_SHLOCK | O_NONBLOCK) < 0 && errno == EWOULDBLOCK);
+    assert(!close(alias));
+    if (what != KILLED) {
+      assert(open(path, O_RDONLY | O_SHLOCK | O_NONBLOCK) < 0 && errno == EWOULDBLOCK);
+      assert(write(gate[1], "x", 1) == 1);
+      assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
+    }
+  }
   close(gate[1]);
-  int status;
-  assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
   int next = open(path, O_RDONLY | O_SHLOCK | O_NONBLOCK);
   assert(next >= 0 && *map == 'X');
   *map = 'Y';
   assert(pread(next, &byte, 1, 0) == 1 && byte == 'Y');
   assert(!close(next) && !munmap(map, getpagesize()));
   unlink(path);
-  puts("retained shared map after duplicate and fork: ok");
-}
-
-static void *linger_close(void *ptr) {
-  assert(!close(*(int *)ptr));
-  return NULL;
 }
 
 static void independent_close(void) {
@@ -172,7 +184,7 @@ static void independent_close(void) {
   while (write(client, data, sizeof data) > 0) {}
   assert(errno == EWOULDBLOCK);
   pthread_t thread;
-  assert(!pthread_create(&thread, NULL, linger_close, &client));
+  assert(!pthread_create(&thread, NULL, close_thread, &client));
   usleep(100000);
   struct timespec begin, end;
   clock_gettime(CLOCK_MONOTONIC, &begin);
@@ -237,7 +249,11 @@ static void full_table(int reader, char *path, int source) {
   if (!child) {
     alarm(30);
     char name[] = "/tmp/full-map.XXXXXX";
+    mode_t mask = umask(0222);
     int file = mkstemp(name), spare[6];
+    umask(mask);
+    int alias = dup(file);
+    assert(alias >= 0);
     assert(file >= 0 && write(file, "old", 3) == 3 && !flock(file, LOCK_SH));
     for (int i = 0; i < 6; ++i) assert((spare[i] = dup(source)) >= 0);
     pthread_t thread;
@@ -255,7 +271,9 @@ static void full_table(int reader, char *path, int source) {
     assert(map != MAP_FAILED && !close(file));
     close(last);  // space in the high range for the next private receiver
     for (int i = 0; i < 6; ++i) close(spare[i]);
-    int next = open(name, O_RDWR | O_EXLOCK | O_NONBLOCK);
+    assert(open(name, O_RDONLY | O_EXLOCK | O_NONBLOCK) < 0 && errno == EWOULDBLOCK);
+    assert(!close(alias));
+    int next = open(name, O_RDONLY | O_EXLOCK | O_NONBLOCK);
     assert(next >= 0 && !memcmp(map, "old", 3));
     close(next);
     unlink(name);
@@ -388,7 +406,11 @@ int main(int argc, char **argv) {
   interrupted(reader, path);
   mapped_reader();
   denied_truncate();
-  restrictive_mapping();
+  restrictive_mapping(FORK_FIRST);
+  restrictive_mapping(MAP_FIRST);
+  restrictive_mapping(KILLED);
+  restrictive_mapping(SIMULTANEOUS);
+  puts("mapping before and after fork, SIGKILL and concurrent close: ok");
   independent_close();
   full_table(reader, path, source);
   setexec_race(argv[0], path, source);

@@ -709,9 +709,9 @@ int linux_prot(uint64_t p) { return static_cast<int>(p & 7); }
 // the kernel about the actual description, including dup and fork aliases.
 enum class MappingLock { None, Held, Unknown };
 
-MappingLock mapped_flock(int fd) {
+MappingLock mapped_flock(int fd, pid_t pid = getpid()) {
   char path[64];
-  snprintf(path, sizeof path, "/proc/self/fdinfo/%d", fd);
+  snprintf(path, sizeof path, "/proc/%d/fdinfo/%d", pid, fd);
   int info = open(path, O_RDONLY | O_CLOEXEC);
   if (info < 0) return MappingLock::Unknown;
   char buf[1024];
@@ -734,66 +734,97 @@ MappingLock mapped_flock(int fd) {
   return found;
 }
 
-// A mapping that cannot be reopened (for example, a write-masked
-// creation) still owns the original flock. Only for this exceptional
-// case, keep one live descriptor per locked description and count the
-// processes holding it across fork. An mmap alone must not keep it.
-struct PinnedLock {
-  int anchor;
-  std::atomic<unsigned>* owners;
+// A denied reopen can leave a mapping pinned to a flock. Record the inode,
+// never a guest slot or a count of processes: a descriptor can predate the
+// mapping, be inherited, or disappear on SIGKILL without a close callback.
+struct PinnedFile {
+  dev_t dev;
+  ino_t ino;
+  PinnedFile* next;
 };
-std::vector<PinnedLock> pinned_locks;
+struct PinTable {
+  shm::Lock lock;
+  std::atomic<bool> active{false};
+  PinnedFile* head = nullptr;
+};
+PinTable* pins;
 
-bool same_locked_file(int fd, int other) {
-  if (fd == other) return true;
-  // Linux F_DUPFD_QUERY (6.10+). Older hosts cannot distinguish two
-  // independent shared locks, so err on the side of keeping the lock.
-  int same = fcntl(fd, 1027, other);
-  if (same >= 0) return same;
-  if (errno == EBADF) return false;
-  struct stat a, b;
-  return !fstat(fd, &a) && !fstat(other, &b) && a.st_dev == b.st_dev && a.st_ino == b.st_ino &&
-         mapped_flock(other) == MappingLock::Held;
+PinnedFile** find_pin(const struct stat& st) {
+  PinnedFile** p = &pins->head;
+  while (*p && ((*p)->dev != st.st_dev || (*p)->ino != st.st_ino)) p = &(*p)->next;
+  return p;
 }
 
 void note_pinned_lock(int fd) {
-  Hold hold(g_open_lock);
-  for (const auto& p : pinned_locks)
-    if (same_locked_file(p.anchor, fd)) return;
-  auto* count = new (shm::alloc(sizeof(std::atomic<unsigned>))) std::atomic<unsigned>(1);
-  pinned_locks.push_back({fd, count});
+  struct stat st;
+  if (fstat(fd, &st)) return;
+  shm::Hold hold(pins->lock);
+  auto** p = find_pin(st);
+  if (!*p) *p = new (shm::alloc(sizeof(PinnedFile))) PinnedFile{st.st_dev, st.st_ino, nullptr};
+  pins->active.store(true);
 }
 
-void drop_pin(PinnedLock p) {
-  if (p.owners->fetch_sub(1) != 1) return;
-  flock(p.anchor, LOCK_UN);
-  shm::free(p.owners);
+bool same_locked_file(int fd, int other, const struct stat& st) {
+  if (fd == other) return true;
+  // Linux F_DUPFD_QUERY (6.10+). On older kernels an unavailable
+  // fdinfo (including EMFILE) is not evidence that an alias is gone.
+  int same = fcntl(fd, 1027, other);
+  if (same >= 0) return same;
+  if (errno == EBADF) return false;
+  struct stat b;
+  return !fstat(other, &b) && st.st_dev == b.st_dev && st.st_ino == b.st_ino &&
+         mapped_flock(other) != MappingLock::None;
 }
 
-// Look up live duplicates instead of remembering guest slot numbers
-// across dup, F_DUPFD, SCM_RIGHTS and close. Called with g_open_lock held.
-int other_alias(int fd) {
-  DIR* dir = opendir("/proc/self/fd");
+// Only on close of an exceptionally mapped inode. An inaccessible table
+// may still contain an alias. Check the caller first for cheap local dups.
+bool other_alias(int fd, const struct stat& st, pid_t pid) {
+  bool local = pid == getpid();
+  char path[96];
+  snprintf(path, sizeof path, "/proc/%d/fd", pid);
+  DIR* dir = opendir(path);
   if (!dir) {
-    // The last descriptor may be closed with a full table. Never leave a
-    // stale anchor that could unlock a later occupant of the slot.
+    if (!local) return errno != ENOENT && errno != ESRCH;
     rlimit limit{};
-    if (getrlimit(RLIMIT_NOFILE, &limit)) return -1;
-    for (int i = 0; static_cast<rlim_t>(i) < limit.rlim_cur; ++i)
-      if (i != fd && same_locked_file(fd, i)) return i;
-    return -1;
+    if (getrlimit(RLIMIT_NOFILE, &limit)) return true;
+    for (rlim_t i = 0; i < limit.rlim_cur; ++i)
+      if (i != static_cast<rlim_t>(fd) && same_locked_file(fd, static_cast<int>(i), st)) return true;
+    return false;
   }
-  int alias = -1;
-  while (dirent* e = readdir(dir)) {
-    if (e->d_name[0] == '.') continue;
-    int other = atoi(e->d_name);
-    if (other != fd && other != dirfd(dir) && same_locked_file(fd, other)) {
-      alias = other;
+  bool found = false;
+  for (;;) {
+    errno = 0;
+    dirent* e = readdir(dir);
+    if (!e) {
+      found = errno && errno != ENOENT && errno != ESRCH;
       break;
     }
+    if (e->d_name[0] == '.') continue;
+    int other = atoi(e->d_name);
+    if (local) {
+      if (other == fd || other == dirfd(dir)) continue;
+      found = same_locked_file(fd, other, st);
+    } else {
+      struct stat b;
+      if (fstatat(dirfd(dir), e->d_name, &b, 0)) {
+        found = errno != ENOENT && errno != ESRCH;
+      } else if (b.st_dev == st.st_dev && b.st_ino == st.st_ino) {
+        found = mapped_flock(other, pid) != MappingLock::None;
+      }
+    }
+    if (found) break;
   }
   closedir(dir);
-  return alias;
+  return found;
+}
+
+bool last_locked_fd(int fd, const struct stat& st) {
+  if (other_alias(fd, st, getpid())) return false;
+  int32_t pids[proc::kMaxProcs];
+  int n = proc::host_pids(pids, proc::kMaxProcs);
+  for (int i = 0; i < n; ++i)
+    if (pids[i] != getpid() && other_alias(fd, st, pids[i])) return false;
+  return true;
 }
 
 // The caller holds the slot stripe. A live destination cannot be
@@ -811,17 +842,22 @@ int change_fd(int fd, int from, F change) {
       }
     }
     if (fcntl(fd, F_GETFD) < 0) return change();
-    for (auto it = pinned_locks.begin(); it != pinned_locks.end(); ++it) {
-      if (it->anchor != fd) continue;
-      if (from >= 0 && (fcntl(from, F_GETFD) < 0 || same_locked_file(fd, from))) return change();
-      int alias = other_alias(fd);
-      if (alias >= 0) {
-        it->anchor = alias;
-      } else {
-        drop_pin(*it);
-        pinned_locks.erase(it);
+    struct stat st;
+    if (pins->active.load() && !fstat(fd, &st) && S_ISREG(st.st_mode)) {
+      shm::Hold shared(pins->lock);
+      auto** p = find_pin(st);
+      if (*p) {
+        if ((from < 0 || (fcntl(from, F_GETFD) >= 0 && !same_locked_file(fd, from, st))) &&
+            last_locked_fd(fd, st) && !flock(fd, LOCK_UN)) {
+          auto* old = *p;
+          *p = old->next;
+          shm::free(old);
+          pins->active.store(pins->head != nullptr);
+        }
+        // Keep both guards until this slot is actually gone. Two alias
+        // closes cannot count each other and both leave the lock alive.
+        return change();
       }
-      return change();
     }
   }
   return change();
@@ -1720,20 +1756,9 @@ void end_open_exec() {
   Hold hold(g_open_lock);
   g_execing = false;
 }
-void close_pinned_locks() {
-  Hold hold(g_open_lock);
-  for (auto p : pinned_locks) drop_pin(p);
-  pinned_locks.clear();
-}
-
-void open_before_fork() {
-  g_open_lock.lock();
-  for (auto p : pinned_locks) p.owners->fetch_add(1);
-}
-void open_after_fork(int child) {
-  if (child < 0) {
-    for (auto p : pinned_locks) p.owners->fetch_sub(1);
-  } else if (child == 0) {
+void open_before_fork() { g_open_lock.lock(); }
+void open_after_fork(bool child) {
+  if (child) {
     for (int fd : g_pending_opens) close(fd);
     g_pending_opens.clear();
     g_opening = 0;
@@ -1758,7 +1783,10 @@ bool synthetic_device(const char* host_path) {
 
 bool is_anonymous_pipe(int fd) { return anonymous_pipe(fd); }
 
-void init_status_lock() { g_status_lock = new (shm::alloc(sizeof(shm::Lock))) shm::Lock(); }
+void init_status_lock() {
+  g_status_lock = new (shm::alloc(sizeof(shm::Lock))) shm::Lock();
+  pins = new (shm::alloc(sizeof(PinTable))) PinTable();
+}
 
 void reset_sync_after_fork() {
   bsd_aio::reset();

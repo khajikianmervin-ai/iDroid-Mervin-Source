@@ -82,8 +82,7 @@ bool is_open_receiver(int fd);
 bool begin_open_exec();
 void end_open_exec();
 void open_before_fork();
-void open_after_fork(int child);
-void close_pinned_locks();
+void open_after_fork(bool child);
 
 // Serialize close and replacement against file range operations.
 void reset_fd_slots_after_fork();
