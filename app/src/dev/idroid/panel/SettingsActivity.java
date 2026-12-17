@@ -1626,6 +1626,102 @@ public final class SettingsActivity extends Activity {
         row(g, getString(R.string.exit_title), getString(R.string.exit_detail), v -> ExitReport.preview(this));
         if (Device.current(this).ios())
             row(g, getString(R.string.crashes_title), getString(R.string.crashes_detail), v -> showCrashes());
+        ui.row(g, getString(R.string.guest_options_title), guestOptionsDetail(),
+                R.string.guest_options_help, v -> editGuestOptions());
+        ui.footer(g, getString(R.string.guest_options_note));
+    }
+
+    /**
+     * How many options the file holds (files/ikernel.args), which the guest's home names. A file
+     * whose lines are none of them options is not the guest's own defaults — the lines still reach
+     * ikernel as they are — so it says what the file holds instead of saying *None*.
+     */
+    private String guestOptionsDetail() {
+        java.util.List<String> args = Kernel.lines(new java.io.File(Kernel.home(this), "ikernel.args"));
+        int options = GuestOptions.options(args);
+        if (options == 0 && !args.isEmpty())
+            return getString(R.string.guest_options_not_options, args.size());
+        return options == 0 ? getString(R.string.guest_options_none)
+                            : getString(R.string.guest_options_arguments, options);
+    }
+
+    /**
+     * Types the guest's arguments (files/ikernel.args), one per line as Kernel.lines reads them,
+     * showing what the file holds while it is typed rather than what the guest receives: the app
+     * adds its own options, drops the ones meant for another device (BootStats.java:57-70) and
+     * gives none at all in safe mode. A mistyped option can then only be cleared again.
+     */
+    private void editGuestOptions() {
+        java.io.File file = new java.io.File(Kernel.home(this), "ikernel.args");
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(24), dp(8), dp(24), dp(4));
+        label(content, getString(R.string.guest_options_detail), 14, GREY);
+        EditText edit = new EditText(this);
+        edit.setMaxLines(8);
+        edit.setTextSize(13);
+        edit.setSaveEnabled(false);
+        edit.setTypeface(Typeface.MONOSPACE);
+        edit.setTextColor(WHITE);
+        edit.setHintTextColor(GREY);
+        edit.setBackgroundResource(R.drawable.dialog_input_bg);
+        edit.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        edit.setText(GuestOptions.text(Kernel.lines(file)));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(12);
+        content.addView(edit, lp);
+        label(content, getString(R.string.guest_options_preview_label), 12, GREY);
+        TextView preview = ui.code(content, "");
+        guestOptionsPreview(preview, edit.getText().toString());  // what is already saved, on reopening
+        edit.addTextChangedListener(new android.text.TextWatcher() {
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) { }
+            public void onTextChanged(CharSequence s, int start, int before, int count) { }
+            public void afterTextChanged(android.text.Editable s) {
+                guestOptionsPreview(preview, s.toString());
+            }
+        });
+        ui.paragraph(content, getString(R.string.guest_options_example));
+        ui.paragraph(content, getString(R.string.guest_options_flags));
+        ui.code(content, GuestOptions.OPTIONS);
+        ui.paragraph(content, getString(R.string.guest_options_warning));
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(content);
+
+        Dialogs.Modal dialog = Dialogs.builder(this)
+                .setTitle(R.string.guest_options_title)
+                .setView(scroll)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setNeutralButton(R.string.guest_options_clear, null)
+                .setPositiveButton(R.string.guest_options_save, null)
+                .create();
+        dialog.setOnShowListener(d -> {
+            dialog.getButton(android.content.DialogInterface.BUTTON_NEUTRAL).setOnClickListener(v -> {
+                edit.setText("");
+                edit.setError(null);
+            });
+            dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE).setOnClickListener(v -> {
+                try {
+                    GuestOptions.save(file, edit.getText().toString());
+                } catch (IOException | RuntimeException e) {
+                    android.widget.Toast.makeText(this,
+                            getString(R.string.guest_options_failed, String.valueOf(e.getMessage())),
+                            android.widget.Toast.LENGTH_LONG).show();
+                    return;
+                }
+                dialog.dismiss();
+                render();
+            });
+        });
+        dialog.show();
+    }
+
+    /** The arguments the field's text holds, shown under it while it is typed. */
+    private void guestOptionsPreview(TextView preview, String text) {
+        java.util.List<String> options = GuestOptions.arguments(text);
+        preview.setText(options.isEmpty() ? getString(R.string.guest_options_preview_empty)
+                                          : GuestOptions.text(options));
     }
 
     private void chooseLanguage() {
