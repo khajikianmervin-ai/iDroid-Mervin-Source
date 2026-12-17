@@ -55,6 +55,7 @@ EXPECTED_HOST_ORDER = [
     "panelreadtest",
     "regiontest",
     "akstest",
+    "acmtest",
     "commpagetest",
     "aiotest",
     "shareabletest",
@@ -67,6 +68,8 @@ EXPECTED_HOST_ORDER = [
     "displayrefreshtest",
     "displaygatetest",
     "clipboardrestoretest",
+    "coalitionpolicytest",
+    "systemeventtest",
     "workqtest",
     "locktest",
 ]

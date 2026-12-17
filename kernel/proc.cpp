@@ -1958,6 +1958,36 @@ bool coalition_of_pid(int32_t pid, uint64_t (&ids)[2]) {
   return true;
 }
 
+// The type a coalition id carries here: kCoalitionResource or kCoalitionJetsam, -1 when no live
+// process is in it.
+int coalition_type_of(uint64_t cid) {
+  if (!cid) return -1;
+  shm::Hold h(g->lock);
+  int type = -1;
+  for (const auto& p : g->procs) {
+    if (!p.used || p.exited || p.host_pid <= 0) continue;
+    if (p.coalition_id[0] && p.coalition_id[0] == cid) type = kCoalitionResource;
+    if (p.coalition_id[1] && p.coalition_id[1] == cid) return kCoalitionJetsam;
+  }
+  return type;
+}
+
+// coalition_policy_set(cid, flavor, value): set a jetsam coalition's Darwin-background policy,
+// which XNU applies to its tasks. Nothing here throttles tasks by coalition, so the policy is
+// only recorded as asked; the answer is the errno a system without the feature gives: ESRCH where
+// no process is in the coalition, ENOTSUP where it is a resource coalition, and EINVAL where the
+// flavor or the value is not one of the two the call knows.
+int coalition_policy_set(uint64_t cid, uint32_t flavor, uint32_t value) {
+  int type = coalition_type_of(cid);
+  if (type < 0) return ESRCH;
+  if (type != kCoalitionJetsam) return ENOTSUP;
+  if (flavor != kCoalitionPolicySuppress) return EINVAL;
+  if (value > kCoalitionPolicySuppressDarwinBg) return EINVAL;
+  ILOG(kLoad, "coalition policy %u for coalition %llu from pid %d", value,
+       static_cast<unsigned long long>(cid), self().pid);
+  return 0;
+}
+
 int list_coalitions(int type, bool own_only, uint32_t euid, CoalitionEntry* out, int max_out) {
   shm::Hold h(g->lock);
   CoalitionEntry found[kMaxProcs * 2];
