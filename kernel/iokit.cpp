@@ -3179,6 +3179,13 @@ bool ext_pixels_of(const Value& d, const char* key, uint32_t* out) {
   return true;
 }
 
+bool extended_pixels(const Value& d, iosurface::Plane& plane) {
+  return ext_pixels_of(d, "IOSurfacePlaneExtendedPixelsOnLeft", &plane.ext_left) &&
+         ext_pixels_of(d, "IOSurfacePlaneExtendedPixelsOnRight", &plane.ext_right) &&
+         ext_pixels_of(d, "IOSurfacePlaneExtendedPixelsOnTop", &plane.ext_top) &&
+         ext_pixels_of(d, "IOSurfacePlaneExtendedPixelsOnBottom", &plane.ext_bottom);
+}
+
 bool surface_props(const std::string& ser, iosurface::Props* p) {
   Value d;
   if (!parse_matching(ser, &d) || d.t != Value::kDict) return false;
@@ -3212,14 +3219,10 @@ bool surface_props(const std::string& ser, iosurface::Props* p) {
       o.bytes_per_element = static_cast<uint16_t>(num_of(pl, "IOSurfacePlaneBytesPerElement"));
       o.element_width = static_cast<uint8_t>(num_of(pl, "IOSurfacePlaneElementWidth"));
       o.element_height = static_cast<uint8_t>(num_of(pl, "IOSurfacePlaneElementHeight"));
-      if (!ext_pixels_of(pl, "IOSurfacePlaneExtendedPixelsOnLeft", &o.ext_left) ||
-          !ext_pixels_of(pl, "IOSurfacePlaneExtendedPixelsOnRight", &o.ext_right) ||
-          !ext_pixels_of(pl, "IOSurfacePlaneExtendedPixelsOnTop", &o.ext_top) ||
-          !ext_pixels_of(pl, "IOSurfacePlaneExtendedPixelsOnBottom", &o.ext_bottom))
-        return false;
+      if (!extended_pixels(pl, o)) return false;
     }
   }
-  return true;
+  return p->plane_count || extended_pixels(d, p->planes[0]);
 }
 
 }  // namespace

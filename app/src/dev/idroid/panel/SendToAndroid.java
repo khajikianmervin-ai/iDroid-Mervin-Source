@@ -332,12 +332,20 @@ final class SendToAndroid {
             }
             ContentValues done = new ContentValues();
             done.put(MediaStore.MediaColumns.IS_PENDING, 0);
-            cr.update(item, done, null, null);
+            // Only a published copy lets sendFolder remove its source or Safari advance its mark.
+            if (cr.update(item, done, null, null) != 1) throw new IOException("download not published");
             Log.i(TAG, "send to Android: " + f.getName());
             return item;
         } catch (IOException | RuntimeException e) {
             Log.w(TAG, "send to Android: cannot copy " + f, e);
-            if (item != null) cr.delete(item, null, null);
+            // The provider may have published the item before reporting a failure.
+            if (item != null) {
+                try {
+                    cr.delete(item, MediaStore.MediaColumns.IS_PENDING + " = 1", null);
+                } catch (RuntimeException cleanup) {
+                    Log.w(TAG, "send to Android: cannot discard pending download", cleanup);
+                }
+            }
             return null;
         }
     }

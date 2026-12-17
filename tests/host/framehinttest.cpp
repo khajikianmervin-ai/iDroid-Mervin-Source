@@ -201,8 +201,45 @@ void test_thread_cap() {
   for (int32_t tid = 146; tid <= 150; ++tid) fake.threads.push_back(tid);
   second(hint);
   second(hint);
-  check(fake.sets == 1 && fake.set_to[0].size() == 32,
-        "a grown set is still capped at 32 through setThreads");
+  check(fake.sets == 0, "new background workers outside the cap do not renew the session");
+  fake.window.push_back(150);
+  fake.threads.push_back(151);
+  second(hint);
+  second(hint);
+  check(fake.sets == 1 && fake.set_to[0].size() == 32 && fake.set_to[0][1] == 150,
+        "a new window thread enters the capped session");
+}
+
+void test_placement_snapshot() {
+  Fake fake;
+  g = &fake;
+  fake.self = 10;
+  fake.threads = {10, 11};
+  FrameHint hint(seam_say, test_seams(), &fake);
+  auto frame = [&] { hint.report(4000000, 8000000, true, true); };
+  frame();
+  fake.now += 1000000000;
+  hint.offer_threads({{12, "worker"}, {10, "reporter"}});
+  fake.now += 1100000000;
+  frame();
+  check(fake.scans == 1 && fake.sets == 0 && fake.reports.size() == 2,
+        "resume reports immediately without a stale snapshot or a second scan");
+  std::vector<FrameHint::Thread> workers;
+  for (int tid = 50; tid >= 10; --tid)
+    workers.push_back({tid, tid == 49 ? "reims-vgpu.wind" : "host"});
+  hint.offer_threads(workers);
+  frame();
+  check(fake.scans == 1 && fake.sets == 1 && fake.set_to[0].size() == 32 &&
+        fake.set_to[0][0] == 10 && fake.set_to[0][1] == 49 && fake.set_to[0][2] == 11,
+        "a placement snapshot supplies the names and sorted IDs while keeping the reporter first");
+  hint.offer_threads({{10, "reporter"}});
+  frame();
+  check(fake.sets == 1, "a new scan does not shorten the two second refresh interval");
+  fake.now += 2000000000;
+  hint.offer_threads({{10, "reporter"}, {70, "rvg-compile-1"}});
+  frame();
+  check(fake.scans == 1 && fake.sets == 2 && fake.set_to.back() == std::vector<int32_t>{10},
+        "a fresh snapshot retires workers without re-reading proc");
 }
 
 void test_refused_then_smaller() {
@@ -377,6 +414,39 @@ void test_vgpu_threads_above_host_and_workers() {
   check(fake.made.size() == 2 &&
             fake.made[1] == std::vector<int32_t>({950, 915, 911, 912, 801, 802}),
         "kVgpu threads sit below kFrame and ahead of host and background library threads");
+}
+
+void test_sparse_resume() {
+  Fake fake;
+  g = &fake;
+  fake.threads = {101, 102};
+  FrameHint hint(seam_say, test_seams(), &fake);
+  auto frame = [&](int gap_ms, int work_ms = 3) {
+    fake.now += gap_ms * 1000000LL;
+    hint.report(work_ms * 1000000LL, 8000000);
+  };
+  frame(0);
+  for (int gap : {82, 115, 99, 99, 82}) frame(gap);
+  check(fake.workload_increases.empty() && fake.reports.back() == 3000000,
+        "idle Home Screen updates keep their measured duration");
+  frame(33);
+  check(fake.workload_increases.size() == 1 && fake.reports.back() == 12000000,
+        "the first animation frame after sparse updates gets the resume hint");
+  frame(16);
+  frame(8);
+  check(fake.workload_increases.size() == 1 && fake.reports.back() == 3000000,
+        "ongoing animation does not repeat the hint");
+  for (int i = 0; i < 4; ++i) frame(90, 80);
+  frame(16);
+  check(fake.workload_increases.size() == 1, "expensive frames do not count as idle time");
+  frame(100);
+  frame(100);
+  frame(16);
+  check(fake.workload_increases.size() == 1, "a short slowdown does not count as idle");
+  for (int i = 0; i < 4; ++i) frame(100);
+  frame(300);
+  frame(16);
+  check(fake.workload_increases.size() == 2, "a full idle gap consumes the sparse run");
 }
 
 void test_workload_increase_on_idle_resume() {
@@ -569,6 +639,7 @@ int main() {
   test_frame_policy();
   test_timeout_samples();
   test_thread_cap();
+  test_placement_snapshot();
   test_cap_after_refusal();
   test_refused_then_smaller();
   test_no_retry_while_threads_stand();
@@ -579,6 +650,7 @@ int main() {
   test_recreate_without_set_threads();
   test_frame_threads_prioritized();
   test_workload_increase_on_idle_resume();
+  test_sparse_resume();
   test_vgpu_threads_above_host_and_workers();
   test_decoder_name();
   test_library_threads_excluded_at_all_counts();

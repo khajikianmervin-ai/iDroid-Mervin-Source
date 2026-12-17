@@ -1970,6 +1970,20 @@ int main() {
            (p1.ext_left == 0 && p1.ext_right == 0 && p1.ext_top == 0 && p1.ext_bottom == 1 && !p1.has_offset) ? 1 : 0,
            1);
 
+    Val flat = Val::dictOf({
+        {"IOSurfaceWidth", Val(124)}, {"IOSurfaceHeight", Val(156)},
+        {"IOSurfaceBytesPerElement", Val(1)}, {"IOSurfaceBytesPerRow", Val(160)},
+        {"IOSurfaceOffset", Val(162)}, {"IOSurfaceAllocSize", Val(25600)},
+        {"IOSurfacePlaneExtendedPixelsOnLeft", Val(2)},
+        {"IOSurfacePlaneExtendedPixelsOnRight", Val(34)},
+        {"IOSurfacePlaneExtendedPixelsOnTop", Val(1)},
+        {"IOSurfacePlaneExtendedPixelsOnBottom", Val(3)},
+    });
+    expect("IOSurface create accepts non-planar extended pixels", sendCreate(flat), 0);
+    expect("surface_props keeps top-level edges without adding a plane",
+           iosurface::g_last_surface_props.plane_count == 0 && p0.ext_left == 2 && p0.ext_right == 34 &&
+               p0.ext_top == 1 && p0.ext_bottom == 3, 1);
+
     // Explicit IOSurfacePlaneOffset = 0 must set has_offset = true so layout() can distinguish it
     // from an omitted offset (and reject offset = 0 when ext_top > 0).
     Val zero_off = Val::dictOf({
@@ -2109,6 +2123,7 @@ int main() {
             })},
         });
         if (sendCreate(bad) != kIOReturnBadArgument) all_bad_rejected = false;
+        if (sendCreate(Val::dictOf({{k, bv}})) != kIOReturnBadArgument) all_bad_rejected = false;
       }
     }
     expect("surface_props rejects negative/out-of-range extended pixel counts",

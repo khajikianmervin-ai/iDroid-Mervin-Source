@@ -50,6 +50,7 @@ type codePatch struct {
 	padCPU      bool   // CPU overlay target verified on the pad as well as the phone
 	cpuSubcache string // when set, validate here and apply privately on the CPU only
 	cpuApp      bool   // gate on the app's Metal device, not the window server's
+	always      bool   // apply privately on iOS with or without a GPU (alwaysFile), with cpuSubcache
 	phone       bool   // only on the known phone cache, plus the known pad if alsoPad
 	alsoPad     bool   // the same target verified in padCacheUUID
 	addr        uint64
@@ -159,10 +160,28 @@ var codePatches = []codePatch{
 	{addr: 0x1B409055C, cpuSubcache: ".13", sum: "bcd421e838a0c4da10dfe6fbc5722e0402ce81a3eac35dee0ded37210d008096",
 		words: []uint32{branch(0x1B409055C, 0x1B40E8F5C)}},
 	// PRSCodableImage: use UTTypePNG instead of UTTypeHEIC for a new bitmap.
-	// HEVC encoding fails with -12782, leaving Settings with no image to decode.
+	// HEVC encoding fails with -12782, leaving Settings with no image to decode: "Unable to
+	// Save Wallpaper" from a photo, GPU or not. Same target in the iPad's cache.
 	// adrp/add x8, UTTypePNG (0x1E0BDCCE0), before the existing load.
-	{addr: 0x1C60B3DC0, cpuSubcache: ".17", sum: "4eef8fc7e52ca4aff89ea1862559cc88a4908aee046a2c448b11deb7391ecec6",
+	{addr: 0x1C60B3DC0, cpuSubcache: ".17", always: true, padCPU: true, sum: "4eef8fc7e52ca4aff89ea1862559cc88a4908aee046a2c448b11deb7391ecec6",
 		words: []uint32{0xB00D5948, 0x91338108}},
+	// +[PFParallaxAssetResource saveImage:toURL:error:] (PhotosFormats): a poster made from a photo
+	// archives its proxy image as HEIC, and HEVC encoding fails with -12782 here: "Unable to Save
+	// Wallpaper". The function takes the HEIC type identifier from the framework's table of
+	// constants and then uses it; the two words write the page and the offset of UTTypePNG
+	// (0x1E0BDCCE0) into the same register in its place. The reader,
+	// +newImageWithContentsOfURL:error:, makes its image source without a type. Same bytes in
+	// the iPad's cache.
+	{addr: 0x1B41A920C, cpuSubcache: ".13", always: true, padCPU: true, sum: "39e9f2c633039210f1a9ed75fe9b8232433a482b26be3fbf11b42dedd3c7b2a8",
+		words: []uint32{0xF0165188, 0x91338108}},
+	// PFFigEncodeCVPixelBufferToData and ...ToURL (PhotosFormats): the layer stack's matte and
+	// background are encoded as HEIF with the 'hvc1' codec, which fails here (-12782, "Failed to
+	// write layer stack"). Take the 'jpeg' codec constant (0x1E5AEA7A0, the one
+	// PFFigJPEGDataFromImage uses) in place of 'hvc1' (0x1E5AEA800): add x8, x8, #0x7a0.
+	{addr: 0x1B41B2820, cpuSubcache: ".13", always: true, padCPU: true, sum: "1239d82441fbff8dac609ced4f401f6f5aba694f4442a062fb46c0ca8a689db0",
+		words: []uint32{0x911E8108}},
+	{addr: 0x1B41B2640, cpuSubcache: ".13", always: true, padCPU: true, sum: "1239d82441fbff8dac609ced4f401f6f5aba694f4442a062fb46c0ca8a689db0",
+		words: []uint32{0x911E8108}},
 	// WeatherUI: WeatherConditionBackgroundModel.canShowAnimatedBackground
 	// takes its disabled path. Weather keeps the gradient instead of submitting
 	// a VFXLoadRequest. Removal requests still reach executeRequests: after
@@ -878,6 +897,10 @@ const padCacheUUID = "a9b5c49dec3a39079f126fb734da05a1"
 const cpuFile = "idroid-cpu"
 const cpuAppsFile = "idroid-cpu-apps"
 
+// For what a system needs with a GPU as well: the patches ikernel makes in each process's own
+// copy of the cache on iOS, whatever draws the window server (kernel/loader.cpp).
+const alwaysFile = "idroid-always"
+
 // Also runs on an existing install from fwprep job. Only read the
 // subcaches the overlay uses, and never rebase or modify them.
 func saveCPUOverlay(dir string) error {
@@ -897,9 +920,21 @@ func saveCPUOverlay(dir string) error {
 		return nil
 	}
 	if id == phoneCacheUUID {
-		return errors.Join(saveCPUFile(main, dir, id, cpuFile), saveCPUFile(main, dir, id, cpuAppsFile))
+		return errors.Join(saveCPUFile(main, dir, id, cpuFile), saveCPUFile(main, dir, id, cpuAppsFile),
+			saveCPUFile(main, dir, id, alwaysFile))
 	}
-	return saveCPUFile(main, dir, id, cpuFile)
+	return errors.Join(saveCPUFile(main, dir, id, cpuFile), saveCPUFile(main, dir, id, alwaysFile))
+}
+
+// The file a patch with cpuSubcache goes to.
+func overlayFile(p codePatch) string {
+	switch {
+	case p.always:
+		return alwaysFile
+	case p.cpuApp:
+		return cpuAppsFile
+	}
+	return cpuFile
 }
 
 func saveCPUFile(main, dir, id, name string) error {
@@ -907,7 +942,7 @@ func saveCPUFile(main, dir, id, name string) error {
 	var out strings.Builder
 	fmt.Fprintf(&out, "uuid %s\n", id)
 	for _, p := range codePatches {
-		if p.cpuSubcache == "" || (id == padCacheUUID && !p.padCPU) || p.cpuApp != (name == cpuAppsFile) {
+		if p.cpuSubcache == "" || (id == padCacheUUID && !p.padCPU) || overlayFile(p) != name {
 			continue
 		}
 		if err := checkCPUCode(main+p.cpuSubcache, p); err != nil {

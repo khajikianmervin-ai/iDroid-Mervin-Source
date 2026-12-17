@@ -1166,6 +1166,8 @@ public final class SettingsActivity extends Activity {
     private void macDesktop() {
         title.setText(R.string.mac_desktop_title);
         MacDesktop.Config cfg = MacDesktopPrefs.load(this);
+        java.util.Set<MacDesktop.VideoCodec> availableCodecs = cfg.mode.usesScrcpy()
+                ? MacDesktopPrefs.availableVideoCodecs() : java.util.Collections.emptySet();
         int[] dm = currentTargetDisplayMetrics();
         Display ext = MacExternalDisplay.pickDisplay(this);
         lastMacDisplayDesc = describeDisplay(ext);
@@ -1269,7 +1271,7 @@ public final class SettingsActivity extends Activity {
         launchCard.addView(launchBody);
 
         if (cfg.mode.usesScrcpy()) {
-            String cmd = MacDesktop.buildCommand(cfg, dm[0], dm[1], dm[2], Build.VERSION.SDK_INT);
+            String cmd = MacDesktop.buildCommand(cfg, dm[0], dm[1], dm[2], Build.VERSION.SDK_INT, availableCodecs);
             codeBlockWithOs(launchBody, getString(R.string.mac_desktop_launch_cmd_label),
                     cfg.hostOs, cmd, cfg);
             TextView tip = ui.label(launchBody,
@@ -1304,6 +1306,21 @@ public final class SettingsActivity extends Activity {
                 presetDetail(cfg, dm[0], dm[1], dm[2]), v -> chooseDesktopPreset(cfg));
         row(opts, getString(R.string.mac_desktop_mode),
                 modeLabel(cfg.mode), v -> chooseDesktopMode(cfg));
+        if (cfg.mode.usesScrcpy()) {
+            row(opts, getString(R.string.mac_desktop_video_codec),
+                    videoCodecLabel(cfg.videoCodec, availableCodecs),
+                    v -> chooseDesktopVideoCodec(cfg, availableCodecs));
+            row(opts, getString(R.string.mac_desktop_video_bitrate),
+                    videoBitRateLabel(cfg.videoBitRate), v -> chooseDesktopVideoBitRate(cfg));
+            ui.switchRow(opts, getString(R.string.mac_desktop_full_range_color),
+                    getString(cfg.fullRangeColor ? R.string.mac_desktop_full_range_color_on
+                            : R.string.mac_desktop_full_range_color_off),
+                    cfg.fullRangeColor, (button, checked) -> {
+                        cfg.fullRangeColor = checked;
+                        MacDesktopPrefs.save(this, cfg);
+                        button.post(this::render);
+                    });
+        }
         boolean swapAltCmd = MacDesktopPrefs.swapAltCmd(this);
         ui.switchRow(opts, getString(R.string.mac_desktop_swap_alt_cmd),
                 getString(swapAltCmd ? R.string.mac_desktop_swap_alt_cmd_on : R.string.mac_desktop_swap_alt_cmd_off),
@@ -1498,6 +1515,48 @@ public final class SettingsActivity extends Activity {
         }
     }
 
+    private String videoCodecLabel(MacDesktop.VideoCodec codec, java.util.Set<MacDesktop.VideoCodec> availableCodecs) {
+        MacDesktop.VideoCodec c = MacDesktop.VideoCodec.resolve(codec, availableCodecs);
+        switch (c) {
+            case H265: return getString(R.string.mac_desktop_video_codec_h265);
+            case H264: return getString(R.string.mac_desktop_video_codec_h264);
+            case AV1: return getString(R.string.mac_desktop_video_codec_av1);
+            default: return c.name();
+        }
+    }
+
+    private String videoCodecDetail(MacDesktop.VideoCodec codec, java.util.Set<MacDesktop.VideoCodec> availableCodecs) {
+        MacDesktop.VideoCodec c = MacDesktop.VideoCodec.resolve(codec, availableCodecs);
+        switch (c) {
+            case H265: return getString(R.string.mac_desktop_video_codec_h265_desc);
+            case H264: return getString(R.string.mac_desktop_video_codec_h264_desc);
+            case AV1: return getString(R.string.mac_desktop_video_codec_av1_desc);
+            default: return "";
+        }
+    }
+
+    private String videoBitRateLabel(MacDesktop.VideoBitRate bitRate) {
+        MacDesktop.VideoBitRate r = bitRate != null ? bitRate : MacDesktop.VideoBitRate.defaultBitRate();
+        switch (r) {
+            case M24: return getString(R.string.mac_desktop_video_bitrate_24);
+            case M40: return getString(R.string.mac_desktop_video_bitrate_40);
+            case M60: return getString(R.string.mac_desktop_video_bitrate_60);
+            case M80: return getString(R.string.mac_desktop_video_bitrate_80);
+            default: return r.flagValue;
+        }
+    }
+
+    private String videoBitRateDetail(MacDesktop.VideoBitRate bitRate) {
+        MacDesktop.VideoBitRate r = bitRate != null ? bitRate : MacDesktop.VideoBitRate.defaultBitRate();
+        switch (r) {
+            case M24: return getString(R.string.mac_desktop_video_bitrate_24_desc);
+            case M40: return getString(R.string.mac_desktop_video_bitrate_40_desc);
+            case M60: return getString(R.string.mac_desktop_video_bitrate_60_desc);
+            case M80: return getString(R.string.mac_desktop_video_bitrate_80_desc);
+            default: return "";
+        }
+    }
+
     private void chooseDesktopPreset(MacDesktop.Config cfg) {
         MacDesktop.Preset[] presets = MacDesktop.Preset.values();
         String[] labels = new String[presets.length];
@@ -1589,6 +1648,38 @@ public final class SettingsActivity extends Activity {
         }
         ui.choose(getString(R.string.mac_desktop_mode), labels, checked, which -> {
             cfg.mode = modes[which];
+            MacDesktopPrefs.save(this, cfg);
+            render();
+        });
+    }
+
+    private void chooseDesktopVideoCodec(MacDesktop.Config cfg, java.util.Set<MacDesktop.VideoCodec> availableCodecs) {
+        MacDesktop.VideoCodec[] codecs = MacDesktop.VideoCodec.supportedCodecs(availableCodecs);
+        MacDesktop.VideoCodec current = MacDesktop.VideoCodec.resolve(cfg.videoCodec, availableCodecs);
+        String[] labels = new String[codecs.length];
+        int checked = 0;
+        for (int i = 0; i < codecs.length; i++) {
+            if (codecs[i] == current) checked = i;
+            labels[i] = videoCodecLabel(codecs[i], availableCodecs) + " — "
+                    + videoCodecDetail(codecs[i], availableCodecs);
+        }
+        ui.choose(getString(R.string.mac_desktop_video_codec), labels, checked, which -> {
+            cfg.videoCodec = codecs[which];
+            MacDesktopPrefs.save(this, cfg);
+            render();
+        });
+    }
+
+    private void chooseDesktopVideoBitRate(MacDesktop.Config cfg) {
+        MacDesktop.VideoBitRate[] rates = MacDesktop.VideoBitRate.values();
+        String[] labels = new String[rates.length];
+        int checked = 0;
+        for (int i = 0; i < rates.length; i++) {
+            if (rates[i] == cfg.videoBitRate) checked = i;
+            labels[i] = videoBitRateLabel(rates[i]) + " — " + videoBitRateDetail(rates[i]);
+        }
+        ui.choose(getString(R.string.mac_desktop_video_bitrate), labels, checked, which -> {
+            cfg.videoBitRate = rates[which];
             MacDesktopPrefs.save(this, cfg);
             render();
         });

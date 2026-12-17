@@ -489,6 +489,26 @@ int main() {
     check(task_threads(mig::Kobj::kThread, 0, &c2, names, &dtype, &ddisp, &r2v) && r2v == kKernInvalidArgument,
           "task_threads on a non-task port is KERN_INVALID_ARGUMENT");
 
+    // live_threads keeps a key a thread already has and only derives one for a thread without.
+    {
+      const uint64_t kKept = (1ull << 32) | 0x7777, kDerived = (1ull << 32) | PeerState::kPort;
+      uint64_t self_saved = __atomic_load_n(&self->thread_port_key, __ATOMIC_ACQUIRE);
+      __atomic_store_n(&self->thread_port_key, kKept, __ATOMIC_RELEASE);
+      __atomic_store_n(&pth->thread_port_key, 0, __ATOMIC_RELEASE);
+      LiveThread lt[8];
+      uint32_t ln = live_threads(lt, 8);
+      uint64_t self_key = 0, peer_key = 0;
+      for (uint32_t i = 0; i < ln; ++i) {
+        if (lt[i].port == kSelfPort) self_key = lt[i].key;
+        if (lt[i].port == PeerState::kPort) peer_key = lt[i].key;
+      }
+      check(self_key == kKept && __atomic_load_n(&self->thread_port_key, __ATOMIC_ACQUIRE) == kKept,
+            "live_threads keeps a thread's existing port key");
+      check(peer_key == kDerived && __atomic_load_n(&pth->thread_port_key, __ATOMIC_ACQUIRE) == kDerived,
+            "live_threads derives and caches a key for a thread without one");
+      __atomic_store_n(&self->thread_port_key, self_saved, __ATOMIC_RELEASE);
+    }
+
     // The peer dropped its own right: copyout_send makes another name for the same port, and
     // thread_info must resolve it through the port's key.
     ipc::owned_thread = 0;

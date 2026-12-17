@@ -408,6 +408,11 @@ Metal load and store, then initial Vulkan load and store numbers. For example
 render encoder. Each interval includes preceding GPU stalls. A sample fits 256 intervals
 and reports truncation. Leave the variable unset for frame-rate comparisons.
 
+For a device loss, use `--trace-pipelines` to log the guest pipeline IDs and their
+shader names at creation. Match a pipeline state ID in the driver's outstanding work
+to a `pipeline 0x…` line from the same run. This works even if the command buffer
+never completes. It does not trace draws or identify which instruction faulted.
+
 `--trace-draws` is `--trace` with each render pass opened up: the fragment function of
 every pipeline the pass sets, with `*N` for the draws made with it, the scissors, the
 fragment textures and every colour attachment. A pass reads

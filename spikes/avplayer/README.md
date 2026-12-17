@@ -168,13 +168,16 @@ survive losing its Android codec.
 ## How it works and where it stops
 
 * The existing process-local probe observes decoder registration in
-  `videocodecd`. It substitutes the selected `avc1` and/or `hvc1` factories
-  and retires once all requested registrations match. The cache fingerprint,
-  executable mappings and expected factory address guard the version-specific
-  ABI. The registration
-  point and resolver are guest exports. The factory argument was observed at
-  registration. No on-disk firmware changes are made. Explicit debugger probes
-  and pokes take priority.
+  `videocodecd`. For `avc1` it substitutes the selected factory in place. For
+  `hvc1` it redirects once into `avc::register_ios_hevc`, which keeps the
+  built-in `VCPHEVCDecoder` factory registered (so `ImageIO` / `CMPhoto` HEIC
+  still images, including monochrome alpha channels, fall back cleanly) and
+  registers `avc::create_hevc` alongside it at `VTRating` 500 for hardware
+  video playback. The probe retires once all requested registrations match. The
+  cache fingerprint, executable mappings and expected factory address guard the
+  version-specific ABI. The registration point and resolver are guest exports.
+  The factory argument was observed at registration. No on-disk firmware
+  changes are made. Explicit debugger probes and pokes take priority.
 * The factory uses the guest's CoreMedia object and VideoToolbox decoder
   interfaces (see [WebKit r268805](https://www.mail-archive.com/webkit-changes@lists.webkit.org/msg163548.html)).
   Missing symbols, an absent listener or a busy slot at creation leave the

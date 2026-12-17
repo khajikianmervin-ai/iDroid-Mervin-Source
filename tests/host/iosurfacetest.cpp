@@ -370,10 +370,11 @@ int main() {
     p.pixel_format = 0x26424741;  // '&BGA'
     p.plane_count = 1;
     p.planes[0] = {1088, 1984, 0, 0, 0x85cf40, 1024, 16, 16};
+    p.planes[0].ext_right = 4;
     p.alloc_size = 0x85cf40;
     check(iosurface::layout(p) && p.pixel_format == 0x42475241 && p.plane_count == 0 &&
               p.bytes_per_element == 4 && p.element_width == 1 && p.element_height == 1 &&
-              p.bytes_per_row == 1088 * 4,
+              p.bytes_per_row == 1088 * 4 && p.planes[0].ext_right == 0,
           "&BGA strips 16x16 tile geometry and serves linear BGRA");
   }
   {
@@ -2358,6 +2359,35 @@ int main() {
                   reply_u32(looked, o1 + 0x90) == 6 && reply_u32(looked, o1 + 0x94) == 8,
               "lookup reply preserves all four extended pixel fields on both planes");
         const uint64_t rel[6] = {qid};
+        iosurface::trap(5, rel);
+        iosurface::trap(5, rel);
+      }
+
+      iosurface::Props flat{};
+      flat.width = 124;
+      flat.height = 156;
+      flat.pixel_format = 0x4c303038;  // L008
+      flat.bytes_per_row = 160;
+      flat.offset = 162;
+      flat.alloc_size = 25600;
+      flat.planes[0].ext_right = 34;
+      flat.planes[0].ext_bottom = 3;
+      flat.planes[0].ext_left = 2;
+      flat.planes[0].ext_top = 1;
+      auto flat_reply = [&](const std::vector<uint8_t>& buf) {
+        return buf.size() == 0x88 + 0x98 && reply_u32(buf, 0x58) == 0 && reply_u32(buf, 0x40) == 162 &&
+               reply_u32(buf, 0x110) == 34 && reply_u32(buf, 0x114) == 3 &&
+               reply_u32(buf, 0x118) == 2 && reply_u32(buf, 0x11c) == 1;
+      };
+      made.clear();
+      looked.clear();
+      check(iosurface::method(0, {}, "", &flat, out, made) == 0 && flat_reply(made),
+            "non-planar create reply stores all four edges in record zero");
+      if (!made.empty()) {
+        uint32_t id = reply_u32(made, 0x18);
+        check(iosurface::method(4, {id}, "", nullptr, out, looked) == 0 && flat_reply(looked),
+              "non-planar lookup preserves record zero");
+        const uint64_t rel[6] = {id};
         iosurface::trap(5, rel);
         iosurface::trap(5, rel);
       }

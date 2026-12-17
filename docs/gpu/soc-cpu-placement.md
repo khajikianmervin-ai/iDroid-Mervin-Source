@@ -20,29 +20,39 @@ A frame crosses the host in stages, each on a thread that wakes for it:
 | `m2v-submit`, `m2v-complete` | the library's submissions and their completions |
 | `gpu-service` | the host's own service thread (the accelerator's interrupt work) |
 | `display-link` | the display relay's |
-| `gpu-client-*` | guest client connection threads |
+| `rvg-control`, `rvg-refresh`, `rvg-ring0-*`, `rvg-queue`, `rvg-lane`, `rvg-helper`, `rvg-surfaces-*` | the vGPU workers, including numbered queues and lanes |
+| `gpu-client-*` | the host threads serving guest requests |
 
-The library's background shader compile pool shares the window thread's prefix
-(`reims-vgpu.grap…`), so the names are matched as a list, not as a prefix of the process.
-A frame's threads are placed:
+The host matches specific thread names because the background shader compile pool shares
+the window thread's prefix. It scans for frame threads during startup and on successful
+`QueueCreate` calls. The service and client threads also place themselves directly
+when they start, even during the cooldown.
 
-- once as the host starts, after the device is up (`perf_.apply_placement()` in `start`, which
-  runs once, before the listener accepts its first connection);
-- once for `gpu-service`, as that thread starts: it is placed directly after the rename,
-  independent of the scan's 500 ms wait, so a startup scan that saw the thread before it was named
-  cannot leave it unplaced;
-- once for each `gpu-client-*` thread immediately on spawn (`perf_.boost_tid()`), so burst-spawned
-  guest client threads run on performance cores right away;
-- on every `QueueCreate` that succeeds, which bursts when the guest's renderer starts;
-- and periodically during `present()` (every 2 s, or immediately once the 500 ms cooldown elapses
-  when a throttled `apply_placement()` recorded a pending scan).
+Ring and lane workers can retire after idle time and be replaced while the same queue
+stays open. The present thread signals a nonblocking eventfd and the listener scans
+for replacements. With frames at most 50 ms apart, the host requests a scan every
+500 ms. At lower rates it requests one every two seconds when the measured time from
+swap to draw exceeds half the frame interval and is less than one second. This also
+works with performance hints disabled. Cheap idle updates leave the listener asleep.
+If eventfd creation fails, the presenting thread performs the scheduled scans.
 
-The scan over `/proc/self/task` is what costs: a phone takes a few milliseconds to walk it, and
-a burst of queue creations would pay that per queue for the same answer. So a full scan waits
-500 ms after the last (unless `Cpus_allowed_list` / online CPUs changed), records a pending scan
-flag when throttled so the next eligible trigger completes it, and checks each boosted thread's
-current affinity mask (`sched_getaffinity`) so any thread whose affinity drifted after an Android
-background-to-foreground cpuset reset is re-pinned.
+Walking `/proc/self/task` can take a few milliseconds. The host leaves at least 500 ms
+between scans unless the allowed CPUs change. A throttled or concurrent request stays
+pending until the next eligible present, even at idle. Each scan checks worker IDs,
+names and affinity masks so it can repair placement after Android resets a cpuset.
+
+The frame hint starts with a live thread list. When the listener is available, later
+reports reuse IDs and names from placement scans. The hint accepts a snapshot at most
+500 ms old and refreshes membership at most once every two seconds. The first frame
+after a pause can report on the existing session while the listener collects a fresh
+list. With no eventfd the hint keeps its own periodic scan. If background workers
+change but the same 32 threads make the cut, the session stays as it is.
+
+On a Xiaomi 15, the idle Home Screen still produced a picture about every 100 ms. These
+updates leave the listener asleep. They also keep the frame hint from seeing a 250 ms
+gap. After more than 250 ms of sparse updates that each took at most half their interval
+to draw, the first interval of 50 ms or less requests the same headroom as a resume
+after a full pause. The log continues to record the measured duration.
 
 ## Reading the clusters
 

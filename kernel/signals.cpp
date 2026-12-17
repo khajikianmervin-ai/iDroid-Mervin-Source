@@ -895,11 +895,19 @@ uint32_t live_threads(LiveThread* out, uint32_t max) {
     if (!th || n >= max) continue;
     uint32_t port = __atomic_load_n(&th->thread_port, __ATOMIC_ACQUIRE);
     if (!port) continue;
-    // A thread that never asked for its own port (thread_self_trap) has no key yet.
+    // A thread that never asked for its own port (thread_self_trap) has no key yet. The
+    // thread sets the same field itself (mach.cpp, plain stores), so cache ours only from 0:
+    // a key that appeared meanwhile is kept, and its value is the one returned.
     uint64_t key = __atomic_load_n(&th->thread_port_key, __ATOMIC_ACQUIRE);
     if (!key) {
-      key = ipc::kobject_key(port, mig::Kobj::kThread);
-      if (key) __atomic_store_n(&th->thread_port_key, key, __ATOMIC_RELEASE);
+      uint64_t derived = ipc::kobject_key(port, mig::Kobj::kThread);
+      if (derived) {
+        uint64_t expected = 0;
+        key = __atomic_compare_exchange_n(&th->thread_port_key, &expected, derived, false,
+                                          __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)
+                  ? derived
+                  : expected;
+      }
     }
     if (key) out[n++] = {port, key};
   }
@@ -1108,6 +1116,7 @@ bool probe_hit(ucontext_t* uc) {
   // before either restores the instruction. Update each saved context before
   // retrying, even if the other thread owns the patching step.
   bool redirect_mac_create = false;
+  bool redirect_ios_hevc = false;
   if (g_decoder_registration) {
     if (avc::active.create_session && m.pc == avc::active.create_session) {
       redirect_mac_create = true;
@@ -1116,14 +1125,19 @@ bool probe_hit(ucontext_t* uc) {
         m.regs[2] = reinterpret_cast<uintptr_t>(&avc::create);
         if (!(avc::registered.fetch_or(avc::kAvc) & avc::kAvc)) logf("ikernel: registered Android AVC decoder");
       } else if ((avc::requested & avc::kHevc) && m.regs[0] == 0x68766331 &&
-                 m.regs[2] == avc::active.hevc_factory) {
-        m.regs[2] = reinterpret_cast<uintptr_t>(&avc::create_hevc);
-        if (!(avc::registered.fetch_or(avc::kHevc) & avc::kHevc)) logf("ikernel: registered Android HEVC decoder");
+                 m.regs[2] == avc::active.hevc_factory &&
+                 !avc::ios_hevc_hooked.exchange(true, std::memory_order_acq_rel)) {
+        redirect_ios_hevc = true;
+        logf("ikernel: registering Android HEVC decoder");
       }
     }
   }
-  if (g_probe_busy.test_and_set(std::memory_order_acquire)) {
+  auto apply_redirect = [&]() {
     if (redirect_mac_create) m.pc = reinterpret_cast<uintptr_t>(&avc::mac_create_session);
+    else if (redirect_ios_hevc) m.pc = reinterpret_cast<uintptr_t>(&avc::register_ios_hevc);
+  };
+  if (g_probe_busy.test_and_set(std::memory_order_acquire)) {
+    apply_redirect();
     return true;
   }
   ReleaseProbe release;
@@ -1134,7 +1148,8 @@ bool probe_hit(ucontext_t* uc) {
         if (redirect_mac_create) {
           p.hits_left = 1;
           logf("ikernel: registering Android video decoder in %s", g_exe_path);
-        } else if (avc::registered == avc::requested) {
+        } else if ((avc::registered.load(std::memory_order_acquire) | (redirect_ios_hevc ? avc::kHevc : 0u)) ==
+                   avc::requested) {
           p.hits_left = 1;
         }
       } else {
@@ -1158,7 +1173,7 @@ bool probe_hit(ucontext_t* uc) {
         memcpy(&p.next_orig, reinterpret_cast<void*>(p.addr + 4), 4);
         p.rearm_armed = poke(p.addr + 4, kRearmBrk);
       }
-      if (redirect_mac_create) m.pc = reinterpret_cast<uintptr_t>(&avc::mac_create_session);
+      apply_redirect();
       return true;
     }
     if (m.pc == p.addr + 4 && p.rearm_armed) {
@@ -1173,7 +1188,10 @@ bool probe_hit(ucontext_t* uc) {
       uint32_t now;
       if (saved && (saved & 0xffe0001f) != 0xd4200000 && vm::range_in_guest(m.pc, 4)) {
         memcpy(&now, reinterpret_cast<void*>(m.pc), 4);
-        if (now == saved) return true;
+        if (now == saved) {
+          if (m.pc == p.addr) apply_redirect();
+          return true;
+        }
       }
     }
   }
@@ -1635,6 +1653,7 @@ void probes_enable(bool on) {
   if (g_decoder_registration) {
     avc::registered = 0;
     avc::mac_reg_state = 0;
+    avc::ios_hevc_hooked = false;
     avc::active = {};
     g_decoder_registration = false;
     g_nprobes = 0;
