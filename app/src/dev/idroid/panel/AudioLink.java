@@ -110,9 +110,11 @@ final class AudioLink {
         raiseAudioPriority();
         byte[] header = new byte[16];
         AudioTimestamp ts = new AudioTimestamp();
+        int attempt = 0;
         while (running) {
             AudioTrack track = null;
             try (HostSocket s = HostSocket.connect(path)) {
+                attempt = 0;
                 synchronized (this) {
                     if (!running) break;
                     socket = s;
@@ -321,7 +323,7 @@ final class AudioLink {
                 if (track != null) track.release();
             }
             try {
-                Thread.sleep(500);
+                Thread.sleep(BootWait.retryDelayMs(attempt++, 500));
             } catch (InterruptedException e) {
                 return;
             }

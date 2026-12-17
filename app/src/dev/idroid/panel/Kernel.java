@@ -158,15 +158,8 @@ final class Kernel {
         File root = new File(home, "root");
         android.content.SharedPreferences panelPrefs = c.getSharedPreferences("panel", Context.MODE_PRIVATE);
         boolean camera = device != Device.PHONE || !safe && panelPrefs.getBoolean(CameraLink.ENABLED, true);
-        boolean sileo = !safe && device == Device.PHONE
+        boolean sileoSetting = !safe && device == Device.PHONE
                 && panelPrefs.getBoolean(SileoBootstrap.ENABLED + device.model, false);
-        GuestFiles.install(c, root, camera, sileo);
-        sileo = sileo && SileoBootstrap.isInstalled(root);
-        boolean tweaks = sileo && panelPrefs.getBoolean(SileoBootstrap.TWEAKS_ENABLED + device.model, false);
-        if (sileo && !extra.contains("--sileo")) cmd.add("--sileo");
-        if (tweaks && !extra.contains("--tweaks")) cmd.add("--tweaks");
-        syncAppliedSerial(home, bootSerial);
-        // Hardware rendering, where the GPU's host starts.
         PhoneDisplay display = null;
         String macPanelSpec = null;
         if (device == Device.PHONE) {
@@ -182,23 +175,56 @@ final class Kernel {
             int scale = display == null ? 3 : display.scale;
             int previous = prefs.getInt("boot-scale", 0);
             if (previous != scale) {
-                if (PhoneDisplay.refreshScale(new File(home, "root"), previous, scale))
+                if (PhoneDisplay.refreshScale(root, previous, scale))
                     prefs.edit().putInt("boot-scale", scale).commit();
                 else Log.w(TAG, "could not refresh MobileGestalt scale");
             }
+        } else if (device == Device.MAC) {
+            int[] geom = Device.macPanelGeometry(c);
+            macPanelSpec = MacDesktop.panelSpec(geom);
+        }
+        // Guest file staging, fwprep helpers, and locale sync touch different paths from gpu-host
+        // startup; overlap them on a worker thread and join before reading camera/Sileo state.
+        Runnable guestPrep = () -> {
+            GuestFiles.install(c, root, camera, sileoSetting);
+            syncAppliedSerial(home, bootSerial);
+            if (device.ios()) Locales.apply(c, root);  // Android's languages, region, clock format
+        };
+        java.util.List<String> gpu;
+        if (safe) {
+            guestPrep.run();
+            gpu = java.util.Collections.emptyList();
+        } else {
+            Thread prepThread = new Thread(guestPrep, "guest-prep");
+            prepThread.start();
+            Runnable awaitPrep = () -> {
+                try {
+                    prepThread.join();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            };
+            try {
+                gpu = Gpu.start(c, home, display, camera, awaitPrep);
+            } finally {
+                awaitPrep.run();
+            }
+        }
+        boolean sileo = sileoSetting && SileoBootstrap.isInstalled(root);
+        boolean tweaks = sileo && panelPrefs.getBoolean(SileoBootstrap.TWEAKS_ENABLED + device.model, false);
+        if (sileo && !extra.contains("--sileo")) cmd.add("--sileo");
+        if (tweaks && !extra.contains("--tweaks")) cmd.add("--tweaks");
+        if (device == Device.PHONE) {
             if (display != null && !extra.contains("--phone-display")) {
                 cmd.add("--phone-display");
                 cmd.add(display.spec());
             }
         } else if (device == Device.MAC) {
-            int[] geom = Device.macPanelGeometry(c);
-            macPanelSpec = MacDesktop.panelSpec(geom);
             cmd.add("--panel");
             cmd.add(macPanelSpec);
             cmd.add("--touch-rotate");
             cmd.add("0");
         }
-        java.util.List<String> gpu = safe ? java.util.Collections.emptyList() : Gpu.start(c, home, display, camera);
         boolean cpuDisplay = gpu.isEmpty() || gpu.contains("--gpu-only");
         if (cpuDisplay && !safe && program.isEmpty() && !Gpu.cpuAllowed(c, home)
                 && !BootStats.requestsGpu(withProgram(extra))) {
@@ -239,7 +265,6 @@ final class Kernel {
         int beforeExtra = cmd.size();
         cmd.addAll(extra);
         boolean requestsGpu = BootStats.requestsGpu(cmd);
-        if (device.ios()) Locales.apply(c, new File(home, "root"));  // Android's languages, region, clock format
         if (program.isEmpty()) cmd.add("/sbin/launchd"); else cmd.addAll(program);
         File ended = new File(home, "ikernel.reboot");
         ended.delete();  // what an earlier system said as it ended
@@ -266,7 +291,12 @@ final class Kernel {
             activeMacPanelSpec = macPanelSpec;
             saveMacPanelSpec(c, macPanelSpec);
             Log.i(TAG, "booted: " + ikernel);
-            if (device.ios()) WifiLink.start(c);
+            BatteryLink.poke();
+            TorchLink.poke();
+            if (device.ios()) {
+                WifiLink.start(c);
+                WifiLink.poke();
+            }
             watchEnd(c.getApplicationContext(), process, ended, thisBoot);
             return State.RUNNING;
         } catch (IOException e) {

@@ -25,4 +25,11 @@ final class BootWait {
             step = Math.min(step * 2, TimeUnit.MILLISECONDS.toNanos(100));
         }
     }
+
+    /** Exponential reconnect delay (10 ms doubling up to maxMs) so host links attach quickly at boot. */
+    static long retryDelayMs(int attempt, long maxMs) {
+        if (maxMs <= 0) return 0;
+        int shift = Math.max(0, Math.min(attempt, 10));
+        return Math.min(10L << shift, maxMs);
+    }
 }

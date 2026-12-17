@@ -149,6 +149,16 @@ final class Gpu {
      * where there is no host to start. See attempts() for driver and compositor selection.
      */
     static List<String> start(Context c, File home, PhoneDisplay display, boolean enableCamera) {
+        return start(c, home, display, enableCamera, null);
+    }
+
+    /**
+     * Same as {@link #start(Context, File, PhoneDisplay, boolean)}, running {@code beforeOptions}
+     * (if non-null) after gpu-host is listening and before inspecting root state (wallpaper cache
+     * and camera provider) so guest preparation can overlap Vulkan startup.
+     */
+    static List<String> start(Context c, File home, PhoneDisplay display, boolean enableCamera,
+            Runnable beforeOptions) {
         if (!supportsHost()) return Collections.emptyList();
         String libs = c.getApplicationInfo().nativeLibraryDir;
         File host = new File(libs, HOST);
@@ -198,6 +208,7 @@ final class Gpu {
                 if (listens(p, log, from, SOCKET)) {
                     Log.i(TAG, "the GPU's host is up (" + a.name() + ", " + a.probe + ")");
                     remember(c, home, a, !timedOut);
+                    if (beforeOptions != null) beforeOptions.run();
                     if (device == Device.PHONE || device == Device.PAD) {
                         try {
                             File root = new File(home, "root");

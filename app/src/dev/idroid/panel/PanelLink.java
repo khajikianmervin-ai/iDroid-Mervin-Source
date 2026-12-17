@@ -306,9 +306,11 @@ final class PanelLink {
     private void readLoop() {
         ByteBuffer cursorPixels = null;
         byte[] header = new byte[16];
+        int attempt = 0;
         while (running) {
             boolean notified = false;
             try (HostSocket s = HostSocket.connect(path)) {
+                attempt = 0;
                 synchronized (this) {  // a new server has no time for the touches yet
                     if (!running) break;
                     synchronized (queueLock) {
@@ -384,7 +386,7 @@ final class PanelLink {
                 if (notified) listener.onConnection(this, false);
             }
             try {
-                Thread.sleep(500);
+                Thread.sleep(BootWait.retryDelayMs(attempt++, 500));
             } catch (InterruptedException e) {
                 return;
             }
