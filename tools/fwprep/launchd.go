@@ -825,6 +825,9 @@ func jobCmd(args []string) error {
 		}
 		fmt.Fprintf(os.Stderr, "fwprep: cannot register the packages' launch daemons: %v\n", err)
 	}
+	if err := syncTweakDaemons(*root, *packages && !isWatch(*root)); err != nil {
+		fmt.Fprintf(os.Stderr, "fwprep: cannot list the daemons tweaks ask for: %v\n", err)
+	}
 	if err := saveCPUOverlay(filepath.Join(*root, "private/preboot/Cryptexes/OS", iosCacheDir)); err != nil {
 		return err
 	}

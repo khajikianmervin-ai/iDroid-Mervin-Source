@@ -225,3 +225,56 @@ func TestJobRemovesPackageJobsDespiteOtherFailures(t *testing.T) {
 		t.Error("the system's job is gone")
 	}
 }
+
+func TestSyncTweakDaemons(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "private/var/jb/usr/lib/TweakInject")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	list := filepath.Join(root, tweakDaemonsPath)
+	tweak := func(name, filter string, library bool) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name+".plist"), []byte(filter), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if library {
+			if err := os.WriteFile(filepath.Join(dir, name+".dylib"), nil, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	// No tweak: no list.
+	if err := syncTweakDaemons(root, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(list); !os.IsNotExist(err) {
+		t.Fatal("a list without tweaks", err)
+	}
+
+	// As tweaks write them: the old text form, and XML.
+	tweak("Apps", `{ Filter = { Bundles = ( "com.apple.springboard" ); }; }`, true)
+	tweak("Daemons", `{ Filter = { Executables = ( mediaserverd, "akd", launchd, "idroid-installd", "a/b", "" ); }; }`, true)
+	tweak("Xml", `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>Filter</key><dict>
+<key>Executables</key><array><string>akd</string><string>backboardd</string></array></dict></dict></plist>`, true)
+	tweak("NoLibrary", `{ Filter = { Executables = ( locationd ); }; }`, false)
+	tweak("Broken", `{ Filter = `, true)
+	for range 2 {
+		if err := syncTweakDaemons(root, true); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := os.ReadFile(list)
+		if err != nil || string(raw) != "akd\nbackboardd\nmediaserverd\n" {
+			t.Fatalf("list = %q, %v", raw, err)
+		}
+	}
+	// The setting off: no list, and none to remove the next time.
+	for range 2 {
+		if err := syncTweakDaemons(root, false); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(list); !os.IsNotExist(err) {
+			t.Fatal("a list with packages off", err)
+		}
+	}
+}
