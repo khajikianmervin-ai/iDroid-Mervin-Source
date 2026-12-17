@@ -103,6 +103,49 @@ static void denied_truncate(void) {
   unlink(path);
 }
 
+static void restrictive_mapping(void) {
+  char path[] = "/tmp/pinned.XXXXXX";
+  int seed = mkstemp(path);
+  assert(seed >= 0 && !close(seed) && !unlink(path));
+  mode_t mask = umask(0222);
+  int fd = open(path, O_CREAT | O_EXCL | O_RDWR | O_EXLOCK, 0600);
+  umask(mask);
+  assert(fd >= 0 && write(fd, "old", 3) == 3);
+  int alias = dup(fd);
+  assert(alias >= 0);
+  char *map = mmap(NULL, getpagesize(), PROT_READ, MAP_SHARED, fd, 0);
+  assert(map != MAP_FAILED && !mprotect(map, getpagesize(), PROT_READ | PROT_WRITE));
+  *map = 'X';
+  char byte;
+  assert(pread(fd, &byte, 1, 0) == 1 && byte == 'X');
+  assert(!close(fd));
+  assert(open(path, O_RDONLY | O_SHLOCK | O_NONBLOCK) < 0 && errno == EWOULDBLOCK);
+  int gate[2];
+  assert(!pipe(gate));
+  pid_t child = fork();
+  assert(child >= 0);
+  if (!child) {
+    close(gate[1]);
+    assert(read(gate[0], &byte, 1) == 1);
+    assert(!close(alias));
+    _exit(0);
+  }
+  close(gate[0]);
+  assert(!close(alias));
+  assert(open(path, O_RDONLY | O_SHLOCK | O_NONBLOCK) < 0 && errno == EWOULDBLOCK);
+  assert(write(gate[1], "x", 1) == 1);
+  close(gate[1]);
+  int status;
+  assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
+  int next = open(path, O_RDONLY | O_SHLOCK | O_NONBLOCK);
+  assert(next >= 0 && *map == 'X');
+  *map = 'Y';
+  assert(pread(next, &byte, 1, 0) == 1 && byte == 'Y');
+  assert(!close(next) && !munmap(map, getpagesize()));
+  unlink(path);
+  puts("retained shared map after duplicate and fork: ok");
+}
+
 static void *linger_close(void *ptr) {
   assert(!close(*(int *)ptr));
   return NULL;
@@ -345,6 +388,7 @@ int main(int argc, char **argv) {
   interrupted(reader, path);
   mapped_reader();
   denied_truncate();
+  restrictive_mapping();
   independent_close();
   full_table(reader, path, source);
   setexec_race(argv[0], path, source);

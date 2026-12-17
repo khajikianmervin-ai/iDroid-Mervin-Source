@@ -78,7 +78,7 @@ pid_t fork_guest() {
   pid_t child = ::fork();
   const int saved_errno = errno;
   probes_after_fork();
-  trap::open_after_fork(child == 0);
+  trap::open_after_fork(child);
   vm::after_fork();
   if (child == 0) {
     shm::reset_after_fork();
@@ -787,6 +787,7 @@ void note_tweak_culprit(const char* dylib_name, bool from_backtrace) {
 void on_exit(int status) {
   int none = 0;
   if (!g_ending.compare_exchange_strong(none, gettid(), std::memory_order_acq_rel)) stay_if_ending();
+  trap::close_pinned_locks();
   if (g) {
     if (self().pid == 1 || log_on(Log::kLoad))
       logf("ikernel: pid %d (%s) exits, status %#x", self().pid, self().path, status);

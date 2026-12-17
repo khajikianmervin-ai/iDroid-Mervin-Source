@@ -335,25 +335,6 @@ struct LockedOpen {
   }
 };
 
-// The caller holds the slot stripe. A live destination cannot be
-// allocated by recvmsg until close releases the slot (or dup atomically
-// replaces it). Never hold the open guard across its SO_LINGER wait.
-// For an empty slot, serialize the replacement with descriptor delivery.
-template<class F>
-int change_fd(int fd, F change) {
-  {
-    Hold hold(g_open_lock);
-    for (int pending : g_pending_opens) {
-      if (pending == fd) {
-        errno = EBADF;
-        return -1;
-      }
-    }
-    if (fcntl(fd, F_GETFD) < 0) return change();
-  }
-  return change();
-}
-
 // Linux drops *all* of a process's POSIX locks on an inode when it closes
 // even a failed tentative open. Do the open and flock in a separate file
 // table and transfer only a successful description, like a Mach fileport.
@@ -753,11 +734,104 @@ MappingLock mapped_flock(int fd) {
   return found;
 }
 
+// A mapping that cannot be reopened (for example, a write-masked
+// creation) still owns the original flock. Only for this exceptional
+// case, keep one live descriptor per locked description and count the
+// processes holding it across fork. An mmap alone must not keep it.
+struct PinnedLock {
+  int anchor;
+  std::atomic<unsigned>* owners;
+};
+std::vector<PinnedLock> pinned_locks;
+
+bool same_locked_file(int fd, int other) {
+  if (fd == other) return true;
+  // Linux F_DUPFD_QUERY (6.10+). Older hosts cannot distinguish two
+  // independent shared locks, so err on the side of keeping the lock.
+  int same = fcntl(fd, 1027, other);
+  if (same >= 0) return same;
+  if (errno == EBADF) return false;
+  struct stat a, b;
+  return !fstat(fd, &a) && !fstat(other, &b) && a.st_dev == b.st_dev && a.st_ino == b.st_ino &&
+         mapped_flock(other) == MappingLock::Held;
+}
+
+void note_pinned_lock(int fd) {
+  Hold hold(g_open_lock);
+  for (const auto& p : pinned_locks)
+    if (same_locked_file(p.anchor, fd)) return;
+  auto* count = new (shm::alloc(sizeof(std::atomic<unsigned>))) std::atomic<unsigned>(1);
+  pinned_locks.push_back({fd, count});
+}
+
+void drop_pin(PinnedLock p) {
+  if (p.owners->fetch_sub(1) != 1) return;
+  flock(p.anchor, LOCK_UN);
+  shm::free(p.owners);
+}
+
+// Look up live duplicates instead of remembering guest slot numbers
+// across dup, F_DUPFD, SCM_RIGHTS and close. Called with g_open_lock held.
+int other_alias(int fd) {
+  DIR* dir = opendir("/proc/self/fd");
+  if (!dir) {
+    // The last descriptor may be closed with a full table. Never leave a
+    // stale anchor that could unlock a later occupant of the slot.
+    rlimit limit{};
+    if (getrlimit(RLIMIT_NOFILE, &limit)) return -1;
+    for (int i = 0; static_cast<rlim_t>(i) < limit.rlim_cur; ++i)
+      if (i != fd && same_locked_file(fd, i)) return i;
+    return -1;
+  }
+  int alias = -1;
+  while (dirent* e = readdir(dir)) {
+    if (e->d_name[0] == '.') continue;
+    int other = atoi(e->d_name);
+    if (other != fd && other != dirfd(dir) && same_locked_file(fd, other)) {
+      alias = other;
+      break;
+    }
+  }
+  closedir(dir);
+  return alias;
+}
+
+// The caller holds the slot stripe. A live destination cannot be
+// allocated by recvmsg until close releases the slot (or dup atomically
+// replaces it). Never hold the open guard across its SO_LINGER wait.
+// For an empty slot, serialize the replacement with descriptor delivery.
+template<class F>
+int change_fd(int fd, int from, F change) {
+  {
+    Hold hold(g_open_lock);
+    for (int pending : g_pending_opens) {
+      if (pending == fd) {
+        errno = EBADF;
+        return -1;
+      }
+    }
+    if (fcntl(fd, F_GETFD) < 0) return change();
+    for (auto it = pinned_locks.begin(); it != pinned_locks.end(); ++it) {
+      if (it->anchor != fd) continue;
+      if (from >= 0 && (fcntl(from, F_GETFD) < 0 || same_locked_file(fd, from))) return change();
+      int alias = other_alias(fd);
+      if (alias >= 0) {
+        it->anchor = alias;
+      } else {
+        drop_pin(*it);
+        pinned_locks.erase(it);
+      }
+      return change();
+    }
+  }
+  return change();
+}
+
 struct MapRequest {
   void* addr;
   size_t len;
   int prot, flags, mode, source;
-  bool probe;
+  bool probe, pinned;
   off_t offset;
   char path[64];
 };
@@ -766,7 +840,7 @@ struct MapRequest {
 // in the caller would silently drop its POSIX locks. The parent is parked
 // until this child exits, and the clone uses only host syscalls.
 int map_reopened(void* arg) {
-  const auto& r = *static_cast<MapRequest*>(arg);
+  auto& r = *static_cast<MapRequest*>(arg);
   // Only the clone's private table is affected. Provide a scratch slot
   // even if every descriptor in the parent is occupied.
   close(r.source == 0 ? 1 : 0);
@@ -775,9 +849,11 @@ int map_reopened(void* arg) {
   int fd = open(r.path, r.mode | O_NONBLOCK);
   // An existing descriptor may retain access that a new open cannot get
   // (e.g. restrictive umask). Never reduce a shared mapping's maximum
-  // protection or change inode permissions. Keep the original mapping
-  // semantics, including Linux's retained flock, if reopening is denied.
-  if (fd < 0 && errno == EACCES) fd = r.source;
+  // protection or change inode permissions. Tell the parked parent to track this mapping until close.
+  if (fd < 0 && errno == EACCES) {
+    fd = r.source;
+    r.pinned = true;
+  }
   if (fd < 0) return errno;
   return mmap(r.addr, r.len, r.prot, r.flags, fd, r.offset) == MAP_FAILED ? errno : 0;
 }
@@ -801,7 +877,7 @@ void* map_file(void* addr, size_t len, int prot, int flags, int fd, off_t off) {
   int mode = status & O_ACCMODE;
   if (mode == O_WRONLY || (status & O_PATH)) return mmap(addr, len, prot, flags, fd, off);
   if (flags & MAP_PRIVATE) mode = O_RDONLY;
-  MapRequest request{addr, len, prot, flags, mode, fd, ownership == MappingLock::Unknown, off, {}};
+  MapRequest request{addr, len, prot, flags, mode, fd, ownership == MappingLock::Unknown, false, off, {}};
   snprintf(request.path, sizeof request.path, "/proc/self/fd/%d", fd);
   alignas(16) char stack[16384];
   int pid = clone(map_reopened, stack + sizeof stack, CLONE_VM | CLONE_VFORK, &request);
@@ -809,7 +885,10 @@ void* map_file(void* addr, size_t len, int prot, int flags, int fd, off_t off) {
   int result;
   do result = waitpid(pid, &status, __WCLONE); while (result < 0 && errno == EINTR);
   if (result < 0) return MAP_FAILED;
-  if (WIFEXITED(status) && !WEXITSTATUS(status)) return addr;  // always MAP_FIXED
+  if (WIFEXITED(status) && !WEXITSTATUS(status)) {
+    if (request.pinned) note_pinned_lock(fd);
+    return addr;  // always MAP_FIXED
+  }
   errno = WIFEXITED(status) ? WEXITSTATUS(status) : EIO;
   return MAP_FAILED;
 }
@@ -1641,9 +1720,20 @@ void end_open_exec() {
   Hold hold(g_open_lock);
   g_execing = false;
 }
-void open_before_fork() { g_open_lock.lock(); }
-void open_after_fork(bool child) {
-  if (child) {
+void close_pinned_locks() {
+  Hold hold(g_open_lock);
+  for (auto p : pinned_locks) drop_pin(p);
+  pinned_locks.clear();
+}
+
+void open_before_fork() {
+  g_open_lock.lock();
+  for (auto p : pinned_locks) p.owners->fetch_add(1);
+}
+void open_after_fork(int child) {
+  if (child < 0) {
+    for (auto p : pinned_locks) p.owners->fetch_sub(1);
+  } else if (child == 0) {
     for (int fd : g_pending_opens) close(fd);
     g_pending_opens.clear();
     g_opening = 0;
@@ -1690,12 +1780,16 @@ void reset_fd_slots_after_fork() {
 
 int close_guest_slot(int fd) {
   Hold guard(fd_slot(fd));
-  return change_fd(fd, [&] { return close(fd); });
+  return change_fd(fd, -1, [&] { return close(fd); });
 }
 
 int replace_guest_slot(int from, int to, int flags) {
   Hold guard(fd_slot(to));
-  return change_fd(to, [&] { return flags ? dup3(from, to, flags) : dup2(from, to); });
+  if (from < 0) {
+    errno = EBADF;
+    return -1;
+  }
+  return change_fd(to, from, [&] { return flags ? dup3(from, to, flags) : dup2(from, to); });
 }
 
 namespace {
