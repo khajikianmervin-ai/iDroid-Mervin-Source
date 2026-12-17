@@ -912,10 +912,27 @@ public final class MainActivity extends Activity {
         // but do not hold this activity and its panel for the full five minutes.
         final java.lang.ref.WeakReference<MainActivity> owner = self;
         bootWatch = new Thread(() -> {
+            long[] gpuLogOffset = {0};  // gpu-host.log checked up to here: a poll with no new bytes reads nothing
             for (int i = 0; i < 150; i++) {
                 android.os.SystemClock.sleep(2000);
                 if (boot != Kernel.generation()) return;
-                if (!Kernel.ended()) continue;
+                boolean ended = Kernel.ended();
+                // The GPU's device was lost: every command buffer fails from then on, the screen
+                // keeps its last frame and the guest itself never ends, so nothing else says so.
+                // Only a fresh boot brings a device back (a lost one cannot be adopted again).
+                // A boot without the GPU host ran none of its work, and its log is the last one's.
+                BootStats stats = Kernel.stats;
+                if (!ended && stats != null && stats.gpu && Gpu.lostDevice(Kernel.home(app), gpuLogOffset)) {
+                    Kernel.report(boot, () -> {
+                        MainActivity a = owner.get();
+                        if (a != null) a.panel.showFailure(
+                                Device.current(app).words(app.getString(R.string.status_failed)).toString(),
+                                "GPU: device lost");
+                    });
+                    Kernel.end(boot);  // unless a later boot took over
+                    return;
+                }
+                if (!ended) continue;
                 Kernel.report(boot, BackgroundService::stop);  // this boot's system is gone
                 if (owner.get() == null) return;
                 String why = Kernel.why(app);

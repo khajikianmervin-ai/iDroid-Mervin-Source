@@ -714,6 +714,54 @@ final class Gpu {
                 new File(c.getApplicationInfo().sourceDir), from, to, false, GuestFiles::chmod, stamp) > 0;
     }
 
+    /** Bytes re-read before the last offset, so a marker split across two reads is still seen. */
+    private static final int LOST_DEVICE_OVERLAP = 128;
+
+    /**
+     * Whether this boot's GPU's host log says the device was lost (MainActivity.watchBoot): the
+     * guest keeps running on a lost device with its screen frozen. `offset` holds the byte up to
+     * which the log has been checked (its element 0 updated); the file is re-read from a small
+     * overlap before it, or from 0 if the log shrank (truncated or replaced). When it has not
+     * grown, nothing is read or allocated. `null` checks the whole log.
+     */
+    static boolean lostDevice(File home, long[] offset) {
+        File log = new File(home, "gpu-host.log");
+        long len = log.length();
+        long from = offset != null && offset.length > 0 ? offset[0] : 0;
+        if (len < from) from = 0;  // truncated or rotated
+        if (len == from) {
+            if (offset != null && offset.length > 0) offset[0] = from;
+            return false;
+        }
+        boolean lost = saysRange(log, Math.max(0, from - LOST_DEVICE_OVERLAP), len, "(rt-device-lost)");
+        if (offset != null && offset.length > 0) offset[0] = len;
+        return lost;
+    }
+
+    /**
+     * Whether `log`, from byte `from` to byte `to`, says `what`; reads it in 64 KiB chunks with
+     * an overlap of `what`'s length less one, so a marker straddling a chunk is still found.
+     */
+    private static boolean saysRange(File log, long from, long to, String what) {
+        try (RandomAccessFile r = new RandomAccessFile(log, "r")) {
+            long end = Math.min(to, r.length());
+            long pos = Math.max(0, from);
+            int overlap = Math.max(0, what.length() - 1);
+            while (pos < end) {
+                r.seek(pos);
+                byte[] b = new byte[(int) Math.min(65536, end - pos)];
+                r.readFully(b);
+                if (new String(b, java.nio.charset.StandardCharsets.ISO_8859_1).contains(what))
+                    return true;
+                if (pos + b.length >= end) break;
+                pos += b.length - overlap;
+            }
+            return false;
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
     /** Whether `log`, from byte `from` on (its first 64 KiB of that), says `what`. */
     private static boolean says(File log, long from, String what) {
         try (RandomAccessFile r = new RandomAccessFile(log, "r")) {

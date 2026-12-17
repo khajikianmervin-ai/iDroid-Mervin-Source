@@ -315,6 +315,20 @@ final class Kernel {
     }
 
     /**
+     * Ends a boot this app process started, unless a later one has begun meanwhile: what the
+     * boot watcher does for a GPU whose device was lost (the guest keeps running, its screen
+     * frozen, and only a fresh boot brings the device back). Called outside bootLock, as
+     * watchEnd calls shutdown: boot takes this class before that lock, and both orders here
+     * would deadlock.
+     */
+    static void end(int boot) {
+        synchronized (bootLock) {
+            if (boot != generation) return;
+        }
+        shutdown();
+    }
+
+    /**
      * Whether the system this app process started has ended: its first process, the one that
      * runs launchd. False while it runs, and when this process did not start it (a system
      * booted earlier, by another app process, still runs: boot found its panel).
