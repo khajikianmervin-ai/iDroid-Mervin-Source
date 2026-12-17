@@ -1,0 +1,4 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="update_rate_limited">Bu ağ için GitHub\'ın saatlik güncelleme denetimi sınırına ulaşıldı. VPN kullanırken olduğu gibi aynı ağ adresini paylaşan herkes bu sınıra dahildir. Daha sonra tekrar deneyin.</string>
+</resources>

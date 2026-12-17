@@ -194,6 +194,8 @@
 
     <!-- The settings (SettingsActivity), from a long press on the app's icon. -->
     <string name="settings_title">Ayarlar</string>
+    <string name="settings_search_hint">Ayarlarda ara</string>
+    <string name="settings_search_empty">Eşleşen ayar yok</string>
     <string name="settings_version">Sürüm %1$s</string>
     <string name="settings_update">Güncellemeleri denetle</string>
     <string name="settings_beta">Beta derlemeleri</string>
@@ -206,7 +208,19 @@
     <string name="settings_language_guest">Konuk sistem dili</string>
     <string name="settings_language_guest_system">Android\'i izle</string>
     <string name="settings_language_guest_note">Konuk sistem bu dili bir sonraki başlatmada kullanır.</string>
+    <string name="settings_appearance">Görünüm</string>
+    <string name="settings_theme">Tema</string>
+    <string name="theme_system">Sistem ayarını kullan</string>
+    <string name="theme_light">Açık</string>
+    <string name="theme_dark">Koyu</string>
     <string name="settings_device">Aygıt</string>
+    <string name="settings_cat_display">Ekran ve grafikler</string>
+    <string name="settings_cat_controls">Gezinme ve giriş</string>
+    <string name="settings_cat_apps">Uygulamalar ve dosyalar</string>
+    <string name="settings_cat_hardware">Donanım ve izinler</string>
+    <string name="settings_cat_support">Geri bildirim ve tanılama</string>
+    <string name="settings_cat_about">Hakkında ve güncellemeler</string>
+    <string name="settings_advanced">Gelişmiş</string>
     <string name="settings_download_connections">Aygıt yazılımı indirme bağlantıları</string>
     <string name="settings_download_connections_help">Apple sunucuları her bağlantının hızını sınırladığı için aygıt yazılımının birden fazla bölümü aynı anda indirilir. Ağınız eş zamanlı indirmeleri engelliyor veya yavaşlatıyorsa tek bağlantı kullanın. Daha az bağlantı, işlemci, bellek ve pil kullanımını azaltır ancak indirmeyi yavaşlatabilir. Değişiklik bir sonraki indirmede geçerli olur. Devam eden bir indirme varsa duraklatıp sürdürün.</string>
     <string name="settings_download_connections_one">1 bağlantı</string>
@@ -217,9 +231,15 @@
     <string name="settings_nav_bar">Android gezinme çubuğu</string>
     <string name="settings_nav_bar_on">Ekranın altında görünür kalır; böylece alt kenardan yukarı kaydırma her zaman iOS\'a ulaşır</string>
     <string name="settings_nav_bar_off">Gizli; alt kenardan bir kaydırma onu geri getirebilir</string>
+    <string name="settings_status_room">Android durum çubuğu hareketi için yer ayır</string>
+    <string name="settings_status_room_on">Üstte Android için bir şerit ayrılır. Böylece iOS ekranının üst kenarındaki kaydırma ve dokunma hareketlerini Android\'in yakalama olasılığı azalır.</string>
+    <string name="settings_status_room_off">Görüntü üst kenara kadar uzanır. Android\'in durum çubuğu hareketi buradaki kaydırma ve dokunmaları yakalayabilir.</string>
     <string name="location_access">Android konum izni</string>
     <string name="location_allowed">İzin verildi. Konuk sistemde de her uygulamaya ayrı ayrı izin vermeniz gerekir.</string>
     <string name="location_denied">Kapalı. Konumunuzu Harita\'da kullanmak için İzinler → Konum bölümünü açıp iDroid\'i kullanırken konumunuza erişilmesine izin verin.</string>
+    <string name="settings_audio_effects">Sistem ses efektleri</string>
+    <string name="settings_audio_effects_on">Konuk sistemin sesi standart ses mikserinden geçer. Böylece aygıt sistem efektlerini uygulayabilir (örneğin aygıt ve kulaklık destekliyorsa Dolby Atmos veya uzamsal ses). Bu, ses kalitesini artırabilir. Titreşim sesle uyumlu değilse bu ayarı kapatın.</string>
+    <string name="settings_audio_effects_off">Düşük gecikmeli ses yolu (varsayılan); zil sesi ile titreşimi eşzamanlı tutar</string>
     <string name="settings_camera">iPhone kamerası</string>
     <string name="settings_camera_detail">Kameraya ihtiyacınız olmadığında belleği ve GPU kullanımını azaltmak için kapatın. Bir sonraki iOS başlatmasında etkili olur.</string>
     <string name="camera_permission_off">Android\'de iDroid uygulamasının ayarlarından kamera erişimine izin verin.</string>
@@ -360,6 +380,32 @@
     <string name="running_channel">Sistem çalışıyor</string>
     <string name="running_title">iOS çalışıyor</string>
     <string name="running_text">Arka planda çalışmaya devam eder; böylece bildirimleri ve zamanlayıcıları sürer.</string>
+    <string name="settings_sileo">Sileo ve rootless temel paketler</string>
+    <string name="settings_sileo_detail">Procursus komut satırı araçlarını, dpkg/apt ve Sileo\'yu indirip /var/jb altına kur</string>
+    <string name="settings_sileo_confirm">Sileo etkinleştirilsin mi?</string>
+    <string name="settings_sileo_enable">Etkinleştir</string>
+    <string name="settings_sileo_warning">Yalnızca eğitim amaçlıdır. Sileo varsayılan olarak kapalıdır. Sileo ve Procursus temel paketleri iDroid\'in parçası değildir. Bu seçeneği açtığınızda ilgili projelerden (github.com/Sileo ve apt.procurs.us) kendi lisansları kapsamında yaklaşık 23 MB indirilir. Kurulum bir sonraki açılışta yapılır. Seçeneği tekrar açarsanız mevcut ortam kullanılır; kaldırılan paketler geri yüklenmez. Yalnızca güvendiğiniz paketleri kurun. Paketler betik çalıştırabilir ve konuk sistemdeki dosyaları değiştirebilir.\n\nEklenti enjeksiyonu için ilgili seçeneği ayrıca açmanız ve bir enjektör kurmanız gerekir. Sileo\'yu kapatmak kurulu paketleri veya simgelerini kaldırmaz.</string>
     <string name="settings_sileo_downloading">Sileo ve Procursus temel paketleri indiriliyor… %%%1$d</string>
     <string name="settings_sileo_download_failed">Sileo ve Procursus temel paketleri indirilemedi. Sileo kapalı kalacak.\n\n%1$s</string>
+    <string name="settings_tweaks">Eklenti enjeksiyonunu etkinleştir</string>
+    <string name="settings_tweaks_detail">Bir sonraki açılışta kurulu eklentileri SpringBoard\'a, konuk uygulamalarına ve eklentilerin belirttiği sistem hizmetlerine yükle</string>
+    <string name="settings_tweaks_confirm">Eklenti enjeksiyonu etkinleştirilsin mi?</string>
+    <string name="settings_tweaks_enable">Enjeksiyonu etkinleştir</string>
+    <string name="settings_tweaks_warning">Varsayılan olarak kapalıdır. Bu ayar bir sonraki açılışta uygulanır. Eklentiler yalnızca uyumlu bir enjektör ve eklentiler kuruluysa yüklenir. Eklentiler SpringBoard, konuk uygulamaları ve belirttikleri sistem hizmetleri içinde çalışır. Konuk sistemin verilerini okuyabilir veya değiştirebilir, çökmelere neden olabilir ya da konuk sistemin başlatılmasını engelleyebilir. Yalnızca güvendiğiniz ve bu iOS sürümünü destekleyen eklentileri kurun.\n\nSpringBoard art arda çökerse iDroid onu eklentiler olmadan başlatmayı dener ve güvenli mod bildirimi gösterir. Bu yöntem her sorunu çözmeyebilir. Sorunu gidermek için bu seçeneği kapatıp konuk sistemi yeniden başlatın, ardından sorunlu eklentiyi Sileo\'dan kaldırın. Seçeneği kapatmak paketleri kaldırmaz veya yaptıkları değişiklikleri geri almaz.</string>
+    <string name="safemode_channel">Güvenli mod uyarıları</string>
+    <string name="safemode_title">Güvenli modda başlatıldı</string>
+    <string name="safemode_body_culprit">Eklentiler etkinken SpringBoard art arda çöktüğü için eklentiler geçici olarak devre dışı bırakıldı.\n\nSoruna neden olabilecek eklenti: %1$s\n\nBu eklentiyi kaldırmak için Sileo\'yu açın.</string>
+    <string name="safemode_body_loaded">Eklentiler etkinken SpringBoard art arda çöktüğü için eklentiler geçici olarak devre dışı bırakıldı.\n\nYüklenen eklentiler: %1$s\n\nUyumsuz eklentileri kaldırmak için Sileo\'yu açın.</string>
+    <string name="safemode_body_unknown">Eklentiler etkinken SpringBoard art arda çöktüğü için eklentiler geçici olarak devre dışı bırakıldı.\n\nSon kurduğunuz eklentileri kaldırmak için Sileo\'yu açın.</string>
+    <string name="settings_privilege">Ayrıcalıklı köprü (Shizuku / Root)</string>
+    <string name="settings_privilege_help">Shizuku veya doğrudan root erişimiyle hız sınırı olmadan Wi-Fi taraması yapmayı ve ayrıcalıklı Wi-Fi durum sorgularını sağlar. İsteğe bağlıdır; kapalıysa veya kullanılamıyorsa standart Android SDK arayüzleri çalışmaya devam eder.</string>
+    <string name="settings_priv_mode_off">Kapalı (standart Android SDK)</string>
+    <string name="settings_priv_mode_auto">Otomatik (Shizuku veya doğrudan root erişimi)</string>
+    <string name="settings_priv_mode_shizuku">Yalnızca Shizuku</string>
+    <string name="settings_priv_mode_root">Yalnızca doğrudan root erişimi</string>
+    <string name="settings_priv_status_off">Kapalı · Standart Android SDK</string>
+    <string name="settings_priv_status_root">Etkin (doğrudan root erişimi)</string>
+    <string name="settings_priv_status_shizuku_root">Etkin (Shizuku Root)</string>
+    <string name="settings_priv_status_shizuku_adb">Etkin (Shizuku ADB)</string>
+    <string name="settings_priv_status_waiting">%1$s · Bağlanmak veya modu değiştirmek için dokunun</string>
 </resources>
