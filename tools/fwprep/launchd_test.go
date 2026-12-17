@@ -2095,6 +2095,7 @@ func TestMacSoftwareUpdateFeature(t *testing.T) {
 	}
 	const updated = "com.apple.softwareupdated"
 	const assetd = "com.apple.mobileassetd"
+	const helper = "com.apple.suhelperd"
 	const notify = "com.apple.SoftwareUpdateNotificationManager"
 	const flight = "com.apple.airportd"
 	jobFor := func(label string) map[string]any {
@@ -2106,7 +2107,7 @@ func TestMacSoftwareUpdateFeature(t *testing.T) {
 	}
 	orig := map[string]any{"LaunchDaemons": map[string]any{}}
 	lds := orig["LaunchDaemons"].(map[string]any)
-	for _, label := range []string{updated, assetd, flight} {
+	for _, label := range []string{updated, assetd, helper, flight} {
 		key := "/System/Library/LaunchDaemons/" + label + ".plist"
 		lds[key] = jobFor(label)
 		b, err := plist.Marshal(jobFor(label), plist.XMLFormat)
@@ -2149,7 +2150,7 @@ func TestMacSoftwareUpdateFeature(t *testing.T) {
 	checkPresent := func(present bool) {
 		t.Helper()
 		jobs := readJobs()
-		for _, label := range []string{updated, assetd, notify} {
+		for _, label := range []string{updated, assetd, helper, notify} {
 			key := "/System/Library/LaunchDaemons/" + label + ".plist"
 			if label == notify {
 				key = "/System/Library/LaunchAgents/" + label + ".plist"
@@ -2189,6 +2190,7 @@ func TestMacSoftwareUpdateFeature(t *testing.T) {
 		for _, rel := range []string{
 			"System/Library/LaunchDaemons/" + updated + ".plist",
 			"System/Library/LaunchDaemons/" + assetd + ".plist",
+			"System/Library/LaunchDaemons/" + helper + ".plist",
 			"System/Library/LaunchAgents/" + notify + ".plist",
 		} {
 			_, err := os.Stat(filepath.Join(root, rel))
