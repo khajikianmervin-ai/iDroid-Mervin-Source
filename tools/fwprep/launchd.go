@@ -742,6 +742,7 @@ func ownJobs(root string, lds map[string]any) bool {
 func jobCmd(args []string) error {
 	fl := flag.NewFlagSet("job", flag.ExitOnError)
 	root := fl.String("root", "", "the root")
+	packages := fl.Bool("packages", false, "register the launch daemons of the rootless bootstrap's packages")
 	fl.Parse(args)
 	if *root == "" || fl.NArg() != 0 {
 		usage()
@@ -806,6 +807,10 @@ func jobCmd(args []string) error {
 	}
 	if err := ensureOwnJobs(*root); err != nil {
 		return err
+	}
+	// After the cache is whole: a package's job must not keep the system's from being made.
+	if err := syncPackageJobs(*root, *packages && !isWatch(*root)); err != nil {
+		fmt.Fprintf(os.Stderr, "fwprep: cannot register the packages' launch daemons: %v\n", err)
 	}
 	if err := saveCPUOverlay(filepath.Join(*root, "private/preboot/Cryptexes/OS", iosCacheDir)); err != nil {
 		return err

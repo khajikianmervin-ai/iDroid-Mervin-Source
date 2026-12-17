@@ -210,5 +210,14 @@ host scripts. To add a new patch to the shared cache:
   `/System/Library/xpc/launchd.plist`. A plist dropped into `LaunchDaemons` is ignored. To
   add a permanent iDroid daemon, use `fwprep job`; to inject a temporary job for one test
   boot, see `scripts/test-audio.sh`.
+- **Launch daemons of packages (experimental):** with the Sileo setting on, the app runs
+  `fwprep job -packages`, which copies the jobs packages have put in
+  `/var/jb/Library/LaunchDaemons/*.plist` into that cache (`tools/fwprep/pkgjobs.go`), under
+  keys in `/System/Library/LaunchDaemons/`: launchd starts no job whose key is elsewhere. A
+  job starts at the boot after its package is installed (there is no `launchctl load`) and
+  runs as root unless it names a user. One that takes the label or a Mach service of
+  another job in the cache, or has no label or program, is left out; `files/fwprep-job.log`
+  names each job taken and each left out, with the reason. With the setting off, and in a
+  safe boot, none of them is in the cache.
 - **Unsigned guest binaries:** `dyld` refuses unsigned code in the root; an ad hoc signature
   (`codesign -s -`) is enough.

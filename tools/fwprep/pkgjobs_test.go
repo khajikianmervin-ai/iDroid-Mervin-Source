@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"reflect"
+	"testing"
+
+	"github.com/blacktop/go-plist"
+)
+
+func TestSyncPackageJobs(t *testing.T) {
+	root := t.TempDir()
+	xpc := filepath.Join(root, "System/Library/xpc")
+	jobs := filepath.Join(root, "private/var/jb/Library/LaunchDaemons")
+	for _, d := range []string{xpc, jobs} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cache := filepath.Join(xpc, "launchd.plist")
+	const lsdKey = "/System/Library/LaunchDaemons/com.apple.lsd.plist"
+	firmware := map[string]any{"Label": "com.apple.lsd", "Program": "/usr/libexec/lsd",
+		"MachServices": map[string]any{"com.apple.lsd.open": true}}
+	if err := writePlist(cache, map[string]any{"LaunchDaemons": map[string]any{lsdKey: firmware}}); err != nil {
+		t.Fatal(err)
+	}
+	read := func() map[string]any {
+		t.Helper()
+		raw, err := os.ReadFile(cache)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc map[string]any
+		if _, err := plist.Unmarshal(raw, &doc); err != nil {
+			t.Fatal(err)
+		}
+		return doc["LaunchDaemons"].(map[string]any)
+	}
+	put := func(name string, job map[string]any) {
+		t.Helper()
+		if err := writePlist(filepath.Join(jobs, name), job); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	good := map[string]any{"Label": "org.example.daemon",
+		"ProgramArguments": []any{"/var/jb/usr/libexec/exampled", "serve"},
+		"MachServices":     map[string]any{"org.example.daemon.xpc": true}, "RunAtLoad": true}
+	put("org.example.daemon.plist", good)
+	// As a package's file may be: XML, by hand.
+	xml := `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>
+<key>Label</key><string>org.example.xml</string><key>Program</key><string>/var/jb/usr/bin/xmld</string>
+</dict></plist>`
+	if err := os.WriteFile(filepath.Join(jobs, "org.example.xml.plist"), []byte(xml), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// What a package may not do: be a job of the system's, take a service one has, or
+	// be no job at all.
+	put("takes-label.plist", map[string]any{"Label": "com.apple.lsd", "Program": "/var/jb/usr/bin/x"})
+	put("takes-service.plist", map[string]any{"Label": "org.example.thief", "Program": "/var/jb/usr/bin/x",
+		"MachServices": map[string]any{"com.apple.lsd.open": true}})
+	put("same-label.plist", map[string]any{"Label": "org.example.daemon", "Program": "/var/jb/usr/bin/x"})
+	put("us.diatr.shshd.plist", map[string]any{"Label": "us.diatr.shshd", "Program": "/var/jb/bin/sh"})
+	put("no-label.plist", map[string]any{"Program": "/var/jb/usr/bin/x"})
+	put("no-program.plist", map[string]any{"Label": "org.example.none"})
+	put("relative.plist", map[string]any{"Label": "org.example.relative", "ProgramArguments": []any{"x"}})
+	put("disabled.plist", map[string]any{"Label": "org.example.off", "Program": "/var/jb/usr/bin/x", "Disabled": true})
+	if err := os.WriteFile(filepath.Join(jobs, "broken.plist"), []byte("not a plist"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(jobs, "README"), []byte("not a job"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(lsdKey, filepath.Join(jobs, "link.plist")); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := syncPackageJobs(root, true); err != nil {
+		t.Fatal(err)
+	}
+	lds := read()
+	if len(lds) != 3 {
+		t.Errorf("jobs = %v", reflect.ValueOf(lds).MapKeys())
+	}
+	if !reflect.DeepEqual(lds[packageJobKey+"org.example.daemon.plist"], good) {
+		t.Errorf("package job = %#v", lds[packageJobKey+"org.example.daemon.plist"])
+	}
+	if job, _ := lds[packageJobKey+"org.example.xml.plist"].(map[string]any); job["Label"] != "org.example.xml" {
+		t.Errorf("XML job = %#v", job)
+	}
+	if !reflect.DeepEqual(lds[lsdKey], firmware) {
+		t.Errorf("firmware job changed: %#v", lds[lsdKey])
+	}
+
+	// Nothing new, nothing written.
+	st, _ := os.Stat(cache)
+	if err := os.Chtimes(cache, st.ModTime().Add(-3600e9), st.ModTime().Add(-3600e9)); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := os.Stat(cache)
+	if err := syncPackageJobs(root, true); err != nil {
+		t.Fatal(err)
+	}
+	if after, _ := os.Stat(cache); !after.ModTime().Equal(before.ModTime()) {
+		t.Error("the cache was written again")
+	}
+
+	// A removed package's job goes, a changed one is taken again.
+	if err := os.Remove(filepath.Join(jobs, "org.example.xml.plist")); err != nil {
+		t.Fatal(err)
+	}
+	good["RunAtLoad"] = false
+	put("org.example.daemon.plist", good)
+	if err := syncPackageJobs(root, true); err != nil {
+		t.Fatal(err)
+	}
+	lds = read()
+	if len(lds) != 2 || !reflect.DeepEqual(lds[packageJobKey+"org.example.daemon.plist"], good) {
+		t.Errorf("after a change: %#v", lds)
+	}
+
+	// The setting off: the system's jobs only, the packages' files where they were.
+	if err := syncPackageJobs(root, false); err != nil {
+		t.Fatal(err)
+	}
+	lds = read()
+	if len(lds) != 1 || !reflect.DeepEqual(lds[lsdKey], firmware) {
+		t.Errorf("with packages off: %#v", lds)
+	}
+	if _, err := os.Stat(filepath.Join(jobs, "org.example.daemon.plist")); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestSyncPackageJobsNoCache(t *testing.T) {
+	if err := syncPackageJobs(t.TempDir(), true); err != nil {
+		t.Fatal(err)
+	}
+}
