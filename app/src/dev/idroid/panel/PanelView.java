@@ -459,7 +459,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
      * appears (orientationResync), which a lock must not come before. Any thread.
      */
     boolean orientationSettled() {
-        synchronized (lock) { return quarterTurns == 0 || (orientationSynced && !orientationResyncPosted); }
+        synchronized (lock) { return toldTurns == 0 || (orientationSynced && !orientationResyncPosted); }
     }
 
     /** Told (on the main thread) each time the panel has re-sent its orientation to SpringBoard. */
@@ -483,7 +483,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     void syncRotation() {
         if (watch || mac) return;
         int w = getWidth(), h = getHeight();
-        int q = updateQuarterTurns(w, h);
+        updateQuarterTurns(w, h);
+        int q;  // the window's, which the picture's may not be (an iPhone Duo's)
+        synchronized (lock) { q = screenTurns; }
         if (w > 0 && h > 0) {
             // Apply immediately for the current bounds (handles split-screen/PiP and 180-degree
             // flips where view dimensions stay unchanged). If Android still has a resize pending,
@@ -507,6 +509,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         syncRotation();
     }
 
+    private int screenTurns;  // guarded by lock: the screen's own turns (quarterTurns: the picture's)
+    private int toldTurns;    // guarded by lock: the device's, which iOS is told (PanelLink)
+
     private int updateQuarterTurns(int width, int height) {
         int q = 0;
         if (!watch && !mac && !portraitLocked) {
@@ -527,15 +532,21 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (naturalLandscape) q = (q + 1) & 3;
         }
         int[] panel = duo ? DuoDisplay.shown(getContext()) : null;
+        // An iPhone Duo's inner panel on an unfolded screen held its own way up like a book (a MIX
+        // Fold 4's) is shown a quarter turn from the screen's (DuoTurns).
+        int shownTurns = duo ? DuoDisplay.pictureTurns(getContext(), q) : q;
+        int told = duo ? DuoDisplay.deviceTurns(getContext(), shownTurns) : shownTurns;
         PanelLink target;
         synchronized (lock) {
             if (panel != duoPanel) otherPanelSince = 0;
             duoPanel = panel;
-            quarterTurns = q;
+            quarterTurns = shownTurns;
+            screenTurns = q;
+            toldTurns = told;
             target = link;
         }
-        if (target != null) target.setDisplayQuarterTurns(q);
-        return q;
+        if (target != null) target.setDisplayQuarterTurns(shownTurns);
+        return shownTurns;
     }
 
     // ---- drawing ----
