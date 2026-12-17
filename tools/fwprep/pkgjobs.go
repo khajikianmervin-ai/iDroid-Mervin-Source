@@ -117,9 +117,10 @@ func syncPackageJobs(root string, enable bool) error {
 	if err != nil {
 		return fmt.Errorf("read launchd.plist: %w", err)
 	}
-	// Before every boot, and on most systems there is nothing to take out: the cache's keys
-	// are stored as they are written, so one without this text has no package job.
-	if !enable && !bytes.Contains(raw, []byte(packageJobKey)) {
+	// Before every boot, and on most systems there is nothing to take out: a cache without
+	// the keys' first part has no package job. A binary property list stores a string as it
+	// is written, or as UTF-16 where a job's file name has other than ASCII characters.
+	if !enable && !bytes.Contains(raw, []byte(packageJobKey)) && !bytes.Contains(raw, utf16BE(packageJobKey)) {
 		return nil
 	}
 	var doc map[string]any
@@ -198,6 +199,14 @@ func syncPackageJobs(root string, enable bool) error {
 		return fmt.Errorf("write launchd.plist: %w", err)
 	}
 	return nil
+}
+
+func utf16BE(ascii string) []byte {
+	out := make([]byte, 0, 2*len(ascii))
+	for i := 0; i < len(ascii); i++ {
+		out = append(out, 0, ascii[i])
+	}
+	return out
 }
 
 func packageJobFile(key string) string {

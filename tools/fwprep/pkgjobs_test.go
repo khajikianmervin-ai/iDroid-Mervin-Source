@@ -135,6 +135,52 @@ func TestSyncPackageJobs(t *testing.T) {
 	}
 }
 
+// A job's file may have any name: one with other than ASCII characters is stored
+// differently in the cache, and is taken out all the same.
+func TestSyncPackageJobsNonASCIIName(t *testing.T) {
+	root := t.TempDir()
+	xpc := filepath.Join(root, "System/Library/xpc")
+	jobs := filepath.Join(root, "private/var/jb/Library/LaunchDaemons")
+	for _, d := range []string{xpc, jobs} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cache := filepath.Join(xpc, "launchd.plist")
+	if err := writePlist(cache, map[string]any{"LaunchDaemons": map[string]any{
+		"/System/Library/LaunchDaemons/com.apple.lsd.plist": map[string]any{"Label": "com.apple.lsd", "Program": "/usr/libexec/lsd"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePlist(filepath.Join(jobs, "café.plist"),
+		map[string]any{"Label": "org.example.cafe", "Program": "/var/jb/usr/libexec/cafed"}); err != nil {
+		t.Fatal(err)
+	}
+	count := func() int {
+		t.Helper()
+		raw, err := os.ReadFile(cache)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc map[string]any
+		if _, err := plist.Unmarshal(raw, &doc); err != nil {
+			t.Fatal(err)
+		}
+		return len(doc["LaunchDaemons"].(map[string]any))
+	}
+	if err := syncPackageJobs(root, true); err != nil {
+		t.Fatal(err)
+	}
+	if count() != 2 {
+		t.Fatalf("%d jobs with the package's", count())
+	}
+	if err := syncPackageJobs(root, false); err != nil {
+		t.Fatal(err)
+	}
+	if count() != 1 {
+		t.Fatalf("%d jobs with packages off", count())
+	}
+}
+
 func TestSyncPackageJobsNoCache(t *testing.T) {
 	if err := syncPackageJobs(t.TempDir(), true); err != nil {
 		t.Fatal(err)
