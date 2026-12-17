@@ -895,11 +895,19 @@ uint32_t live_threads(LiveThread* out, uint32_t max) {
     if (!th || n >= max) continue;
     uint32_t port = __atomic_load_n(&th->thread_port, __ATOMIC_ACQUIRE);
     if (!port) continue;
-    // A thread that never asked for its own port (thread_self_trap) has no key yet.
+    // A thread that never asked for its own port (thread_self_trap) has no key yet. The
+    // thread sets the same field itself (mach.cpp, plain stores), so cache ours only from 0:
+    // a key that appeared meanwhile is kept, and its value is the one returned.
     uint64_t key = __atomic_load_n(&th->thread_port_key, __ATOMIC_ACQUIRE);
     if (!key) {
-      key = ipc::kobject_key(port, mig::Kobj::kThread);
-      if (key) __atomic_store_n(&th->thread_port_key, key, __ATOMIC_RELEASE);
+      uint64_t derived = ipc::kobject_key(port, mig::Kobj::kThread);
+      if (derived) {
+        uint64_t expected = 0;
+        key = __atomic_compare_exchange_n(&th->thread_port_key, &expected, derived, false,
+                                          __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)
+                  ? derived
+                  : expected;
+      }
     }
     if (key) out[n++] = {port, key};
   }
