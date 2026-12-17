@@ -161,10 +161,10 @@ func TestDNSJob(t *testing.T) {
 // v12 intelligentroutingd and generativeexperiencesd, v13 kept the iPad's fairplayd.A2, v14
 // the App Store's daemons, v15 duetexpertd and mobileassetd, v16 the Apple Account, iCloud
 // and Find My services, v17 bookassetd, v18 the Wallet and Screen Time widgets' data
-// services, v19 dmd (which ScreenTimeAgent connects to), v22 searchd and rapportd, and v23
-// kept lskdd.
+// services, v19 dmd, v20 homed, v21 biomed and spotlight.IndexAgent, and v22 searchd
+// and rapportd. v23 kept lskdd. v24 still pruned weatherd's background events.
 func TestJobRepruneOldRoot(t *testing.T) {
-	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", "p1-2-v16\n", "p1-2-v17\n", "p1-2-v18\n", "p1-2-v19\n", "p1-2-v20\n", "p1-2-v21\n", "p1-2-v22\n", "p1-2-v23\n", ""} {
+	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", "p1-2-v16\n", "p1-2-v17\n", "p1-2-v18\n", "p1-2-v19\n", "p1-2-v20\n", "p1-2-v21\n", "p1-2-v22\n", "p1-2-v23\n", "p1-2-v24\n", ""} {
 		name := strings.TrimSpace(stamp)
 		if name == "" {
 			name = "unstamped"
@@ -268,7 +268,16 @@ func repruneRoot(t *testing.T, stamp string, fresh bool) {
 		"com.apple.biomed", "com.apple.searchd", "com.apple.spotlight.IndexAgent",
 	}
 	jobKey := func(label string) string { return "/System/Library/LaunchDaemons/" + label + ".plist" }
+	weather := map[string]any{
+		"Label":        "com.apple.weatherd",
+		"MachServices": map[string]any{"example.weather": true},
+		"LaunchEvents": map[string]any{
+			"com.apple.xpc.activity":         map[string]any{"example.task": map[string]any{"Repeating": false}},
+			"com.apple.nsurlsessiond-events": map[string]any{"example.download": map[string]any{}},
+		},
+	}
 	original := map[string]any{
+		jobKey("com.apple.weatherd"): weather,
 		chronodKey: map[string]any{
 			"Label": "com.apple.chronod", "RunAtLoad": true,
 			"MachServices": map[string]any{"com.apple.chronoservices": true}},
@@ -333,6 +342,9 @@ func repruneRoot(t *testing.T, stamp string, fresh bool) {
 	if !ok || job["RunAtLoad"] != true || job["MachServices"] == nil {
 		t.Errorf("chronod job = %#v, want its RunAtLoad kept and its Mach service", job)
 	}
+	if got := jobs[jobKey("com.apple.weatherd")]; !reflect.DeepEqual(got, weather) {
+		t.Errorf("weatherd job = %#v, want original events and Mach services", got)
+	}
 	for _, label := range onDemand {
 		want := map[string]any{"Label": label, "MachServices": map[string]any{label + ".example": true}}
 		if got := jobs[jobKey(label)]; !reflect.DeepEqual(got, want) {
@@ -396,6 +408,23 @@ func repruneRoot(t *testing.T, stamp string, fresh bool) {
 		}
 		if !os.SameFile(before[path], after) || !before[path].ModTime().Equal(after.ModTime()) {
 			t.Errorf("重复启动时重写了 %s", path)
+		}
+	}
+}
+
+func TestWeatherLaunchEvents(t *testing.T) {
+	for _, watch := range []bool{false, true} {
+		for _, hasEvents := range []bool{false, true} {
+			job := map[string]any{"Label": "com.apple.weatherd", "RunAtLoad": true, "KeepAlive": true}
+			if hasEvents {
+				job["LaunchEvents"] = map[string]any{"example": true}
+			}
+			jobs := map[string]any{"weather": job}
+			pruneLaunchdDocFor(map[string]any{"LaunchDaemons": jobs}, watch)
+			_, kept := job["LaunchEvents"]
+			if kept != (hasEvents && !watch) || job["RunAtLoad"] != nil || job["KeepAlive"] != nil {
+				t.Errorf("watch=%t hasEvents=%t: unexpected weather job %#v", watch, hasEvents, job)
+			}
 		}
 	}
 }

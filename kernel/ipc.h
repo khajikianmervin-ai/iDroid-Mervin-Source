@@ -19,6 +19,11 @@ inline constexpr uint32_t kHostPrivName = 0x303;
 inline constexpr uint32_t kClockName = 0x403;
 
 inline constexpr int kMaxTasks = 512;
+// Per-task allocation threshold on live Kind::kNormal receive ports for non-launchd tasks
+// (pid != 1): enforced on port_allocate and port_construct so a leaking daemon gets
+// KERN_NO_SPACE instead of exhausting the global port table. Incoming MOVE_RECEIVE and
+// PORT_DESTROYED transfers still deliver above this threshold so in-flight rights are not lost.
+inline constexpr uint32_t kMaxTaskRecvPorts = 16384;
 void processor_set_counts(uint32_t& tasks, uint32_t& threads);
 bool port_space_basic_info(int t, uint32_t& table_size, uint32_t& inuse);
 
@@ -33,6 +38,7 @@ void notify_fileport_drop(int task);
 // switch to it in the new process, and its teardown when the process ends.
 // The guest pid of task t (-1: none).
 int32_t pid_of_task(int t);
+void set_task_comm(int task, const char* path_or_comm);
 int task_create_for_spawn(int32_t pid, int parent_task, bool inherit_vm = false);
 void become_task(int task);
 // A late reaper must not destroy another process that reused the slot.
@@ -125,7 +131,7 @@ enum : uint32_t {
 };
 
 // --- name space -------------------------------------------------------------------
-uint32_t port_allocate(uint32_t right);  // MACH_PORT_RIGHT_RECEIVE 1, PORT_SET 3, DEAD_NAME 4
+uint32_t port_allocate(uint32_t right, int* kr_out = nullptr);  // MACH_PORT_RIGHT_RECEIVE 1, PORT_SET 3, DEAD_NAME 4
 // mach_port_allocate in the space `task` (a name in this task's space) stands for: another
 // task's through its task port, else this task's. A kern_return_t; *name is in that space.
 int port_allocate_task(uint32_t task, uint32_t right, uint32_t* name);
@@ -164,7 +170,7 @@ int port_insert_right_task(uint32_t task, uint32_t name, uint32_t poly, uint32_t
 int port_type_task(uint32_t task, uint32_t name, uint32_t* type);
 int port_request_notification_task(uint32_t task, uint32_t name, int32_t msgid, uint32_t sync,
                                    uint32_t notify, uint32_t disposition, uint32_t* previous);
-uint32_t port_construct(uint64_t options_ptr, uint64_t context);
+uint32_t port_construct(uint64_t options_ptr, uint64_t context, int* kr_out = nullptr);
 int port_destruct(uint32_t name, int32_t srdelta, uint64_t guard);
 int port_destroy(int task, uint32_t name, int32_t expected_pid = -1);
 int port_deallocate(uint32_t name);

@@ -12,10 +12,9 @@ import (
 	"github.com/blacktop/go-plist"
 )
 
-// Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
-// launchdCoreKeepLabels changes so existing roots automatically re-prune from
+// Bump whenever the pruning rules change so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v24\n"
+const launchdPruneVersion = "p1-2-v25\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -440,8 +439,8 @@ func validBinaryPlist(path string) bool {
 // pruneLaunchdCache rewrites /System/Library/xpc/launchd.plist (the firmware's sole job
 // cache) from a preserved .orig copy: core daemons stay untouched, disabled daemons are
 // removed from LaunchDaemons (so launchd never registers their MachServices or spawns them
-// on demand), and all other daemons lose eager RunAtLoad/KeepAlive/LaunchEvents while
-// keeping their MachServices intact so they still launch on demand.
+// on demand), and other daemons lose eager RunAtLoad/KeepAlive and normally LaunchEvents
+// while keeping their MachServices intact so they still launch on demand.
 func pruneLaunchdCache(root string) error {
 	xpcDir := filepath.Join(root, "System/Library/xpc")
 	cachePath := filepath.Join(xpcDir, "launchd.plist")
@@ -595,7 +594,11 @@ func pruneLaunchdDocFor(doc map[string]any, watch bool) {
 			// Keep MachServices (and all other attributes) so user-facing daemons start on demand.
 			delete(job, "RunAtLoad")
 			delete(job, "KeepAlive")
-			delete(job, "LaunchEvents")
+			// On iOS, weatherd relies on the firmware's XPC activity and background
+			// URL session events to wake before Weather opens.
+			if watch || label != "com.apple.weatherd" {
+				delete(job, "LaunchEvents")
+			}
 		}
 	}
 	if appex, ok := doc["AppExtensions"].(map[string]any); ok {

@@ -36,3 +36,4 @@ Android-run-command-buffer-decoders-at-render-priori.patch
 bundle-use-a-built-in-surface-turn-library-when-avai.patch
 Collect-deferred-pipeline-answers-in-a-single-table-.patch
 copied-compare-clean-chunks-before-taking-a-snapshot.patch
+bundle-size-a-function-s-bitcode-from-its-wrapper-wh.patch
