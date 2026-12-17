@@ -105,12 +105,13 @@ def check(res, missing, required):
             elif key not in keys:
                 errors.append(f'{path}: {name}: marked translatable="false" in values')
             elif key[0] == 'plurals':
-                # Languages can use different quantities; compare extra forms to the fallback.
-                default_forms = defaults[key][1]
+                # All forms share the caller's arguments, not the default locale's quantity rules.
+                allowed = {arg for form in defaults[key][1].values() for arg in form}
                 for quantity, args in signature.items():
-                    expected = default_forms.get(quantity, default_forms['other'])
-                    if args != expected:
-                        errors.append(f'{path}: {name}[{quantity}]: expected {expected}, got {args}')
+                    unexpected = set(args) - allowed
+                    if unexpected:
+                        errors.append(f'{path}: {name}[{quantity}]: unsupported arguments '
+                                      f'{sorted(unexpected)}; allowed {sorted(allowed)}')
             elif signature != defaults[key][1]:
                 errors.append(f'{path}: {name}: expected {defaults[key][1]}, got {signature}')
         absent = keys - translated.keys()

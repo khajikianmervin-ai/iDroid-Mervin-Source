@@ -106,9 +106,21 @@ class TranslationTest(unittest.TestCase):
         self.assertIn("files.xml: files", self.check("--require-complete", "values-es",
                                                     error="missing resources"))
 
-    def test_plural_arguments_by_quantity(self):
+    def test_russian_one_can_display_the_count(self):
+        self.write_plurals("values", ("one", "One file"), ("other", "%1$d files"))
+        # Russian uses "one" for 21 and 31 too; spelling out "one" would be wrong.
+        self.write_plurals("values-ru", ("one", "%1$d файл"), ("few", "%1$d файла"),
+                           ("many", "%1$d файлов"), ("other", "%1$d файла"))
+        self.check()
+
+    def test_plural_arguments_can_come_from_any_source_form(self):
+        self.write_plurals("values", ("one", "One file from %2$s"), ("other", "%1$d files"))
+        self.write_plurals("values-ja", ("other", "%2$s: %1$d"))
+        self.check()
+
+    def test_invalid_plural_arguments(self):
         self.write_plurals("values", ("one", "One file"), ("other", "%d files"))
-        for quantity, text in (("one", "%d"), ("other", "%s"), ("few", "%2$d"),
+        for quantity, text in (("one", "%1$s"), ("other", "%s"), ("few", "%2$d"),
                                ("other", "%1$q")):
             with self.subTest(quantity=quantity, text=text):
                 forms = [] if quantity == "other" else [("other", "%d")]
