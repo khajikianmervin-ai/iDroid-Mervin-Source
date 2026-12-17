@@ -389,13 +389,43 @@ int write_denied(const char* path, int fd, uid_t uid, gid_t gid) {
   ssize_t n = fd >= 0 ? fgetxattr(fd, d::kModeAttr, &mode, sizeof mode)
                       : getxattr(path, d::kModeAttr, &mode, sizeof mode);
   if (n < 0 && (errno == ENODATA || errno == ENOTSUP)) return 0;
-  if (n != sizeof mode) return EACCES;
+  // Linux denies user.* reads on genuinely write-only inodes. A
+  // virtualized mode always has BOTH owner bits on the host.
+  bool unreadable = n < 0 && errno == EACCES;
+  if (!unreadable && n != sizeof mode) return EACCES;
   struct stat st;
   if ((fd >= 0 ? fstat(fd, &st) : stat(path, &st)) < 0) return errno;
   if (!S_ISREG(st.st_mode)) return 0;
+  if (unreadable) return (st.st_mode & 0600) == 0200 ? 0 : EACCES;
   d::apply_guest_mode(st, path, fd, true, true, false);
   int shift = uid == st.st_uid ? 6 : gid == st.st_gid ? 3 : 0;
   return (mode & (2 << shift)) ? 0 : EACCES;
+}
+
+// Only one slot left. Keep the O_PATH reference in a private file
+// table while reusing its slot in this process. No tentative file
+// description is closed here, which would release POSIX record locks.
+int reopen_last_slot(int path, int flags) {
+  pid_t parent = getpid();
+  alignas(16) char stack[16384];
+  int pid = clone([](void* arg) -> int {
+    if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != *static_cast<pid_t*>(arg)) return 1;
+    for (;;) poll(nullptr, 0, -1);
+  }, stack + sizeof stack, 0, &parent);
+  int error = errno;
+  close(path);
+  if (pid < 0) {
+    errno = error;
+    return -1;
+  }
+  char link[64];
+  snprintf(link, sizeof link, "/proc/%d/fd/%d", pid, path);
+  int result = open(link, flags);
+  error = errno;
+  kill(pid, SIGKILL);
+  while (waitpid(pid, nullptr, __WCLONE) < 0 && errno == EINTR) {}
+  errno = error;
+  return result;
 }
 
 // For an ordinary destructive open, pin the inode before checking the
@@ -406,7 +436,7 @@ int checked_write_open(const char* name, int flags, mode_t mode, bool& created) 
   if (!cr.euid || !needs_write(flags) || (flags & O_PATH))
     return open(name, flags, mode);
   int pinned;
-  bool regular;
+  int reopen = flags & ~(O_CREAT | O_EXCL | O_NOFOLLOW);
   {
     Hold hold(g_open_lock);
     int how = O_PATH | O_CLOEXEC | (flags & (O_NOFOLLOW | O_DIRECTORY));
@@ -431,7 +461,21 @@ int checked_write_open(const char* name, int flags, mode_t mode, bool& created) 
         errno = ELOOP;
         return -1;
       }
-      regular = S_ISREG(st.st_mode);
+      if (S_ISREG(st.st_mode)) {
+        char link[64];
+        snprintf(link, sizeof link, "/proc/self/fd/%d", path);
+        shm::Hold mode_guard(*g_open_mode_lock);
+        int error = write_denied(link, -1, cr.euid, cr.egid);
+        int fd = -1;
+        if (!error) {
+          fd = open(link, reopen);
+          if (fd < 0 && errno == EMFILE) return reopen_last_slot(path, reopen);
+          error = errno;
+        }
+        close(path);
+        errno = error;
+        return fd;
+      }
       pinned = fcntl(path, F_DUPFD_CLOEXEC, fileport::kPrivate);
       int error = errno;
       close(path);
@@ -445,17 +489,8 @@ int checked_write_open(const char* name, int flags, mode_t mode, bool& created) 
   }
   char link[64];
   snprintf(link, sizeof link, "/proc/self/fd/%d", pinned);
-  int error = 0;
-  int fd = -1;
-  int reopen = flags & ~(O_CREAT | O_EXCL | O_NOFOLLOW);
-  if (regular) {
-    shm::Hold mode_guard(*g_open_mode_lock);
-    error = write_denied(link, -1, cr.euid, cr.egid);
-    if (!error) fd = open(link, reopen);
-  } else {
-    fd = open(link, reopen);
-  }
-  if (fd < 0 && !error) error = errno;
+  int fd = open(link, reopen);
+  int error = errno;
   Hold hold(g_open_lock);
   std::erase(g_pending_opens, pinned);
   close(pinned);
@@ -1790,6 +1825,21 @@ void open_after_fork(bool child) {
   g_open_lock.unlock();
 }
 
+Sys checked_truncate(const char* name, int64_t length) {
+  const auto& cr = proc::cred();
+  if (!cr.euid) return host(truncate(name, length));
+  Hold hold(g_open_lock);
+  int path = open(name, O_PATH | O_CLOEXEC);
+  if (path < 0) return host(-1);
+  char link[64];
+  snprintf(link, sizeof link, "/proc/self/fd/%d", path);
+  shm::Hold mode_guard(*g_open_mode_lock);
+  int error = write_denied(link, -1, cr.euid, cr.egid);
+  auto result = error ? Sys::fail(d::err(error)) : host(truncate(link, length));
+  close(path);
+  return result;
+}
+
 bool is_open_receiver(int fd) {
   if (fd < fileport::kPrivate) return false;
   Hold hold(g_open_lock);
@@ -3102,7 +3152,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           *stale_out = path_stale();
           return -1;
         }
-        int fd = open(host, (lflags & ~(O_CREAT | O_TRUNC)) | O_CLOEXEC, 0);
+        bool created = false;
+        int fd = checked_write_open(host, (lflags & ~(O_CREAT | O_TRUNC)) | O_CLOEXEC, 0, created);
         if (fd < 0) {
           const int e = errno;
           *err_out = d::err(e);

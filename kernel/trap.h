@@ -78,6 +78,7 @@ bool entitlement(const char* guest_path, const char* key, char* out, size_t cap)
 
 // Shared lock for file status flag changes, initialized before the first fork.
 void init_status_lock();
+Sys checked_truncate(const char* name, int64_t length);
 bool is_open_receiver(int fd);
 bool begin_open_exec();
 void end_open_exec();

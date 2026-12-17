@@ -18,6 +18,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/attr.h>
+#include <sys/mount.h>
+#include <sys/syscall.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -233,11 +236,55 @@ static void guest_permissions(void) {
     assert(open(path, O_RDONLY | O_EXLOCK | O_TRUNC) < 0 && errno == EACCES);
     assert(open(path, O_RDWR | O_CREAT, 0600) < 0 && errno == EACCES);
     assert(open(path, O_RDWR | O_CREAT | O_EXLOCK, 0600) < 0 && errno == EACCES);
+    assert(truncate(path, 0) < 0 && errno == EACCES);
+    struct attrlist al = {.bitmapcount = ATTR_BIT_MAP_COUNT, .commonattr = ATTR_CMN_FSID | ATTR_CMN_FILEID};
+    struct __attribute__((packed)) { uint32_t len; fsid_t fsid; uint64_t ino; } r;
+    assert(!getattrlist(path, &al, &r, sizeof r, 0));
+    fsid_t fs = r.fsid;
+    uint64_t ino = r.ino;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    assert(syscall(SYS_openbyid_np, &fs, &ino, O_RDWR | O_TRUNC) < 0 && errno == EACCES);
+#pragma clang diagnostic pop
     fd = open(path, O_RDONLY);
     char buf[4];
     assert(fd >= 0 && read(fd, buf, 4) == 4 && !memcmp(buf, "keep", 4));
     close(fd);
     unlink(path);
+    umask(0444);
+    fd = open(path, O_CREAT | O_WRONLY, 0600);
+    assert(fd >= 0 && !close(fd));
+    fd = open(path, O_WRONLY | O_EXLOCK);
+    assert(fd >= 0 && !close(fd));
+    fd = open(path, O_WRONLY);
+    assert(fd >= 0 && !close(fd) && !unlink(path));
+    umask(0);
+    fd = open(path, O_CREAT | O_RDWR, 0600);
+    assert(fd >= 0);
+    struct flock lock = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+    assert(!fcntl(fd, F_SETLK, &lock));
+    struct rlimit limit;
+    assert(!getrlimit(RLIMIT_NOFILE, &limit));
+    if (limit.rlim_cur <= 65536) {
+      int spare[16];
+      int source = open("/dev/null", O_RDONLY);
+      assert(source >= 0);
+      for (int i = 0; i < 16; ++i) assert((spare[i] = dup(source)) >= 0);
+      while (dup(source) >= 0) {}
+      assert(errno == EMFILE && !close(source));
+      int reopened = open(path, O_WRONLY);
+      assert(reopened >= 0 && write(reopened, "a", 1) == 1);
+      for (int i = 0; i < 16; ++i) close(spare[i]);
+      pid_t probe = fork();
+      assert(probe >= 0);
+      if (!probe) {
+        assert(!fcntl(fd, F_GETLK, &lock));
+        _exit(lock.l_type == F_WRLCK && lock.l_pid == getppid() ? 0 : 1);
+      }
+      int status;
+      assert(waitpid(probe, &status, 0) == probe && WIFEXITED(status) && !WEXITSTATUS(status));
+      assert(!unlink(path));
+    } else unlink(path);
     _exit(0);
   }
   int status;
