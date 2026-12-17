@@ -459,7 +459,10 @@ class Host {
     features_ = (static_cast<uint64_t>(read_reg(RGFX_REG_FEATURES_HI)) << 32) |
                 read_reg(RGFX_REG_FEATURES_LO);
     features_ext_ = read_reg(RGFX_REG_FEATURES_EXT);
-    write_reg(RGFX_REG_STATUS, RGFX_STATUS_RESET);
+    // A freshly created device already starts in RGFX_STATUS_RESET; avoid a redundant
+    // reset cycle (and its empty rt-diag dump) during boot.
+    if (read_reg(RGFX_REG_STATUS) != RGFX_STATUS_RESET)
+      write_reg(RGFX_REG_STATUS, RGFX_STATUS_RESET);
     // Surfaces in place need both of the device: its use of their pages, and a cache of its own.
     surfaces_in_place_ = ram_size_ != 0 && (features_ & RGFX_FEATURE_SURFACE_PAGES) &&
                          (features_ & RGFX_FEATURE_SURFACE_CACHE);
