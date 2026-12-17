@@ -88,6 +88,13 @@ preparation step, compiled both as `libfwprep.so` for the Android app and as a h
 `fwprep install` reports each completed step's elapsed time on stderr. These timings appear
 in the CI install log and in the app's `fwprep.log`. Download and first boot are separate.
 
+An interrupted first iPhone boot can leave MobileContainerManager's `references.sqlite3`
+filled with zeros (#1200, #2492). Before starting the phone again, while SpringBoard has
+yet to write `IconState.plist`, the app can move that file to `references.sqlite3.zero`
+beside it so `containermanagerd` can create a fresh database. This happens only once,
+for a nonempty file up to 16 MiB with every byte zero and no SQLite journal, WAL,
+shared-memory file or previous backup. A database error alone never triggers a move.
+
 ### A second device: Apple Watch (experimental)
 
 `fwprep install -device Watch7,1` makes a root out of watchOS 27.2 (24S118) for an Apple
