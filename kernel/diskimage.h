@@ -44,6 +44,20 @@ namespace idroid::diskimage {
 inline constexpr size_t kMountPointMax = 256;
 inline constexpr size_t kSourceMax = 128;
 
+// /Volumes' hidden folders of an attach unpacking (.idroid-attach-PID) and of an eject
+// deleting (.idroid-detach-PID-N): what a boot finds of them was cut short, and goes. Read-only
+// to the guest, always (bsd_fs.cpp: on_attached_volume): an eject killed in the middle leaves
+// its folder, with what a descriptor kept into the volume reaches, until the next boot.
+inline constexpr char kAttachPrefix[] = ".idroid-attach-";
+inline constexpr char kDetachPrefix[] = ".idroid-detach-";
+
+// Whether a guest path is one of those folders or in one.
+inline bool in_hidden_folder(const char* guest) {
+  if (strncmp(guest, "/Volumes/", 9) != 0) return false;
+  return strncmp(guest + 9, kAttachPrefix, sizeof kAttachPrefix - 1) == 0 ||
+         strncmp(guest + 9, kDetachPrefix, sizeof kDetachPrefix - 1) == 0;
+}
+
 // The f_mntfromname of the volume named `name` (UTF-8), into out (cap bytes, cap > 0):
 // "idroid-dmg:" and the name %-escaped as a URL, with no spaces (with one, Finder lists no
 // volume). Letters and digits of ASCII, '.', '_', '-' and whole UTF-8 characters are kept;

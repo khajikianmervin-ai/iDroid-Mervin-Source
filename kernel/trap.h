@@ -105,14 +105,20 @@ bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap,
 
 // The volumes attached at run time (disk images: kernel/diskimage.cpp), kept in the mount
 // table (bsd_fs.cpp) with the fixed ones; the table is in shm (init_ino_cache makes it).
-// add_volume gives the new volume's fsid, or -1 when the table is full. Guest paths. from:
-// f_mntfromname; name: the volume's (getattrlist ATTR_VOL_NAME); image: the image's path;
-// size and free: the volume's (statfs), in bytes. pending: only reserved (its folder is not
-// there yet): read-only already (on_attached_volume), but no query sees it (the mount table,
-// is_volume, volume_of_image, list_volumes) until publish_volume; remove_volume cancels it.
+// add_volume gives the new volume's fsid, -1 when the table is full, or -2 when a volume is
+// attached or reserved at on already (a reservation whose attach was killed is freed first).
+// Guest paths. from: f_mntfromname; name: the volume's (getattrlist ATTR_VOL_NAME); image: the
+// image's path; size and free: the volume's (statfs), in bytes. pending: only reserved (its
+// folder is not there yet): read-only already (on_attached_volume), but no query sees it (the
+// mount table, is_volume, volume_of_image, list_volumes) until publish_volume with its fsid;
+// cancel_volume with it gives the slot back. Both only from the process that reserved it. A
+// reservation whose process is gone (an attach killed in the middle: no such process, or a
+// zombie) is freed by the next add_volume or read-only check that meets it; one whose process
+// cannot be told about (/proc unreadable) is kept.
 int add_volume(const char* on, const char* from, const char* name, uint32_t flags, const char* image,
                uint64_t image_dev, uint64_t image_ino, uint64_t size, uint64_t free, bool pending = false);
-bool publish_volume(const char* on);
+bool publish_volume(int32_t fsid);
+bool cancel_volume(int32_t fsid);
 // The attached volumes (hdiutil info): at most cap of them, and how many.
 struct AttachedVolume {
   char on[256], image[1024];
@@ -121,22 +127,21 @@ struct AttachedVolume {
 };
 int list_volumes(AttachedVolume* out, int cap);
 bool remove_volume(const char* on);
-// An eject, in three steps: set_leaving names where the volume's folder is moving to (read-only
-// as well from then on, while the volume is still mounted at on); finish_leaving, once it has
-// moved, takes the volume out of the mount table and every query but keeps the new place
-// read-only (a pending slot, now under its new name: remove_volume with it once the folder is
-// deleted); cancel_leaving, if it could not move, forgets the new place. A pending slot whose
-// process is gone (an attach or eject killed in the middle) is freed by the next add_volume or
-// read-only check that meets it.
-bool set_leaving(const char* on, const char* to);
-bool finish_leaving(const char* on);
-bool cancel_leaving(const char* on);
+// An attach or eject is about to make (or move a volume into) a hidden folder of /Volumes
+// (diskimage::in_hidden_folder), and it is gone again: while one may be there, a descriptor's
+// file is looked at by the read-only checks too (read_only_folders). Their paths are read-only
+// whatever this says. One killed in the middle never says it is gone: its folder stays, until
+// the next boot, and so does the look at descriptors.
+void hidden_folder_made();
+void hidden_folder_gone();
 // The mount point of the volume attached from the image file (dev, ino), if there is one.
 bool volume_of_image(uint64_t image_dev, uint64_t image_ino, char* on, size_t cap);
 bool is_volume(const char* on);
-// Whether any volume is attached, and whether a host path is on one (diskimage.h: they are
-// read-only, and darwin::is_read_only_host_path says so).
+// Whether any volume is attached; whether there may be any read-only folder of /Volumes (a
+// volume attached or reserved, or an attach's or eject's hidden folder); and whether a host
+// path is in one (diskimage.h: they are read-only, and darwin::is_read_only_host_path says so).
 bool volumes_attached();
+bool read_only_folders();
 bool on_attached_volume(const char* host_path);
 
 // The device number of the volume a file is on (bsd_fs.cpp): what stat's st_dev, the

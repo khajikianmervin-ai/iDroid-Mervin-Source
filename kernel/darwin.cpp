@@ -305,7 +305,7 @@ bool is_macos_sealed_fd(int fd) {
   return is_macos_sealed_host_path(buf);
 }
 
-bool (*g_volumes_attached)() = nullptr;
+bool (*g_read_only_folders)() = nullptr;
 bool (*g_on_attached_volume)(const char* host_path) = nullptr;
 
 bool is_read_only_host_path(const char* host_path) {
@@ -330,7 +330,8 @@ namespace {
 bool is_read_only_fd(int fd) {
   if (fd < 0) return false;
   if (is_macos_sealed_fd(fd)) return true;
-  if (!g_volumes_attached || !g_on_attached_volume || !g_volumes_attached()) return false;
+  // Only while a volume is attached or an attach's or eject's hidden folder may be there.
+  if (!g_read_only_folders || !g_on_attached_volume || !g_read_only_folders()) return false;
   return fd_on_attached_volume(fd);
 }
 

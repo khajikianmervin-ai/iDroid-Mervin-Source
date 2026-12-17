@@ -44,11 +44,6 @@ constexpr uint32_t kVolumeFlags = 0x1 | 0x8 | 0x10 | 0x1000 | 0x8000 | 0x200000;
 constexpr uint32_t kDontBrowse = 0x100000;
 constexpr int kMaxListed = 16;  // hdiutil info's and detach's look at the volumes attached
 
-// /Volumes' hidden folders of an attach unpacking (.idroid-attach-PID) and of an eject
-// deleting (.idroid-detach-PID-N): what a boot finds of them was cut short, and goes.
-constexpr char kAttachPrefix[] = ".idroid-attach-";
-constexpr char kDetachPrefix[] = ".idroid-detach-";
-
 // An attached volume's folder carries its attachment's token (random, hex) in this xattr, and
 // the list of attached volumes has it beside the folder's path: a boot removes a listed folder
 // only when it still carries that token, never another folder made at that place since (a
@@ -147,6 +142,18 @@ int remove_one(const char* p, const struct stat*, int type, struct FTW*) {
 }
 
 void remove_tree(const char* host) { nftw(host, remove_one, 32, FTW_DEPTH | FTW_PHYS); }
+
+// An attach's or eject's hidden folder of /Volumes (host), counted while it may be there
+// (trap::hidden_folder_made): until it is gone at the end, or for good if it could not all be
+// removed (a boot removes it) or this process is killed first.
+struct HiddenFolder {
+  const char* host;
+  explicit HiddenFolder(const char* h) : host(h) { trap::hidden_folder_made(); }
+  ~HiddenFolder() {
+    struct stat st;
+    if (lstat(host, &st) != 0 && errno == ENOENT) trap::hidden_folder_gone();
+  }
+};
 
 // What is at a volume's place: 0 nothing, 1 an empty folder (a mount point made for it), -1
 // anything else (not to be taken).
@@ -424,6 +431,7 @@ const char* g_fwprep = nullptr;
   }
   char staging[path::kMax];
   snprintf(staging, sizeof staging, "%s/%s%d", volumes, kAttachPrefix, static_cast<int>(getpid()));
+  HiddenFolder hidden(staging);
   remove_tree(staging);
   std::string name, msg;
   uint64_t size = 0, free = 0;
@@ -498,19 +506,26 @@ const char* g_fwprep = nullptr;
     // LaunchServices refuses its apps ("executable is missing", lsregister -10813: Finder
     // shows them crossed out), and Finder takes no volume whose getattrlist says HFS+.
     // Reserved (pending): read-only from here, but not seen as mounted until it is there.
-    if (trap::add_volume(canonical, from.c_str(), name.c_str(), kVolumeFlags | (browse ? 0 : kDontBrowse), img_guest,
-                         st.st_dev, st.st_ino, size, free, true) < 0) {
+    // The reservation is this attach's own (its fsid): publishing or cancelling it touches no
+    // other slot.
+    int32_t fsid = trap::add_volume(canonical, from.c_str(), name.c_str(), kVolumeFlags | (browse ? 0 : kDontBrowse),
+                                    img_guest, st.st_dev, st.st_ino, size, free, true);
+    if (fsid == -2) {  // taken meanwhile: another place
+      update_list(list, nullptr, target_host, true);
+      continue;
+    }
+    if (fsid < 0) {
       update_list(list, nullptr, target_host, true);
       failure = "too many disk images attached";
       failure_code = d::EBUSY_;
       break;
     }
     if (rename(staging, target_host) == 0) {
-      trap::publish_volume(canonical);
+      trap::publish_volume(fsid);
       snprintf(target_guest, sizeof target_guest, "%s", canonical);
       placed = true;
     } else {
-      trap::remove_volume(canonical);
+      trap::cancel_volume(fsid);
       update_list(list, nullptr, target_host, true);
     }
   }
@@ -553,8 +568,11 @@ const char* g_fwprep = nullptr;
     return d::EBUSY_;
   }
   // Its folder moves away first, while the mount table still makes it read-only: no guest
-  // write or rename lands in it in the meantime to be deleted with it. A folder that cannot
-  // move stays mounted.
+  // write or rename lands in it in the meantime to be deleted with it. Where it goes, a hidden
+  // folder of /Volumes, is read-only as well (diskimage::in_hidden_folder), before the move
+  // and after it, also if this is killed before it is deleted: a descriptor a program keeps
+  // into the folder (a directory open in it) follows it there, and nothing written through it
+  // would survive the deletion. A folder that cannot move stays mounted.
   static std::atomic<unsigned> detaches;
   char gone[path::kMax];
   snprintf(gone, sizeof gone, "%s", host);
@@ -563,35 +581,38 @@ const char* g_fwprep = nullptr;
     unlock_list(list);
     return d::EINVAL_;
   }
-  snprintf(slash + 1, sizeof gone - static_cast<size_t>(slash + 1 - gone), "%s%d-%u", kDetachPrefix,
-           static_cast<int>(getpid()), detaches.fetch_add(1, std::memory_order_relaxed));
-  // Its new place is read-only before it moves and until it is deleted: a descriptor a
-  // program keeps into the folder (a directory open in it) follows it there, and nothing
-  // written through it would survive the deletion.
-  char gone_guest[path::kMax];
-  snprintf(gone_guest, sizeof gone_guest, "%s", on);
-  char* gslash = strrchr(gone_guest, '/');
-  if (!gslash || snprintf(gslash + 1, sizeof gone_guest - static_cast<size_t>(gslash + 1 - gone_guest), "%s",
-                          slash + 1) >= static_cast<int>(sizeof gone_guest - static_cast<size_t>(gslash + 1 - gone_guest)) ||
-      !trap::set_leaving(on, gone_guest)) {
-    unlock_list(list);
-    logf("ikernel: disk image volume %s: cannot protect its eject: not detached", on);
-    return d::EIO_;
+  size_t room = sizeof gone - static_cast<size_t>(slash + 1 - gone);
+  HiddenFolder hidden(gone);
+  int e = 0;
+  // A name of this process's taken by an eject an earlier process of this pid left (killed
+  // before it deleted its folder): the next one.
+  for (int tries = 0; tries < 64; ++tries) {
+    snprintf(slash + 1, room, "%s%d-%u", kDetachPrefix, static_cast<int>(getpid()),
+             detaches.fetch_add(1, std::memory_order_relaxed));
+    e = rename(host, gone) == 0 ? 0 : errno;
+    if (e != EEXIST && e != ENOTEMPTY && e != ENOTDIR) break;
   }
-  if (rename(host, gone) != 0) {
-    int e = errno;
-    trap::cancel_leaving(on);
+  struct stat st;
+  if (e == ENOENT && lstat(host, &st) != 0 && errno == ENOENT) {
+    // Its folder is gone already: an eject killed after moving it, before the mount table
+    // was told. What is left of it is read-only (in_hidden_folder) until a boot removes it.
+    trap::remove_volume(on);
+    update_list(list, nullptr, host, true);
+    unlock_list(list);
+    logf("ikernel: disk image volume %s detached (its folder was gone)", on);
+    return 0;
+  }
+  if (e) {
     unlock_list(list);
     logf("ikernel: disk image volume %s: cannot move it away (%s): not detached", on, strerror(e));
     return d::EIO_;
   }
-  trap::finish_leaving(on);
+  trap::remove_volume(on);
   // A record left (the list could not be written) is harmless: a boot removes only a folder
   // that still carries the record's token (kMarkAttr), and this one is gone.
   update_list(list, nullptr, host, true);
   unlock_list(list);
   remove_tree(gone);
-  trap::remove_volume(gone_guest);
   logf("ikernel: disk image volume %s detached", on);
   return 0;
 }

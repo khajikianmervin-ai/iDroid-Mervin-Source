@@ -93,11 +93,8 @@ struct Volume {
   bool used;
   bool pending;  // reserved by an attach still moving its folder in: read-only, not yet listed
   char on[diskimage::kMountPointMax], from[diskimage::kSourceMax], name[256];  // mount point, f_mntfromname, the volume's own name
-  // Where an eject is moving the volume's folder to (set_leaving): read-only as well, so a
-  // descriptor kept into the folder writes nothing there while it waits to be deleted.
-  char leaving[diskimage::kMountPointMax];
-  // The process a pending slot is the work of (attach, or an eject deleting the folder): a
-  // slot whose process is gone (killed in the middle) is freed (stale_pending).
+  // The attach a pending slot is the work of (its process: pid and start time): a slot whose
+  // process is gone (killed in the middle) is freed (stale_pending).
   int32_t owner_pid;
   uint64_t owner_start;
   char image[1024];                    // the image's guest path
@@ -110,6 +107,10 @@ struct Volumes {
   shm::Lock lock;
   std::atomic<uint32_t> gen;  // changes with every attach and detach
   std::atomic<int> count;
+  // Hidden folders of /Volumes an attach or eject may have left (diskimage::in_hidden_folder):
+  // one more while one makes and fills or deletes its folder, never fewer for one killed in
+  // the middle. While there are any, a descriptor's file is looked at too (is_read_only_fd).
+  std::atomic<int> hidden;
   Volume v[kMaxVolumes];
 };
 Volumes* g_volumes = nullptr;
@@ -1008,54 +1009,85 @@ void init_ino_cache() {
   if (!g_ino_cache) g_ino_cache = shm::make<InoCache>();
   if (!g_time_stripes) g_time_stripes = shm::make<TimeStripe>(kTimeStripes);
   if (!g_volumes) g_volumes = new (shm::alloc(sizeof(Volumes))) Volumes();
-  d::g_volumes_attached = volumes_attached;
+  d::g_read_only_folders = read_only_folders;
   d::g_on_attached_volume = on_attached_volume;
 }
 
 namespace {
-// A process's start time (/proc/PID/stat, field 22), 0 when it is gone: with its pid, which
-// process it is (a pid can be reused).
-[[gnu::noinline]] uint64_t process_start(int pid) {
+// Whether process pid is there (1, its start time, /proc/PID/stat field 22, in *start: with
+// its pid, which process it is, a pid can be reused), gone (0: no such process, or one that
+// ended and is not reaped yet, a zombie) or cannot be told (-1: /proc could not be read, out
+// of descriptors: taken as there). errno is kept: this runs inside other calls, under the
+// volumes' lock, maybe on the signal stack (a small frame, out of line).
+[[gnu::noinline]] int process_start(int pid, uint64_t* start) {
+  int saved = errno;
   char p[40], buf[512];
   snprintf(p, sizeof p, "/proc/%d/stat", pid);
-  int fd = open(p, O_RDONLY | O_CLOEXEC);
-  if (fd < 0) return 0;
-  ssize_t n = read(fd, buf, sizeof buf - 1);
-  close(fd);
-  if (n <= 0) return 0;
-  buf[n] = 0;
-  const char* c = strrchr(buf, ')');  // the name can hold spaces and parentheses
-  if (!c) return 0;
-  // Field 3 (the state) follows ") "; the start time is field 22.
-  int field = 2;
-  for (; *c && field < 22; ++c)
-    if (*c == ' ') ++field;
-  return *c ? strtoull(c, nullptr, 10) : 0;
+  int fd;
+  do fd = open(p, O_RDONLY | O_CLOEXEC);
+  while (fd < 0 && errno == EINTR);
+  int r = -1;
+  if (fd < 0) {
+    if (errno == ENOENT || errno == ESRCH) r = 0;
+  } else {
+    ssize_t n;
+    do n = read(fd, buf, sizeof buf - 1);
+    while (n < 0 && errno == EINTR);
+    if (n < 0 && errno == ESRCH) r = 0;
+    close(fd);
+    const char* c = nullptr;
+    if (n > 0) {
+      buf[n] = 0;
+      c = strrchr(buf, ')');  // the name can hold spaces and parentheses
+    }
+    // Field 3 (the state) follows ") ": a zombie (Z) or a dead task (X) is gone.
+    if (c && c[1] == ' ' && (c[2] == 'Z' || c[2] == 'X')) {
+      r = 0;
+    } else if (c) {
+      int field = 2;  // the start time is field 22
+      for (; *c && field < 22; ++c)
+        if (*c == ' ') ++field;
+      char* e = nullptr;
+      uint64_t t = *c ? strtoull(c, &e, 10) : 0;
+      if (e && e != c) {
+        *start = t;
+        r = 1;
+      }
+    }
+  }
+  errno = saved;
+  return r;
 }
 
+// This process's start time, 0 when it could not be read (asked again next time).
 uint64_t self_start() {
   static uint64_t start = 0;
   static int pid = 0;
   int now = getpid();
   if (pid != now) {  // taken again in a forked child
-    start = process_start(now);
+    uint64_t t;
+    if (process_start(now, &t) != 1) return 0;
+    start = t;
     pid = now;
   }
   return start;
 }
 
-void own(Volume& v) {
-  v.owner_pid = getpid();
-  v.owner_start = self_start();
-}
-
-// A pending slot left by a process that is gone: an attach or an eject cut short (the
-// process killed between reserving and publishing or removing it). Under the lock.
+// A pending slot left by an attach whose process is gone (killed between reserving and
+// publishing or cancelling it). One whose process cannot be told about is kept: freeing a
+// live attach's reservation would let a write into its place. Under the lock.
 bool stale_pending(const Volume& v) {
   if (!v.used || !v.pending || v.owner_pid <= 0) return false;
-  if (v.owner_pid == getpid()) return false;
-  uint64_t start = process_start(v.owner_pid);
-  return start == 0 || start != v.owner_start;
+  uint64_t start = 0;
+  if (v.owner_pid == getpid()) {
+    start = self_start();
+  } else {
+    int r = process_start(v.owner_pid, &start);
+    if (r == 0) return true;
+    if (r < 0) return false;
+  }
+  // Its pid taken by another process since (an owner_start of 0: not known, taken as the same).
+  return start && v.owner_start && start != v.owner_start;
 }
 
 void free_slot(Volume& v) {
@@ -1071,8 +1103,11 @@ int add_volume(const char* on, const char* from, const char* name, uint32_t flag
   int32_t fsid = -1;
   {
     shm::Hold h(g_volumes->lock);
-    for (Volume& v : g_volumes->v)
+    for (Volume& v : g_volumes->v) {
       if (stale_pending(v)) free_slot(v);
+      // One volume or reservation per mount point: remove_volume finds it alone.
+      if (v.used && strcmp(v.on, on) == 0) return -2;
+    }
     for (int i = 0; i < kMaxVolumes; ++i) {
       Volume& v = g_volumes->v[i];
       if (v.used) continue;
@@ -1089,7 +1124,10 @@ int add_volume(const char* on, const char* from, const char* name, uint32_t flag
       v.image_dev = image_dev;
       v.image_ino = image_ino;
       v.pending = pending;
-      if (pending) own(v);
+      if (pending) {
+        v.owner_pid = getpid();
+        v.owner_start = self_start();
+      }
       v.used = true;
       g_volumes->count.fetch_add(1, std::memory_order_acq_rel);
       fsid = v.fsid;
@@ -1100,14 +1138,25 @@ int add_volume(const char* on, const char* from, const char* name, uint32_t flag
   return fsid;
 }
 
-bool publish_volume(const char* on) {
+bool publish_volume(int32_t fsid) {
   if (!g_volumes) return false;
   shm::Hold h(g_volumes->lock);
   for (Volume& v : g_volumes->v) {
-    if (!v.used || !v.pending || v.leaving[0] || strcmp(v.on, on) != 0) continue;
+    if (!v.used || !v.pending || v.fsid != fsid || v.owner_pid != getpid()) continue;
     v.pending = false;
     v.owner_pid = 0;
     g_volumes->gen.fetch_add(1, std::memory_order_acq_rel);
+    return true;
+  }
+  return false;
+}
+
+bool cancel_volume(int32_t fsid) {
+  if (!g_volumes) return false;
+  shm::Hold h(g_volumes->lock);
+  for (Volume& v : g_volumes->v) {
+    if (!v.used || !v.pending || v.fsid != fsid || v.owner_pid != getpid()) continue;
+    free_slot(v);
     return true;
   }
   return false;
@@ -1124,42 +1173,12 @@ bool remove_volume(const char* on) {
   return false;
 }
 
-bool set_leaving(const char* on, const char* to) {
-  if (!g_volumes || strlen(to) >= sizeof Volume::leaving) return false;
-  shm::Hold h(g_volumes->lock);
-  for (Volume& v : g_volumes->v) {
-    if (!v.used || v.pending || strcmp(v.on, on) != 0) continue;
-    snprintf(v.leaving, sizeof v.leaving, "%s", to);
-    return true;
-  }
-  return false;
+void hidden_folder_made() {
+  if (g_volumes) g_volumes->hidden.fetch_add(1, std::memory_order_acq_rel);
 }
 
-bool finish_leaving(const char* on) {
-  if (!g_volumes) return false;
-  shm::Hold h(g_volumes->lock);
-  for (Volume& v : g_volumes->v) {
-    if (!v.used || v.pending || !v.leaving[0] || strcmp(v.on, on) != 0) continue;
-    // Out of the mount table and every query, read-only where it went until removed.
-    snprintf(v.on, sizeof v.on, "%s", v.leaving);
-    v.leaving[0] = 0;
-    v.pending = true;
-    own(v);
-    g_volumes->gen.fetch_add(1, std::memory_order_acq_rel);
-    return true;
-  }
-  return false;
-}
-
-bool cancel_leaving(const char* on) {
-  if (!g_volumes) return false;
-  shm::Hold h(g_volumes->lock);
-  for (Volume& v : g_volumes->v) {
-    if (!v.used || strcmp(v.on, on) != 0) continue;
-    v.leaving[0] = 0;
-    return true;
-  }
-  return false;
+void hidden_folder_gone() {
+  if (g_volumes) g_volumes->hidden.fetch_sub(1, std::memory_order_acq_rel);
 }
 
 bool volume_of_image(uint64_t image_dev, uint64_t image_ino, char* on, size_t cap) {
@@ -1198,30 +1217,35 @@ int list_volumes(AttachedVolume* out, int cap) {
 
 bool volumes_attached() { return g_volumes && g_volumes->count.load(std::memory_order_acquire) > 0; }
 
+bool read_only_folders() {
+  return g_volumes && (g_volumes->count.load(std::memory_order_acquire) > 0 ||
+                       g_volumes->hidden.load(std::memory_order_acquire) > 0);
+}
+
 bool on_attached_volume(const char* host_path) {
-  if (!host_path || !volumes_attached()) return false;
+  if (!host_path) return false;
   // The volumes' files are under the guest's root, at their mount points. Looked up in the
   // table itself (not this thread's copy, which a caller in the middle of a call may hold).
   size_t rl = path::root_len();
   while (rl > 1 && path::root()[rl - 1] == '/') --rl;
   if (strncmp(host_path, path::root(), rl) != 0 || host_path[rl] != '/') return false;
   const char* guest = host_path + rl;
+  // An attach's or eject's hidden folder, whether its process still works on it or not.
+  if (diskimage::in_hidden_folder(guest)) return true;
+  if (!volumes_attached()) return false;
   shm::Hold h(g_volumes->lock);
   auto under = [guest](const char* on) {
     size_t len = strlen(on);
     return len > 0 && strncmp(guest, on, len) == 0 && (guest[len] == 0 || guest[len] == '/');
   };
   for (Volume& v : g_volumes->v) {
-    if (!v.used) continue;
-    if (under(v.on)) {
-      // A reservation whose attach or eject was cut short protects nothing any more.
-      if (stale_pending(v)) {
-        free_slot(v);
-        continue;
-      }
-      return true;
+    if (!v.used || !under(v.on)) continue;
+    // A reservation whose attach was cut short protects nothing any more.
+    if (stale_pending(v)) {
+      free_slot(v);
+      continue;
     }
-    if (v.leaving[0] && under(v.leaving)) return true;
+    return true;
   }
   return false;
 }

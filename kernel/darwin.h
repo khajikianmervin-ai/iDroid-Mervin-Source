@@ -131,9 +131,9 @@ bool is_macos_sealed_fd(int fd);
 // an attached disk image's volume (read-only: kernel/diskimage.h).
 bool is_read_only_host_path(const char* host_path);
 bool is_read_only_fd(int fd);
-// The attached volumes' checks (trap::volumes_attached, trap::on_attached_volume), set by
+// The attached volumes' checks (trap::read_only_folders, trap::on_attached_volume), set by
 // trap::init_ino_cache where the mount table is (bsd_fs.cpp); null in a program without it.
-extern bool (*g_volumes_attached)();
+extern bool (*g_read_only_folders)();
 extern bool (*g_on_attached_volume)(const char* host_path);
 
 }
