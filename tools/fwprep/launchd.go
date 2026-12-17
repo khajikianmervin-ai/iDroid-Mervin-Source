@@ -929,6 +929,9 @@ func jobCmd(args []string) error {
 		if err := syncWifiService(*root, true); err != nil {
 			fmt.Fprintf(os.Stderr, "fwprep: cannot refresh Wi-Fi service: %v\n", err)
 		}
+		if err := seedAirPlayClock(*root); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot set AirPlay's network clock: %v\n", err)
+		}
 	}
 	if err := ensureOwnJobs(*root); err != nil {
 		return err
