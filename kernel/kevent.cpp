@@ -2065,7 +2065,7 @@ int fd_closed(int fd) {
   return 0;
 }
 
-void reset_after_fork() {
+void reset_after_fork(bool exec) {
   new (&g_lock) Lock();
   g_kev_wakes = nullptr;
   g_busy_waiters = 0;
@@ -2083,6 +2083,9 @@ void reset_after_fork() {
   // written becomes this process's own (every guest process is a fork of its parent).
   for (int i = 0; i < g_knote_end; ++i) {
     if (g_knotes[i].used) {
+      // A fork child inherited pointers owned by its parent. An exec
+      // drops the calling process's own watches while retaining its PID.
+      if (exec && g_knotes[i].exit_watch) proc::unwatch_exit(g_knotes[i].exit_watch);
       if (g_knotes[i].edge_fd >= 0) close(g_knotes[i].edge_fd);
       g_knotes[i] = {};
     }

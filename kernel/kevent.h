@@ -45,7 +45,7 @@ int fd_closed(int fd);
 void fd_replaced(int fd);
 trap::Sys workloop_ctl(const uint64_t* a);  // kqueue_workloop_ctl
 // In a new process: no knotes, kqueues or helper threads.
-void reset_after_fork();
+void reset_after_fork(bool exec = false);
 trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a);  // which: 363/369/374
 
 // Workqueue side: called when a worker starts or returns with KEVENT. Applies `changes`

@@ -59,6 +59,16 @@ int create_host_thread(pthread_t* th, const pthread_attr_t* attr, void* (*fn)(vo
 }
 
 
+// Stop a collector at the first instruction after consuming host status,
+// even before it can mark its reservation as collected.
+pid_t interrupt_wait;
+extern "C" pid_t __real_waitpid(pid_t, int*, int);
+extern "C" pid_t __wrap_waitpid(pid_t pid, int* status, int options) {
+  pid_t result = __real_waitpid(pid, status, options);
+  if (interrupt_wait > 0 && result == interrupt_wait) raise(SIGKILL);
+  return result;
+}
+
 // Host waitid() is wrapped (-Wl,--wrap=waitid): fail the next collecting waitid (P_PID,
 // WNOHANG, no WNOWAIT: the stray path) with a chosen errno.
 std::atomic<int> g_waitid_fail_left{0};
@@ -345,17 +355,18 @@ void exit_knote() {
   namespace k = idroid::kevent;
   auto queue = k::kqueue_create();
   check(!queue.err, "exit queue");
+  // Darwin kevent64_s, EVFILT_PROC, EV_ADD | EV_RECEIPT, NOTE_EXIT | NOTE_EXITSTATUS.
+  struct Event {
+    uint64_t ident;
+    int16_t filter;
+    uint16_t flags;
+    uint32_t fflags;
+    int64_t data;
+    uint64_t udata, ext[2];
+  };
   for (bool automatic : {false, true}) {
     Child c = child(false, false, 6, 134);
-    // Darwin kevent64_s, EVFILT_PROC, EV_ADD | EV_RECEIPT, NOTE_EXIT | NOTE_EXITSTATUS.
-    struct Event {
-      uint64_t ident;
-      int16_t filter;
-      uint16_t flags;
-      uint32_t fflags;
-      int64_t data;
-      uint64_t udata, ext[2];
-    } watch{static_cast<uint64_t>(c.pid), -5, 0x41, 0x84000000u}, out{};
+    Event watch{static_cast<uint64_t>(c.pid), -5, 0x41, 0x84000000u}, out{};
     idroid::trap::Ctx ctx{};
     int64_t timeout[2] = {3, 0};
     uint64_t args[] = {queue.v0, reinterpret_cast<uint64_t>(&watch), 1,
@@ -378,7 +389,21 @@ void exit_knote() {
           out.data == 6, "actual NOTE_EXITSTATUS after collection");
     check(!p::g->watches, "one-shot watch released");
   }
-  puts("ok real NOTE_EXITSTATUS after wait-first and automatic collection");
+  // Reset in a single-threaded copy, as exec does after ending the other
+  // threads. The fork reset must leave a parent's handle alone.
+  Event watch{1, -5, 0x41, 0x84000000u}, out{};
+  idroid::trap::Ctx ctx{};
+  uint64_t args[] = {queue.v0, reinterpret_cast<uint64_t>(&watch), 1,
+                     reinterpret_cast<uint64_t>(&out), 1, 0, 0, 0};
+  check(!k::kevent(ctx, 369, args).err && p::g->watches, "watch before reset");
+  for (bool exec : {false, true}) {
+    pid_t copy = ::fork();
+    check(copy >= 0, "reset test fork");
+    if (!copy) { k::reset_after_fork(exec); _exit(0); }
+    int st;
+    check(waitpid(copy, &st, 0) == copy && !st && (p::g->watches == nullptr) == exec, "watch ownership on reset");
+  }
+  puts("ok real NOTE_EXITSTATUS and watch ownership on fork and exec");
 }
 
 void guest_abort() {
@@ -580,7 +605,7 @@ bool host_reaped(pid_t host) {  // not even a zombie of ours any more
 }
 
 // Stop the collector exactly between host collection and IPC teardown.
-void interrupted_cleanup(bool automatic) {
+void interrupted_cleanup(bool automatic, bool at_wait) {
   Child parent = reserve_child(false), grand = reserve_child(false, parent.slot);
   int gate[2];
   check(!pipe(gate), "cleanup gate");
@@ -591,7 +616,7 @@ void interrupted_cleanup(bool automatic) {
     p::g_self = parent.slot;
     ipc::become_task(parent.task);
     pid_t host = ::fork();
-    if (!host) _exit(0);
+    if (!host) _exit(42);
     check(host > 0, "collected child fork");
     {
       shm::Hold lock(p::g->lock);
@@ -603,15 +628,20 @@ void interrupted_cleanup(bool automatic) {
     host_ended(grand);
     byte(gate[0], false);
     int st;
+    if (at_wait) interrupt_wait = host;
     if (automatic) p::poll_children();
     else wait_guest(grand.pid, 0, &st);
-    _exit(1);
+    for (;;) pause();
   }
   auto& proc = p::g->procs[grand.slot];
   p::g->procs[parent.slot].host_pid = parent.host;
-  {
-    shm::Hold ipc_lock(ipc::g->lock);
-    byte(gate[1], true);
+  uint32_t execs, forks;
+  bool exited;
+  int32_t status = 0;
+  p::ExitWatch* watch = nullptr;
+  check(p::event_state(grand.pid, &execs, &forks, &exited, &status, &watch), "watch grandchild");
+  byte(gate[1], true);
+  if (!at_wait) {
     bool pending = false;
     for (int i = 0; i < 2000 && !pending; ++i) {
       usleep(1000);
@@ -619,15 +649,20 @@ void interrupted_cleanup(bool automatic) {
       pending = !proc.used && proc.cleanup_pending;
     }
     check(pending, "host collected with task still pending");
+    check(ipc::pid_of_task(grand.task) == grand.pid, "only pid 1 can destroy the task");
     check(!::kill(parent.host, SIGKILL), "interrupt collector");
-    host_ended(parent);
   }
+  host_ended(parent);
   close(gate[0]); close(gate[1]);
   int st;
   check(!wait_guest(parent.pid, 0, &st).err && st == 9, "reap interrupted collector");
   check(ipc::pid_of_task(grand.task) == grand.pid, "task still recoverable");
   p::poll_children();
-  check(!proc.cleanup_pending && ipc::pid_of_task(grand.task) == -1, "pid 1 finished IPC without a second wait");
+  check(!proc.used && !proc.cleanup_pending && ipc::pid_of_task(grand.task) == -1, "pid 1 finished IPC");
+  check(!p::event_state(grand.pid, &execs, &forks, &exited, &status, &watch) && status == (42 << 8),
+        "final status survived collector loss");
+  p::unwatch_exit(watch);
+  p::poll_children();
   refs(baseline_refs);
   puts("ok parent lost after host collection and before IPC teardown");
 }
@@ -864,7 +899,7 @@ void q1_late_child(bool with_reaper) {
           "B: reused slot untouched by the late child");
   }
   check(ipc::pid_of_task(other.task) == other.pid, "B: reused slot's IPC task intact");
-  for (int i = 0; i < nreuse; ++i) p::discard_child(reuse[i].slot, reuse[i].task, reuse[i].pid, 0);
+  for (int i = 0; i < nreuse; ++i) p::discard_child(reuse[i].slot, reuse[i].task, reuse[i].pid);
   check(wait_guest(-1, WNOHANG, &status).err == d::ECHILD_, "B: no phantom child left");
   refs(baseline_refs);
   printf("ok B%s: late real child rejected, slot reuse safe, task released, host child reaped\n",
@@ -877,7 +912,7 @@ struct Rejected { Child r; pid_t host[24]; int n; int res; };
 Rejected rejected_children(int n) {
   Rejected out{};
   out.r = reserve_child(false);
-  p::discard_child(out.r.slot, out.r.task, out.r.pid, 0);  // retired before any child claims
+  p::discard_child(out.r.slot, out.r.task, out.r.pid);  // retired before any child claims
   int res[2];
   check(pipe(res) == 0, "rejected pipe");
   for (int i = 0; i < n; ++i) {
@@ -1001,7 +1036,10 @@ int main(int argc, char** argv) {
   // (the observer, once started, runs for the rest of the process).
   if (!strcmp(group, "all") || !strcmp(group, "q1")) {
     loader_failure_and_terminate();
-    interrupted_cleanup(false); interrupted_cleanup(true);
+    for (bool automatic : {false, true}) {
+      interrupted_cleanup(automatic, false);
+      interrupted_cleanup(automatic, true);
+    }
     orphaned_spawn(false); orphaned_spawn(true);
     orphaned_helper();
     q1_no_fork(); suspended_timeout(); q1_late_child(false);
