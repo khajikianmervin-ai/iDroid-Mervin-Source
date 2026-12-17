@@ -115,6 +115,7 @@ Options accepted by `ikernel` (via `scripts/boot.sh [options]`, `scripts/run.sh`
 | `--poke ADDR=INSN` | Patch a 32-bit instruction at a guest address |
 | `--panel-port N` | TCP port on `127.0.0.1` for the panel link, and `N + 1` for the audio link (default `27042`; `0` disables both; the app passes `0`) |
 | `--panel-socket PATH`, `--audio-socket PATH` | Unix sockets for the panel and audio links, beside TCP if both are given; clients must be ikernel's user. The app passes `files/panel.sock` and `files/audio.sock` (the watch's under `files/watch/`); overriding them in `ikernel.args` moves only ikernel's end, not the app's |
+| `--bluetooth-socket PATH` | [Bluetooth discovery](architecture.md#bluetooth-discovery) on iPhone14,7 (24B156). The panel supplies its private socket on Android 12+ with BLE. Use the iOS Bluetooth switch. A command-line kernel needs a separate report source. |
 | `--avc-decoder` | Experimental [Android AVC decoder](../spikes/avplayer/README.md) for VideoToolbox on the app's iPhone guest. Off by default. |
 | `--hevc-decoder` | Experimental [Android HEVC decoder](../spikes/avplayer/README.md#exercise-hevc) for the same guest. Can be combined with `--avc-decoder`. Off by default. |
 | `--pacga-trap` | On a core without PAuth, keep emulating every `pacga` in the SIGILL handler instead of rewriting the cache's trapping sites to stubs ([pacga.md](pacga.md)); for A/B measurements |
