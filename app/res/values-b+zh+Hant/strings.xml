@@ -119,7 +119,7 @@
 
     <string name="first_boot_title">首次啟動</string>
     <string name="first_boot_body">iOS 的首次啟動會建立應用註冊庫和主螢幕，<b>大約需要一分鐘</b>，以後啟動會更快。\n\n• 保持 iDroid 在前臺、螢幕常亮。不要從最近任務裡劃掉它：這可能會中斷設定。\n• 最好接上充電器：處理器會滿負荷工作。\n• 從左邊緣滑動的 Android 返回手勢就是 iOS 的返回；音量鍵就是 iPhone 的音量鍵。</string>
-    <string name="first_boot_body_mac">macOS 首次啟動會進入登入視窗並初始化桌面環境，<b>大約需要一分鐘</b>，以後啟動會更快。\n\n• 在登入視窗使用初始賬號 <b>darwin</b> 和密碼 <b>darwin</b> 登入。\n• 點選右下角懸浮的 <b>⌨</b> 按鈕可開啟 Android 鍵盤與 Mac 修飾鍵欄。\n• 螢幕作為相對觸控板使用：單指移動指標、輕點左鍵、雙指輕點右鍵或滾動。將指標移到視窗標題欄，單指按住半秒再滑動即可拖動視窗。\n• 保持 iDroid 在前臺、螢幕常亮，最好接上充電器。</string>
+    <string name="first_boot_body_mac">macOS 首次啟動會進入登入視窗並初始化桌面環境，<b>大約需要一分鐘</b>，以後啟動會更快。\n\n• 在登入視窗使用初始賬號 <b>darwin</b> 和密碼 <b>darwin</b> 登入。\n• 預設可直接觸控螢幕。向下拉動或輕點螢幕頂端中央的小把手，即可開啟 Mac 控制列，隨時在直接觸控與<b>觸控板</b>模式之間切換。在觸控板模式下，單指滑動可移動指標，輕點相當於按一下滑鼠左鍵，按住半秒後滑動即可拖曳。雙指輕點相當於按一下滑鼠右鍵，雙指滑動即可捲動。\n• 從頂端控制列或右下角的浮動 <b>⌨</b> 按鈕開啟 Android 鍵盤與 Mac 修飾鍵。浮動按鈕可在設定中隱藏。\n• 保持 iDroid 在前臺、螢幕常亮，最好接上充電器。</string>
     <string name="first_boot_start">啟動 iOS</string>
     <string name="first_boot_no_firmware">韌體還沒有安裝。</string>
 
