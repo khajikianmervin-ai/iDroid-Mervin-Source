@@ -3,6 +3,7 @@
 // BSD system calls.
 #include <dirent.h>
 #include <fcntl.h>
+#include <optional>
 #include <linux/futex.h>
 #include <linux/magic.h>
 #include <netinet/in.h>
@@ -353,6 +354,31 @@ int change_fd(int fd, F change) {
   }
   return change();
 }
+
+// pin_volume_path's folder for a destructive open under /Volumes, kept as a pending open
+// (g_pending_opens) while the open may wait: a fork meanwhile closes it in the child
+// (open_after_fork), a guest dup2 or close onto its number is refused (change_fd), and it is
+// taken out and closed under the open guard, never a descriptor that replaced it.
+struct VolumePin {
+  int fd = -1;  // -1: not under /Volumes (open the path itself); -2: refused, err
+  int err = 0;
+  char name[path::kMax];
+  explicit VolumePin(const char* host_path) {
+    Hold hold(g_open_lock);
+    fd = trap::pin_volume_path(host_path, name, sizeof name, &err);
+    if (fd >= 0) g_pending_opens.push_back(fd);
+  }
+  ~VolumePin() {
+    if (fd < 0) return;
+    int saved = errno;
+    Hold hold(g_open_lock);
+    std::erase(g_pending_opens, fd);
+    close(fd);
+    errno = saved;
+  }
+  VolumePin(const VolumePin&) = delete;
+  VolumePin& operator=(const VolumePin&) = delete;
+};
 
 // A successful exclusive creation is the only proof that this caller
 // created the inode. Never leave O_CREAT on the existing-file retry.
@@ -720,22 +746,15 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
   if (path::has_nofollow_prefix(gpth)) lflags |= O_NOFOLLOW;
   const bool destructive = (lflags & O_ACCMODE) != O_RDONLY || (lflags & (O_CREAT | O_TRUNC | O_APPEND));
   // Under /Volumes, checked with its folder pinned against an attach placing a volume there
-  // (pin_volume_path), and opened through that folder (open_name) with nothing held.
-  char pinned_name[path::kMax];
+  // (pin_volume_path, VolumePin), and opened through that folder (open_name) with nothing held.
+  std::optional<VolumePin> pin;
   const char* open_name = host_path;
-  int pinned = -1;
   if (destructive) {
-    int err = 0;
-    pinned = trap::pin_volume_path(host_path, pinned_name, sizeof pinned_name, &err);
-    if (pinned == -2) return Sys::fail(d::err(err));
-    if (pinned >= 0) open_name = pinned_name;
+    pin.emplace(host_path);
+    if (pin->fd == -2) return Sys::fail(d::err(pin->err));
+    if (pin->fd >= 0) open_name = pin->name;
   }
-  struct PinnedClose {
-    int fd;
-    ~PinnedClose() {
-      if (fd >= 0) close(fd);
-    }
-  } pinned_close{pinned};
+  const int pinned = pin ? pin->fd : -1;
   if (pinned < 0 && destructive && d::is_read_only_host_path(host_path)) return Sys::fail(d::EROFS_);
   diskimage::opening(host_path, lflags);  // DiskImageMounter's image: attached (no return)
   if ((lflags & O_TRUNC) && is_log_file(-1, host_path)) {
@@ -1874,20 +1893,12 @@ int spawn_open(const char* name, int flags, unsigned mode) {
   // /Volumes opened through its pinned folder with nothing held (pin_volume_path).
   bool created = false;
   if ((flags & O_ACCMODE) != O_RDONLY || (flags & (O_CREAT | O_TRUNC | O_APPEND))) {
-    char pinned_name[path::kMax];
-    int err = 0;
-    int pinned = pin_volume_path(name, pinned_name, sizeof pinned_name, &err);
-    if (pinned == -2) {
-      errno = err;
+    VolumePin pin(name);
+    if (pin.fd == -2) {
+      errno = pin.err;
       return -1;
     }
-    if (pinned >= 0) {
-      int fd = checked_write_open(pinned_name, flags, mode, created);
-      int saved = errno;
-      close(pinned);
-      errno = saved;
-      return fd;
-    }
+    if (pin.fd >= 0) return checked_write_open(pin.name, flags, mode, created);
     if (d::is_read_only_host_path(name)) {
       errno = EROFS;
       return -1;

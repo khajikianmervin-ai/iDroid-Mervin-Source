@@ -27,6 +27,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <sys/xattr.h>
@@ -651,11 +652,24 @@ static void test_pinned_open(const std::string& top) {
   diskimage::g_fwprep = fwprep.c_str();
   put_file(root + "/Users/u/Pin.dmg", 4096);
   mkdir(mp.c_str(), 0755);
-  char name[1024], name2[1024], on[1024] = "", msg[1024] = "";
+  // Pinned descriptors go past 2000 (fileport::kPrivate), as ikernel's raised limit allows.
+  struct rlimit rl;
+  if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur < 4096) {
+    rl.rlim_cur = rl.rlim_max == RLIM_INFINITY || rl.rlim_max >= 4096 ? 4096 : rl.rlim_max;
+    setrlimit(RLIMIT_NOFILE, &rl);
+  }
+  char name[1024] = "", name2[1024] = "", on[1024] = "", msg[1024] = "";
   int err = 0, err2 = 0;
   int dir = trap::pin_volume_path((mp + "/new-file").c_str(), name, sizeof name, &err);
   int dir2 = trap::pin_volume_path((mp + "/App.app").c_str(), name2, sizeof name2, &err2);
   check(dir >= 2000 && dir2 >= 2000, "a destructive open under /Volumes pins its folder, past the guest's numbers");
+  if (dir < 0 || dir2 < 0) {  // nothing below uses a name that was not made
+    printf("pinning failed (errno %d, %d): the descriptor limit is below 2000?\n", err, err2);
+    if (dir >= 0) close(dir);
+    if (dir2 >= 0) close(dir2);
+    diskimage::g_fwprep = nullptr;
+    return;
+  }
   char other[1024];
   check(trap::pin_volume_path((root + "/Users/u/x").c_str(), other, sizeof other, &err) == -1,
         "a path outside /Volumes pins nothing");
@@ -678,24 +692,29 @@ static void test_pinned_open(const std::string& top) {
   std::string fifo_dir = volumes + "/Fifo", fifo = fifo_dir + "/p";
   mkdir(fifo_dir.c_str(), 0755);
   mkfifo(fifo.c_str(), 0644);
-  std::atomic<bool> opened{false};
+  std::atomic<bool> opened{false}, pinned{false}, done{false};
   std::thread writer([&] {
-    char n[1024];
+    char n[1024] = "";
     int er = 0;
     int d = trap::pin_volume_path(fifo.c_str(), n, sizeof n, &er);
+    pinned = d >= 0;
     int w = d >= 0 ? open(n, O_WRONLY | O_CLOEXEC) : -1;  // waits for the reader
     opened = w >= 0;
     if (w >= 0) close(w);
     if (d >= 0) close(d);
+    done = true;
   });
   usleep(200 * 1000);
   mkdir(mp.c_str(), 0755);
   e = diskimage::attach("/Users/u/Pin.dmg", "/Volumes/Pin", true, on, sizeof on, msg, sizeof msg);
   check(e == 0 && !opened.load(), "an attach goes ahead while a FIFO open under /Volumes waits");
-  int r = open(fifo.c_str(), O_RDONLY | O_CLOEXEC);
-  writer.join();
+  // The reader never waits for a writer (O_NONBLOCK): a writer that failed fails the test, no hang.
+  int r = open(fifo.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+  for (int i = 0; i < 500 && !done.load(); ++i) usleep(10 * 1000);
+  check(done.load() && pinned.load() && opened.load(), "and the FIFO opens once it has a reader");
+  if (done.load()) writer.join();
+  else writer.detach();  // reported above; its open still has the reader to finish with
   if (r >= 0) close(r);
-  check(opened.load(), "and the FIFO opens once it has a reader");
   check(diskimage::detach("/Volumes/Pin", true) == 0, "the volume ejects");
   unlink(fifo.c_str());
   rmdir(fifo_dir.c_str());
