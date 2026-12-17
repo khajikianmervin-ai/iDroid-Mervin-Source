@@ -309,10 +309,10 @@
     <string name="settings_sileo_downloading">正在下載 Sileo 和 Procursus 引導環境… %1$d%%</string>
     <string name="settings_sileo_download_failed">無法下載 Sileo 和 Procursus 引導環境，Sileo 維持關閉。\n\n%1$s</string>
     <string name="settings_tweaks">啟用外掛注入</string>
-    <string name="settings_tweaks_detail">下次啟動時將已安裝的外掛載入 SpringBoard 和客體應用程式</string>
+    <string name="settings_tweaks_detail">下次啟動時將已安裝的外掛載入 SpringBoard、客體應用程式及外掛指定的系統常駐程式</string>
     <string name="settings_tweaks_confirm">啟用外掛注入？</string>
     <string name="settings_tweaks_enable">啟用注入</string>
-    <string name="settings_tweaks_warning">預設關閉。此設定在下次啟動時生效，且僅在安裝了相容的注入器和外掛後才會載入外掛。外掛會在 SpringBoard 和客體應用程式中執行，可讀取或修改客體資料，也可能造成當機或無法啟動。請只安裝可信且相容此 iOS 版本的外掛。\n\nSpringBoard 連續當機後，iDroid 會嘗試不載入外掛啟動並顯示安全模式提醒；此措施無法解決所有故障。若需恢復，請關閉此開關並重新啟動客體系統，再到 Sileo 移除有問題的外掛。關閉開關不會解除安裝套件或撤銷其變更。</string>
+    <string name="settings_tweaks_warning">預設關閉。此設定在下次啟動時生效，且僅在安裝了相容的注入器和外掛後才會載入外掛。外掛會在 SpringBoard、客體應用程式及其指定的系統常駐程式中執行，可讀取或修改客體資料，也可能造成當機或無法啟動。請只安裝可信且相容此 iOS 版本的外掛。\n\nSpringBoard 連續當機後，iDroid 會嘗試不載入外掛啟動並顯示安全模式提醒；此措施無法解決所有故障。若需恢復，請關閉此開關並重新啟動客體系統，再到 Sileo 移除有問題的外掛。關閉開關不會解除安裝套件或撤銷其變更。</string>
     <string name="safemode_channel">安全模式提醒</string>
     <string name="safemode_title">SpringBoard 已進入安全模式</string>
     <string name="safemode_body_culprit">啟用外掛後 SpringBoard 反覆崩潰，已暫時停用外掛。\n\n疑似外掛：%1$s\n\n請開啟 Sileo 解除安裝該外掛，然後重新啟動主畫面。</string>

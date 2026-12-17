@@ -793,6 +793,11 @@ func jobCmd(args []string) error {
 			packagesErr = fmt.Errorf("the packages' launch daemons are still registered: %w", packagesErr)
 		}
 	}
+	// Before what may fail and end this, too: the list of the daemons tweaks ask for is made
+	// of the tweaks there are now, and a boot must not go by the one of an earlier boot.
+	if err := syncTweakDaemons(*root, *packages && !isWatch(*root)); err != nil {
+		fmt.Fprintf(os.Stderr, "fwprep: cannot list the daemons tweaks ask for: %v\n", err)
+	}
 	stageErr := stageSystemApps(*root)
 	jobErr := disableDaemons(filepath.Join(*root, "private/var/db/com.apple.xpc.launchd"), isWatch(*root))
 	if jobErr == nil {
@@ -824,9 +829,6 @@ func jobCmd(args []string) error {
 			return fmt.Errorf("the packages' launch daemons are still registered: %w", err)
 		}
 		fmt.Fprintf(os.Stderr, "fwprep: cannot register the packages' launch daemons: %v\n", err)
-	}
-	if err := syncTweakDaemons(*root, *packages && !isWatch(*root)); err != nil {
-		fmt.Fprintf(os.Stderr, "fwprep: cannot list the daemons tweaks ask for: %v\n", err)
 	}
 	if err := saveCPUOverlay(filepath.Join(*root, "private/preboot/Cryptexes/OS", iosCacheDir)); err != nil {
 		return err

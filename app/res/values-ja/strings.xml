@@ -329,10 +329,10 @@
     <string name="settings_sileo_downloading">Sileo と Procursus ブートストラップをダウンロード中… %1$d%%</string>
     <string name="settings_sileo_download_failed">Sileo と Procursus ブートストラップをダウンロードできませんでした。Sileo は無効のままです。\n\n%1$s</string>
     <string name="settings_tweaks">Tweak インジェクションを有効化</string>
-    <string name="settings_tweaks_detail">次回起動時に導入済みの Tweak を SpringBoard とゲストアプリへ読み込む</string>
+    <string name="settings_tweaks_detail">次回起動時に導入済みの Tweak を SpringBoard、ゲストアプリ、Tweak が指定するシステムデーモンへ読み込む</string>
     <string name="settings_tweaks_confirm">Tweak インジェクションを有効にしますか？</string>
     <string name="settings_tweaks_enable">有効にする</string>
-    <string name="settings_tweaks_warning">初期設定では無効です。次回起動時に適用され、対応するインジェクターと Tweak が導入されている場合にのみ読み込みます。Tweak は SpringBoard とゲストアプリ内で動作し、ゲストのデータを読み書きしたり、クラッシュや起動不能を引き起こしたりする可能性があります。この iOS バージョンに対応した信頼できる Tweak だけを導入してください。\n\nSpringBoard が繰り返しクラッシュすると、iDroid は Tweak を読み込まずに起動を試み、セーフモードの通知を表示します。ただし、すべての障害を復旧できるわけではありません。復旧するにはこのスイッチを切ってゲストシステムを再起動し、Sileo で問題の Tweak を削除してください。スイッチを切ってもパッケージの削除や変更の取り消しは行われません。</string>
+    <string name="settings_tweaks_warning">初期設定では無効です。次回起動時に適用され、対応するインジェクターと Tweak が導入されている場合にのみ読み込みます。Tweak は SpringBoard、ゲストアプリ、Tweak が指定するシステムデーモン内で動作し、ゲストのデータを読み書きしたり、クラッシュや起動不能を引き起こしたりする可能性があります。この iOS バージョンに対応した信頼できる Tweak だけを導入してください。\n\nSpringBoard が繰り返しクラッシュすると、iDroid は Tweak を読み込まずに起動を試み、セーフモードの通知を表示します。ただし、すべての障害を復旧できるわけではありません。復旧するにはこのスイッチを切ってゲストシステムを再起動し、Sileo で問題の Tweak を削除してください。スイッチを切ってもパッケージの削除や変更の取り消しは行われません。</string>
     <string name="safemode_channel">セーフモード通知</string>
     <string name="safemode_title">セーフモードで起動しました</string>
     <string name="safemode_body_culprit">Tweak 有効時に SpringBoard が繰り返しクラッシュしたため、Tweak を一時的に無効化しました。\n\n原因とみられる Tweak: %1$s\n\nSileo を開いてこの Tweak を削除してください。</string>

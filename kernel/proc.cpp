@@ -130,6 +130,8 @@ struct Proc {
   bool task_gone;                 // its task (port space) has been destroyed
   bool sandboxed;                 // a sandbox profile was applied to it (inherited); see set_sandboxed
   bool tweak_injected;            // managed opt-in injector applied by ikernel
+  uint8_t tweak_daemon;           // 1 + its entry in Table::tweak_daemons, where it was applied as to a
+                                  // daemon a tweak names (by the name it was started under)
   uint32_t child_exited;          // nonzero when a child exited (for lock-free SIGCHLD autoreap)
   bool sigchld_posted;            // SIGCHLD for this child has been posted (once per child)
   uint32_t sig_posted[32];        // EVFILT_SIGNAL: signals posted to it, by number
@@ -361,6 +363,7 @@ void* shared_slot(const char* name, size_t size) {
 // filter names by executable. fwprep lists them before the boot (tools/fwprep/pkgjobs.go),
 // one name a line; a tweak installed later reaches a daemon at the next boot.
 void load_tweak_daemons() {
+  if (!g || !g_tweaks_enabled) return;
   char hp[path::kMax];
   if (path::resolve("/System/Library/Caches/idroid/tweak-daemons", true, hp) != 0) return;
   int fd = open(hp, O_RDONLY | O_CLOEXEC);
@@ -383,20 +386,20 @@ void load_tweak_daemons() {
   }
 }
 
-// The entry of the daemon a program is, if tweaks ask for it.
-Table::TweakDaemon* tweak_daemon(const char* gpath) {
-  if (!g || !g->tweak_daemon_count) return nullptr;
+// The entry, counted from 1, of the daemon a program is started as, if tweaks ask for it
+// (0: they do not).
+uint8_t tweak_daemon(const char* gpath) {
+  if (!g || !g->tweak_daemon_count) return 0;
   const char* base = strrchr(gpath, '/');
   base = base ? base + 1 : gpath;
   for (uint32_t i = 0; i < g->tweak_daemon_count; ++i)
-    if (strcmp(g->tweak_daemons[i].name, base) == 0) return &g->tweak_daemons[i];
-  return nullptr;
+    if (strcmp(g->tweak_daemons[i].name, base) == 0) return static_cast<uint8_t>(i + 1);
+  return 0;
 }
 
 void init_first(int32_t pid) {
   g = shm::make<Table>();
   g->next_pid = pid + 1;
-  if (g_tweaks_enabled) load_tweak_daemons();
   g->mem_level = 80;  // until the first pressure look, as this level always answered
   shared_slot("personas", 32 * 1024);
   shared_slot("audit", 16 * 1024);
@@ -589,6 +592,7 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   // setting DYLD_INSERT_LIBRARIES itself does not activate managed injection.
   {
     self().tweak_injected = false;
+    self().tweak_daemon = 0;
     bool safe_mode_env = false;
     int insert_idx = -1;
     for (int i = 0; i < nenv; ++i) {
@@ -669,9 +673,9 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
     }
 
     // A daemon a tweak's filter names, unless it has kept crashing with tweaks in this boot.
-    Table::TweakDaemon* daemon = tweaks_opt_in && self().pid != 1 ? tweak_daemon(path_buf) : nullptr;
+    const uint8_t daemon = tweaks_opt_in && self().pid != 1 ? tweak_daemon(path_buf) : 0;
     const bool daemon_target =
-        daemon && daemon->crashes.load(std::memory_order_acquire) < kTweakDaemonCrashes;
+        daemon && g->tweak_daemons[daemon - 1].crashes.load(std::memory_order_acquire) < kTweakDaemonCrashes;
     if (tweaks_opt_in && !safe_mode_env && !safe_mode_active && (is_tweak_target(path_buf) || daemon_target) &&
         !host_exists("/var/mobile/.eksafemode") &&
         !host_exists("/var/jb/var/mobile/.eksafemode") &&
@@ -711,7 +715,11 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
             }
           }
         }
-        if (injected) self().tweak_injected = true;
+        if (injected) {
+          self().tweak_injected = true;
+          // Its crashes count for the name it was found under, which a link's target does not have.
+          if (daemon_target) self().tweak_daemon = daemon;
+        }
       }
     }
   }
@@ -844,7 +852,8 @@ void on_exit(int status) {
   if (g) {
     if (self().pid == 1 || log_on(Log::kLoad))
       logf("ikernel: pid %d (%s) exits, status %#x", self().pid, self().path, status);
-    if (Table::TweakDaemon* daemon = self().tweak_injected ? tweak_daemon(self().path) : nullptr) {
+    if (Table::TweakDaemon* daemon =
+            self().tweak_injected && self().tweak_daemon ? &g->tweak_daemons[self().tweak_daemon - 1] : nullptr) {
       // launchd starts a crashed daemon again; one that crashes with tweaks every time
       // would keep whatever waits for it waiting.
       int sig = status & 0x7f;

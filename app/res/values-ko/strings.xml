@@ -332,10 +332,10 @@
     <string name="settings_sileo_downloading">Sileo와 Procursus 부트스트랩 다운로드 중… %1$d%%</string>
     <string name="settings_sileo_download_failed">Sileo와 Procursus 부트스트랩을 다운로드할 수 없습니다. Sileo는 꺼진 상태로 유지됩니다.\n\n%1$s</string>
     <string name="settings_tweaks">트윅 주입 활성화</string>
-    <string name="settings_tweaks_detail">다음 부팅 시 설치된 트윅을 SpringBoard와 게스트 앱에 로드</string>
+    <string name="settings_tweaks_detail">다음 부팅 시 설치된 트윅을 SpringBoard, 게스트 앱 및 트윅이 지정한 시스템 데몬에 로드</string>
     <string name="settings_tweaks_confirm">트윅 주입을 활성화할까요?</string>
     <string name="settings_tweaks_enable">주입 활성화</string>
-    <string name="settings_tweaks_warning">기본적으로 꺼져 있습니다. 이 설정은 다음 부팅부터 적용되며 호환되는 주입기와 트윅이 설치된 경우에만 트윅을 로드합니다. 트윅은 SpringBoard와 게스트 앱 안에서 실행되어 게스트 데이터를 읽거나 변경할 수 있으며, 충돌이나 부팅 실패를 일으킬 수 있습니다. 이 iOS 버전과 호환되는 신뢰할 수 있는 트윅만 설치하세요.\n\nSpringBoard가 반복해서 충돌하면 iDroid는 트윅 없이 시작을 시도하고 안전 모드 알림을 표시합니다. 하지만 모든 오류에서 복구되는 것은 아닙니다. 복구하려면 이 스위치를 끄고 게스트 시스템을 재시작한 뒤 Sileo에서 문제가 된 트윅을 제거하세요. 스위치를 꺼도 패키지가 삭제되거나 변경 사항이 되돌려지지 않습니다.</string>
+    <string name="settings_tweaks_warning">기본적으로 꺼져 있습니다. 이 설정은 다음 부팅부터 적용되며 호환되는 주입기와 트윅이 설치된 경우에만 트윅을 로드합니다. 트윅은 SpringBoard, 게스트 앱 및 트윅이 지정한 시스템 데몬 안에서 실행되어 게스트 데이터를 읽거나 변경할 수 있으며, 충돌이나 부팅 실패를 일으킬 수 있습니다. 이 iOS 버전과 호환되는 신뢰할 수 있는 트윅만 설치하세요.\n\nSpringBoard가 반복해서 충돌하면 iDroid는 트윅 없이 시작을 시도하고 안전 모드 알림을 표시합니다. 하지만 모든 오류에서 복구되는 것은 아닙니다. 복구하려면 이 스위치를 끄고 게스트 시스템을 재시작한 뒤 Sileo에서 문제가 된 트윅을 제거하세요. 스위치를 꺼도 패키지가 삭제되거나 변경 사항이 되돌려지지 않습니다.</string>
     <string name="safemode_channel">안전 모드 알림</string>
     <string name="safemode_title">안전 모드로 부팅됨</string>
     <string name="safemode_body_culprit">트윅을 켠 상태에서 SpringBoard가 반복적으로 충돌하여 트윅을 일시적으로 비활성화했습니다.\n\n의심되는 트윅: %1$s\n\nSileo를 열어 해당 트윅을 제거하세요.</string>

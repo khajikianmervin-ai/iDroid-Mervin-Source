@@ -206,8 +206,34 @@ func TestJobRemovesPackageJobsDespiteOtherFailures(t *testing.T) {
 	}}); err != nil {
 		t.Fatal(err)
 	}
+	// And a list of the daemons tweaks ask for, of a tweak that is no longer there.
+	tweaks := filepath.Join(root, "private/var/jb/usr/lib/TweakInject")
+	list := filepath.Join(root, tweakDaemonsPath)
+	for _, d := range []string{tweaks, filepath.Dir(list)} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(list, []byte("akd\nmediaserverd\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tweaks, "Left.plist"), []byte(`{ Filter = { Executables = ( akd ); }; }`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tweaks, "Left.dylib"), nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := jobCmd([]string{"-root", root, "-packages"}); err == nil {
+		t.Fatal("the broken staged app went unreported")
+	}
+	if raw, err := os.ReadFile(list); err != nil || string(raw) != "akd\n" {
+		t.Errorf("list after a failed preparation = %q, %v", raw, err)
+	}
 	if err := jobCmd([]string{"-root", root}); err == nil {
 		t.Fatal("the broken staged app went unreported")
+	}
+	if _, err := os.Stat(list); !os.IsNotExist(err) {
+		t.Error("the list is still there with packages off", err)
 	}
 	raw, err := os.ReadFile(cache)
 	if err != nil {

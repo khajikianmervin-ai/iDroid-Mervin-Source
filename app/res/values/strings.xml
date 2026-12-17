@@ -381,10 +381,10 @@
     <string name="settings_sileo_downloading">Downloading Sileo and the Procursus bootstrap… %1$d%%</string>
     <string name="settings_sileo_download_failed">Could not download Sileo and the Procursus bootstrap. Sileo stays off.\n\n%1$s</string>
     <string name="settings_tweaks">Enable tweak injection</string>
-    <string name="settings_tweaks_detail">Load installed tweaks into SpringBoard and guest apps on next boot</string>
+    <string name="settings_tweaks_detail">Load installed tweaks into SpringBoard, guest apps and the system daemons they name on next boot</string>
     <string name="settings_tweaks_confirm">Enable tweak injection?</string>
     <string name="settings_tweaks_enable">Enable injection</string>
-    <string name="settings_tweaks_warning">Off by default. This setting takes effect on the next boot and only loads tweaks if a compatible injector and tweaks are installed. Tweaks run inside SpringBoard and guest apps. They can read or change guest data, cause crashes, or prevent the guest system from starting. Install only tweaks you trust and that support this iOS version.\n\nAfter repeated SpringBoard crashes, iDroid tries to start it without tweaks and shows a safe mode notice; this may not recover every failure. To recover, turn this switch off and restart the guest system, then remove the problem tweak in Sileo. Turning the switch off does not uninstall packages or undo their changes.</string>
+    <string name="settings_tweaks_warning">Off by default. This setting takes effect on the next boot and only loads tweaks if a compatible injector and tweaks are installed. Tweaks run inside SpringBoard, guest apps and the system daemons they name. They can read or change guest data, cause crashes, or prevent the guest system from starting. Install only tweaks you trust and that support this iOS version.\n\nAfter repeated SpringBoard crashes, iDroid tries to start it without tweaks and shows a safe mode notice; this may not recover every failure. To recover, turn this switch off and restart the guest system, then remove the problem tweak in Sileo. Turning the switch off does not uninstall packages or undo their changes.</string>
     <string name="safemode_channel">Safe mode alerts</string>
     <string name="safemode_title">Booted in Safe Mode</string>
     <string name="safemode_body_culprit">SpringBoard crashed repeatedly with tweaks enabled, so tweaks were temporarily disabled.\n\nSuspected tweak: %1$s\n\nOpen Sileo to remove this tweak.</string>
