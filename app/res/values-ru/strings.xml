@@ -290,7 +290,6 @@
     <string name="logs_text_detail">Если загрузка ZIP не удалась, просмотрите данные устройства и фрагменты журналов. Удалите личную информацию перед отправкой.</string>
     <string name="logs_collecting">Сбор журналов…</string>
     <string name="logs_failed">Не удалось собрать журналы: %1$s</string>
-    <string name="settings_about">О приложении</string>
     <string name="settings_licenses">Лицензии</string>
     <string name="about_body">iDroid запускает систему iPhone, iOS, внутри приложения Android, напрямую на процессоре этого устройства.</string>
     <string name="about_site">Сайт</string>

@@ -132,7 +132,6 @@
     <string name="logs_text_detail">ZIP 업로드에 실패하면 기기 정보와 로그 일부를 확인하세요. 공유하기 전에 개인 정보를 삭제하세요.</string>
     <string name="logs_collecting">로그를 모으는 중…</string>
     <string name="logs_failed">로그를 모을 수 없습니다: %1$s</string>
-    <string name="settings_about">정보</string>
     <string name="settings_licenses">라이선스</string>
     <string name="about_body">iDroid는 Android 앱 안에서, 이 기기의 프로세서로 직접, iPhone의 시스템인 iOS를 실행합니다.</string>
     <string name="about_site">웹사이트</string>

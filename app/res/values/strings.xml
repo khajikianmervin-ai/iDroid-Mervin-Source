@@ -202,6 +202,13 @@
     <string name="settings_language_guest_system">Follow Android</string>
     <string name="settings_language_guest_note">The guest system uses this language at the next boot.</string>
     <string name="settings_device">Device</string>
+    <string name="settings_cat_display">Display and graphics</string>
+    <string name="settings_cat_controls">Navigation and input</string>
+    <string name="settings_cat_apps">Apps and files</string>
+    <string name="settings_cat_hardware">Hardware and permissions</string>
+    <string name="settings_cat_support">Feedback and diagnostics</string>
+    <string name="settings_cat_about">About and updates</string>
+    <string name="settings_advanced">Advanced</string>
     <string name="settings_download_connections">Firmware download connections</string>
     <string name="settings_download_connections_help">Apple\'s servers give each connection only so much speed, so the firmware is fetched over several ranges at once. Use one connection if the network blocks or slows parallel downloads. Fewer connections use less CPU, memory and battery but may download more slowly. A change applies the next time a download starts; if one is running, pause and continue.</string>
     <string name="settings_download_connections_one">1 connection</string>
@@ -303,7 +310,6 @@
     <string name="logs_text_detail">If ZIP upload fails, review device details and log excerpts. Remove personal information before sharing.</string>
     <string name="logs_collecting">Collecting the logs…</string>
     <string name="logs_failed">Could not collect the logs: %1$s</string>
-    <string name="settings_about">About</string>
     <string name="settings_licenses">Licenses</string>
     <string name="about_body">iDroid runs the system of an iPhone, iOS, inside an Android app, directly on this device\'s processor.</string>
     <string name="about_site">Website</string>

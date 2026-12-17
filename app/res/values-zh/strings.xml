@@ -200,6 +200,13 @@
     <string name="settings_language_guest_system">跟随 Android</string>
     <string name="settings_language_guest_note">客体系统将在下次启动时使用此语言。</string>
     <string name="settings_device">设备</string>
+    <string name="settings_cat_display">显示与图形</string>
+    <string name="settings_cat_controls">导航与输入</string>
+    <string name="settings_cat_apps">应用与文件</string>
+    <string name="settings_cat_hardware">硬件与权限</string>
+    <string name="settings_cat_support">反馈与诊断</string>
+    <string name="settings_cat_about">关于与更新</string>
+    <string name="settings_advanced">高级</string>
     <string name="settings_download_connections">固件下载连接数</string>
     <string name="settings_download_connections_help">Apple 的服务器会限制单个连接的速度，因此固件会同时通过多个分段下载。如果网络阻止或限速并行下载，请选择 1 个连接。连接越少，占用的 CPU、内存和电量越少，但下载可能更慢。更改会在下次开始下载时生效；下载进行中时，请暂停后再继续。</string>
     <string name="settings_download_connections_one">1 个连接</string>
@@ -301,7 +308,6 @@
     <string name="logs_text_detail">如果 ZIP 上传失败，可以预览设备信息和日志片段。分享前请删除个人信息。</string>
     <string name="logs_collecting">正在收集日志…</string>
     <string name="logs_failed">收集日志失败：%1$s</string>
-    <string name="settings_about">关于</string>
     <string name="settings_licenses">开源许可</string>
     <string name="about_body">iDroid 在一个 Android App 里运行 iPhone 的系统 iOS，直接跑在这台设备的处理器上。</string>
     <string name="about_site">网站</string>
