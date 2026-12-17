@@ -153,6 +153,19 @@ int main() {
     check(!iosurface::layout(p), "514x514 RGBA 1 byte short refused");
   }
 
+  // The same surface with no stride given: cameracaptured sizes it from the 32-byte aligned
+  // stride it assumes (513*2080 + 514*4), and the stride the kernel derives is 64-byte aligned.
+  {
+    iosurface::Props p{};
+    p.width = 514;
+    p.height = 514;
+    p.pixel_format = 0x52474241;
+    p.alloc_size = 0x105028;
+    check(iosurface::layout(p), "514x514 RGBA tight last row with no stride accepted");
+    check(p.bytes_per_row == 2112, "514x514 RGBA derives its 64-byte stride");
+    check(p.alloc_size == vm::round_up(514 * 2112), "514x514 RGBA backs the rows it derived");
+  }
+
   // 360x1 A008 with omitted stride (derived 384) and exact single-row alloc_size 0x168 (360).
   {
     iosurface::Props p{};

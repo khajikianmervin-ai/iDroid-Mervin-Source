@@ -477,12 +477,13 @@ constexpr uint64_t kRowAlign = 64;
 // size the creator gave may stop short of.
 bool layout_rows(uint64_t width, uint64_t height, uint64_t ew, uint64_t eh, uint64_t bytes,
                  uint64_t row_align, bool bytes_known, uint64_t lead, uint64_t& stride, uint64_t& size,
-                 uint64_t& extent) {
+                 uint64_t& extent, bool size_floor) {
   const uint64_t columns = width / ew + (width % ew != 0);
   const uint64_t rows = height / eh + (height % eh != 0);
   uint64_t row_bytes;
   if (__builtin_mul_overflow(columns, bytes, &row_bytes)) return false;
-  if (!stride) {
+  const bool derived = !stride;  // the row's stride is this alignment's, not the creator's
+  if (derived) {
     if (row_bytes > UINT64_MAX - (row_align - 1)) return false;
     stride = align(row_bytes, row_align);
   } else if (!bytes_known) {
@@ -498,8 +499,15 @@ bool layout_rows(uint64_t width, uint64_t height, uint64_t ew, uint64_t eh, uint
     return true;
   }
   // A caller may size the buffer to the last row's elements without trailing stride padding
-  // (e.g. (rows - 1) * stride + row_bytes, or row_bytes for a single row).
-  const uint64_t min_extent = rows ? (rows - 1) * stride + row_bytes : 0;
+  // (e.g. (rows - 1) * stride + row_bytes, or row_bytes for a single row). At IOSurface's own
+  // rows, where size_floor says so, a stride this function derived is its own choice of
+  // alignment, which the creator could not have known: its size need only hold every row's
+  // elements at their tightest (rows * row_bytes), and layout_at backs the surface to the
+  // wider rows. At the GPU host's wider rows the size must fit the last row, or the layout
+  // falls back to 64-byte rows.
+  const uint64_t min_extent = !rows ? 0
+      : derived && size_floor ? rows * row_bytes
+      : (rows - 1) * stride + row_bytes;
   return lead <= size && min_extent <= size - lead;
 }
 
@@ -852,7 +860,7 @@ bool biplanar_format(uint32_t format) {
 }
 
 // layout() with the strides and plane offsets it derives aligned to `row_align`.
-bool layout_at(Props& p, uint64_t row_align) {
+bool layout_at(Props& p, uint64_t row_align, bool size_floor = false) {
   compress_normalize(p);
   if (!p.pixel_format && !p.bytes_per_element && !p.plane_count && !p.alloc_size) p.pixel_format = 0x42475241;  // BGRA
   if (!p.element_width) p.element_width = 1;
@@ -886,7 +894,8 @@ bool layout_at(Props& p, uint64_t row_align) {
       const uint64_t lead = pl.offset - pl.base;
       uint64_t extent;
       if (!layout_rows(pl.width, pl.height, pl.element_width, pl.element_height, pl.bytes_per_element,
-                       row_align, bytes_known, lead, pl.bytes_per_row, pl.size, extent)) return false;
+                       row_align, bytes_known, lead, pl.bytes_per_row, pl.size, extent, size_floor))
+        return false;
       if (pl.base > (1ull << 31) || pl.size > (1ull << 31) - pl.base) return false;
       if (pl.offset > (1ull << 31) || extent > (1ull << 31) - pl.offset) return false;
       at = std::max(at, pl.base + pl.size);
@@ -909,7 +918,8 @@ bool layout_at(Props& p, uint64_t row_align) {
       }
     }
     if (!layout_rows(p.width, p.height, p.element_width, p.element_height, p.bytes_per_element,
-                     row_align, bytes_known, p.offset, p.bytes_per_row, p.alloc_size, backed)) return false;
+                     row_align, bytes_known, p.offset, p.bytes_per_row, p.alloc_size, backed, size_floor))
+      return false;
     if (p.offset > (1ull << 31) || backed > (1ull << 31) - p.offset) return false;
     backed += p.offset;
   }
@@ -951,7 +961,7 @@ bool layout(Props& p) {
       return true;
     }
   }
-  if (layout_at(p, kRowAlign) && !planes_overlap(p)) return true;
+  if (layout_at(p, kRowAlign, true) && !planes_overlap(p)) return true;
   // A video surface whose creator's plane geometry does not lay out: IOSurface's own two
   // planes for the format back it instead, and the reply tells the creator the layout it got.
   // The creator's size still has to hold them (layout_at checks it), so a short one is
