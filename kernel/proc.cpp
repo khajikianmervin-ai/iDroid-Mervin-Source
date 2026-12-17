@@ -1173,46 +1173,69 @@ void shed_under_pressure() {
   }
 }
 
-// Bounds-checks a guest _posix_spawn_file_actions block ({int alloc, int count,
-// _psfa_action_t acts[count]}, 1040 bytes per action) and writes the clamped count.
-int validate_spawn_file_actions(uint64_t fa, uint64_t fa_size, int* count_out) {
+// Copies a NUL-terminated guest path via trap::copy_in (page-bounded so a string
+// ending before an unmapped page is read cleanly).
+int copy_in_spawn_path(uint64_t p, char out[1024]) {
+  if (!p) return d::EFAULT_;
+  size_t len = 0;
+  while (len < 1024) {
+    const size_t n = std::min<size_t>(1024 - len, 4096 - ((p + len) & 4095));
+    if (!trap::copy_in(out + len, p + len, n)) return d::EFAULT_;
+    if (memchr(out + len, 0, n)) return 0;
+    len += n;
+  }
+  return d::ENAMETOOLONG_;
+}
+
+// Copies and validates a guest _posix_spawn_file_actions block ({int alloc, int count,
+// _psfa_action_t acts[count]}, 1040 bytes per action) via trap::copy_in so unmapped or
+// PROT_NONE guest pages return EFAULT instead of faulting in the parent.
+int copy_spawn_file_actions(uint64_t fa, uint64_t fa_size, std::vector<uint8_t>* actions_out) {
   constexpr uint64_t kHdr = 8;
   constexpr uint64_t kAct = 1040;
   constexpr int kMaxActs = 256;
-  *count_out = 0;
+  actions_out->clear();
   if (fa_size == 0) return 0;
   if (fa_size < kHdr) return d::EINVAL_;
-  if (!fa || !vm::range_in_guest(fa, kHdr)) return d::EFAULT_;
+  uint8_t hdr[kHdr];
+  if (!fa || !trap::copy_in(hdr, fa, kHdr)) return d::EFAULT_;
   int count = 0;
-  memcpy(&count, reinterpret_cast<const uint8_t*>(fa) + 4, 4);
+  memcpy(&count, hdr + 4, 4);
   const uint64_t max_acts = (fa_size - kHdr) / kAct;
-  if (count < 0 || static_cast<uint64_t>(count) > max_acts) return d::EINVAL_;
-  const int n = count < kMaxActs ? count : kMaxActs;
-  if (!vm::range_in_guest(fa, kHdr + static_cast<uint64_t>(n) * kAct)) return d::EFAULT_;
-  *count_out = n;
+  if (count < 0 || count > kMaxActs || static_cast<uint64_t>(count) > max_acts) return d::EINVAL_;
+  if (count == 0) return 0;
+  const size_t bytes = static_cast<size_t>(count) * kAct;
+  actions_out->resize(bytes);
+  if (!trap::copy_in(actions_out->data(), fa + kHdr, bytes)) {
+    actions_out->clear();
+    return d::EFAULT_;
+  }
   return 0;
 }
 
 }  // namespace
 
-int validate_spawn_attr(uint64_t attr, uint64_t attr_size) {
+int read_spawn_attr(uint64_t attr, uint64_t attr_size, uint8_t out[16]) {
   constexpr uint64_t kMinAttr = 16;
   if (attr_size == 0) return 0;
   if (attr_size < kMinAttr) return d::EINVAL_;
-  if (!attr || !vm::range_in_guest(attr, kMinAttr)) return d::EFAULT_;
+  if (!attr || !trap::copy_in(out, attr, kMinAttr)) return d::EFAULT_;
   return 0;
 }
 
 int resolve_spawn_path(const char* gpath, uint64_t fa, uint64_t fa_size,
-                       char* host_out, char* canonical_out) {
+                       char* host_out, char* canonical_out,
+                       std::vector<uint8_t>* actions_out) {
   if (!gpath) return d::EFAULT_;
-  int fa_count = 0;
-  if (int e = validate_spawn_file_actions(fa, fa_size, &fa_count)) return e;
+  std::vector<uint8_t> local_actions;
+  std::vector<uint8_t>& actions = actions_out ? *actions_out : local_actions;
+  if (int e = copy_spawn_file_actions(fa, fa_size, &actions)) return e;
 
   const char* base = nullptr;
   char chdir_cwd[path::kMax];
-  for (int i = 0; i < fa_count; ++i) {
-    const uint8_t* act = reinterpret_cast<const uint8_t*>(fa) + 8 + static_cast<size_t>(i) * 1040;
+  const size_t fa_count = actions.size() / 1040;
+  for (size_t i = 0; i < fa_count; ++i) {
+    const uint8_t* act = actions.data() + i * 1040;
     int type = 0;
     memcpy(&type, act, 4);
     if (type == 6) {
@@ -1303,31 +1326,33 @@ bool poll_children() {
 // posix_spawn(pid_t* pid, const char* path, struct _posix_spawn_args_desc* adesc,
 //             char** argv, char** envp)
 trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
-  if (!a[1] || !vm::in_guest(a[1])) return trap::Sys::fail(d::EFAULT_);
-  if (a[2] && !vm::range_in_guest(a[2], 12 * sizeof(uint64_t))) return trap::Sys::fail(d::EFAULT_);
+  char gpath[1024];
+  if (int e = copy_in_spawn_path(a[1], gpath)) return trap::Sys::fail(e);
   char hpath[path::kMax], canonical[path::kMax];
-  const char* gpath = reinterpret_cast<const char*>(a[1]);
+  uint64_t desc[12] = {};
   uint64_t attr = 0, fa_size = 0, fa = 0, pa = 0;
   short flags = 0;
   uint32_t sigdefault = 0;
   uint32_t sigmask = 0;
   int32_t spawn_pgroup = 0;
   if (a[2]) {
-    const uint64_t* desc = reinterpret_cast<const uint64_t*>(a[2]);
+    if (!trap::copy_in(desc, a[2], sizeof desc)) return trap::Sys::fail(d::EFAULT_);
     const uint64_t attr_size = desc[0];
     attr = desc[1];
     fa_size = desc[2];
     fa = desc[3];
     pa = desc[5];
-    if (int e = validate_spawn_attr(attr, attr_size)) return trap::Sys::fail(e);
+    uint8_t attr_buf[16] = {};
+    if (int e = read_spawn_attr(attr, attr_size, attr_buf)) return trap::Sys::fail(e);
     if (attr_size != 0) {
       // Darwin _posix_spawnattr: psa_flags (+0), psa_sigdefault (+4), psa_sigmask (+8), psa_pgroup (+12).
-      memcpy(&flags, reinterpret_cast<void*>(attr), 2);
-      memcpy(&sigdefault, reinterpret_cast<uint8_t*>(attr) + 4, 4);
-      memcpy(&sigmask, reinterpret_cast<uint8_t*>(attr) + 8, 4);
-      memcpy(&spawn_pgroup, reinterpret_cast<uint8_t*>(attr) + 12, 4);
+      memcpy(&flags, attr_buf, 2);
+      memcpy(&sigdefault, attr_buf + 4, 4);
+      memcpy(&sigmask, attr_buf + 8, 4);
+      memcpy(&spawn_pgroup, attr_buf + 12, 4);
     }
   }
+  std::vector<uint8_t> fa_actions;
   bool resolved = false;
   if (!may_fork()) {
     // Asked before the program is looked for, as XNU makes the process first. With SETEXEC
@@ -1339,17 +1364,25 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       // fork() itself stays denied for container apps, as apps probe for
       // that failure.
       bool jb_spawn = false;
-      if (g_sileo_enabled &&
-          resolve_spawn_path(gpath, fa, fa_size, hpath, canonical) == 0) {
-        resolved = true;
-        jb_spawn = !strncmp(canonical, "/var/jb/", 8) ||
-                   !strncmp(canonical, "/private/var/jb/", 16);
+      if (g_sileo_enabled) {
+        const int spawn_err = resolve_spawn_path(gpath, fa, fa_size, hpath, canonical, &fa_actions);
+        if (spawn_err == 0) {
+          resolved = true;
+          jb_spawn = !strncmp(canonical, "/var/jb/", 8) ||
+                     !strncmp(canonical, "/private/var/jb/", 16);
+        } else if (gpath[0] == '/') {
+          // Keep file-action errors for eligible absolute /var/jb targets rather than masking them as EPERM.
+          char jb_host[path::kMax], jb_canon[path::kMax];
+          if (path::resolve(gpath, true, jb_host, jb_canon) == 0 &&
+              (!strncmp(jb_canon, "/var/jb/", 8) || !strncmp(jb_canon, "/private/var/jb/", 16)))
+            return trap::Sys::fail(spawn_err);
+        }
       }
       if (!jb_spawn) return trap::Sys::fail(d::EPERM_);
     }
   }
   if (!resolved) {
-    if (int e = resolve_spawn_path(gpath, fa, fa_size, hpath, canonical))
+    if (int e = resolve_spawn_path(gpath, fa, fa_size, hpath, canonical, &fa_actions))
       return trap::Sys::fail(e);
   }
   if (access(hpath, X_OK) != 0) return trap::Sys::fail(d::err(errno));
@@ -1360,7 +1393,6 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   bool spawn_sandbox = false;
   char spawn_container[512] = {};
   if (a[2]) {
-    const uint64_t* desc = reinterpret_cast<const uint64_t*>(a[2]);
     if (desc[8] >= 48 && desc[9] && vm::range_in_guest(desc[9], 48)) {
       // _posix_spawn_coalition_info: two 24-byte entries (resource, jetsam), psci_id at +0.
       const uint8_t* ci = reinterpret_cast<const uint8_t*>(desc[9]);
@@ -1614,75 +1646,73 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     path::fork_child();
     set_cwd(path::process_cwd());
   }
-  // File actions.
+  // File actions (copied and validated in the parent before fork/exec).
   bool keep[1025] = {};
-  int fa_count = 0;
-  if (validate_spawn_file_actions(fa, fa_size, &fa_count) == 0) {
-    for (int i = 0; i < fa_count; ++i) {
-      const uint8_t* act = reinterpret_cast<const uint8_t*>(fa) + 8 + static_cast<size_t>(i) * 1040;
-      int type, fd;
-      memcpy(&type, act, 4);
-      memcpy(&fd, act + 4, 4);
-      if (type >= 0 && type <= 3 && (fileport::is_endpoint(fd) || is_image_fd(fd))) continue;
-      if (type == 2) {
+  const size_t fa_count = fa_actions.size() / 1040;
+  for (size_t i = 0; i < fa_count; ++i) {
+    const uint8_t* act = fa_actions.data() + i * 1040;
+    int type, fd;
+    memcpy(&type, act, 4);
+    memcpy(&fd, act + 4, 4);
+    if (type >= 0 && type <= 3 && (fileport::is_endpoint(fd) || is_image_fd(fd))) continue;
+    if (type == 2) {
+      int nfd;
+      memcpy(&nfd, act + 8, 4);
+      if (fileport::is_endpoint(nfd) || is_image_fd(nfd)) continue;
+      if (nfd >= 0 && nfd < 1024) keep[nfd] = true;
+    } else if (fd >= 0 && fd < 1024 && type != 1) keep[fd] = true;
+    // POSIX_SPAWN_SETEXEC keeps this process's kevent state (no reset_after_fork): drop
+    // the old socket or kqueue association on close or replacement.
+    if (type == 1) {
+      if (setexec) kevent::fd_gone(fd);
+      trap::net_fd_closed(fd);
+    }
+    switch (type) {
+      case 0: {  // OPEN
+        int oflag;
+        uint16_t mode;
+        memcpy(&oflag, act + 8, 4);
+        memcpy(&mode, act + 12, 2);
+        char hp[path::kMax];
+        const char* gpth = reinterpret_cast<const char*>(act + 14);
+        if (path::resolve(gpth, !(oflag & (d::O_NOFOLLOW_ | d::O_SYMLINK_)), hp) == 0) {
+          int lflags = d::open_flags_to_linux(oflag, hp);
+          if (path::has_nofollow_prefix(gpth)) lflags |= O_NOFOLLOW;
+          int nfd = trap::spawn_open(hp, lflags, mode);
+          if (nfd >= 0 && nfd != fd) {
+            if (trap::replace_guest_slot(nfd, fd, 0) >= 0) {
+              if (setexec) kevent::fd_gone(fd);
+              trap::net_fd_closed(fd);
+            }
+            close(nfd);
+          }
+        }
+        break;
+      }
+      case 1: trap::close_guest_slot(fd); break;                                      // CLOSE
+      case 2: {  // DUP2
         int nfd;
         memcpy(&nfd, act + 8, 4);
-        if (fileport::is_endpoint(nfd) || is_image_fd(nfd)) continue;
-        if (nfd >= 0 && nfd < 1024) keep[nfd] = true;
-      } else if (fd >= 0 && fd < 1024 && type != 1) keep[fd] = true;
-      // POSIX_SPAWN_SETEXEC keeps this process's kevent state (no reset_after_fork): drop
-      // the old socket or kqueue association on close or replacement.
-      if (type == 1) {
-        if (setexec) kevent::fd_gone(fd);
-        trap::net_fd_closed(fd);
+        if (trap::replace_guest_slot(fd, nfd, 0) >= 0 && fd != nfd) {
+          if (setexec) kevent::fd_duplicated(fd, nfd);
+          trap::net_fd_closed(nfd);
+          trap::necp_duplicated(fd, nfd);
+        }
+        break;
       }
-      switch (type) {
-        case 0: {  // OPEN
-          int oflag;
-          uint16_t mode;
-          memcpy(&oflag, act + 8, 4);
-          memcpy(&mode, act + 12, 2);
-          char hp[path::kMax];
-          const char* gpth = reinterpret_cast<const char*>(act + 14);
-          if (path::resolve(gpth, !(oflag & (d::O_NOFOLLOW_ | d::O_SYMLINK_)), hp) == 0) {
-            int lflags = d::open_flags_to_linux(oflag, hp);
-            if (path::has_nofollow_prefix(gpth)) lflags |= O_NOFOLLOW;
-            int nfd = trap::spawn_open(hp, lflags, mode);
-            if (nfd >= 0 && nfd != fd) {
-              if (trap::replace_guest_slot(nfd, fd, 0) >= 0) {
-                if (setexec) kevent::fd_gone(fd);
-                trap::net_fd_closed(fd);
-              }
-              close(nfd);
-            }
-          }
-          break;
+      case 3: { int fl = fcntl(fd, F_GETFD); if (fl >= 0) fcntl(fd, F_SETFD, fl & ~FD_CLOEXEC); break; }
+      case 5: {  // CHDIR
+        const char* raw_dir = reinterpret_cast<const char*>(act + 8);
+        const size_t len = strnlen(raw_dir, 1024);
+        if (len > 0 && len < 1024) {
+          char dir[1024];
+          memcpy(dir, raw_dir, len);
+          dir[len] = 0;
+          if (path::chdir(dir) == 0) set_cwd(path::process_cwd());
         }
-        case 1: trap::close_guest_slot(fd); break;                                      // CLOSE
-        case 2: {  // DUP2
-          int nfd;
-          memcpy(&nfd, act + 8, 4);
-          if (trap::replace_guest_slot(fd, nfd, 0) >= 0 && fd != nfd) {
-            if (setexec) kevent::fd_duplicated(fd, nfd);
-            trap::net_fd_closed(nfd);
-            trap::necp_duplicated(fd, nfd);
-          }
-          break;
-        }
-        case 3: { int fl = fcntl(fd, F_GETFD); if (fl >= 0) fcntl(fd, F_SETFD, fl & ~FD_CLOEXEC); break; }
-        case 5: {  // CHDIR
-          const char* raw_dir = reinterpret_cast<const char*>(act + 8);
-          const size_t len = strnlen(raw_dir, 1024);
-          if (len > 0 && len < 1024) {
-            char dir[1024];
-            memcpy(dir, raw_dir, len);
-            dir[len] = 0;
-            if (path::chdir(dir) == 0) set_cwd(path::process_cwd());
-          }
-          break;
-        }
-        default: ILOG(kMissing, "posix_spawn file action %d", type); break;
+        break;
       }
+      default: ILOG(kMissing, "posix_spawn file action %d", type); break;
     }
   }
   if (flags & 0x4000) {  // CLOEXEC_DEFAULT: descriptors no action named are closed

@@ -7,6 +7,7 @@
 #include <cstdint>
 
 #include <atomic>
+#include <vector>
 
 #include "cred.h"
 #include "trap.h"
@@ -43,16 +44,18 @@ uint32_t watch_signal(int32_t dsig);
 // process table lock. Writes the stored path to `canonical_out` when non-null.
 void record_exec_image(const char* guest_path, char* canonical_out, size_t canonical_cap);
 
-// Validates the guest _posix_spawnattr pointer and size from _posix_spawn_args_desc.
-// Returns 0 when attr_size is 0 or covers the 16-byte prefix inside guest memory.
-int validate_spawn_attr(uint64_t attr, uint64_t attr_size);
+// Reads and validates the guest _posix_spawnattr prefix (16 bytes) via trap::copy_in.
+// Returns 0 when attr_size is 0 or 16 readable guest bytes are copied into `out`.
+int read_spawn_attr(uint64_t attr, uint64_t attr_size, uint8_t out[16]);
 
-// Resolves the executable path for posix_spawn, validating guest _posix_spawn_file_actions
-// bounds and applying PSFA_CHDIR file actions sequentially. `fa` and `fa_size` are the guest
-// file_actions pointer and byte size from _posix_spawn_args_desc (0 when absent).
+// Resolves the executable path for posix_spawn, copying and validating guest
+// _posix_spawn_file_actions via trap::copy_in and applying PSFA_CHDIR sequentially.
+// When `actions_out` is non-null, writes the validated action snapshot into it so the
+// caller can execute file actions without re-reading guest memory.
 // Returns 0 or a Darwin errno.
 int resolve_spawn_path(const char* gpath, uint64_t fa, uint64_t fa_size,
-                       char* host_out, char* canonical_out);
+                       char* host_out, char* canonical_out,
+                       std::vector<uint8_t>* actions_out = nullptr);
 
 // Replaces this process's guest image with `path` and enters it (dyld). The strings are
 // copied before the old image goes. Used by the first process, posix_spawn's child and
