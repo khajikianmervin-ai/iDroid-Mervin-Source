@@ -166,6 +166,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         boolean resetOrientation = false;
         synchronized (lock) {
             if (link != source) return;
+            if (fresh || stats != boot) {
+                bootShown = false;
+                post(this::keepMoving);
+            }
             stats = boot;
             linkBaseline = linkFrames;
             if (boot != null && !fresh) {
@@ -297,6 +301,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private PanelLink link;
 
     private final BootAnimation animation = new BootAnimation();
+    private boolean bootShown;  // guarded by lock; once per iOS boot, even across panel loss
     private long downSince = SystemClock.uptimeMillis();  // guarded by lock; when iOS was last seen missing
     private long splashStart;          // guarded by lock; when the animation began, 0 while it is not shown
     private long splashFade;           // guarded by lock; when it began to fade into the picture, or 0
@@ -1451,7 +1456,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         synchronized (lock) {
             long now = SystemClock.uptimeMillis();
             boolean up = up(now);
-            moving = (surfaceReady || externalHolder != null) && (splashStart == 0 ? !up
+            moving = (surfaceReady || externalHolder != null) && (splashStart == 0 ? !up && !bootShown
                     : splashFade != 0 || up || now - splashStart < (long) (BootAnimation.INTRO * 1000));
         }
         if (moving && !ticking) {
@@ -1472,12 +1477,15 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private float iosShown(long now) {
         if (!up(now)) {
             splashFade = 0;
-            if (splashStart == 0 && now - downSince >= SPLASH_AFTER_MS) splashStart = now;
+            if (!bootShown && splashStart == 0 && now - downSince >= SPLASH_AFTER_MS) splashStart = now;
         } else if (splashStart != 0) {
             if (splashFade == 0 && homeShown(now) && now - splashStart >= (long) (BootAnimation.INTRO * 1000))
                 splashFade = now;
             if (splashFade != 0 && now - splashFade >= SPLASH_FADE_MS) splashStart = splashFade = 0;
         }
+        // The panel disappears several seconds before launchd finishes Power Off.
+        // Replaying the intro here makes the shutdown look like another boot.
+        if (!mac && !watch && splashStart == 0 && up(now)) bootShown = true;
         return shown(now);
     }
 
