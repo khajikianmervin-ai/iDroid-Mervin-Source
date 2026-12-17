@@ -40,6 +40,7 @@
 #include "log.h"
 #include "memobj.h"
 #include "proc.h"
+#include "threads.h"
 #include "trap.h"
 #include "vm.h"
 
@@ -61,7 +62,7 @@ thread_local ThreadHost* g_tls_th = nullptr;
 
 // Darwin POSIX signals that ikernel safely maps to Linux signals for guest delivery/masking.
 // Fault signals (SIGILL/SIGTRAP/SIGFPE/SIGBUS/SIGSEGV/SIGSYS), uncatchable signals
-// (SIGKILL/SIGSTOP), and ikernel internal signals (kDumpSignal/kSuspendSignal) are excluded.
+// (SIGKILL/SIGSTOP), and ikernel internal signals (kDumpSignal/kSuspendSignal/kQosRefreshSignal) are excluded.
 static constexpr int kDeliverableDarwinSigs[] = {
     1 /*SIGHUP*/,  2 /*SIGINT*/,   3 /*SIGQUIT*/,  6 /*SIGABRT*/,  13 /*SIGPIPE*/,
     14 /*SIGALRM*/, 15 /*SIGTERM*/, 16 /*SIGURG*/,  18 /*SIGTSTP*/, 19 /*SIGCONT*/,
@@ -78,7 +79,8 @@ static bool is_deliverable_darwin_sig(int dsig) {
 
 static int deliverable_linux_to_darwin(int lsig) {
   if (lsig == SIGSYS || lsig == SIGSEGV || lsig == SIGBUS || lsig == SIGILL ||
-      lsig == SIGTRAP || lsig == SIGFPE || lsig == kDumpSignal || lsig == kSuspendSignal)
+      lsig == SIGTRAP || lsig == SIGFPE || lsig == kDumpSignal || lsig == kSuspendSignal ||
+      lsig == kQosRefreshSignal)
     return 0;
   int dsig = proc::linux_signal_to_darwin(lsig);
   return is_deliverable_darwin_sig(dsig) ? dsig : 0;
@@ -91,6 +93,7 @@ int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)(v
   sigemptyset(&set);
   sigaddset(&set, kDumpSignal);
   sigaddset(&set, kSuspendSignal);
+  sigaddset(&set, kQosRefreshSignal);
   for (int dsig : kDeliverableDarwinSigs) {
     int lsig = proc::darwin_signal_to_linux(dsig);
     if (lsig > 0) sigaddset(&set, lsig);
@@ -109,6 +112,7 @@ static void dump_signal_mask(int how) {
   sigemptyset(&set);
   sigaddset(&set, kDumpSignal);
   sigaddset(&set, kSuspendSignal);
+  sigaddset(&set, kQosRefreshSignal);
   pthread_sigmask(how, &set, nullptr);
 }
 extern char g_exe_path[1024];
@@ -155,11 +159,26 @@ uint64_t take_retired() {
 // lookups serialize on g_live_lock so a thread cannot leave g_live before active_refs is raised.
 constexpr int kMaxLive = 1024;
 std::atomic<ThreadHost*> g_live[kMaxLive];
-std::atomic<int> g_live_lock{0};
+std::atomic<int32_t> g_live_lock{0};  // owner host tid, 0 = unlocked
+std::atomic<bool> g_qos_refresh_deferred{false};
+
+int32_t self_host_tid() { return static_cast<int32_t>(syscall(SYS_gettid)); }
 
 struct LiveHold {
-  LiveHold() { while (g_live_lock.exchange(1, std::memory_order_acquire)) sched_yield(); }
-  ~LiveHold() { g_live_lock.store(0, std::memory_order_release); }
+  bool drain;
+  explicit LiveHold(bool drain_deferred = true) : drain(drain_deferred) {
+    const int32_t tid = self_host_tid();
+    int32_t zero = 0;
+    while (!g_live_lock.compare_exchange_weak(zero, tid, std::memory_order_acquire,
+                                              std::memory_order_relaxed)) {
+      zero = 0;
+      sched_yield();
+    }
+  }
+  ~LiveHold() {
+    g_live_lock.store(0, std::memory_order_seq_cst);
+    if (drain && qos_refresh_take_deferred()) threads::qos_nice_refresh_process();
+  }
 };
 
 void live_add(ThreadHost* th) {
@@ -879,19 +898,64 @@ void thread_retire() {
   g_tls_th = nullptr;
   dump_signal_mask(SIG_BLOCK);
   live_remove(th);
-  RetiredHold h;
-  if (g_nretired == kMaxRetired) {
-    // Full: give back the ones whose threads are gone and unpinned.
-    for (int i = 0; i < g_nretired;) {
-      if (retired_reclaimable(g_retired[i])) {
-        munmap(reinterpret_cast<void*>(g_retired[i].base), ThreadHost::kStackSize);
-        g_retired[i] = g_retired[--g_nretired];
-      } else {
-        ++i;
+  {
+    const int32_t tid = self_host_tid();
+    int32_t zero = 0;
+    while (!th->policy.lock.compare_exchange_weak(zero, tid, std::memory_order_acquire,
+                                                  std::memory_order_relaxed)) {
+      zero = 0;
+      sched_yield();
+    }
+    th->policy.dead = 1;
+    th->policy.free_overflow_unlocked();
+    th->policy.lock.store(0, std::memory_order_seq_cst);
+    if (qos_refresh_take_deferred()) threads::qos_nice_refresh_process();
+  }
+  uint64_t to_unmap[kMaxRetired];
+  int nunmap = 0;
+  {
+    RetiredHold h;
+    if (g_nretired == kMaxRetired) {
+      // Full: unlink reclaimable blocks under lock before unmapping so a concurrent fork
+      // never inherits an entry pointing to an unmapped stack.
+      for (int i = 0; i < g_nretired;) {
+        if (retired_reclaimable(g_retired[i])) {
+          to_unmap[nunmap++] = g_retired[i].base;
+          g_retired[i] = g_retired[--g_nretired];
+        } else {
+          ++i;
+        }
       }
     }
+    if (g_nretired < kMaxRetired)
+      g_retired[g_nretired++] = {reinterpret_cast<uint64_t>(th), static_cast<int32_t>(gettid())};
   }
-  if (g_nretired < kMaxRetired) g_retired[g_nretired++] = {reinterpret_cast<uint64_t>(th), static_cast<int32_t>(gettid())};
+  for (int i = 0; i < nunmap; ++i)
+    munmap(reinterpret_cast<void*>(to_unmap[i]), ThreadHost::kStackSize);
+}
+
+void threads_before_fork() {
+  g_retired_lock.lock();
+  const int32_t tid = self_host_tid();
+  int32_t zero = 0;
+  while (!g_live_lock.compare_exchange_weak(zero, tid, std::memory_order_acquire,
+                                            std::memory_order_relaxed)) {
+    zero = 0;
+    sched_yield();
+  }
+}
+
+void threads_after_fork(bool child) {
+  if (child) {
+    // Child owns only the calling thread; rebuild locks in place rather than unlocking parent state.
+    new (&g_retired_lock) Lock();
+    g_live_lock.store(0, std::memory_order_relaxed);
+    g_qos_refresh_deferred.store(false, std::memory_order_relaxed);
+    return;
+  }
+  g_live_lock.store(0, std::memory_order_seq_cst);
+  g_retired_lock.unlock();
+  if (qos_refresh_take_deferred()) threads::qos_nice_refresh_process();
 }
 
 void threads_retired_reset() {
@@ -899,6 +963,7 @@ void threads_retired_reset() {
   // blocks listed are threads' of the parent, gone here: the next new threads take them.
   new (&g_retired_lock) Lock();
   g_live_lock.store(0, std::memory_order_relaxed);
+  g_qos_refresh_deferred.store(false, std::memory_order_relaxed);
   for (int i = 0; i < g_nretired; ++i)
     reinterpret_cast<ThreadHost*>(g_retired[i].base)->active_refs.store(0, std::memory_order_relaxed);
   if (g_tls_th) g_tls_th->active_refs.store(0, std::memory_order_relaxed);
@@ -981,7 +1046,7 @@ void thread_for_each_live(void (*fn)(ThreadHost*, void*), void* ctx) {
   ThreadHost* snap[kMaxLive];
   int n = 0;
   {
-    LiveHold h;
+    LiveHold h(/*drain_deferred=*/false);
     for (auto& slot : g_live) {
       if (ThreadHost* th = slot.load(std::memory_order_relaxed)) {
         th->active_refs.fetch_add(1, std::memory_order_acq_rel);
@@ -993,6 +1058,49 @@ void thread_for_each_live(void (*fn)(ThreadHost*, void*), void* ctx) {
     fn(snap[i], ctx);
     snap[i]->active_refs.fetch_sub(1, std::memory_order_acq_rel);
   }
+}
+
+bool thread_for_each_live_try(void (*fn)(ThreadHost*, void*), void* ctx) {
+  if (!fn) return true;
+  // Never spin inside a signal handler: if any thread (self or sibling, e.g. fork_guest)
+  // owns g_live_lock, defer with a seq_cst re-check so the owner cannot miss the flag.
+  const int32_t tid = self_host_tid();
+  int32_t zero = 0;
+  if (!g_live_lock.compare_exchange_strong(zero, tid, std::memory_order_acquire,
+                                           std::memory_order_relaxed)) {
+    g_qos_refresh_deferred.store(true, std::memory_order_seq_cst);
+    zero = 0;
+    if (!g_live_lock.compare_exchange_strong(zero, tid, std::memory_order_seq_cst,
+                                             std::memory_order_relaxed))
+      return false;
+  }
+  ThreadHost* snap[kMaxLive];
+  int n = 0;
+  for (auto& slot : g_live) {
+    if (ThreadHost* th = slot.load(std::memory_order_relaxed)) {
+      th->active_refs.fetch_add(1, std::memory_order_acq_rel);
+      snap[n++] = th;
+    }
+  }
+  g_live_lock.store(0, std::memory_order_seq_cst);
+  for (int i = 0; i < n; ++i) {
+    fn(snap[i], ctx);
+    snap[i]->active_refs.fetch_sub(1, std::memory_order_acq_rel);
+  }
+  return true;
+}
+
+void qos_refresh_signal_dispatch() {
+  const int saved_errno = errno;
+  threads::qos_nice_refresh_process_from_signal();
+  errno = saved_errno;
+}
+
+void qos_refresh_mark_deferred() { g_qos_refresh_deferred.store(true, std::memory_order_seq_cst); }
+
+bool qos_refresh_take_deferred() {
+  return __builtin_expect(g_qos_refresh_deferred.load(std::memory_order_seq_cst), 0) &&
+         g_qos_refresh_deferred.exchange(false, std::memory_order_seq_cst);
 }
 
 ThreadHost* thread_prepare() {
@@ -1552,6 +1660,10 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
     dump_guest_threads(si, uc);
     return;
   }
+  if (sig == kQosRefreshSignal) {
+    qos_refresh_signal_dispatch();
+    return;
+  }
   if (sig == kSuspendSignal) {
     // thread_suspend_port: in guest code the thread stands here; in a call the suspender
     // takes the call's registers (call_state); elsewhere (on the way in or out of a call)
@@ -1792,6 +1904,8 @@ void install_signal_handlers() {
   sa.sa_flags |= SA_RESTART;
   if (sigaction(kDumpSignal, &sa, nullptr) != 0) fatal("sigaction %d", kDumpSignal);
   if (sigaction(kSuspendSignal, &sa, nullptr) != 0) fatal("sigaction %d", kSuspendSignal);
+  sa.sa_flags &= ~SA_NODEFER;
+  if (sigaction(kQosRefreshSignal, &sa, nullptr) != 0) fatal("sigaction %d", kQosRefreshSignal);
   dump_signal_mask(SIG_BLOCK);
 }
 

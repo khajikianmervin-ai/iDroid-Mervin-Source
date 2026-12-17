@@ -3033,15 +3033,15 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         memcpy(&threads::g_reg.dispatchqueue_offset, gp<uint8_t>(a[3]) + 8, 8);
       }
       set_dispatchqueue_offset(threads::g_reg.dispatchqueue_offset);
+      const uint8_t main_tier = threads::qos_nice_register_main();
       if (a[3] && a[4] >= 56) {
         uint8_t* data = gp<uint8_t>(a[3]);
         memcpy(&threads::g_reg.tsd_offset, data + 24, 4);
         memcpy(&threads::g_reg.mach_thread_self_offset, data + 32, 4);
-        // main_qos: the main thread's QoS as a pthread priority. A thread without one is
-        // given the legacy class when it registers (qos_class_main() is then
-        // QOS_CLASS_DEFAULT, never unspecified). XNU starts an app's main thread at
-        // user-interactive instead; spawn's process type is not kept here to tell.
-        uint64_t main_qos = 1u << (8 + 4 - 1) | 0xff, hint = 0x16f000000ull;
+        // main_qos: the main thread's QoS as a pthread priority (XNU bsd/pthread/priority_private.h).
+        // A thread without one gets THREAD_QOS_LEGACY (4) when it registers; apps spawned with
+        // POSIX_SPAWN_PROC_TYPE_APP_DEFAULT start at THREAD_QOS_USER_INTERACTIVE (6).
+        uint64_t main_qos = threads::encode_pthread_priority_qos(main_tier, 0), hint = 0x16f000000ull;
         memcpy(data + 16, &main_qos, 8);
         memcpy(data + 40, &hint, 8);   // stack_addr_hint
         uint32_t policy = 0x100 | 0;   // ulock-based mutexes, first-fit

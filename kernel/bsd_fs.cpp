@@ -1947,6 +1947,8 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
   }
 }
 
+// Priority constants from XNU bsd/sys/resource.h (0..4, PRIO_DARWIN_BG 0x1000, NONUI 0x1001)
+// and bsd/sys/resource_private.h (PRIO_DARWIN_GPU 5, ROLE 6, GAME_MODE 7, CARPLAY_MODE 8).
 Sys bsd_getpriority(const uint64_t* a) {
   const int which = static_cast<int>(a[0]);
   const uint32_t raw_who = static_cast<uint32_t>(a[1]);
@@ -1959,15 +1961,17 @@ Sys bsd_getpriority(const uint64_t* a) {
       if (who != 0) return Sys::fail(d::EINVAL_);
       return Sys::ok(threads::qos_nice_is_background() ? 1u : 0u);
     case 4: {  // PRIO_DARWIN_PROCESS
-      int r = proc::bg_clamp_of(who);
-      return r < 0 ? Sys::fail(d::ESRCH_) : Sys::ok(static_cast<uint64_t>(r));
+      int val = 0;
+      int err = proc::get_bg_clamp(who, &val);
+      return err ? Sys::fail(err) : Sys::ok(static_cast<uint64_t>(val));
     }
     case 5: case 7: case 8:  // PRIO_DARWIN_GPU, PRIO_DARWIN_GAME_MODE, PRIO_DARWIN_CARPLAY_MODE
-      if (who != 0 && proc::bg_clamp_of(who) < 0) return Sys::fail(d::ESRCH_);
+      if (who != 0 && !proc::pid_live(who)) return Sys::fail(d::ESRCH_);
       return Sys::ok(0);
     case 6: {  // PRIO_DARWIN_ROLE
-      int r = proc::darwin_role_of(who);
-      return r < 0 ? Sys::fail(d::ESRCH_) : Sys::ok(static_cast<uint64_t>(r));
+      int val = 0;
+      int err = proc::get_darwin_role(who, &val);
+      return err ? Sys::fail(err) : Sys::ok(static_cast<uint64_t>(val));
     }
     default:
       return Sys::fail(d::EINVAL_);
@@ -1983,11 +1987,15 @@ Sys bsd_setpriority(const uint64_t* a) {
   switch (which) {
     case 0: case 1: case 2:  // PRIO_PROCESS, PRIO_PGRP, PRIO_USER
       return Sys::ok();
-    case 3:  // PRIO_DARWIN_THREAD
+    case 3: {  // PRIO_DARWIN_THREAD
       if (who != 0 || (prio != 0 && prio != 0x1000 /*PRIO_DARWIN_BG*/))
         return Sys::fail(d::EINVAL_);
-      threads::qos_nice_background(prio == 0x1000);
-      return Sys::ok();
+      // XNU bsd/kern/kern_resource.c returns non-error -2 when thread QoS was stripped
+      // so libsyscall's setpriority wrapper clears userspace QoS TSD.
+      const int r = threads::qos_nice_set_thread_bg(prio == 0x1000);
+      if (r == -2) return Sys::ok(static_cast<uint64_t>(static_cast<int64_t>(-2)));
+      return r ? Sys::fail(r) : Sys::ok();
+    }
     case 4: {  // PRIO_DARWIN_PROCESS
       if (prio != 0 && prio != 0x1000 && prio != 0x1001 /*PRIO_DARWIN_NONUI*/)
         return Sys::fail(d::EINVAL_);
@@ -2002,10 +2010,10 @@ Sys bsd_setpriority(const uint64_t* a) {
     }
     case 5:  // PRIO_DARWIN_GPU
       if (who == 0) return Sys::fail(d::EINVAL_);
-      if (proc::bg_clamp_of(who) < 0) return Sys::fail(d::ESRCH_);
+      if (!proc::pid_live(who)) return Sys::fail(d::ESRCH_);
       return Sys::ok();
     case 7: case 8:  // PRIO_DARWIN_GAME_MODE, PRIO_DARWIN_CARPLAY_MODE
-      if (who != 0 && proc::bg_clamp_of(who) < 0) return Sys::fail(d::ESRCH_);
+      if (who != 0 && !proc::pid_live(who)) return Sys::fail(d::ESRCH_);
       return Sys::ok();
     case 6: {  // PRIO_DARWIN_ROLE
       int err = proc::set_darwin_role(who, prio);

@@ -74,10 +74,12 @@ pid_t fork_guest() {
   iosurface::before_fork();
   vm::before_fork();
   trap::open_before_fork();
+  threads_before_fork();
   probes_before_fork();
   pid_t child = ::fork();
   const int saved_errno = errno;
   probes_after_fork();
+  threads_after_fork(child == 0);
   trap::open_after_fork(child == 0);
   vm::after_fork();
   if (child == 0) {
@@ -132,6 +134,7 @@ struct Proc {
   bool tweak_injected;            // managed opt-in injector applied by ikernel
   std::atomic<uint8_t> bg_clamp;     // kBg* mask; nonzero clamps threads to nice +6
   std::atomic<uint8_t> darwin_role;  // PRIO_DARWIN_ROLE_* (0 = DEFAULT)
+  std::atomic<uint32_t> apptype;     // POSIX_SPAWN_PROC_TYPE_* (0 = none, bsd/sys/spawn_internal.h)
   uint32_t child_exited;          // nonzero when a child exited (for lock-free SIGCHLD autoreap)
   bool sigchld_posted;            // SIGCHLD for this child has been posted (once per child)
   uint32_t sig_posted[32];        // EVFILT_SIGNAL: signals posted to it, by number
@@ -1214,6 +1217,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   uint64_t spawn_coal[2] = {};
   bool spawn_sandbox = false;
   bool has_apptype = false;
+  uint32_t spawn_apptype = 0;
   uint8_t spawn_bg = 0;
   char spawn_container[512] = {};
   if (a[2]) {
@@ -1280,7 +1284,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       memcpy(&sigdefault, reinterpret_cast<uint8_t*>(attr) + 4, 4);
       memcpy(&sigmask, reinterpret_cast<uint8_t*>(attr) + 8, 4);
       memcpy(&spawn_pgroup, reinterpret_cast<uint8_t*>(attr) + 12, 4);
-      parse_spawn_apptype(attr, desc[0], &has_apptype, &spawn_bg);
+      parse_spawn_apptype(attr, desc[0], &has_apptype, &spawn_apptype, &spawn_bg);
     }
   }
   bool setexec = flags & 0x40;
@@ -1363,7 +1367,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       adopt_persona(self(), persona);
     }
     if (spawn_sandbox) self().sandboxed = true;
-    apply_spawn_bg_on_exec(has_apptype, spawn_bg);
+    apply_spawn_bg_on_exec(has_apptype, spawn_apptype, spawn_bg);
     if (spawn_container[0]) {
       shm::Hold h(g->lock);
       snprintf(self().container, sizeof self().container, "%s", spawn_container);
@@ -1395,7 +1399,10 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     const char* cur_cwd = path::cwd();
     snprintf(p.cwd, sizeof p.cwd, "%s", (cur_cwd && cur_cwd[0]) ? cur_cwd : "/");
     p.sandboxed = self().sandboxed || spawn_sandbox;
-    p.bg_clamp.store(inherited_bg_clamp(self().bg_clamp.load(std::memory_order_relaxed), spawn_bg),
+    p.apptype.store(has_apptype ? spawn_apptype : self().apptype.load(std::memory_order_relaxed),
+                    std::memory_order_relaxed);
+    p.bg_clamp.store(inherited_bg_clamp(self().bg_clamp.load(std::memory_order_relaxed),
+                                        has_apptype, spawn_bg),
                      std::memory_order_relaxed);
     p.darwin_role.store(0, std::memory_order_relaxed);
     if (spawn_container[0]) snprintf(p.container, sizeof p.container, "%s", spawn_container);
@@ -1616,6 +1623,7 @@ trap::Sys fork() {
     const char* cur_cwd = path::cwd();
     snprintf(p.cwd, sizeof p.cwd, "%s", (cur_cwd && cur_cwd[0]) ? cur_cwd : "/");
     p.sandboxed = self().sandboxed;
+    p.apptype.store(self().apptype.load(std::memory_order_relaxed), std::memory_order_relaxed);
     p.bg_clamp.store(inherited_bg_clamp(self().bg_clamp.load(std::memory_order_relaxed)),
                      std::memory_order_relaxed);
     p.darwin_role.store(0, std::memory_order_relaxed);
@@ -2538,14 +2546,11 @@ bool is_self_pid(int32_t pid) {
   return pid == 0 || (g && pid == self().pid);
 }
 
-int bg_clamp_of(int32_t pid) {
-  if (!g) return 0;
-  if (pid == 0 || pid == self().pid)
-    return (self().bg_clamp.load(std::memory_order_acquire) & kBgProcessSelf) ? 1 : 0;
+bool pid_live(int32_t pid) {
+  if (!g || pid == 0 || pid == self().pid) return true;
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
-  if (!p || p->exited) return -1;
-  return (p->bg_clamp.load(std::memory_order_acquire) & kBgProcessExt) ? 1 : 0;
+  return p && !p->exited;
 }
 
 namespace {
@@ -2554,47 +2559,87 @@ bool can_manage_priority(const Cred& cr, const Proc& target) {
 }
 }  // namespace
 
-int set_bg_clamp(int32_t pid, bool on) {
-  if (!g) return 0;
-  auto update = [on](std::atomic<uint8_t>& mask, uint8_t bit) {
-    if (on) mask.fetch_or(bit, std::memory_order_release);
-    else mask.fetch_and(static_cast<uint8_t>(~bit), std::memory_order_release);
-  };
+int get_bg_clamp(int32_t pid, int* out) {
+  if (!g) { *out = 0; return 0; }
   if (pid == 0 || pid == self().pid) {
-    update(self().bg_clamp, kBgProcessSelf);
+    *out = (self().bg_clamp.load(std::memory_order_acquire) & kBgProcessSelf) ? 1 : 0;
     return 0;
   }
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
   if (!p || p->exited) return d::ESRCH_;
   if (!can_manage_priority(cred(), *p)) return d::EPERM_;
-  update(p->bg_clamp, kBgProcessExt);
+  *out = (p->bg_clamp.load(std::memory_order_acquire) & kBgProcessExt) ? 1 : 0;
   return 0;
 }
 
-int darwin_role_of(int32_t pid) {
+int set_bg_clamp(int32_t pid, bool on) {
   if (!g) return 0;
-  if (pid == 0 || pid == self().pid)
-    return static_cast<int>(self().darwin_role.load(std::memory_order_acquire));
+  auto update = [on](std::atomic<uint8_t>& mask, uint8_t bit, uint8_t* old_out, uint8_t* new_out) {
+    const uint8_t prev = on ? mask.fetch_or(bit, std::memory_order_acq_rel)
+                            : mask.fetch_and(static_cast<uint8_t>(~bit), std::memory_order_acq_rel);
+    *old_out = prev;
+    *new_out = on ? static_cast<uint8_t>(prev | bit) : static_cast<uint8_t>(prev & ~bit);
+  };
+  uint8_t old_mask = 0, new_mask = 0;
+  if (pid == 0 || pid == self().pid) {
+    update(self().bg_clamp, kBgProcessSelf, &old_mask, &new_mask);
+    return 0;
+  }
+  pid_t target_host = 0;
+  {
+    shm::Hold h(g->lock);
+    Proc* p = by_pid(pid);
+    if (!p || p->exited) return d::ESRCH_;
+    if (!can_manage_priority(cred(), *p)) return d::EPERM_;
+    update(p->bg_clamp, kBgProcessExt, &old_mask, &new_mask);
+    target_host = p->host_pid;
+  }
+  if (target_host > 0 && (old_mask != 0) != (new_mask != 0))
+    ::kill(target_host, kQosRefreshSignal);
+  return 0;
+}
+
+int get_darwin_role(int32_t pid, int* out) {
+  if (!g) { *out = 0; return 0; }
+  if (pid == 0 || pid == self().pid) {
+    *out = static_cast<int>(self().darwin_role.load(std::memory_order_acquire));
+    return 0;
+  }
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
-  if (!p || p->exited) return -1;
-  return static_cast<int>(p->darwin_role.load(std::memory_order_acquire));
+  if (!p || p->exited) return d::ESRCH_;
+  if (!can_manage_priority(cred(), *p)) return d::EPERM_;
+  *out = static_cast<int>(p->darwin_role.load(std::memory_order_acquire));
+  return 0;
 }
 
 int set_darwin_role(int32_t pid, int32_t role) {
-  if (role < 0 || role > 7) return d::EINVAL_;
   if (!g) return 0;
-  shm::Hold h(g->lock);
   const bool self_target = (pid == 0 || pid == self().pid);
-  Proc* p = self_target ? &self() : by_pid(pid);
-  if (!p || p->exited) return d::ESRCH_;
-  if (!self_target && !can_manage_priority(cred(), *p)) return d::EPERM_;
-  p->darwin_role.store(static_cast<uint8_t>(role), std::memory_order_release);
-  if (role == 6 /*PRIO_DARWIN_ROLE_DARWIN_BG*/)
-    p->bg_clamp.fetch_or(kBgRole, std::memory_order_release);
-  else
-    p->bg_clamp.fetch_and(static_cast<uint8_t>(~kBgRole), std::memory_order_release);
+  uint8_t old_mask = 0, new_mask = 0;
+  pid_t target_host = 0;
+  {
+    shm::Hold h(g->lock);
+    Proc* p = self_target ? &self() : by_pid(pid);
+    if (!p || p->exited) return d::ESRCH_;
+    if (!self_target && !can_manage_priority(cred(), *p)) return d::EPERM_;
+    // XNU bsd/kern/kern_resource.c proc_set_darwin_role rejects non-application tasks with ENOTSUP.
+    const uint32_t at = p->apptype.load(std::memory_order_acquire);
+    if (at != kSpawnProcTypeAppDefault && at != kSpawnProcTypeAppNonUi) return d::ENOTSUP_;
+    if (role < 0 || role > 7) return d::EINVAL_;
+    p->darwin_role.store(static_cast<uint8_t>(role), std::memory_order_release);
+    if (role == 6 /*PRIO_DARWIN_ROLE_DARWIN_BG, bsd/sys/resource_private.h*/) {
+      old_mask = p->bg_clamp.fetch_or(kBgRole, std::memory_order_acq_rel);
+      new_mask = static_cast<uint8_t>(old_mask | kBgRole);
+    } else {
+      old_mask = p->bg_clamp.fetch_and(static_cast<uint8_t>(~kBgRole), std::memory_order_acq_rel);
+      new_mask = static_cast<uint8_t>(old_mask & ~kBgRole);
+    }
+    target_host = p->host_pid;
+  }
+  if (!self_target && target_host > 0 && (old_mask != 0) != (new_mask != 0))
+    ::kill(target_host, kQosRefreshSignal);
   return 0;
 }
 
@@ -2606,29 +2651,53 @@ int check_priority_access(int32_t pid) {
   return can_manage_priority(cred(), *p) ? 0 : d::EPERM_;
 }
 
-uint8_t inherited_bg_clamp(uint8_t parent_bg, uint8_t spawn_bg) {
-  return static_cast<uint8_t>((parent_bg & kBgInheritMask) | spawn_bg);
+uint8_t primordial_main_qos() {
+  if (!g) return 0;
+  // Matches XNU osfmk/kern/task_policy.c task_compute_main_thread_qos.
+  uint8_t qos = 0;
+  switch (self().apptype.load(std::memory_order_acquire)) {
+    case kSpawnProcTypeAppDefault: qos = 6; break;  // THREAD_QOS_USER_INTERACTIVE
+    case kSpawnProcTypeDaemonBackground: qos = 2; break;  // THREAD_QOS_BACKGROUND
+    case kSpawnProcTypeAppNonUi:
+    case kSpawnProcTypeDaemonStandard:
+    case kSpawnProcTypeDaemonInteractive:
+    case kSpawnProcTypeDaemonAdaptive:
+    case kSpawnProcTypeDriver: qos = 4; break;  // THREAD_QOS_LEGACY
+    default: break;
+  }
+  if (self().pid == 1 && qos < 5) qos = 5;  // initproc gets at least THREAD_QOS_USER_INITIATED
+  return qos;
 }
 
-void parse_spawn_apptype(uint64_t attr, uint64_t attr_size, bool* has_apptype, uint8_t* spawn_bg) {
+uint8_t inherited_bg_clamp(uint8_t parent_bg, bool has_apptype, uint8_t spawn_bg) {
+  const uint8_t keep = has_apptype ? static_cast<uint8_t>(kBgProcessSelf | kBgProcessExt) : kBgInheritMask;
+  return static_cast<uint8_t>((parent_bg & keep) | (has_apptype ? spawn_bg : 0u));
+}
+
+void parse_spawn_apptype(uint64_t attr, uint64_t attr_size, bool* has_apptype,
+                         uint32_t* apptype_out, uint8_t* spawn_bg) {
   if (has_apptype) *has_apptype = false;
+  if (apptype_out) *apptype_out = 0;
   if (spawn_bg) *spawn_bg = 0;
+  // offsetof(_posix_spawnattr, psa_apptype) == 36 (XNU bsd/sys/spawn_internal.h).
   if (!attr || attr_size < 40) return;
   uint32_t apptype = 0;
   if (!trap::copy_in(&apptype, attr + 36, sizeof apptype)) return;
-  const uint32_t type = apptype & 0x00000F00u;
-  if (type == 0) return;
+  const uint32_t type = apptype & kSpawnProcTypeMask;
+  if (type < kSpawnProcTypeAppDefault || type > kSpawnProcTypeDriver) return;
   if (has_apptype) *has_apptype = true;
-  if (spawn_bg && type == 0x00000500u /*DAEMON_BACKGROUND*/) *spawn_bg = kBgSpawn;
+  if (apptype_out) *apptype_out = type;
+  if (spawn_bg && type == kSpawnProcTypeDaemonBackground) *spawn_bg = kBgSpawn;
 }
 
-void apply_spawn_bg_on_exec(bool has_apptype, uint8_t spawn_bg) {
+void apply_spawn_bg_on_exec(bool has_apptype, uint32_t apptype, uint8_t spawn_bg) {
   if (!g || !has_apptype) return;
   shm::Hold h(g->lock);
+  self().apptype.store(apptype, std::memory_order_release);
   if (spawn_bg & kBgSpawn)
-    self().bg_clamp.fetch_or(kBgSpawn, std::memory_order_release);
+    self().bg_clamp.fetch_or(kBgSpawn, std::memory_order_acq_rel);
   else
-    self().bg_clamp.fetch_and(static_cast<uint8_t>(~kBgSpawn), std::memory_order_release);
+    self().bg_clamp.fetch_and(static_cast<uint8_t>(~kBgSpawn), std::memory_order_acq_rel);
 }
 
 }  // namespace idroid::proc

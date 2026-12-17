@@ -52,13 +52,20 @@ void kill_others();
 extern bool g_qos_nice;
 void qos_nice_init();
 void qos_nice_apply(uint32_t qos, int32_t relpri = 0);
-void qos_nice_background(bool background);
+// Set PRIO_DARWIN_THREAD internal background bit; returns 0, -2 (QoS removed), or EPERM.
+int qos_nice_set_thread_bg(bool background);
 bool qos_nice_is_background();
+// Apply XNU QoS stripping / static-param validation for thread-scoped IOPOL_TYPE_DISK SET;
+// returns 0, -2 (QoS removed), or EINVAL.
+int qos_nice_on_thread_disk_iopol(int32_t policy);
+// Ensure the main thread has a requested QoS on bsdthread_register and return its tier.
+uint8_t qos_nice_register_main();
 void qos_nice_refresh();
 void qos_nice_refresh_process();
+void qos_nice_refresh_process_from_signal();
 void qos_nice_on_exec();
 void qos_nice_on_exit();
-void qos_nice_worker_reset(uint32_t qos = 0);
+void qos_nice_worker_reset(uint32_t qos = 0, bool manager = false);
 
 uint8_t decode_pthread_priority_qos(uint64_t pp);
 int32_t decode_pthread_priority_relpri(uint64_t pp);
@@ -68,7 +75,7 @@ int effective_nice_delta(const ThreadPolicy& p, bool proc_bg_clamp);
 
 // Mach MIG thread_policy_set / thread_policy_get (kernel/mig.cpp).
 // Returns KERN_SUCCESS (0), KERN_PROTECTION_FAILURE (2), KERN_INVALID_ARGUMENT (4),
-// or KERN_NOT_SUPPORTED (46).
+// KERN_NOT_SUPPORTED (46), or KERN_POLICY_STATIC (51) (XNU osfmk/mach/kern_return.h).
 int thread_policy_set(uint32_t thread_port, uint64_t thread_key, bool known_kthread, uint32_t flavor,
                       const uint32_t* info, uint32_t count);
 int thread_policy_get(uint32_t thread_port, uint64_t thread_key, bool known_kthread, uint32_t flavor,

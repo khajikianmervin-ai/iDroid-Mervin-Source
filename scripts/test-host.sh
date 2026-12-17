@@ -219,7 +219,7 @@ if [ -x "$CXX" ]; then
   link_test clipboardrestoretest tests/host/clipboardrestoretest.cpp
   link_test coalitionpolicytest tests/host/coalitionpolicytest.cpp "$OBJ/proc.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/commpage.o"
   link_test systemeventtest tests/host/systemeventtest.cpp
-  link_test qostest        tests/host/qostest.cpp "$OBJ/threads.o" "$OBJ/mig.o" "$OBJ/bsd_fs.o" "$OBJ/bsd_misc.o" "$OBJ/proc.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/commpage.o" "$OBJ/darwin.o" "$OBJ/path.o"
+  link_test qostest        tests/host/qostest.cpp "$OBJ/threads.o" "$OBJ/signals.o" "$OBJ/mig.o" "$OBJ/bsd_fs.o" "$OBJ/bsd_misc.o" "$OBJ/proc.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/commpage.o" "$OBJ/darwin.o" "$OBJ/path.o"
   wait_pool
   rm -rf "$OBJ"
 elif [ "$1" = build ] || [ "$TARGET" != local ]; then
@@ -442,7 +442,7 @@ if [ "$TARGET" = local ]; then
   [ ! -x build/host/qostest ] && qos_rebuild=1
   if [ "$qos_rebuild" = 0 ]; then
     for src in tests/host/qostest.cpp \
-               kernel/threads.cpp kernel/threads.h kernel/signals.h kernel/mig.cpp kernel/mig.h \
+               kernel/threads.cpp kernel/threads.h kernel/signals.cpp kernel/signals.h kernel/mig.cpp kernel/mig.h \
                kernel/bsd_fs.cpp kernel/bsd_misc.cpp kernel/trap.h kernel/proc.cpp kernel/proc.h \
                kernel/shm.cpp kernel/shm.h kernel/counter.cpp \
                kernel/commpage.cpp kernel/commpage.h kernel/darwin.cpp kernel/darwin.h \
@@ -456,7 +456,7 @@ if [ "$TARGET" = local ]; then
   if [ "$qos_rebuild" = 1 ]; then
     "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
       -ffunction-sections -fdata-sections -Wl,--gc-sections \
-      tests/host/qostest.cpp kernel/threads.cpp kernel/mig.cpp kernel/bsd_fs.cpp kernel/bsd_misc.cpp \
+      tests/host/qostest.cpp kernel/threads.cpp kernel/signals.cpp kernel/mig.cpp kernel/bsd_fs.cpp kernel/bsd_misc.cpp \
       kernel/proc.cpp kernel/shm.cpp kernel/counter.cpp kernel/commpage.cpp kernel/darwin.cpp kernel/path.cpp \
       -o build/host/qostest
   fi

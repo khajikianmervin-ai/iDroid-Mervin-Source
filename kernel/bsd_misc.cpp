@@ -28,6 +28,7 @@
 #include "shm.h"
 #include "signals.h"
 #include "system_event.h"
+#include "threads.h"
 #include "torch.h"
 #include "trap.h"
 #include "vm.h"
@@ -828,8 +829,9 @@ void iopol_reset_thread_after_fork() { memset(t_iopol, 0, sizeof t_iopol); }
 
 Sys bsd_iopolicysys(const uint64_t* a) {
   // (cmd, struct _iopol_param_t* {iop_scope, iop_iotype, iop_policy}):
-  // IOPOL_CMD_GET 1, IOPOL_CMD_SET 2; scope PROCESS 0, THREAD 1, DARWIN_BG 2.
-  // IOPOL_TYPE_DISK (0): DEFAULT 0, IMPORTANT 1, PASSIVE 2, THROTTLE 3, UTILITY 4, STANDARD 5.
+  // IOPOL_CMD_GET 1, IOPOL_CMD_SET 2 (XNU bsd/sys/resource_private.h);
+  // scope PROCESS 0, THREAD 1, DARWIN_BG 2; IOPOL_TYPE_DISK (0): DEFAULT 0,
+  // IMPORTANT 1, PASSIVE 2, THROTTLE 3, UTILITY 4, STANDARD 5 (XNU bsd/sys/resource.h).
   if (!a[1]) return Sys::fail(d::EFAULT_);
   int32_t p[3];
   if (!copy_in(p, a[1], sizeof p)) return Sys::fail(d::EFAULT_);
@@ -840,10 +842,18 @@ Sys bsd_iopolicysys(const uint64_t* a) {
   if (cmd != 1 && cmd != 2) return Sys::fail(d::EINVAL_);
   if (scope == 2 /*IOPOL_SCOPE_DARWIN_BG*/ && !identity::mac()) return Sys::fail(d::ENOTSUP_);
   if (cmd == 2 /*IOPOL_CMD_SET*/) {
+    bool qos_removed = false;
     if (type == 0 /*IOPOL_TYPE_DISK*/) {
       const bool valid = scope == 2 ? (policy == 0 || policy == 3 || policy == 4)
                                     : (policy >= 0 && policy <= 5);
       if (!valid) return Sys::fail(d::EINVAL_);
+      if (scope == 1 /*IOPOL_SCOPE_THREAD*/) {
+        // Strip incompatible thread QoS before normalizing IMPORTANT -> DEFAULT (XNU
+        // bsd/kern/kern_resource.c); -2 signals libsyscall to clear userspace QoS TSD.
+        const int r = threads::qos_nice_on_thread_disk_iopol(policy);
+        if (r == -2) qos_removed = true;
+        else if (r > 0) return Sys::fail(r);
+      }
       if (scope == 2) {
         if (policy == 0) policy = 4 /*IOPOL_UTILITY*/;
       } else if (policy == 1 /*IOPOL_IMPORTANT*/) {
@@ -853,7 +863,7 @@ Sys bsd_iopolicysys(const uint64_t* a) {
     }
     if (scope == 1) t_iopol[type] = policy;
     else g_iopol[scope][type].store(policy, std::memory_order_relaxed);
-    return Sys::ok(0);
+    return Sys::ok(qos_removed ? static_cast<uint64_t>(static_cast<int64_t>(-2)) : 0ull);
   }
   int32_t v = scope == 1 ? t_iopol[type] : g_iopol[scope][type].load(std::memory_order_relaxed);
   if (!copy_out(a[1] + 8, &v, 4)) return Sys::fail(d::EFAULT_);

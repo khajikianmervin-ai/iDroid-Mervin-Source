@@ -18,18 +18,34 @@ struct ThreadOverride {
   uint32_t _pad1;
 };
 
+struct ThreadOverrideNode {
+  ThreadOverride entry;
+  ThreadOverrideNode* next;
+};
+
 // Per-thread Darwin policy and QoS override state inside ThreadHost (shares g_live).
 struct ThreadPolicy {
   static constexpr int kMaxOverrides = 32;
-  static constexpr uint32_t kDefaultRtPriority = 97u;  // BASEPRI_RTQUEUES
-  std::atomic<int> lock;
+  static constexpr uint32_t kDefaultRtPriority = 97u;  // BASEPRI_RTQUEUES (osfmk/mach/thread_policy_private.h)
+  std::atomic<int32_t> lock;  // owner host tid, 0 = unlocked
   int32_t applied_nice, importance, qos_relpri;
   uint32_t rt_period, rt_computation, rt_constraint, rt_preemptible, rt_priority;
   uint32_t latency_qos, throughput_qos;
-  uint8_t base_qos, dispatch_override_qos, thread_bg, rt_policy, timeshare, dead, _pad[2];
+  uint8_t base_qos, dispatch_override_qos, thread_bg_int, thread_bg_ext;
+  uint8_t workq_worker, workq_manager, rt_policy, timeshare, dead, _pad[3];
   ThreadOverride overrides[kMaxOverrides];
+  ThreadOverrideNode* override_overflow;
 
-  void reset_fields() {
+  void free_overflow_unlocked() {
+    ThreadOverrideNode* n = override_overflow;
+    override_overflow = nullptr;
+    while (n) {
+      ThreadOverrideNode* next = n->next;
+      delete n;
+      n = next;
+    }
+  }
+  void clear_fields_no_free() {
     applied_nice = INT_MIN;
     importance = qos_relpri = 0;
     rt_period = latency_qos = throughput_qos = 0;
@@ -37,14 +53,18 @@ struct ThreadPolicy {
     rt_constraint = 240000;
     rt_preemptible = timeshare = 1;
     rt_priority = kDefaultRtPriority;
-    base_qos = dispatch_override_qos = thread_bg = rt_policy = dead = 0;
+    base_qos = dispatch_override_qos = thread_bg_int = thread_bg_ext = 0;
+    workq_worker = workq_manager = rt_policy = dead = 0;
     memset(overrides, 0, sizeof overrides);
+    override_overflow = nullptr;
   }
-  void reset_unlocked() { lock.store(0, std::memory_order_relaxed); reset_fields(); }
-  void reset_locked() {
-    while (lock.exchange(1, std::memory_order_acquire)) sched_yield();
-    reset_fields();
-    lock.store(0, std::memory_order_release);
+  void reset_fields() {
+    free_overflow_unlocked();
+    clear_fields_no_free();
+  }
+  void reset_unlocked() {
+    lock.store(0, std::memory_order_relaxed);
+    clear_fields_no_free();
   }
 };
 
@@ -139,6 +159,8 @@ uint32_t live_threads(LiveThread* out, uint32_t max);
 // The calling thread is about to end (pthread_exit follows): its block may be reused once
 // it is gone.
 void thread_retire();
+void threads_before_fork();
+void threads_after_fork(bool child);
 void threads_retired_reset();       // in a forked child (single-threaded)
 void threads_live_reset_on_exec();  // on execve (other threads may still be winding down)
 ThreadHost* current_thread();  // valid inside the signal handler
@@ -149,6 +171,12 @@ ThreadHost* current_guest_thread();
 bool thread_with_port(uint32_t port, uint64_t key, void (*fn)(ThreadHost*, void*), void* ctx);
 // Pins and visits every currently live thread of this process safely across retirement.
 void thread_for_each_live(void (*fn)(ThreadHost*, void*), void* ctx);
+// Signal-safe live-thread scan: defers instead of deadlocking if the interrupted thread
+// already owns g_live_lock.
+bool thread_for_each_live_try(void (*fn)(ThreadHost*, void*), void* ctx);
+void qos_refresh_signal_dispatch();
+void qos_refresh_mark_deferred();
+bool qos_refresh_take_deferred();
 
 // kill -PWR PID from outside: every thread of the process logs where its guest code is
 // (the program counter and the frames' return addresses; in a system call, the call's).
@@ -161,6 +189,7 @@ inline constexpr int kDumpSignal = 30;  // SIGPWR, which no guest signal maps to
 // in guest code stands still in kSuspendSignal's handler; one in a system call stands with the
 // call's guest registers and stops where the call returns to guest code, so it never stops
 // inside the kernel holding a lock.
+inline constexpr int kQosRefreshSignal = 60;  // cross-process background niceness refresh (above Bionic SIGRTMIN=40, below QEMU's reserved 61..64)
 inline constexpr int kSuspendSignal = 63;  // a real-time signal no guest signal maps to
 int thread_suspend_port(uint32_t port);
 int thread_resume_port(uint32_t port);

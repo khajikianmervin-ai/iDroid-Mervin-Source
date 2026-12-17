@@ -1,20 +1,25 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Host test of Darwin QoS, priority, I/O policy, and Mach thread policy ABI across the
-// compiled kernel TUs (threads.cpp, mig.cpp, bsd_fs.cpp, bsd_misc.cpp, proc.cpp):
-//   - getpriority / setpriority (PRIO_DARWIN_THREAD, PROCESS, GPU, ROLE, GAME_MODE,
-//     CARPLAY_MODE, id_t bounds, shared cred checks, fork/spawn/exec/SETEXEC lifecycle)
-//   - iopolicysys (IOPOL_TYPE_DISK tier-0 normalization, iOS ENOTSUP vs macOS DARWIN_BG,
-//     32-bit cmd, validation, fork/exec/worker reset)
+// Host test of Darwin QoS, priority, I/O policy, Mach thread policy ABI, and live
+// signals.cpp retirement/fork synchronization across the compiled kernel TUs
+// (threads.cpp, signals.cpp, mig.cpp, bsd_fs.cpp, bsd_misc.cpp, proc.cpp):
+//   - getpriority / setpriority (PRIO_DARWIN_THREAD with QoS removal -2 & static EPERM,
+//     PRIO_DARWIN_PROCESS/ROLE cred checks on both get and set, PROC_FLAG_APPLICATION
+//     ENOTSUP on PRIO_DARWIN_ROLE, cross-process background/unbackground host niceness
+//     reconciliation via kQosRefreshSignal, spawn/fork/exec/SETEXEC lifecycle)
+//   - iopolicysys (IOPOL_TYPE_DISK tier-0 normalization, QoS stripping -2 before IMPORTANT
+//     normalization, static workqueue EINVAL, DEFAULT/PASSIVE preservation, iOS vs macOS)
 //   - MIG thread_policy_set / thread_policy_get (STANDARD, EXTENDED, TIME_CONSTRAINT,
-//     PRECEDENCE, AFFINITY ENOTSUP, BACKGROUND, LATENCY/THROUGHPUT_QOS, QOS get-only,
-//     QoS stripping on set, stale keys, remote ports)
-//   - bsdthread_ctl (6-bit ffs QoS mask, relpri validation, SET_SELF, START/END/DISPATCH/
-//     RESET, retired ops ENOTSUP/EINVAL, validation order, conservative [0,+6] nice clamp,
-//     process BG clamp enforcement, dead-exit guard, and concurrent active_refs stress).
+//     PRECEDENCE, AFFINITY ENOTSUP, internal/external BACKGROUND split, LATENCY/THROUGHPUT,
+//     QOS get-only, KERN_POLICY_STATIC on static workers, stale keys, remote ports)
+//   - bsdthread_ctl (6-bit ffs QoS mask, relpri validation, SET_SELF eligibility EPERM/
+//     EINVAL/ENOTSUP, START/END with >32 overflow resources, DISPATCH ulock owner check
+//     & EPERM, RESET EPERM, base_qos==0 non-demotion, and production signals.cpp
+//     retirement + concurrent proc::fork() stress).
 //   scripts/test-host.sh
 #include <pthread.h>
 #include <sched.h>
+#include <signal.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -27,6 +32,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 
 #include "../../kernel/battery.h"
 #include "../../kernel/darwin.h"
@@ -70,47 +76,16 @@ void logf(const char* fmt, ...) {
   abort();
 }
 
-// Lightweight live thread table mirroring signals.cpp's pinned callback API so qostest
-// exercises real ThreadHost structs, key validation, and concurrent pin-vs-retire safety
-// without requiring arm64 signal-stack asm or seccomp setup.
 namespace {
-constexpr int kTestMaxThreads = 16;
-thread_local ThreadHost* g_test_self = nullptr;
-std::atomic<ThreadHost*> g_test_live[kTestMaxThreads]{};
-std::atomic<int> g_test_live_lock{0};
-
-struct TestLiveHold {
-  TestLiveHold() { while (g_test_live_lock.exchange(1, std::memory_order_acquire)) sched_yield(); }
-  ~TestLiveHold() { g_test_live_lock.store(0, std::memory_order_release); }
-};
-
-void test_live_add(ThreadHost* th) {
-  TestLiveHold h;
-  for (auto& slot : g_test_live) {
-    if (!slot.load(std::memory_order_relaxed)) {
-      slot.store(th, std::memory_order_release);
-      return;
-    }
-  }
-}
-
-void test_live_remove(ThreadHost* th) {
-  TestLiveHold h;
-  for (auto& slot : g_test_live) {
-    if (slot.load(std::memory_order_relaxed) == th) {
-      slot.store(nullptr, std::memory_order_release);
-      return;
-    }
-  }
-}
-
 constexpr uint32_t kSelfPort = 0x5003;
 constexpr uint32_t kPeerPort = 0x5103;
+constexpr uint32_t kWorkerPort = 0x5203;
 constexpr uint32_t kDeadPort = 0x9999;
 constexpr uint32_t kRemotePort = 0x6003;
 constexpr uint32_t kStressPort = 0x7003;
 constexpr uint64_t kSelfKey = 0x1001ull;
 constexpr uint64_t kPeerKey = 0x2002ull;
+constexpr uint64_t kWorkerKey = 0x3003ull;
 constexpr uint64_t kDeadKey = 0x9009ull;
 constexpr uint64_t kStressKey = 0x7007ull;
 
@@ -119,93 +94,12 @@ std::atomic<int> g_next_task_slot{1};
 bool g_test_mac = false;
 }  // namespace
 
-ThreadHost* current_thread() { return g_test_self; }
-ThreadHost* current_guest_thread() { return g_test_self; }
-
-bool thread_with_port(uint32_t port, uint64_t key, void (*fn)(ThreadHost*, void*), void* ctx) {
-  if (!fn) return false;
-  if (!port && !key) {
-    if (!g_test_self) return false;
-    fn(g_test_self, ctx);
-    return true;
-  }
-  if (port != 0 && key == 0) return false;
-  auto matches = [port, key](const ThreadHost* th) -> bool {
-    const uint64_t tk = __atomic_load_n(&th->thread_port_key, __ATOMIC_ACQUIRE);
-    if (tk != 0) return tk == key;
-    return __atomic_load_n(&th->thread_port, __ATOMIC_ACQUIRE) == port;
-  };
-  if (g_test_self && matches(g_test_self)) {
-    fn(g_test_self, ctx);
-    return true;
-  }
-  ThreadHost* found = nullptr;
-  {
-    TestLiveHold h;
-    for (auto& slot : g_test_live) {
-      ThreadHost* th = slot.load(std::memory_order_relaxed);
-      if (th && matches(th)) {
-        th->active_refs.fetch_add(1, std::memory_order_acq_rel);
-        found = th;
-        break;
-      }
-    }
-  }
-  if (!found) return false;
-  fn(found, ctx);
-  found->active_refs.fetch_sub(1, std::memory_order_acq_rel);
-  return true;
-}
-
-void thread_for_each_live(void (*fn)(ThreadHost*, void*), void* ctx) {
-  if (!fn) return;
-  ThreadHost* snap[kTestMaxThreads];
-  int n = 0;
-  {
-    TestLiveHold h;
-    for (auto& slot : g_test_live) {
-      if (ThreadHost* th = slot.load(std::memory_order_relaxed)) {
-        th->active_refs.fetch_add(1, std::memory_order_acq_rel);
-        snap[n++] = th;
-      }
-    }
-  }
-  for (int i = 0; i < n; ++i) {
-    fn(snap[i], ctx);
-    snap[i]->active_refs.fetch_sub(1, std::memory_order_acq_rel);
-  }
-}
-
-void threads_retired_reset() {
-  g_test_live_lock.store(0, std::memory_order_relaxed);
-  if (g_test_self) g_test_self->active_refs.store(0, std::memory_order_relaxed);
-  for (auto& slot : g_test_live)
-    if (slot.load(std::memory_order_relaxed) != g_test_self) slot.store(nullptr, std::memory_order_relaxed);
-}
-
-void threads_live_reset_on_exec() {
-  TestLiveHold h;
-  for (auto& slot : g_test_live)
-    if (slot.load(std::memory_order_relaxed) != g_test_self) slot.store(nullptr, std::memory_order_release);
-}
-
-int thread_suspend_port(uint32_t) { return 4; }
-int thread_resume_port(uint32_t) { return 4; }
-int thread_get_state_port(uint32_t, uint32_t, uint32_t*, uint32_t*) { return 4; }
-int thread_info_port(uint32_t, int32_t, uint32_t*, uint32_t*) { return 4; }
-uint32_t live_threads(LiveThread*, uint32_t) { return 0; }
-bool guest_sigchld_autoreap() { return false; }
-void guest_signals_on_fork(ThreadHost* th) {
-  if (th) __atomic_store_n(&th->thread_port_key, 0ull, __ATOMIC_RELEASE);
-}
-void probes_before_fork() {}
-void probes_after_fork() {}
-
 // Stubs for unused switch arms in mig.cpp, proc::fork() hooks, and copy_in/copy_out.
 namespace vm {
 int map_anon(uint64_t*, uint64_t, uint64_t, uint32_t, int) { return 1; }
 int protect(uint64_t, uint64_t, int) { return 0; }
 int deallocate(uint64_t, uint64_t) { return 0; }
+bool write_held(uint64_t) { return false; }
 uint64_t mapped_bytes() { return 0; }
 int reclaim_allocate(uint32_t, uint32_t, uint64_t*, uint64_t*) { return 4; }
 int reclaim_flush(uint32_t, uint64_t*, uint64_t*) { return 4; }
@@ -248,6 +142,7 @@ uint64_t kobject_key(uint32_t name, mig::Kobj kind) {
   if (kind != mig::Kobj::kThread) return 0;
   if (name == kSelfPort) return kSelfKey;
   if (name == kPeerPort) return g_peer_key_override.load(std::memory_order_acquire);
+  if (name == kWorkerPort) return kWorkerKey;
   if (name == kDeadPort) return kDeadKey;
   if (name == kStressPort) return kStressKey;
   // Remote-task kThread ports (kRemotePort) return 0 because owner_task != g_task.
@@ -378,8 +273,11 @@ void check(bool ok, const char* what) {
   }
 }
 
+void qos_refresh_handler(int) { qos_refresh_signal_dispatch(); }
+
 constexpr uint32_t kMigThreadPolicySet = 3617;
 constexpr uint32_t kMigThreadPolicyGet = 3618;
+constexpr uint64_t kQosRemovedRet = static_cast<uint64_t>(static_cast<int64_t>(-2));
 
 int32_t mig_policy_set(uint32_t port, mig::Kobj kind, uint32_t flavor, const uint32_t* words,
                        uint32_t count, uint32_t wire_count = UINT32_MAX) {
@@ -481,57 +379,225 @@ uint32_t pp_qos(uint8_t qos, int32_t relpri = 0) {
   return threads::encode_pthread_priority_qos(qos, relpri);
 }
 
-struct StressState {
-  ThreadHost th{};
-  std::atomic<bool> started{false};
-  std::atomic<bool> stop{false};
-  std::atomic<int> retired_cycles{0};
+bool wait_for_host_nice(int32_t tid, int expected, int timeout_ms = 1000) {
+  for (int elapsed = 0; elapsed <= timeout_ms; elapsed += 5) {
+    errno = 0;
+    int p = getpriority(PRIO_PROCESS, static_cast<id_t>(tid));
+    if (!(p == -1 && errno) && p == expected) return true;
+    struct timespec ts{0, 5 * 1000 * 1000};
+    nanosleep(&ts, nullptr);
+  }
+  return false;
+}
+
+// Persistent peer pthread backed by real signals.cpp thread_prepare() / thread_retire().
+struct PeerState {
+  uint32_t port;
+  uint64_t key;
+  std::atomic<ThreadHost*> th{nullptr};
+  std::atomic<int32_t> tid{0};
+  // cmd: 0 idle, 1 check getprio(THREAD)==0 and clear internal BG, 2 exit
+  std::atomic<int> cmd{0};
+  std::atomic<bool> cmd_ok{false};
+  std::atomic<int> cmd_seq{0};
 };
 
-void* stress_retire_worker(void* arg) {
-  auto* st = static_cast<StressState*>(arg);
-  const int32_t my_tid = static_cast<int32_t>(syscall(SYS_gettid));
-  st->started.store(true, std::memory_order_release);
-  while (!st->stop.load(std::memory_order_acquire)) {
-    __atomic_store_n(&st->th.host_tid, my_tid, __ATOMIC_RELEASE);
-    __atomic_store_n(&st->th.thread_port, kStressPort, __ATOMIC_RELEASE);
-    __atomic_store_n(&st->th.thread_port_key, kStressKey, __ATOMIC_RELEASE);
-    st->th.active_refs.store(0, std::memory_order_relaxed);
-    st->th.policy.reset_unlocked();
-    test_live_add(&st->th);
-    sched_yield();
-    test_live_remove(&st->th);
-    // Wait for any in-flight pinned reader before recycling, matching retired_reclaimable().
-    while (st->th.active_refs.load(std::memory_order_acquire) != 0) sched_yield();
-    st->retired_cycles.fetch_add(1, std::memory_order_release);
+void* peer_thread_main(void* arg) {
+  auto* ps = static_cast<PeerState*>(arg);
+  ThreadHost* th = thread_prepare();
+  __atomic_store_n(&th->thread_port_key, ps->key, __ATOMIC_RELEASE);
+  __atomic_store_n(&th->thread_port, ps->port, __ATOMIC_RELEASE);
+  ps->tid.store(static_cast<int32_t>(syscall(SYS_gettid)), std::memory_order_release);
+  ps->th.store(th, std::memory_order_release);
+  for (;;) {
+    int c = ps->cmd.load(std::memory_order_acquire);
+    if (c == 0) {
+      struct timespec ts{0, 1000 * 1000};
+      nanosleep(&ts, nullptr);
+      continue;
+    }
+    if (c == 2) break;
+    if (c == 1) {
+      auto g0 = call_getprio(3 /*PRIO_DARWIN_THREAD*/, 0);
+      auto s0 = call_setprio(3 /*PRIO_DARWIN_THREAD*/, 0, 0);
+      auto g1 = call_getprio(3 /*PRIO_DARWIN_THREAD*/, 0);
+      ps->cmd_ok.store(g0.err == 0 && g0.v0 == 0 && s0.err == 0 && s0.v0 == 0 &&
+                           g1.err == 0 && g1.v0 == 0,
+                       std::memory_order_release);
+      ps->cmd.store(0, std::memory_order_release);
+      ps->cmd_seq.fetch_add(1, std::memory_order_release);
+    }
   }
+  threads::qos_nice_on_exit();
+  thread_retire();
+  return nullptr;
+}
+
+// Persistent static workqueue worker pthread backed by real signals.cpp thread_prepare().
+struct WorkerState {
+  std::atomic<ThreadHost*> th{nullptr};
+  std::atomic<bool> ready{false};
+  std::atomic<bool> stop{false};
+  std::atomic<int> cmd{0};
+  std::atomic<int> cmd_done{0};
+  std::atomic<bool> ok{false};
+};
+
+void* wq_worker_thread_main(void* arg) {
+  auto* ws = static_cast<WorkerState*>(arg);
+  ThreadHost* th = thread_prepare();
+  __atomic_store_n(&th->thread_port_key, kWorkerKey, __ATOMIC_RELEASE);
+  __atomic_store_n(&th->thread_port, kWorkerPort, __ATOMIC_RELEASE);
+  threads::qos_nice_worker_reset(2 /*BACKGROUND*/, /*manager=*/false);
+  ws->th.store(th, std::memory_order_release);
+  ws->ready.store(true, std::memory_order_release);
+  while (!ws->stop.load(std::memory_order_acquire)) {
+    int c = ws->cmd.load(std::memory_order_acquire);
+    if (c == 1) {
+      // Test worker-local syscalls on a static workqueue thread.
+      bool r = true;
+      // Item 4: PRIO_DARWIN_THREAD on static workqueue thread -> EPERM without clearing QoS.
+      r = r && call_setprio(3, 0, 0x1000).err == darwin::EPERM_;
+      r = r && call_setprio(3, 0, 0).err == darwin::EPERM_;
+      r = r && th->policy.base_qos == 2 && th->policy.thread_bg_int == 0;
+      // Item 5: iopolicysys DISK THREAD on static worker with QoS: DEFAULT/PASSIVE succeed,
+      // IMPORTANT/THROTTLE/UTILITY/STANDARD fail with EINVAL (XNU kern_resource.c:2258-2270).
+      IoPolParam p0{1, 0, 0 /*DEFAULT*/}, p2{1, 0, 2 /*PASSIVE*/};
+      auto r0 = call_iopol(2, &p0);
+      auto r2 = call_iopol(2, &p2);
+      r = r && r0.err == 0 && r0.v0 == 0 && r2.err == 0 && r2.v0 == 0 && th->policy.base_qos == 2;
+      for (int32_t bad_pol : {1 /*IMPORTANT*/, 3 /*THROTTLE*/, 4 /*UTILITY*/, 5 /*STANDARD*/}) {
+        IoPolParam pb{1, 0, bad_pol};
+        r = r && call_iopol(2, &pb).err == darwin::EINVAL_;
+      }
+      IoPolParam chk{1, 0, -1};
+      r = r && call_iopol(1, &chk).err == 0 && chk.policy == 2 && th->policy.base_qos == 2;
+      // Item 9: SET_SELF on normal workqueue worker: QoS & cooperative override succeed;
+      // FIXEDPRIORITY/TIMESHARE return ENOTSUP.
+      r = r && call_ctl(0x100, pp_qos(3, -2), 0, 0x1).err == 0 && th->policy.base_qos == 3;
+      const uint64_t coop_hi = pp_qos(2) | 0x08000000ull | 0x00800000ull | (1ull << (14 + 5));
+      const uint64_t coop_lo = pp_qos(2) | 0x08000000ull | 0x00800000ull | (1ull << (14 + 2));
+      r = r && call_ctl(0x100, coop_hi, 0, 0x41).err == 0 && th->policy.dispatch_override_qos == 6;
+      r = r && call_ctl(0x100, coop_lo, 0, 0x41).err == 0 && th->policy.dispatch_override_qos == 6;
+      r = r && call_ctl(0x200).err == 0 && th->policy.dispatch_override_qos == 0;
+      r = r && call_ctl(0x100, 0, 0, 0x4 /*FIXEDPRIORITY*/).err == darwin::ENOTSUP_;
+      r = r && call_ctl(0x100, 0, 0, 0x8 /*TIMESHARE*/).err == darwin::ENOTSUP_;
+      // Item 9: event manager worker rejects SET_SELF QoS with EINVAL.
+      threads::qos_nice_worker_reset(0, /*manager=*/true);
+      r = r && call_ctl(0x100, pp_qos(4), 0, 0x1).err == darwin::EINVAL_;
+      // Restore normal worker at BACKGROUND(2) for cross-thread 0x400 tests.
+      threads::qos_nice_worker_reset(2, /*manager=*/false);
+      ws->ok.store(r, std::memory_order_release);
+      ws->cmd.store(0, std::memory_order_release);
+      ws->cmd_done.fetch_add(1, std::memory_order_release);
+    } else if (c == 2) {
+      // Reset dispatch override from worker thread via 0x200.
+      bool r = (call_ctl(0x200).err == 0 && th->policy.dispatch_override_qos == 0);
+      ws->ok.store(r, std::memory_order_release);
+      ws->cmd.store(0, std::memory_order_release);
+      ws->cmd_done.fetch_add(1, std::memory_order_release);
+    } else {
+      struct timespec ts{0, 1000 * 1000};
+      nanosleep(&ts, nullptr);
+    }
+  }
+  threads::qos_nice_on_exit();
+  thread_retire();
+  return nullptr;
+}
+
+// Child threads for Item 2 cross-process background/unbackground host niceness test.
+struct ChildBgThreadArgs {
+  uint32_t qos;
+  std::atomic<int32_t> tid{0};
+  std::atomic<bool> ready{false};
+  std::atomic<bool> stop{false};
+};
+
+void* child_bg_thread_main(void* arg) {
+  auto* a = static_cast<ChildBgThreadArgs*>(arg);
+  ThreadHost* th = thread_prepare();
+  threads::qos_nice_apply(a->qos, 0);
+  a->tid.store(th->host_tid, std::memory_order_release);
+  a->ready.store(true, std::memory_order_release);
+  while (!a->stop.load(std::memory_order_acquire)) {
+    struct timespec ts{0, 5 * 1000 * 1000};
+    nanosleep(&ts, nullptr);
+  }
+  threads::qos_nice_on_exit();
+  thread_retire();
+  return nullptr;
+}
+
+// Real signals.cpp thread_prepare() / thread_retire() batch for Item 1 fork-vs-retire stress.
+struct RetireBurstState {
+  std::atomic<int> prepared{0};
+  std::atomic<bool> release{false};
+  std::atomic<int> retired{0};
+};
+
+void* retire_burst_worker(void* arg) {
+  auto* st = static_cast<RetireBurstState*>(arg);
+  ThreadHost* th = thread_prepare();
+  __atomic_store_n(&th->thread_port_key, kStressKey, __ATOMIC_RELEASE);
+  __atomic_store_n(&th->thread_port, kStressPort, __ATOMIC_RELEASE);
+  st->prepared.fetch_add(1, std::memory_order_release);
+  while (!st->release.load(std::memory_order_acquire)) {
+    struct timespec ts{0, 1000 * 1000};
+    nanosleep(&ts, nullptr);
+  }
+  threads::qos_nice_on_exit();
+  thread_retire();
+  st->retired.fetch_add(1, std::memory_order_release);
   return nullptr;
 }
 
 }  // namespace
 
 int main() {
+  // Raise RLIMIT_NICE when privileged (mirrors Android init's 40) so real Linux setpriority
+  // transitions run on both Android devices and root Linux test environments.
+  {
+    struct rlimit rl{};
+    if (getrlimit(RLIMIT_NICE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur < 40) {
+      struct rlimit want{40, rl.rlim_max < 40 ? 40 : rl.rlim_max};
+      (void)setrlimit(RLIMIT_NICE, &want);
+    }
+  }
+  {
+    struct sigaction sa{};
+    sa.sa_handler = qos_refresh_handler;
+    sa.sa_flags = SA_RESTART;
+    sigemptyset(&sa.sa_mask);
+    check(sigaction(kQosRefreshSignal, &sa, nullptr) == 0, "install kQosRefreshSignal handler");
+  }
+
   shm::init();
   proc::init_first(100);
   threads::qos_nice_init();
 
-  ThreadHost self_th{};
-  ThreadHost peer_th{};
-  self_th.host_tid = static_cast<int32_t>(syscall(SYS_gettid));
-  self_th.thread_port = kSelfPort;
-  self_th.thread_port_key = kSelfKey;
-  self_th.policy.reset_unlocked();
-  peer_th.host_tid = self_th.host_tid;
-  peer_th.thread_port = kPeerPort;
-  peer_th.thread_port_key = kPeerKey;
-  peer_th.policy.reset_unlocked();
+  errno = 0;
+  const int host_base_nice = getpriority(PRIO_PROCESS, 0);
+  const bool have_nice_rlimit = [&]() {
+    struct rlimit rl{};
+    return getrlimit(RLIMIT_NICE, &rl) == 0 &&
+           (rl.rlim_cur == RLIM_INFINITY || 20 - static_cast<long>(rl.rlim_cur) <= host_base_nice);
+  }();
 
-  g_test_self = &self_th;
-  test_live_add(&self_th);
-  test_live_add(&peer_th);
+  // Prepare main thread using REAL kernel/signals.cpp thread_prepare().
+  ThreadHost* self_th = thread_prepare();
+  __atomic_store_n(&self_th->thread_port_key, kSelfKey, __ATOMIC_RELEASE);
+  __atomic_store_n(&self_th->thread_port, kSelfPort, __ATOMIC_RELEASE);
 
-  // 1. getpriority / setpriority (THREAD, PROCESS, GPU/GAME_MODE/CARPLAY_MODE, ROLE,
-  //    id_t bounds, cross-process EPERM, real proc::fork inheritance, and exec reset).
+  // Spawn a real peer thread backed by REAL kernel/signals.cpp thread_prepare().
+  PeerState peer_st{kPeerPort, kPeerKey};
+  pthread_t peer_thr{};
+  check(pthread_create(&peer_thr, nullptr, peer_thread_main, &peer_st) == 0, "spawn real peer thread");
+  while (!peer_st.th.load(std::memory_order_acquire)) sched_yield();
+  ThreadHost* peer_th = peer_st.th.load(std::memory_order_acquire);
+
+  // 1. getpriority / setpriority (THREAD QoS removal -2, PROCESS/ROLE cred checks on get+set,
+  //    PROC_FLAG_APPLICATION ENOTSUP, cross-process host nice refresh, fork/spawn/exec lifecycle).
   {
     auto r = call_getprio(3 /*PRIO_DARWIN_THREAD*/, 0);
     check(r.err == 0 && r.v0 == 0, "PRIO_DARWIN_THREAD starts 0");
@@ -541,14 +607,32 @@ int main() {
     check(call_getprio(4, 0xffffffffu).err == darwin::EINVAL_, "getpriority(who=(id_t)-1) -> EINVAL");
     check(call_setprio(4, 0xffffffffu, 0x1000).err == darwin::EINVAL_, "setpriority(who=(id_t)-1) -> EINVAL");
 
-    check(call_setprio(3, 0, 0x1000 /*PRIO_DARWIN_BG*/).err == 0, "setpriority(PRIO_DARWIN_THREAD, BG)");
+    // Item 4: PRIO_DARWIN_THREAD without QoS returns 0; with QoS strips QoS and returns -2 (non-error).
+    auto bg_no_qos = call_setprio(3, 0, 0x1000 /*PRIO_DARWIN_BG*/);
+    check(bg_no_qos.err == 0 && bg_no_qos.v0 == 0,
+          "setpriority(PRIO_DARWIN_THREAD, BG) without QoS returns 0");
     r = call_getprio(3, 0);
     check(r.err == 0 && r.v0 == 1, "getpriority(PRIO_DARWIN_THREAD) reports 1");
-    check(threads::effective_nice_delta(self_th.policy, proc::bg_clamp_self()) == 6,
+    check(threads::effective_nice_delta(self_th->policy, proc::bg_clamp_self()) == 6,
           "thread BG maps to nice +6");
-    check(call_setprio(3, 0, 0).err == 0, "clear PRIO_DARWIN_THREAD BG");
-    r = call_getprio(3, 0);
-    check(r.err == 0 && r.v0 == 0, "getpriority(PRIO_DARWIN_THREAD) reports 0 after clear");
+    auto clr_no_qos = call_setprio(3, 0, 0);
+    check(clr_no_qos.err == 0 && clr_no_qos.v0 == 0, "clear PRIO_DARWIN_THREAD BG without QoS returns 0");
+    check(call_getprio(3, 0).v0 == 0, "getpriority(PRIO_DARWIN_THREAD) reports 0 after clear");
+
+    // With QoS active: BG on strips QoS and returns -2; BG off while QoS active also strips QoS -> -2.
+    threads::qos_nice_apply(2 /*BACKGROUND*/, -3);
+    auto bg_with_qos = call_setprio(3, 0, 0x1000);
+    check(bg_with_qos.err == 0 && bg_with_qos.v0 == kQosRemovedRet &&
+              self_th->policy.base_qos == 0 && self_th->policy.qos_relpri == 0 &&
+              self_th->policy.thread_bg_int == 1,
+          "setpriority(PRIO_DARWIN_THREAD, BG) strips QoS and returns non-error -2");
+    check(call_setprio(3, 0, 0).v0 == 0, "clearing BG after QoS already stripped returns 0");
+    threads::qos_nice_apply(2 /*BACKGROUND*/, -5);
+    auto clr_with_qos = call_setprio(3, 0, 0);
+    check(clr_with_qos.err == 0 && clr_with_qos.v0 == kQosRemovedRet &&
+              self_th->policy.base_qos == 0 && self_th->policy.qos_relpri == 0 &&
+              threads::effective_nice_delta(self_th->policy, false) == 0,
+          "setpriority(PRIO_DARWIN_THREAD, 0) strips QoS, refreshes nice to 0, returns -2");
 
     check(call_setprio(4 /*PRIO_DARWIN_PROCESS*/, 0, 0x1000).err == 0, "setpriority(PRIO_DARWIN_PROCESS, 0, BG)");
     r = call_getprio(4, 0);
@@ -570,7 +654,6 @@ int main() {
           "setpriority(PRIO_DARWIN_GPU, 0, ...) -> EINVAL");
     check(call_getprio(5, 99999).err == darwin::ESRCH_ && call_setprio(5, 99999, 0).err == darwin::ESRCH_,
           "PRIO_DARWIN_GPU unknown pid -> ESRCH");
-    // PRIO_DARWIN_GAME_MODE (7), PRIO_DARWIN_CARPLAY_MODE (8).
     for (int w : {7, 8}) {
       check(call_getprio(w, 0).err == 0 && call_setprio(w, 0, 0).err == 0 &&
                 call_getprio(w, 100).err == 0 && call_setprio(w, 100, 1).err == 0,
@@ -578,6 +661,21 @@ int main() {
       check(call_getprio(w, 99999).err == darwin::ESRCH_ && call_setprio(w, 99999, 0).err == darwin::ESRCH_,
             "PRIO_DARWIN_GAME_MODE/CARPLAY_MODE unknown pid -> ESRCH");
     }
+
+    // Item 11: PRIO_DARWIN_ROLE set returns ENOTSUP for non-application processes (apptype 0 or daemon),
+    // while get still returns 0; APP_DEFAULT / APP_NONUI permit PRIO_DARWIN_ROLE.
+    check(call_getprio(6 /*PRIO_DARWIN_ROLE*/, 0).err == 0 && call_getprio(6, 0).v0 == 0,
+          "getpriority(PRIO_DARWIN_ROLE) succeeds for non-app process");
+    check(call_setprio(6, 0, 1).err == darwin::ENOTSUP_ &&
+              call_setprio(6, 0, 99).err == darwin::ENOTSUP_,
+          "setpriority(PRIO_DARWIN_ROLE) returns ENOTSUP for apptype=0 before role range check");
+    proc::apply_spawn_bg_on_exec(true, proc::kSpawnProcTypeDaemonStandard, 0);
+    check(call_setprio(6, 0, 1).err == darwin::ENOTSUP_,
+          "setpriority(PRIO_DARWIN_ROLE) returns ENOTSUP for DAEMON_STANDARD");
+    proc::apply_spawn_bg_on_exec(true, proc::kSpawnProcTypeAppNonUi, 0);
+    check(call_setprio(6, 0, 3).err == 0 && call_getprio(6, 0).v0 == 3,
+          "setpriority(PRIO_DARWIN_ROLE) succeeds for APP_NONUI");
+    proc::apply_spawn_bg_on_exec(true, proc::kSpawnProcTypeAppDefault, 0);
 
     for (int32_t role = 0; role <= 7; ++role) {
       check(call_setprio(6 /*PRIO_DARWIN_ROLE*/, 0, role).err == 0 &&
@@ -594,7 +692,8 @@ int main() {
           "unknown priority which -> EINVAL");
     check(call_getprio(0, 0).err == 0 && call_setprio(0, 0, 0).err == 0, "POSIX PRIO_PROCESS accepted");
 
-    // Real proc::fork(): bg_clamp (kBgProcessSelf/Ext/Spawn) is inherited, darwin_role is NOT.
+    // Real proc::fork(): bg_clamp (kBgProcessSelf/Ext/Spawn) + apptype are inherited; darwin_role is NOT.
+    // Item 10: unprivileged cross-process GETTERS for PRIO_DARWIN_PROCESS and PRIO_DARWIN_ROLE -> EPERM.
     check(call_setprio(4, 0, 0x1000).err == 0 && call_setprio(6, 0, 6).err == 0 &&
               call_setprio(3, 0, 0x1000).err == 0 &&
               call_ctl(0x040, kSelfPort, pp_qos(6), 0xF03).err == 0,
@@ -606,17 +705,15 @@ int main() {
     if (fr.err == 0 && fr.v1 == 1) {
       close(ready_pipe[0]);
       close(hold_pipe[1]);
-      // Child inherits proc BG clamp, starts with darwin_role 0, and clears thread BG/overrides.
       bool ok = proc::self_pid() != 100 && proc::bg_clamp_self() &&
                 call_getprio(4, 0).v0 == 1 && call_getprio(6, 0).v0 == 0 &&
-                !threads::qos_nice_is_background() && self_th.policy.base_qos == 0 &&
-                threads::effective_nice_delta(self_th.policy, proc::bg_clamp_self()) == 6;
+                !threads::qos_nice_is_background() && self_th->policy.base_qos == 0 &&
+                threads::effective_nice_delta(self_th->policy, proc::bg_clamp_self()) == 6;
       char c = 'R';
       (void)write(ready_pipe[1], &c, 1);
       close(ready_pipe[1]);
       (void)read(hold_pipe[0], &c, 1);
       close(hold_pipe[0]);
-      // After parent updates child's role cross-process to 2, child observes it in shared shm.
       ok = ok && call_getprio(6, 0).v0 == 2;
       _exit(ok ? 0 : 1);
     }
@@ -629,30 +726,100 @@ int main() {
     const uint32_t child_gpid = static_cast<uint32_t>(fr.v0);
     const pid_t child_hpid = proc::host_pid_of(static_cast<int32_t>(child_gpid));
     check(child_gpid != 100 && child_hpid > 0, "proc::fork allocated distinct child Proc slot");
-    // Root (uid 0) can modify child's BG clamp, NONUI, and role.
     check(call_setprio(4, child_gpid, 0x1000).err == 0 && call_getprio(4, child_gpid).v0 == 1,
           "root cross-process PRIO_DARWIN_PROCESS BG succeeds");
     check(call_setprio(4, child_gpid, 0x1001).err == 0,
           "root cross-process PRIO_DARWIN_NONUI succeeds");
     check(call_setprio(6, child_gpid, 2).err == 0 && call_getprio(6, child_gpid).v0 == 2,
-          "root cross-process PRIO_DARWIN_ROLE succeeds");
+          "root cross-process PRIO_DARWIN_ROLE succeeds on inherited APP_DEFAULT child");
     check(call_setprio(5, child_gpid, 1).err == 0 && call_setprio(7, child_gpid, 1).err == 0,
           "cross-process PRIO_DARWIN_GPU/GAME_MODE succeeds on live child");
-    // Unprivileged mobile caller (euid 501) cannot target uid-0 child (including NONUI).
     check(proc::assume_identity(501, 501) == 0, "assume mobile identity uid 501");
-    check(call_setprio(4, child_gpid, 0).err == darwin::EPERM_,
-          "unprivileged cross-process PRIO_DARWIN_PROCESS -> EPERM");
-    check(call_setprio(4, child_gpid, 0x1001).err == darwin::EPERM_,
-          "unprivileged cross-process PRIO_DARWIN_NONUI -> EPERM");
-    check(call_setprio(6, child_gpid, 1).err == darwin::EPERM_,
-          "unprivileged cross-process PRIO_DARWIN_ROLE -> EPERM");
-    check(call_setprio(6, 0, 1).err == 0 && call_setprio(4, 0, 0x1001).err == 0,
-          "unprivileged self PRIO_DARWIN_ROLE and NONUI still permitted");
+    check(call_getprio(4, child_gpid).err == darwin::EPERM_ &&
+              call_getprio(6, child_gpid).err == darwin::EPERM_,
+          "unprivileged cross-process getpriority(PROCESS/ROLE) -> EPERM");
+    check(call_setprio(4, child_gpid, 0).err == darwin::EPERM_ &&
+              call_setprio(4, child_gpid, 0x1001).err == darwin::EPERM_ &&
+              call_setprio(6, child_gpid, 1).err == darwin::EPERM_,
+          "unprivileged cross-process setpriority(PROCESS/NONUI/ROLE) -> EPERM");
+    check(call_getprio(4, 0).err == 0 && call_getprio(6, 0).err == 0 &&
+              call_setprio(6, 0, 1).err == 0 && call_setprio(4, 0, 0x1001).err == 0,
+          "unprivileged self get/set PRIO_DARWIN_PROCESS/ROLE/NONUI still permitted");
     check(proc::assume_identity(proc::kAuthIdNone, proc::kAuthIdNone) == 0, "restore root identity");
     close(hold_pipe[1]);
     int st = 0;
     check(waitpid(child_hpid, &st, 0) == child_hpid && WIFEXITED(st) && WEXITSTATUS(st) == 0,
-          "proc::fork child inherited bg_clamp, did not inherit role, and observed role update");
+          "proc::fork child inherited bg_clamp/apptype, did not inherit role, and observed role update");
+
+    // Item 2: Cross-process backgrounding AND unbackgrounding reconciles existing child threads'
+    // actual host Linux niceness via kQosRefreshSignal (both PRIO_DARWIN_PROCESS and PRIO_DARWIN_ROLE).
+    check(call_setprio(4, 0, 0).err == 0 && call_setprio(6, 0, 0).err == 0 &&
+              call_setprio(3, 0, 0).err == 0,
+          "clear BG state before cross-process host niceness test");
+    int tid_pipe[2] = {-1, -1}, bg_hold[2] = {-1, -1};
+    check(pipe(tid_pipe) == 0 && pipe(bg_hold) == 0, "pipes for cross-process nice test");
+    fflush(stdout);
+    trap::Sys fr_bg = proc::fork();
+    if (fr_bg.err == 0 && fr_bg.v1 == 1) {
+      close(tid_pipe[0]);
+      close(bg_hold[1]);
+      ChildBgThreadArgs ui_arg{6 /*UI*/}, util_arg{3 /*UTILITY*/};
+      pthread_t t_ui{}, t_util{};
+      pthread_create(&t_ui, nullptr, child_bg_thread_main, &ui_arg);
+      pthread_create(&t_util, nullptr, child_bg_thread_main, &util_arg);
+      while (!ui_arg.ready.load(std::memory_order_acquire) ||
+             !util_arg.ready.load(std::memory_order_acquire))
+        sched_yield();
+      int32_t tids[2] = {ui_arg.tid.load(std::memory_order_acquire),
+                         util_arg.tid.load(std::memory_order_acquire)};
+      (void)write(tid_pipe[1], tids, sizeof tids);
+      close(tid_pipe[1]);
+      char c = 0;
+      (void)read(bg_hold[0], &c, 1);
+      close(bg_hold[0]);
+      ui_arg.stop.store(true, std::memory_order_release);
+      util_arg.stop.store(true, std::memory_order_release);
+      pthread_join(t_ui, nullptr);
+      pthread_join(t_util, nullptr);
+      _exit(0);
+    }
+    check(fr_bg.err == 0, "fork child for cross-process niceness test");
+    close(tid_pipe[1]);
+    close(bg_hold[0]);
+    int32_t child_tids[2] = {0, 0};
+    check(read(tid_pipe[0], child_tids, sizeof child_tids) == static_cast<ssize_t>(sizeof child_tids) &&
+              child_tids[0] > 0 && child_tids[1] > 0,
+          "received existing child worker tids");
+    close(tid_pipe[0]);
+    const uint32_t bg_gpid = static_cast<uint32_t>(fr_bg.v0);
+    const pid_t bg_hpid = proc::host_pid_of(static_cast<int32_t>(bg_gpid));
+    if (have_nice_rlimit) {
+      check(wait_for_host_nice(child_tids[0], host_base_nice + 0) &&
+                wait_for_host_nice(child_tids[1], host_base_nice + 2),
+            "existing child threads start at UI (+0) and UTILITY (+2) host nice");
+      check(call_setprio(4 /*PRIO_DARWIN_PROCESS*/, bg_gpid, 0x1000).err == 0 &&
+                wait_for_host_nice(child_tids[0], host_base_nice + 6) &&
+                wait_for_host_nice(child_tids[1], host_base_nice + 6),
+            "cross-process PRIO_DARWIN_PROCESS BG clamps existing child threads to +6");
+      check(call_setprio(4 /*PRIO_DARWIN_PROCESS*/, bg_gpid, 0).err == 0 &&
+                wait_for_host_nice(child_tids[0], host_base_nice + 0) &&
+                wait_for_host_nice(child_tids[1], host_base_nice + 2),
+            "cross-process PRIO_DARWIN_PROCESS un-BG restores UI (+0) and UTILITY (+2)");
+      check(call_setprio(6 /*PRIO_DARWIN_ROLE*/, bg_gpid, 6 /*DARWIN_BG*/).err == 0 &&
+                wait_for_host_nice(child_tids[0], host_base_nice + 6) &&
+                wait_for_host_nice(child_tids[1], host_base_nice + 6),
+            "cross-process PRIO_DARWIN_ROLE_DARWIN_BG clamps existing child threads to +6");
+      check(call_setprio(6 /*PRIO_DARWIN_ROLE*/, bg_gpid, 1 /*UI_FOCAL*/).err == 0 &&
+                wait_for_host_nice(child_tids[0], host_base_nice + 0) &&
+                wait_for_host_nice(child_tids[1], host_base_nice + 2),
+            "cross-process PRIO_DARWIN_ROLE un-BG restores UI (+0) and UTILITY (+2)");
+    } else {
+      printf("ok   cross-process host niceness skipped (RLIMIT_NICE disallows restore)\n");
+    }
+    close(bg_hold[1]);
+    st = 0;
+    check(waitpid(bg_hpid, &st, 0) == bg_hpid && WIFEXITED(st) && WEXITSTATUS(st) == 0,
+          "cross-process niceness child exited cleanly");
 
     // Role-only kBgRole MUST NOT leak across fork; same-UID mobile (501) manages same-UID child.
     check(call_setprio(4, 0, 0).err == 0 && call_setprio(6, 0, 6).err == 0,
@@ -667,7 +834,7 @@ int main() {
       close(rp2[0]);
       close(hp2[1]);
       bool ok = call_getprio(6, 0).v0 == 0 && !proc::bg_clamp_self() &&
-                threads::effective_nice_delta(self_th.policy, proc::bg_clamp_self()) == 0;
+                threads::effective_nice_delta(self_th->policy, proc::bg_clamp_self()) == 0;
       char c = 'M';
       (void)write(rp2[1], &c, 1);
       close(rp2[1]);
@@ -685,71 +852,94 @@ int main() {
     const uint32_t mob_gpid = static_cast<uint32_t>(fr2.v0);
     const pid_t mob_hpid = proc::host_pid_of(static_cast<int32_t>(mob_gpid));
     check(call_setprio(4, mob_gpid, 0x1000).err == 0 &&
+              call_getprio(4, mob_gpid).v0 == 1 &&
               call_setprio(4, mob_gpid, 0x1001).err == 0 &&
-              call_setprio(6, mob_gpid, 3).err == 0,
-          "same-UID mobile (501) can set PROCESS BG, NONUI, and ROLE on same-UID child");
+              call_setprio(6, mob_gpid, 3).err == 0 &&
+              call_getprio(6, mob_gpid).v0 == 3,
+          "same-UID mobile (501) can get/set PROCESS BG, NONUI, and ROLE on same-UID child");
     proc::cred() = {502, 502, 502, 502, 502, 502, false};
-    check(call_setprio(4, mob_gpid, 0).err == darwin::EPERM_ &&
+    check(call_getprio(4, mob_gpid).err == darwin::EPERM_ &&
+              call_getprio(6, mob_gpid).err == darwin::EPERM_ &&
+              call_setprio(4, mob_gpid, 0).err == darwin::EPERM_ &&
               call_setprio(4, mob_gpid, 0x1001).err == darwin::EPERM_ &&
               call_setprio(6, mob_gpid, 1).err == darwin::EPERM_,
-          "different uid 502 gets EPERM on uid-501 child");
+          "different uid 502 gets EPERM on uid-501 child getters and setters");
     proc::cred() = saved_cred;
     close(hp2[1]);
     st = 0;
     check(waitpid(mob_hpid, &st, 0) == mob_hpid && WIFEXITED(st) && WEXITSTATUS(st) == 0,
           "same-UID mobile child verified non-inherited role and cross-process updates");
 
-    // Non-SETEXEC posix_spawn inheritance + copy_in apptype parsing.
-    check(proc::inherited_bg_clamp(proc::kBgProcessSelf | proc::kBgRole, 0) == proc::kBgProcessSelf &&
-              proc::inherited_bg_clamp(proc::kBgProcessExt | proc::kBgSpawn, 0) ==
+    // Item 6: Non-SETEXEC posix_spawn inheritance + copy_in apptype parsing.
+    // Explicit non-BG apptype replaces inherited kBgSpawn while preserving kBgProcessSelf/Ext.
+    check(proc::inherited_bg_clamp(proc::kBgProcessSelf | proc::kBgRole, false, 0) == proc::kBgProcessSelf &&
+              proc::inherited_bg_clamp(proc::kBgProcessExt | proc::kBgSpawn, false, 0) ==
                   (proc::kBgProcessExt | proc::kBgSpawn) &&
-              proc::inherited_bg_clamp(proc::kBgProcessSelf, proc::kBgSpawn) ==
+              proc::inherited_bg_clamp(proc::kBgProcessSelf | proc::kBgSpawn, true, 0) ==
+                  proc::kBgProcessSelf &&
+              proc::inherited_bg_clamp(proc::kBgProcessExt | proc::kBgSpawn, true, 0) ==
+                  proc::kBgProcessExt &&
+              proc::inherited_bg_clamp(proc::kBgProcessSelf, true, proc::kBgSpawn) ==
                   (proc::kBgProcessSelf | proc::kBgSpawn),
-          "posix_spawn child inherits kBgProcessSelf/Ext/Spawn (not kBgRole) ORed with spawn_bg");
+          "posix_spawn replaces kBgSpawn when explicit apptype is supplied and keeps kBgProcessSelf/Ext");
     uint8_t attr_buf[40] = {};
     bool has_at = false;
+    uint32_t out_at = 0;
     uint8_t sbg = 0;
-    uint32_t at_bg = 0x00000500u, at_std = 0x00000200u, at_zero = 0u;
+    uint32_t at_bg = proc::kSpawnProcTypeDaemonBackground, at_std = proc::kSpawnProcTypeDaemonStandard,
+             at_zero = 0u, at_bad = 0x00000900u;
     memcpy(attr_buf + 36, &at_bg, 4);
-    proc::parse_spawn_apptype(reinterpret_cast<uint64_t>(attr_buf), 40, &has_at, &sbg);
-    check(has_at && sbg == proc::kBgSpawn, "parse_spawn_apptype decodes DAEMON_BACKGROUND via copy_in");
-    proc::parse_spawn_apptype(reinterpret_cast<uint64_t>(attr_buf), 36, &has_at, &sbg);
-    check(!has_at && sbg == 0, "parse_spawn_apptype ignores attr_size < 40");
+    proc::parse_spawn_apptype(reinterpret_cast<uint64_t>(attr_buf), 40, &has_at, &out_at, &sbg);
+    check(has_at && out_at == at_bg && sbg == proc::kBgSpawn,
+          "parse_spawn_apptype decodes DAEMON_BACKGROUND via copy_in");
+    proc::parse_spawn_apptype(reinterpret_cast<uint64_t>(attr_buf), 36, &has_at, &out_at, &sbg);
+    check(!has_at && out_at == 0 && sbg == 0, "parse_spawn_apptype ignores attr_size < 40");
     memcpy(attr_buf + 36, &at_std, 4);
-    proc::parse_spawn_apptype(reinterpret_cast<uint64_t>(attr_buf), 40, &has_at, &sbg);
-    check(has_at && sbg == 0, "parse_spawn_apptype decodes non-BG apptype with has_apptype=true");
+    proc::parse_spawn_apptype(reinterpret_cast<uint64_t>(attr_buf), 40, &has_at, &out_at, &sbg);
+    check(has_at && out_at == at_std && sbg == 0,
+          "parse_spawn_apptype decodes non-BG apptype with has_apptype=true");
     memcpy(attr_buf + 36, &at_zero, 4);
-    proc::parse_spawn_apptype(reinterpret_cast<uint64_t>(attr_buf), 40, &has_at, &sbg);
-    check(!has_at && sbg == 0, "parse_spawn_apptype treats apptype 0 as unspecified");
-    proc::parse_spawn_apptype(0xdeadbeefull, 40, &has_at, &sbg);
-    check(!has_at && sbg == 0, "parse_spawn_apptype handles copy_in fault cleanly");
+    proc::parse_spawn_apptype(reinterpret_cast<uint64_t>(attr_buf), 40, &has_at, &out_at, &sbg);
+    check(!has_at && out_at == 0 && sbg == 0, "parse_spawn_apptype treats apptype 0 as unspecified");
+    memcpy(attr_buf + 36, &at_bad, 4);
+    proc::parse_spawn_apptype(reinterpret_cast<uint64_t>(attr_buf), 40, &has_at, &out_at, &sbg);
+    check(!has_at && out_at == 0 && sbg == 0, "parse_spawn_apptype ignores out-of-range apptype");
+    proc::parse_spawn_apptype(0xdeadbeefull, 40, &has_at, &out_at, &sbg);
+    check(!has_at && out_at == 0 && sbg == 0, "parse_spawn_apptype handles copy_in fault cleanly");
 
     // execve and SETEXEC preserve darwin_role and bg_clamp; only thread state resets.
     check(call_setprio(4, 0, 0x1000).err == 0 && call_setprio(6, 0, 6).err == 0 &&
               call_setprio(3, 0, 0x1000).err == 0,
           "set proc BG + role + thread BG before exec");
-    proc::apply_spawn_bg_on_exec(/*has_apptype=*/true, proc::kBgSpawn);
+    proc::apply_spawn_bg_on_exec(true, proc::kSpawnProcTypeDaemonBackground, proc::kBgSpawn);
     threads::qos_nice_on_exec();
     check(call_getprio(6, 0).v0 == 6 && call_getprio(4, 0).v0 == 1 && proc::bg_clamp_self() &&
-              call_getprio(3, 0).v0 == 0 &&
-              threads::effective_nice_delta(self_th.policy, proc::bg_clamp_self()) == 6,
-          "execve preserves darwin_role and proc bg_clamp while resetting thread BG");
-    // SETEXEC with apptype == 0 (xpcproxy) preserves existing kBgSpawn + role + proc BG.
-    proc::apply_spawn_bg_on_exec(/*has_apptype=*/false, 0);
-    check(call_setprio(4, 0, 0).err == 0 && call_setprio(6, 0, 0).err == 0,
-          "clear PRIO_DARWIN_PROCESS and role to observe kBgSpawn survival");
+              call_getprio(3, 0).v0 == 0 && self_th->policy.base_qos == 2 &&
+              threads::effective_nice_delta(self_th->policy, proc::bg_clamp_self()) == 6,
+          "execve preserves darwin_role and proc bg_clamp while setting primordial main QoS");
+    // SETEXEC with apptype == 0 (xpcproxy) preserves existing kBgSpawn + apptype + role + proc BG.
+    proc::apply_spawn_bg_on_exec(false, 0, 0);
+    check(call_setprio(4, 0, 0).err == 0, "clear PRIO_DARWIN_PROCESS self bit");
+    // Restore APP_DEFAULT so role can be cleared back to 0.
+    proc::apply_spawn_bg_on_exec(true, proc::kSpawnProcTypeAppDefault, 0);
+    check(call_setprio(6, 0, 0).err == 0, "clear darwin_role back to 0");
+    // Re-set kBgSpawn, then verify SETEXEC without apptype keeps it, and non-BG apptype clears it.
+    proc::apply_spawn_bg_on_exec(true, proc::kSpawnProcTypeDaemonBackground, proc::kBgSpawn);
+    proc::apply_spawn_bg_on_exec(false, 0, 0);
     check(proc::bg_clamp_self() && call_getprio(4, 0).v0 == 0,
           "SETEXEC without apptype preserves kBgSpawn without setting PRIO_DARWIN_PROCESS self bit");
-    // SETEXEC with explicit non-BG apptype clears kBgSpawn while preserving darwin_role + proc BG.
-    check(call_setprio(6, 0, 2).err == 0, "set role=2 before SETEXEC non-BG");
-    proc::apply_spawn_bg_on_exec(/*has_apptype=*/true, 0);
-    check(!proc::bg_clamp_self() && call_getprio(6, 0).v0 == 2,
-          "SETEXEC with non-BG apptype clears kBgSpawn and preserves darwin_role");
+    proc::apply_spawn_bg_on_exec(true, proc::kSpawnProcTypeAppDefault, 0);
+    check(!proc::bg_clamp_self() && call_setprio(6, 0, 2).err == 0 && call_getprio(6, 0).v0 == 2,
+          "SETEXEC with APP_DEFAULT clears kBgSpawn and enables PRIO_DARWIN_ROLE");
     check(call_setprio(6, 0, 0).err == 0, "restore darwin_role to 0");
   }
 
-  // 2. iopolicysys (XNU tier-0 -> IOPOL_DEFAULT(0), iOS ENOTSUP for DARWIN_BG, 32-bit cmd, fork/exec).
+  // 2. iopolicysys (XNU tier-0 -> IOPOL_DEFAULT(0), thread QoS stripping -2, iOS vs macOS, fork/exec).
   {
+    threads::qos_nice_on_exec();
+    // Clear base_qos first to test baseline returns of 0.
+    self_th->policy.base_qos = 0;
+
     IoPolParam p{};
     p = {0 /*PROCESS*/, 0 /*DISK*/, -1};
     check(call_iopol(1 /*GET*/, &p).err == 0 && p.policy == 0,
@@ -775,13 +965,48 @@ int main() {
     for (int32_t sc : {0, 1}) {
       for (int32_t pol : {0, 1, 2, 3, 4, 5}) {
         p = {sc, 0, pol};
-        check(call_iopol(2 /*SET*/, &p).err == 0, "iopolicysys set disk policy");
+        auto sr = call_iopol(2 /*SET*/, &p);
+        check(sr.err == 0 && sr.v0 == 0, "iopolicysys set disk policy without QoS returns 0");
         IoPolParam q{sc, 0, -1};
         const int32_t expect = (pol == 1) ? 0 : pol;
         check(call_iopol(1, &q).err == 0 && q.policy == expect,
               "iopolicysys get disk policy normalizes tier 0 -> 0");
       }
     }
+
+    // Item 5: Thread-scoped IOPOL_TYPE_DISK with QoS active:
+    // DEFAULT (0) and PASSIVE (2) preserve QoS and return 0;
+    // IMPORTANT (1), THROTTLE (3), UTILITY (4), STANDARD (5) strip QoS, refresh nice, and return -2.
+    threads::qos_nice_apply(2 /*BACKGROUND*/, -4);
+    p = {1, 0, 0 /*DEFAULT*/};
+    auto rd = call_iopol(2, &p);
+    check(rd.err == 0 && rd.v0 == 0 && self_th->policy.base_qos == 2,
+          "iopolicysys thread DISK DEFAULT preserves QoS and returns 0");
+    p = {1, 0, 2 /*PASSIVE*/};
+    auto rp = call_iopol(2, &p);
+    check(rp.err == 0 && rp.v0 == 0 && self_th->policy.base_qos == 2,
+          "iopolicysys thread DISK PASSIVE preserves QoS and returns 0");
+    for (int32_t pol : {1 /*IMPORTANT*/, 3 /*THROTTLE*/, 4 /*UTILITY*/, 5 /*STANDARD*/}) {
+      threads::qos_nice_apply(2 /*BACKGROUND*/, -4);
+      p = {1, 0, pol};
+      auto r = call_iopol(2, &p);
+      IoPolParam chk{1, 0, -1};
+      const int32_t expect = (pol == 1) ? 0 : pol;
+      check(r.err == 0 && r.v0 == kQosRemovedRet && self_th->policy.base_qos == 0 &&
+                self_th->policy.qos_relpri == 0 &&
+                threads::effective_nice_delta(self_th->policy, false) == 0 &&
+                call_iopol(1, &chk).err == 0 && chk.policy == expect,
+            "iopolicysys thread DISK strips QoS, refreshes nice, normalizes tier 0, returns -2");
+    }
+
+    // Process scope SET never strips thread QoS.
+    threads::qos_nice_apply(3 /*UTILITY*/, 0);
+    p = {0, 0, 5};
+    auto proc_set = call_iopol(2, &p);
+    check(proc_set.err == 0 && proc_set.v0 == 0 && self_th->policy.base_qos == 3,
+          "iopolicysys process scope SET preserves thread QoS");
+    self_th->policy.base_qos = 0;
+
     // Thread scope stays independent of process scope.
     p = {1, 0, 3 /*THROTTLE*/};
     check(call_iopol(2, &p).err == 0, "iopolicysys set thread THROTTLE");
@@ -810,7 +1035,6 @@ int main() {
     check(call_iopol(2, &p).err == darwin::EINVAL_, "macOS iopolicysys DARWIN_BG rejects STANDARD");
     g_test_mac = false;
 
-    // Invalid policy, scope, type, cmd, pointer.
     p = {0, 0, 6};
     check(call_iopol(2, &p).err == darwin::EINVAL_, "iopolicysys rejects disk policy 6");
     p = {0, 0, -1};
@@ -826,7 +1050,6 @@ int main() {
     check(trap::bsd_iopolicysys(bad_null).err == darwin::EFAULT_, "iopolicysys null arg -> EFAULT");
     check(trap::bsd_iopolicysys(bad_ptr).err == darwin::EFAULT_, "iopolicysys bad arg -> EFAULT");
 
-    // Fork and exec both reset thread scope while preserving process scope (taskpolicy(8)).
     trap::iopol_reset_thread_after_fork();
     gp = {0, 0, -1};
     gt = {1, 0, -1};
@@ -845,7 +1068,7 @@ int main() {
     check(call_iopol(2, &p).err == 0, "reset process disk policy back to default");
   }
 
-  // 3. MIG thread_policy_set / thread_policy_get (real mig::parse + mig::serve + threads.cpp).
+  // 3. MIG thread_policy_set / thread_policy_get (real mig::parse + mig::serve + threads.cpp + signals.cpp).
   {
     auto ex0 = mig_policy_get(kSelfPort, mig::Kobj::kThread, 1, 1, 0);
     check(ex0.ret == 0 && ex0.count == 1 && ex0.words[0] == 1 && ex0.is_default == 0,
@@ -855,8 +1078,6 @@ int main() {
               tc0.words[0] == 0 && tc0.words[1] == 120000 && tc0.words[2] == 240000 && tc0.words[3] == 1,
           "TIME_CONSTRAINT_POLICY default: is_default=1");
 
-    // EXTENDED_POLICY (timeshare=0) + PRECEDENCE importance; STANDARD_POLICY restores timeshare
-    // without clearing importance (matching XNU).
     uint32_t ts_off = 0;
     uint32_t imp = static_cast<uint32_t>(-7);
     check(mig_policy_set(kSelfPort, mig::Kobj::kThread, 1, &ts_off, 1) == 0, "set EXTENDED timeshare=0");
@@ -874,7 +1095,6 @@ int main() {
     auto std_get = mig_policy_get(kSelfPort, mig::Kobj::kThread, 1, 0, 0);
     check(std_get.ret == 0 && std_get.count == 0 && std_get.is_default == 0, "STANDARD_POLICY get count=0");
 
-    // TIME_CONSTRAINT_POLICY (flavor 2) normalization + RT mode + EXTENDED reports is_default=1.
     uint32_t rt_in[4] = {400000, 20000, 200000, 0};
     check(mig_policy_set(kSelfPort, mig::Kobj::kThread, 2, rt_in, 4) == 0, "set TIME_CONSTRAINT_POLICY");
     auto tc1 = mig_policy_get(kSelfPort, mig::Kobj::kThread, 2, 4, 0);
@@ -884,10 +1104,9 @@ int main() {
     auto ex_rt = mig_policy_get(kSelfPort, mig::Kobj::kThread, 1, 1, 0);
     check(ex_rt.ret == 0 && ex_rt.words[0] == 1 && ex_rt.is_default == 1,
           "RT thread EXTENDED_POLICY reports timeshare=1, is_default=1");
-    check(threads::effective_nice_delta(self_th.policy, false) == 0,
+    check(threads::effective_nice_delta(self_th->policy, false) == 0,
           "RT thread nice delta stays 0 (no negative boost)");
 
-    // TIME_CONSTRAINT_WITH_PRIORITY_POLICY (flavor 10): requires count >= 5 and priority == 97.
     uint32_t rtp_ok[5] = {240000, 120000, 200000, 1, 97};
     uint32_t rtp_hi[5] = {240000, 120000, 200000, 1, 110};
     uint32_t rtp_lo[5] = {240000, 120000, 200000, 1, 96};
@@ -907,7 +1126,6 @@ int main() {
     auto tc_after = mig_policy_get(kSelfPort, mig::Kobj::kThread, 2, 4, 0);
     check(tc_after.ret == 0 && tc_after.is_default == 1, "TIME_CONSTRAINT back to default after STANDARD");
 
-    // PRECEDENCE_POLICY (flavor 3) per-thread isolation + AFFINITY_POLICY (flavor 4) -> KERN_NOT_SUPPORTED.
     uint32_t peer_imp = 11;
     check(mig_policy_set(kPeerPort, mig::Kobj::kThread, 3, &peer_imp, 1) == 0, "set peer PRECEDENCE=11");
     auto pr_self = mig_policy_get(kSelfPort, mig::Kobj::kThread, 3, 1, 0);
@@ -940,9 +1158,7 @@ int main() {
     check(mig_policy_get(kPeerPort, mig::Kobj::kThread, 3, 1, 0).words[0] == 11,
           "peer thread untouched after stale-key attempt");
 
-    // Remote-task kThread port (known_kthread=true, kobject_key=0):
-    // KERN_PROTECTION_FAILURE(2) on BACKGROUND_POLICY, KERN_NOT_SUPPORTED(46) on AFFINITY,
-    // is_default=0 on EXTENDED (not unconditionally 1!), is_default=1 on TIME_CONSTRAINT.
+    // Remote-task kThread port (known_kthread=true, kobject_key=0).
     uint32_t bg_on = 0x1000, bg_off = 0;
     check(mig_policy_set(kRemotePort, mig::Kobj::kThread, 5, &bg_on, 1) == 2,
           "remote kThread BACKGROUND_POLICY set -> KERN_PROTECTION_FAILURE(2)");
@@ -961,22 +1177,41 @@ int main() {
           "remote kThread TIME_CONSTRAINT get returns defaults with is_default=1");
     check(call_ctl(0x040, kRemotePort, pp_qos(6), 0x555).err == darwin::ESRCH_,
           "remote kThread port rejected in bsdthread_ctl");
-    // Hardening: port!=0 with key==0 must NEVER match a local thread even if its thread_port_key is 0.
-    const uint64_t saved_peer_tk = __atomic_load_n(&peer_th.thread_port_key, __ATOMIC_ACQUIRE);
-    __atomic_store_n(&peer_th.thread_port_key, 0ull, __ATOMIC_RELEASE);
+    const uint64_t saved_peer_tk = __atomic_load_n(&peer_th->thread_port_key, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&peer_th->thread_port_key, 0ull, __ATOMIC_RELEASE);
     g_peer_key_override.store(0ull, std::memory_order_release);
     check(!thread_with_port(kPeerPort, 0, [](ThreadHost*, void*) {}, nullptr) &&
               call_ctl(0x040, kPeerPort, pp_qos(6), 0x777).err == darwin::ESRCH_,
           "port!=0 with key==0 never aliases a local thread with thread_port_key==0");
-    __atomic_store_n(&peer_th.thread_port_key, saved_peer_tk, __ATOMIC_RELEASE);
+    __atomic_store_n(&peer_th->thread_port_key, saved_peer_tk, __ATOMIC_RELEASE);
     g_peer_key_override.store(kPeerKey, std::memory_order_release);
 
-    // BACKGROUND_POLICY (flavor 5), LATENCY/THROUGHPUT_QOS (7/8), QOS_POLICY (flavor 9).
-    check(mig_policy_set(kSelfPort, mig::Kobj::kThread, 5, &bg_on, 1) == 0, "set THREAD_BACKGROUND_POLICY on");
+    // Item 7: Separate internal vs external THREAD_BACKGROUND_POLICY bits.
+    check(mig_policy_set(kSelfPort, mig::Kobj::kThread, 5, &bg_on, 1) == 0, "set self THREAD_BACKGROUND_POLICY on");
     auto bg_get = mig_policy_get(kSelfPort, mig::Kobj::kThread, 5, 1, 0);
-    check(bg_get.ret == 0 && bg_get.words[0] == 0x1000 && call_getprio(3, 0).v0 == 1,
-          "THREAD_BACKGROUND_POLICY syncs with PRIO_DARWIN_THREAD");
-    check(mig_policy_set(kSelfPort, mig::Kobj::kThread, 5, &bg_off, 1) == 0, "set THREAD_BACKGROUND_POLICY off");
+    check(bg_get.ret == 0 && bg_get.words[0] == 0x1000 && call_getprio(3, 0).v0 == 1 &&
+              self_th->policy.thread_bg_int == 1 && self_th->policy.thread_bg_ext == 0,
+          "self THREAD_BACKGROUND_POLICY sets thread_bg_int and syncs with PRIO_DARWIN_THREAD");
+    check(mig_policy_set(kSelfPort, mig::Kobj::kThread, 5, &bg_off, 1) == 0, "clear self THREAD_BACKGROUND_POLICY");
+
+    // External BG set on peer_th: sets thread_bg_ext only, clamps peer nice to +6, does NOT appear
+    // in peer's own getpriority(PRIO_DARWIN_THREAD), and survives peer's internal BG clear.
+    check(mig_policy_set(kPeerPort, mig::Kobj::kThread, 5, &bg_on, 1) == 0 &&
+              peer_th->policy.thread_bg_ext == 1 && peer_th->policy.thread_bg_int == 0 &&
+              threads::effective_nice_delta(peer_th->policy, false) == 6 &&
+              mig_policy_get(kPeerPort, mig::Kobj::kThread, 5, 1, 0).words[0] == 0x1000,
+          "external THREAD_BACKGROUND_POLICY sets thread_bg_ext without touching thread_bg_int");
+    const int prev_seq = peer_st.cmd_seq.load(std::memory_order_acquire);
+    peer_st.cmd.store(1, std::memory_order_release);
+    while (peer_st.cmd_seq.load(std::memory_order_acquire) == prev_seq) sched_yield();
+    check(peer_st.cmd_ok.load(std::memory_order_acquire) &&
+              peer_th->policy.thread_bg_ext == 1 && peer_th->policy.thread_bg_int == 0 &&
+              threads::effective_nice_delta(peer_th->policy, false) == 6,
+          "peer getpriority(THREAD) reads internal bit (0) and internal clear preserves external BG");
+    check(mig_policy_set(kPeerPort, mig::Kobj::kThread, 5, &bg_off, 1) == 0 &&
+              peer_th->policy.thread_bg_ext == 0 &&
+              threads::effective_nice_delta(peer_th->policy, false) == 0,
+          "clearing external THREAD_BACKGROUND_POLICY restores peer nice to 0");
 
     uint32_t lat_ok = 0x00ff0003u, lat_bad1 = 1u, lat_bad2 = 0x00ff0007u;
     uint32_t thr_ok = 0x00fe0002u, thr_bad1 = 0x00ff0002u, thr_bad2 = 0x00fe0007u;
@@ -993,8 +1228,10 @@ int main() {
               mig_policy_set(kSelfPort, mig::Kobj::kThread, 8, &thr_bad2, 1) == 4,
           "THREAD_THROUGHPUT_QOS_POLICY rejects invalid tiers");
 
-    // Release XNU rejects THREAD_QOS_POLICY set (flavor 9); get still reads back base_qos/relpri.
-    // Succeeding thread_policy_set strips QoS; failing set leaves QoS untouched.
+    // Seed QoS via qos_nice_register_main() + SET_SELF; release XNU rejects flavor 9 set,
+    // succeeding policy_set strips QoS, failing policy_set leaves QoS intact.
+    check(threads::qos_nice_register_main() == 6 /*APP_DEFAULT*/,
+          "qos_nice_register_main initializes APP_DEFAULT main thread to USER_INTERACTIVE(6)");
     check(call_ctl(0x100, pp_qos(2 /*BACKGROUND*/, -4), 0, 0x1).err == 0,
           "seed base_qos=BACKGROUND relpri=-4 via SET_SELF");
     uint32_t qp[2] = {3 /*UTILITY*/, static_cast<uint32_t>(-4)};
@@ -1010,10 +1247,21 @@ int main() {
           "succeeding PRECEDENCE policy_set strips thread QoS");
     auto qg_stripped = mig_policy_get(kSelfPort, mig::Kobj::kThread, 9, 2, 0);
     check(qg_stripped.ret == 0 && qg_stripped.words[0] == 0 && qg_stripped.words[1] == 0 &&
-              threads::effective_nice_delta(self_th.policy, false) == 0,
+              threads::effective_nice_delta(self_th->policy, false) == 0,
           "succeeding policy_set cleared base_qos/relpri and refreshed nice delta to 0");
 
-    // Error paths: non-kThread, exited local port, short count, truncated request, unknown flavor.
+    // Item 9: after Mach policy_set strips QoS, SET_SELF on non-wq thread returns EPERM.
+    check(call_ctl(0x100, pp_qos(4), 0, 0x1).err == darwin::EPERM_,
+          "SET_SELF returns EPERM after Mach thread_policy_set stripped QoS");
+    // Item 13: with base_qos == 0, a BACKGROUND or UTILITY override must NOT demote nice to +6/+2.
+    check(call_ctl(0x040, kSelfPort, pp_qos(2 /*BACKGROUND*/), 0x801).err == 0 &&
+              threads::effective_nice_delta(self_th->policy, false) == 0,
+          "base_qos==0 with BACKGROUND override stays nice 0 (no demotion)");
+    check(threads::effective_nice_delta(self_th->policy, /*proc_bg_clamp=*/true) == 6,
+          "base_qos==0 still honors explicit proc_bg_clamp (+6)");
+    check(call_ctl(0x080, kSelfPort, 0x801).err == 0, "clean up base_qos==0 override");
+
+    // Error paths.
     check(mig_policy_set(kSelfPort, mig::Kobj::kTask, 3, &imp, 1) == 4, "policy_set rejects non-kThread");
     check(mig_policy_get(kSelfPort, mig::Kobj::kTask, 3, 1, 0).ret == 4, "policy_get rejects non-kThread");
     check(mig_policy_set(kDeadPort, mig::Kobj::kThread, 3, &imp, 1) == 4, "policy_set rejects exited local port");
@@ -1025,11 +1273,80 @@ int main() {
     check(mig_policy_set(kSelfPort, mig::Kobj::kThread, 3, &imp, 1, 4) == 4, "policy_set rejects cnt > avail");
   }
 
-  // 4. bsdthread_ctl QoS, 6-bit ffs mask, relpri validation, SET_SELF, overrides, BG clamp, exit cleanup.
+  // 4. Static workqueue worker tests (Items 3, 4, 5, 8, 9) on a real worker pthread.
+  {
+    WorkerState ws{};
+    pthread_t wthr{};
+    check(pthread_create(&wthr, nullptr, wq_worker_thread_main, &ws) == 0, "spawn static workqueue worker");
+    while (!ws.ready.load(std::memory_order_acquire)) sched_yield();
+    ThreadHost* wth = ws.th.load(std::memory_order_acquire);
+
+    // Item 8: thread_policy_set on static workqueue worker returns KERN_POLICY_STATIC (51)
+    // across all flavors without stripping QoS or mutating policy.
+    uint32_t wimp = 7, wbg = 0x1000, wtag = 1, wqp[2] = {5, 0}, wts = 0;
+    check(mig_policy_set(kWorkerPort, mig::Kobj::kThread, 1, &wts, 1) == 51 &&
+              mig_policy_set(kWorkerPort, mig::Kobj::kThread, 3, &wimp, 1) == 51 &&
+              mig_policy_set(kWorkerPort, mig::Kobj::kThread, 4, &wtag, 1) == 51 &&
+              mig_policy_set(kWorkerPort, mig::Kobj::kThread, 5, &wbg, 1) == 51 &&
+              mig_policy_set(kWorkerPort, mig::Kobj::kThread, 9, wqp, 2) == 51 &&
+              wth->policy.base_qos == 2 && wth->policy.importance == 0 && wth->policy.thread_bg_ext == 0,
+          "thread_policy_set returns KERN_POLICY_STATIC(51) on static worker without mutating");
+
+    // Run worker-local checks (Items 4, 5, 9).
+    ws.cmd.store(1, std::memory_order_release);
+    while (ws.cmd_done.load(std::memory_order_acquire) < 1) sched_yield();
+    check(ws.ok.load(std::memory_order_acquire),
+          "static worker: PRIO_DARWIN_THREAD EPERM, iopol EINVAL/DEFAULT/PASSIVE, SET_SELF rules");
+
+    // Item 3: BSDTHREAD_CTL_QOS_OVERRIDE_DISPATCH (0x400) & RESET (0x200).
+    // Non-workqueue threads (self/peer) get EPERM on 0x400 and 0x200.
+    check(call_ctl(0x400, kSelfPort, pp_qos(5)).err == darwin::EPERM_,
+          "QOS_OVERRIDE_DISPATCH on non-workqueue thread -> EPERM");
+    check(call_ctl(0x400, kPeerPort, pp_qos(5)).err == darwin::EPERM_,
+          "QOS_OVERRIDE_DISPATCH on non-workqueue peer -> EPERM");
+    check(call_ctl(0x200).err == darwin::EPERM_,
+          "QOS_OVERRIDE_RESET on non-workqueue thread -> EPERM");
+
+    // Ownership mismatch via ulock_addr skips boost and returns 0.
+    uint32_t owner_word = kPeerPort;  // different worker owns queue
+    check(call_ctl(0x400, kWorkerPort, pp_qos(6), reinterpret_cast<uint64_t>(&owner_word)).err == 0 &&
+              wth->policy.dispatch_override_qos == 0,
+          "QOS_OVERRIDE_DISPATCH skips boost when *ulock_addr names another owner");
+    owner_word = 0;  // unlocked
+    check(call_ctl(0x400, kWorkerPort, pp_qos(6), reinterpret_cast<uint64_t>(&owner_word)).err == 0 &&
+              wth->policy.dispatch_override_qos == 0,
+          "QOS_OVERRIDE_DISPATCH skips boost when *ulock_addr is 0");
+    // Matching owner with low-2-bit lock flags cleared/set -> matches (owner_word | 0x3) == kWorkerPort.
+    owner_word = (kWorkerPort & ~3u) | 1u;
+    check(call_ctl(0x400, kWorkerPort, pp_qos(5), reinterpret_cast<uint64_t>(&owner_word)).err == 0 &&
+              wth->policy.dispatch_override_qos == 5,
+          "QOS_OVERRIDE_DISPATCH boosts when (*ulock_addr | 3) == kport");
+    // Invalid QoS leaves active override untouched.
+    check(call_ctl(0x400, kWorkerPort, 0).err == darwin::EINVAL_ &&
+              wth->policy.dispatch_override_qos == 5,
+          "QOS_OVERRIDE_DISPATCH qos=0 -> EINVAL without clearing active override");
+    // Worker resets override via 0x200.
+    ws.cmd.store(2, std::memory_order_release);
+    while (ws.cmd_done.load(std::memory_order_acquire) < 2) sched_yield();
+    check(ws.ok.load(std::memory_order_acquire), "QOS_OVERRIDE_RESET on worker clears dispatch override");
+    // Bad ulock_addr (copy_in fails): conservatively applies boost and returns 0 (matching XNU).
+    check(call_ctl(0x400, kWorkerPort, pp_qos(4), 0xdeadbeefull).err == 0 &&
+              wth->policy.dispatch_override_qos == 4,
+          "QOS_OVERRIDE_DISPATCH conservatively boosts on copy_in fault (matching XNU)");
+    // ulock_addr == 0 boosts unconditionally.
+    check(call_ctl(0x400, kWorkerPort, pp_qos(6), 0).err == 0 &&
+              wth->policy.dispatch_override_qos == 6,
+          "QOS_OVERRIDE_DISPATCH with ulock_addr==0 boosts worker");
+
+    ws.stop.store(true, std::memory_order_release);
+    pthread_join(wthr, nullptr);
+  }
+
+  // 5. bsdthread_ctl QoS, 6-bit ffs mask, relpri validation, SET_SELF, >32 overrides, BG clamp, exit cleanup.
   {
     threads::qos_nice_on_exec();
+    // qos_nice_on_exec seeded base_qos = 6 (APP_DEFAULT); verify SET_SELF works on main thread.
 
-    // 6-bit mask + ffs (lowest set bit wins, matching XNU _pthread_priority_thread_qos_fast).
     const uint64_t only_override_bits = (1ull << (14 + 4)) | 0x00800000ull;
     check(threads::decode_pthread_priority_qos(only_override_bits) == 0,
           "6-bit mask ignores override bits 14..21 when bits 8..13 are 0");
@@ -1046,15 +1363,15 @@ int main() {
     check((threads::workq_upcall_flags(pp_qos(2) | 0x88000000ull) & 0x01010fffu) == 0x01010002u,
           "workq_upcall_flags preserves QoS, OVERCOMMIT, and COOPERATIVE");
 
-    // Retired/unsupported bsdthread_ctl commands match modern XNU.
     check(call_ctl(0x010).err == darwin::ENOTSUP_, "BSDTHREAD_CTL_SET_QOS returns ENOTSUP");
     check(call_ctl(0x401, kSelfPort, pp_qos(6), 0x111).err == darwin::ENOTSUP_,
           "BSDTHREAD_CTL_QOS_DISPATCH_ASYNCHRONOUS_OVERRIDE_ADD returns ENOTSUP");
     check(call_ctl(0x402, 0, 0x111).err == darwin::ENOTSUP_,
           "BSDTHREAD_CTL_QOS_DISPATCH_ASYNCHRONOUS_OVERRIDE_RESET returns ENOTSUP");
     check(call_ctl(0x020, kSelfPort).err == darwin::EINVAL_, "BSDTHREAD_CTL_GET_QOS returns EINVAL");
+    check(call_ctl(0x080, kSelfPort, 0x111, 1).err == darwin::EINVAL_,
+          "BSDTHREAD_CTL_QOS_OVERRIDE_END rejects non-zero arg3");
 
-    // SET_SELF validation: flags==0 is a no-op; invalid QoS/relpri/override flags -> EINVAL without mutating.
     check(call_ctl(0x100, pp_qos(4), 0, 0x4 | 0x8).err == darwin::EINVAL_,
           "SET_SELF rejects FIXEDPRIORITY | TIMESHARE");
     check(call_ctl(0x100, pp_qos(2, -6), 0, 0x1).err == 0,
@@ -1062,41 +1379,29 @@ int main() {
     auto qg_self = mig_policy_get(kSelfPort, mig::Kobj::kThread, 9, 2, 0);
     check(qg_self.ret == 0 && qg_self.words[0] == 2 && static_cast<int32_t>(qg_self.words[1]) == -6,
           "THREAD_QOS_POLICY sees base_qos and relpri set via SET_SELF");
-    check(threads::effective_nice_delta(self_th.policy, false) == 6, "BACKGROUND nice delta is +6");
+    check(threads::effective_nice_delta(self_th->policy, false) == 6, "BACKGROUND nice delta is +6");
 
-    check(call_ctl(0x100, pp_qos(6), 0, 0).err == 0 && self_th.policy.base_qos == 2,
+    check(call_ctl(0x100, pp_qos(6), 0, 0).err == 0 && self_th->policy.base_qos == 2,
           "SET_SELF flags=0 returns 0 without mutating base_qos");
-    check(call_ctl(0x100, 0, 0, 0x1).err == darwin::EINVAL_ && self_th.policy.base_qos == 2,
+    check(call_ctl(0x100, 0, 0, 0x1).err == darwin::EINVAL_ && self_th->policy.base_qos == 2,
           "SET_SELF flags=0x1 qos=0 -> EINVAL without mutating");
-    // Out-of-range raw relpri bytes: 0x00 (+1), 0x01 (+2), 0xef (-16) MUST fail with EINVAL.
     const uint64_t qos4_raw0 = (1ull << (8 + 3));
     const uint64_t qos4_raw1 = (1ull << (8 + 3)) | 0x01u;
     const uint64_t qos4_raw_lo = (1ull << (8 + 3)) | 0xefu;
     check(call_ctl(0x100, qos4_raw0, 0, 0x1).err == darwin::EINVAL_ &&
               call_ctl(0x100, qos4_raw1, 0, 0x1).err == darwin::EINVAL_ &&
               call_ctl(0x100, qos4_raw_lo, 0, 0x1).err == darwin::EINVAL_ &&
-              self_th.policy.base_qos == 2 && self_th.policy.qos_relpri == -6,
+              self_th->policy.base_qos == 2 && self_th->policy.qos_relpri == -6,
           "SET_SELF rejects out-of-range raw relpri without clamping or mutating");
     const uint64_t ovr_flag_pp = pp_qos(4) | 0x00800000ull | (1ull << (14 + 4));
-    check(call_ctl(0x100, ovr_flag_pp, 0, 0x1).err == darwin::EINVAL_ && self_th.policy.base_qos == 2,
+    check(call_ctl(0x100, ovr_flag_pp, 0, 0x1).err == darwin::EINVAL_ && self_th->policy.base_qos == 2,
           "SET_SELF flags=0x1 rejects kPrioOverrideQosFlag when !(flags & 0x40)");
     check(call_ctl(0x100, pp_qos(4), 0, 0x1 | 0x40).err == darwin::EINVAL_ &&
               call_ctl(0x100, ovr_flag_pp, 0, 0x1 | 0x40).err == darwin::EINVAL_ &&
               call_ctl(0x100, pp_qos(4) | 0x08000000ull | 0x00800000ull, 0, 0x1 | 0x40).err == darwin::EINVAL_ &&
-              self_th.policy.base_qos == 2 && self_th.policy.dispatch_override_qos == 0,
+              self_th->policy.base_qos == 2 && self_th->policy.dispatch_override_qos == 0,
           "SET_SELF flags&0x40 requires cooperative + override flag + non-zero override QoS");
 
-    // Cooperative override update is monotonic so it cannot clobber a concurrent 0x400 override.
-    const uint64_t coop_hi = pp_qos(2) | 0x08000000ull | 0x00800000ull | (1ull << (14 + 5));
-    const uint64_t coop_lo = pp_qos(2) | 0x08000000ull | 0x00800000ull | (1ull << (14 + 2));
-    check(call_ctl(0x100, coop_hi, 0, 0x41).err == 0 && self_th.policy.dispatch_override_qos == 6,
-          "SET_SELF cooperative sets dispatch override to 6");
-    check(call_ctl(0x100, coop_lo, 0, 0x41).err == 0 && self_th.policy.dispatch_override_qos == 6,
-          "SET_SELF cooperative override is monotonic (does not lower 6 -> 3)");
-    check(call_ctl(0x200).err == 0 && self_th.policy.dispatch_override_qos == 0,
-          "QOS_OVERRIDE_RESET clears dispatch override");
-
-    // Validation order: QoS validated (EINVAL) BEFORE kport==0 (ESRCH) on START and DISPATCH.
     check(call_ctl(0x040, 0, 0, 0x111).err == darwin::EINVAL_,
           "QOS_OVERRIDE_START(kport=0, qos=0) -> EINVAL before ESRCH");
     check(call_ctl(0x400, 0, 0).err == darwin::EINVAL_,
@@ -1104,41 +1409,57 @@ int main() {
     check(call_ctl(0x040, 0, pp_qos(6), 0x111).err == darwin::ESRCH_, "QOS_OVERRIDE_START(kport=0) -> ESRCH");
     check(call_ctl(0x080, 0, 0x111).err == darwin::ESRCH_, "QOS_OVERRIDE_END(kport=0) -> ESRCH");
     check(call_ctl(0x400, 0, pp_qos(6)).err == darwin::ESRCH_, "QOS_OVERRIDE_DISPATCH(kport=0) -> ESRCH");
-    check(threads::effective_nice_delta(self_th.policy, false) == 6,
+    check(threads::effective_nice_delta(self_th->policy, false) == 6,
           "kport=0 guards did not mutate calling thread");
-
-    // Invalid QoS on START/DISPATCH -> EINVAL (and 0x400 preserves active dispatch override).
     check(call_ctl(0x040, kSelfPort, 0, 0x111).err == darwin::EINVAL_, "QOS_OVERRIDE_START qos=0 -> EINVAL");
-    check(call_ctl(0x400, kSelfPort, pp_qos(5)).err == 0, "QOS_OVERRIDE_DISPATCH qos=5");
-    check(call_ctl(0x400, kSelfPort, 0).err == darwin::EINVAL_ && self_th.policy.dispatch_override_qos == 5,
-          "QOS_OVERRIDE_DISPATCH qos=0 -> EINVAL without clearing active override");
-    check(call_ctl(0x200).err == 0 && self_th.policy.dispatch_override_qos == 0,
-          "QOS_OVERRIDE_RESET clears dispatch override");
 
-    // Refcounted explicit overrides: nested same resource + distinct resources + extra END safety.
+    // Refcounted explicit overrides.
     check(call_ctl(0x040, kSelfPort, pp_qos(3), 0xAAA).err == 0, "START res=AAA qos=UTILITY(3)");
-    check(threads::effective_nice_delta(self_th.policy, false) == 2, "UTILITY override lifts +6 -> +2");
+    check(threads::effective_nice_delta(self_th->policy, false) == 2, "UTILITY override lifts +6 -> +2");
     check(call_ctl(0x040, kSelfPort, pp_qos(6), 0xAAA).err == 0, "nested START res=AAA qos=UI(6)");
-    check(threads::effective_nice_delta(self_th.policy, false) == 0,
+    check(threads::effective_nice_delta(self_th->policy, false) == 0,
           "UI(6) override clamps strictly to 0 (no negative boost)");
     check(call_ctl(0x040, kSelfPort, pp_qos(3), 0xBBB).err == 0, "START res=BBB qos=UTILITY(3)");
     check(call_ctl(0x080, kSelfPort, 0xAAA).err == 0, "first END res=AAA keeps refcount=1");
-    check(threads::effective_nice_delta(self_th.policy, false) == 0, "nested AAA still active");
+    check(threads::effective_nice_delta(self_th->policy, false) == 0, "nested AAA still active");
     check(call_ctl(0x080, kSelfPort, 0xAAA).err == 0, "second END res=AAA releases AAA");
-    check(threads::effective_nice_delta(self_th.policy, false) == 2, "falls back to active BBB UTILITY(+2)");
+    check(threads::effective_nice_delta(self_th->policy, false) == 2, "falls back to active BBB UTILITY(+2)");
     check(call_ctl(0x080, kSelfPort, 0xBBB).err == 0, "END res=BBB releases BBB");
-    check(threads::effective_nice_delta(self_th.policy, false) == 6, "falls back to base BACKGROUND(+6)");
+    check(threads::effective_nice_delta(self_th->policy, false) == 6, "falls back to base BACKGROUND(+6)");
     check(call_ctl(0x080, kSelfPort, 0xBBB).err == 0 &&
-              threads::effective_nice_delta(self_th.policy, false) == 6,
+              threads::effective_nice_delta(self_th->policy, false) == 6,
           "extra END does not underflow");
+
+    // Item 12: >32 distinct override resources overflow cleanly without dropping the 33rd+.
+    bool add_many_ok = true;
+    for (uint64_t r = 1; r <= 32; ++r)
+      add_many_ok = add_many_ok && call_ctl(0x040, kSelfPort, pp_qos(2), 0x10000 + r).err == 0;
+    add_many_ok = add_many_ok && call_ctl(0x040, kSelfPort, pp_qos(3), 0x10000 + 35).err == 0;
+    add_many_ok = add_many_ok && call_ctl(0x040, kSelfPort, pp_qos(6), 0x10000 + 35).err == 0;  // nested overflow
+    add_many_ok = add_many_ok && call_ctl(0x040, kSelfPort, pp_qos(3), 0x10000 + 40).err == 0;
+    check(add_many_ok && threads::effective_nice_delta(self_th->policy, false) == 0,
+          "33rd+ distinct override resources stored in overflow list and lift nice to 0");
+    for (uint64_t r = 1; r <= 32; ++r) (void)call_ctl(0x080, kSelfPort, 0x10000 + r);
+    check(threads::effective_nice_delta(self_th->policy, false) == 0,
+          "overflow resource #35 (UI) stays active after all 32 inline slots released");
+    check(call_ctl(0x080, kSelfPort, 0x10000 + 35).err == 0 &&
+              threads::effective_nice_delta(self_th->policy, false) == 0,
+          "first END on nested overflow resource #35 keeps refcount=1");
+    check(call_ctl(0x080, kSelfPort, 0x10000 + 35).err == 0 &&
+              threads::effective_nice_delta(self_th->policy, false) == 2,
+          "second END on overflow resource #35 falls back to overflow resource #40 (UTILITY +2)");
+    check(call_ctl(0x080, kSelfPort, ~uint64_t{0}).err == 0 &&
+              threads::effective_nice_delta(self_th->policy, false) == 6 &&
+              self_th->policy.override_overflow == nullptr,
+          "wildcard END releases and frees remaining overflow nodes");
 
     // Process BG clamp MUST NOT be bypassed by overrides or UI base QoS.
     check(call_ctl(0x040, kSelfPort, pp_qos(6), 0xCCC).err == 0, "START res=CCC qos=UI(6)");
     check(call_setprio(4, 0, 0x1000).err == 0, "enable PRIO_DARWIN_PROCESS BG clamp");
-    check(threads::effective_nice_delta(self_th.policy, proc::bg_clamp_self()) == 6,
+    check(threads::effective_nice_delta(self_th->policy, proc::bg_clamp_self()) == 6,
           "override does NOT bypass process BG clamp");
     check(call_setprio(4, 0, 0).err == 0, "clear PRIO_DARWIN_PROCESS BG clamp");
-    check(threads::effective_nice_delta(self_th.policy, proc::bg_clamp_self()) == 0,
+    check(threads::effective_nice_delta(self_th->policy, proc::bg_clamp_self()) == 0,
           "clearing process BG clamp restores override delta 0");
     check(call_ctl(0x080, kSelfPort, 0xCCC).err == 0, "END explicit START res=CCC");
 
@@ -1147,51 +1468,84 @@ int main() {
               call_ctl(0x040, kSelfPort, pp_qos(3), 0xE02).err == 0,
           "add two explicit overrides for wildcard END");
     check(call_ctl(0x080, kSelfPort, ~uint64_t{0}).err == 0, "wildcard END");
-    check(threads::effective_nice_delta(self_th.policy, false) == 6, "wildcard END cleared both");
+    check(threads::effective_nice_delta(self_th->policy, false) == 6, "wildcard END cleared both");
 
-    // Worker reset clears overrides, thread_bg, t_iopol, latency/throughput QoS.
+    // Worker reset clears overrides (including overflow), thread_bg_int/ext, t_iopol, latency/throughput.
     IoPolParam tp{1, 0, 3 /*THROTTLE*/};
     uint32_t wlat = 0x00ff0004u, wthr = 0x00fe0005u;
     check(call_ctl(0x040, kSelfPort, pp_qos(6), 0xF01).err == 0 &&
-              call_ctl(0x400, kSelfPort, pp_qos(5)).err == 0 &&
               call_setprio(3, 0, 0x1000).err == 0 &&
               call_iopol(2, &tp).err == 0 &&
               mig_policy_set(kSelfPort, mig::Kobj::kThread, 7, &wlat, 1) == 0 &&
               mig_policy_set(kSelfPort, mig::Kobj::kThread, 8, &wthr, 1) == 0,
-          "dirty worker state before park_worker reset");
+          "dirty thread state before worker reset");
     threads::qos_nice_worker_reset(3 /*UTILITY*/);
     IoPolParam tp_after{1, 0, -1};
-    check(self_th.policy.base_qos == 3 && self_th.policy.dispatch_override_qos == 0 &&
-              self_th.policy.latency_qos == 0 && self_th.policy.throughput_qos == 0 &&
-              !threads::qos_nice_is_background() &&
+    check(self_th->policy.base_qos == 3 && self_th->policy.dispatch_override_qos == 0 &&
+              self_th->policy.latency_qos == 0 && self_th->policy.throughput_qos == 0 &&
+              self_th->policy.workq_worker == 1 && !threads::qos_nice_is_background() &&
               call_iopol(1, &tp_after).err == 0 && tp_after.policy == 0 &&
-              threads::effective_nice_delta(self_th.policy, false) == 2,
-          "park_worker reset clears overrides, thread_bg, t_iopol, and latency/throughput");
+              threads::effective_nice_delta(self_th->policy, false) == 2,
+          "worker reset clears overrides, thread_bg, t_iopol, and latency/throughput");
 
     check(call_ctl(0x040, kSelfPort, pp_qos(6), 0xF02).err == 0, "add override before exit");
     threads::qos_nice_on_exit();
-    check(self_th.policy.base_qos == 0 && self_th.policy.dead == 1 &&
-              threads::effective_nice_delta(self_th.policy, false) == 0,
+    check(self_th->policy.base_qos == 0 && self_th->policy.dead == 1 &&
+              self_th->policy.override_overflow == nullptr &&
+              threads::effective_nice_delta(self_th->policy, false) == 0,
           "thread exit cleanup clears overrides/policy and marks thread dead");
-    self_th.policy.reset_unlocked();
+    self_th->policy.reset_unlocked();
   }
 
-  // 5. Concurrent active_refs pin-vs-retire stress on a real second host thread.
+  // Stop peer thread cleanly via real thread_retire().
+  peer_st.cmd.store(2, std::memory_order_release);
+  pthread_join(peer_thr, nullptr);
+
+  // 6. Item 1: Production signals.cpp retirement (>kMaxRetired=256 triggers munmap reclaim)
+  //    concurrent with real proc::fork() and live pin/refresh readers.
   {
-    StressState st{};
-    pthread_t thr{};
-    check(pthread_create(&thr, nullptr, stress_retire_worker, &st) == 0, "spawn stress worker thread");
-    while (!st.started.load(std::memory_order_acquire)) sched_yield();
-    for (int i = 0; i < 4000 || (st.retired_cycles.load(std::memory_order_acquire) < 5 && i < 200000); ++i) {
-      if (call_ctl(0x040, kStressPort, pp_qos(6), 0x1234).err == 0)
-        (void)call_ctl(0x080, kStressPort, 0x1234);
-      if ((i & 31) == 0) threads::qos_nice_refresh_process();
-      if (i >= 4000 && (i & 63) == 0) sched_yield();
+    constexpr int kBurst = 264;
+    RetireBurstState burst{};
+    pthread_t thrs[kBurst];
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 64 * 1024);
+    int spawned = 0;
+    for (int i = 0; i < kBurst; ++i) {
+      if (pthread_create(&thrs[i], &attr, retire_burst_worker, &burst) == 0) ++spawned;
     }
-    st.stop.store(true, std::memory_order_release);
-    pthread_join(thr, nullptr);
-    check(st.retired_cycles.load(std::memory_order_acquire) >= 5,
-          "concurrent pin-vs-retire completed >= 5 retire cycles cleanly without UAF");
+    pthread_attr_destroy(&attr);
+    check(spawned == kBurst, "spawn 264 real threads to exceed kMaxRetired=256");
+    while (burst.prepared.load(std::memory_order_acquire) < spawned) sched_yield();
+
+    // Release all 264 threads simultaneously into real thread_retire() while main hammers
+    // pinned lookups, process refreshes, and concurrent proc::fork() calls!
+    burst.release.store(true, std::memory_order_release);
+    int forks_ok = 0;
+    constexpr int kForks = 12;
+    for (int f = 0; f < kForks; ++f) {
+      for (int k = 0; k < 20; ++k) {
+        if (call_ctl(0x040, kStressPort, pp_qos(6), 0x1234).err == 0)
+          (void)call_ctl(0x080, kStressPort, 0x1234);
+        if ((k & 7) == 0) threads::qos_nice_refresh_process();
+      }
+      fflush(stdout);
+      trap::Sys fr = proc::fork();
+      if (fr.err == 0 && fr.v1 == 1) {
+        // threads_retired_reset() already ran inside proc::fork() -> threads::reset_after_fork(),
+        // touching active_refs on every entry of g_retired without faulting on unmapped blocks.
+        _exit(0);
+      }
+      if (fr.err == 0) {
+        pid_t hp = proc::host_pid_of(static_cast<int32_t>(fr.v0));
+        int wst = 0;
+        if (hp > 0 && waitpid(hp, &wst, 0) == hp && WIFEXITED(wst) && WEXITSTATUS(wst) == 0)
+          ++forks_ok;
+      }
+    }
+    for (int i = 0; i < spawned; ++i) pthread_join(thrs[i], nullptr);
+    check(burst.retired.load(std::memory_order_acquire) == spawned && forks_ok == kForks,
+          "production signals.cpp retirement (>256 munmap) + concurrent proc::fork() passed cleanly");
   }
 
   printf(failures ? "FAILED\n" : "done\n");

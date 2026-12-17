@@ -275,7 +275,17 @@ trap::Sys suspend_resume(int32_t pid, bool suspend);
 // task_suspend/task_resume on a task port (MIG), by task index.
 int task_suspend_resume(int task, bool suspend);
 
-// Process-wide Darwin background clamp and PRIO_DARWIN_ROLE state.
+// Process-wide Darwin background clamp, spawn apptype, and PRIO_DARWIN_ROLE state.
+// Spawn process types from XNU bsd/sys/spawn_internal.h (POSIX_SPAWN_PROC_TYPE_*).
+inline constexpr uint32_t kSpawnProcTypeMask = 0x00000F00u;
+inline constexpr uint32_t kSpawnProcTypeAppDefault = 0x00000100u;
+inline constexpr uint32_t kSpawnProcTypeAppNonUi = 0x00000200u;
+inline constexpr uint32_t kSpawnProcTypeDaemonStandard = 0x00000300u;
+inline constexpr uint32_t kSpawnProcTypeDaemonInteractive = 0x00000400u;
+inline constexpr uint32_t kSpawnProcTypeDaemonBackground = 0x00000500u;
+inline constexpr uint32_t kSpawnProcTypeDaemonAdaptive = 0x00000600u;
+inline constexpr uint32_t kSpawnProcTypeDriver = 0x00000700u;
+
 inline constexpr uint8_t kBgSpawn = 1u << 0;
 inline constexpr uint8_t kBgProcessSelf = 1u << 1;
 inline constexpr uint8_t kBgProcessExt = 1u << 2;
@@ -283,14 +293,17 @@ inline constexpr uint8_t kBgRole = 1u << 3;
 inline constexpr uint8_t kBgInheritMask = kBgProcessSelf | kBgProcessExt | kBgSpawn;
 bool bg_clamp_self();
 bool is_self_pid(int32_t pid);
-int bg_clamp_of(int32_t pid);                    // 0 or 1, or -1 if ESRCH
-int set_bg_clamp(int32_t pid, bool on);          // 0 or Darwin errno
-int darwin_role_of(int32_t pid);                 // PRIO_DARWIN_ROLE_*, or -1 if ESRCH
-int set_darwin_role(int32_t pid, int32_t role);  // 0 or Darwin errno
-int check_priority_access(int32_t pid);          // 0, ESRCH, or EPERM
-uint8_t inherited_bg_clamp(uint8_t parent_bg, uint8_t spawn_bg = 0);
-void parse_spawn_apptype(uint64_t attr, uint64_t attr_size, bool* has_apptype, uint8_t* spawn_bg);
-void apply_spawn_bg_on_exec(bool has_apptype, uint8_t spawn_bg);
+bool pid_live(int32_t pid);
+int get_bg_clamp(int32_t pid, int* out);          // 0, ESRCH, or EPERM
+int set_bg_clamp(int32_t pid, bool on);           // 0, ESRCH, or EPERM
+int get_darwin_role(int32_t pid, int* out);       // 0, ESRCH, or EPERM
+int set_darwin_role(int32_t pid, int32_t role);   // 0, ESRCH, EPERM, ENOTSUP, or EINVAL
+int check_priority_access(int32_t pid);           // 0, ESRCH, or EPERM
+uint8_t primordial_main_qos();                    // THREAD_QOS_* for main thread from apptype/pid
+uint8_t inherited_bg_clamp(uint8_t parent_bg, bool has_apptype = false, uint8_t spawn_bg = 0);
+void parse_spawn_apptype(uint64_t attr, uint64_t attr_size, bool* has_apptype,
+                         uint32_t* apptype_out, uint8_t* spawn_bg);
+void apply_spawn_bg_on_exec(bool has_apptype, uint32_t apptype, uint8_t spawn_bg);
 
 int darwin_signal_to_linux(int sig);
 int linux_signal_to_darwin(int sig);
