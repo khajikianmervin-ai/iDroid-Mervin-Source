@@ -4,6 +4,8 @@
 #include <time.h>
 #include <errno.h>
 #include <signal.h>
+#include <mach/mach.h>
+#include <sys/fileport.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
@@ -108,26 +110,29 @@ static void *close_thread(void *arg) {
   return NULL;
 }
 
-enum scenario { FORK_FIRST, MAP_FIRST, KILLED, SIMULTANEOUS };
+enum scenario { FORK_FIRST, MAP_FIRST, KILLED, SIMULTANEOUS, IMPLICIT, DIE_LAST, PORT, SHARED };
 static void restrictive_mapping(enum scenario what) {
   char path[] = "/tmp/pinned.XXXXXX";
   int seed = mkstemp(path);
   assert(seed >= 0 && !close(seed) && !unlink(path));
   mode_t mask = umask(0222);
-  int fd = open(path, O_CREAT | O_EXCL | O_RDWR | O_EXLOCK, 0600);
+  int fd = open(path, O_CREAT | O_RDWR | (what == SHARED ? O_SHLOCK : O_EXLOCK), 0600);
   umask(mask);
   assert(fd >= 0 && write(fd, "old", 3) == 3);
+  struct stat st;
+  assert(!fstat(fd, &st) && (st.st_mode & 0777) == 0400);
   int alias = dup(fd), gate[2], status;
   assert(alias >= 0 && !pipe(gate));
   char *map = NULL, byte;
   if (what != FORK_FIRST)
     map = mmap(NULL, getpagesize(), PROT_READ, MAP_SHARED, fd, 0);
-  pid_t child = what == SIMULTANEOUS ? -1 : fork();
-  if (what != SIMULTANEOUS) assert(child >= 0);
+  int local = what == SIMULTANEOUS || what == PORT || what == SHARED;
+  pid_t child = local ? -1 : fork();
+  if (!local) assert(child >= 0);
   if (!child) {
     close(gate[1]);
     assert(read(gate[0], &byte, 1) == 1);
-    assert(!close(fd) && !close(alias));
+    if (what != IMPLICIT) assert(!close(fd) && !close(alias));
     _exit(0);
   }
   close(gate[0]);
@@ -140,7 +145,20 @@ static void restrictive_mapping(enum scenario what) {
     assert(!kill(child, SIGKILL));
     assert(waitpid(child, &status, 0) == child && WIFSIGNALED(status));
   }
-  if (what == SIMULTANEOUS) {
+  if (what == PORT) {
+    fileport_t port;
+    assert(!fileport_makeport(fd, &port));
+    assert(!close(fd) && !close(alias));
+    assert(open(path, O_RDONLY | O_SHLOCK | O_NONBLOCK) < 0 && errno == EWOULDBLOCK);
+    int received = fileport_makefd(port);
+    assert(received >= 0 && !mach_port_deallocate(mach_task_self(), port));
+    assert(open(path, O_RDONLY | O_SHLOCK | O_NONBLOCK) < 0 && errno == EWOULDBLOCK);
+    assert(!close(received));
+  } else if (what == SHARED) {
+    int other = open(path, O_RDONLY | O_SHLOCK | O_NONBLOCK);
+    assert(other >= 0 && !close(other));
+    assert(!close(fd) && !close(alias));
+  } else if (what == SIMULTANEOUS) {
     pthread_t t;
     assert(!pthread_create(&t, NULL, close_thread, &alias));
     assert(!close(fd) && !pthread_join(t, NULL));
@@ -150,12 +168,17 @@ static void restrictive_mapping(enum scenario what) {
     assert(!close(alias));
     if (what != KILLED) {
       assert(open(path, O_RDONLY | O_SHLOCK | O_NONBLOCK) < 0 && errno == EWOULDBLOCK);
-      assert(write(gate[1], "x", 1) == 1);
-      assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
+      if (what == DIE_LAST) {
+        assert(!kill(child, SIGKILL));
+        assert(waitpid(child, &status, 0) == child && WIFSIGNALED(status));
+      } else {
+        assert(write(gate[1], "x", 1) == 1);
+        assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
+      }
     }
   }
   close(gate[1]);
-  int next = open(path, O_RDONLY | O_SHLOCK | O_NONBLOCK);
+  int next = open(path, O_RDONLY | O_EXLOCK | O_NONBLOCK);
   assert(next >= 0 && *map == 'X');
   *map = 'Y';
   assert(pread(next, &byte, 1, 0) == 1 && byte == 'Y');
@@ -250,7 +273,9 @@ static void full_table(int reader, char *path, int source) {
     alarm(30);
     char name[] = "/tmp/full-map.XXXXXX";
     mode_t mask = umask(0222);
-    int file = mkstemp(name), spare[6];
+    int seed = mkstemp(name), spare[6];
+    assert(seed >= 0 && !close(seed) && !unlink(name));
+    int file = open(name, O_CREAT | O_RDWR | O_SHLOCK, 0600);
     umask(mask);
     int alias = dup(file);
     assert(alias >= 0);
@@ -410,6 +435,10 @@ int main(int argc, char **argv) {
   restrictive_mapping(MAP_FIRST);
   restrictive_mapping(KILLED);
   restrictive_mapping(SIMULTANEOUS);
+  restrictive_mapping(IMPLICIT);
+  restrictive_mapping(DIE_LAST);
+  restrictive_mapping(PORT);
+  restrictive_mapping(SHARED);
   puts("mapping before and after fork, SIGKILL and concurrent close: ok");
   independent_close();
   full_table(reader, path, source);
