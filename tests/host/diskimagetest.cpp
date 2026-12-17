@@ -615,6 +615,93 @@ static void test_create_during_attach(const std::string& top) {
   diskimage::g_fwprep = nullptr;
 }
 
+// A rename whose first path is the mount point (RENAME_SWAP makes an entry there too) holds the
+// places as well: an attach waits for it.
+static void test_rename_swap_holds(const std::string& top) {
+  std::string root = top + "/root", mp = root + "/Volumes/Swap", outside = root + "/Users/u/Work";
+  static std::string fwprep;
+  fwprep = fake_fwprep(top);
+  diskimage::g_fwprep = fwprep.c_str();
+  put_file(root + "/Users/u/Swap.dmg", 4096);
+  mkdir(mp.c_str(), 0755);
+  std::atomic<bool> held{false}, attached{false};
+  std::thread guest([&] {
+    trap::VolumePlaces places(mp.c_str(), outside.c_str());
+    held = true;
+    usleep(400 * 1000);
+    check(!attached.load(), "an attach waits while a rename holds the mount point as its first path");
+  });
+  while (!held.load()) usleep(1000);
+  char on[1024] = "", msg[1024] = "";
+  int e = diskimage::attach("/Users/u/Swap.dmg", "/Volumes/Swap", true, on, sizeof on, msg, sizeof msg);
+  attached = true;
+  guest.join();
+  check(e == 0 && diskimage::detach(on, true) == 0, "then it attaches, and ejects");
+  diskimage::g_fwprep = nullptr;
+}
+
+// A destructive open under /Volumes: checked with its folder pinned, then opened through that
+// folder with nothing held. A volume placed at the folder in between is never written: the
+// folder it replaced is gone. And an open that waits (a FIFO with no reader) holds nothing:
+// an attach goes ahead meanwhile.
+static void test_pinned_open(const std::string& top) {
+  std::string root = top + "/root", volumes = root + "/Volumes", mp = volumes + "/Pin";
+  static std::string fwprep;
+  fwprep = fake_fwprep(top);
+  diskimage::g_fwprep = fwprep.c_str();
+  put_file(root + "/Users/u/Pin.dmg", 4096);
+  mkdir(mp.c_str(), 0755);
+  char name[1024], name2[1024], on[1024] = "", msg[1024] = "";
+  int err = 0, err2 = 0;
+  int dir = trap::pin_volume_path((mp + "/new-file").c_str(), name, sizeof name, &err);
+  int dir2 = trap::pin_volume_path((mp + "/App.app").c_str(), name2, sizeof name2, &err2);
+  check(dir >= 2000 && dir2 >= 2000, "a destructive open under /Volumes pins its folder, past the guest's numbers");
+  char other[1024];
+  check(trap::pin_volume_path((root + "/Users/u/x").c_str(), other, sizeof other, &err) == -1,
+        "a path outside /Volumes pins nothing");
+  // The attach places its volume at the folder after the check.
+  int e = diskimage::attach("/Users/u/Pin.dmg", "/Volumes/Pin", true, on, sizeof on, msg, sizeof msg);
+  check(e == 0 && strcmp(on, "/Volumes/Pin") == 0, "an attach places a volume at the pinned folder");
+  errno = 0;
+  int fd = open(name, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+  check(fd < 0 && errno == ENOENT && !exists(mp + "/new-file"), "a create through the pinned folder makes nothing in it");
+  errno = 0;
+  fd = open(name2, O_RDONLY | O_TRUNC | O_CLOEXEC);
+  check(fd < 0 && errno == ENOENT && exists(mp + "/App.app/file"), "a truncate with no O_CREAT reaches nothing in it");
+  close(dir);
+  close(dir2);
+  check(trap::pin_volume_path((mp + "/App.app/file").c_str(), name, sizeof name, &err) == -2 && err == EROFS,
+        "in a volume, the check refuses it");
+  check(diskimage::detach("/Volumes/Pin", true) == 0, "the volume ejects");
+
+  // A FIFO open that waits for a reader holds nothing.
+  std::string fifo_dir = volumes + "/Fifo", fifo = fifo_dir + "/p";
+  mkdir(fifo_dir.c_str(), 0755);
+  mkfifo(fifo.c_str(), 0644);
+  std::atomic<bool> opened{false};
+  std::thread writer([&] {
+    char n[1024];
+    int er = 0;
+    int d = trap::pin_volume_path(fifo.c_str(), n, sizeof n, &er);
+    int w = d >= 0 ? open(n, O_WRONLY | O_CLOEXEC) : -1;  // waits for the reader
+    opened = w >= 0;
+    if (w >= 0) close(w);
+    if (d >= 0) close(d);
+  });
+  usleep(200 * 1000);
+  mkdir(mp.c_str(), 0755);
+  e = diskimage::attach("/Users/u/Pin.dmg", "/Volumes/Pin", true, on, sizeof on, msg, sizeof msg);
+  check(e == 0 && !opened.load(), "an attach goes ahead while a FIFO open under /Volumes waits");
+  int r = open(fifo.c_str(), O_RDONLY | O_CLOEXEC);
+  writer.join();
+  if (r >= 0) close(r);
+  check(opened.load(), "and the FIFO opens once it has a reader");
+  check(diskimage::detach("/Volumes/Pin", true) == 0, "the volume ejects");
+  unlink(fifo.c_str());
+  rmdir(fifo_dir.c_str());
+  diskimage::g_fwprep = nullptr;
+}
+
 // A live attach's reservation stays when its process cannot be told about: here a checker
 // that has no descriptor left to read /proc with.
 static void test_indeterminate_owner(const std::string& top) {
@@ -866,6 +953,8 @@ int main() {
   test_killed_after_placing(top);
   test_settle_by_mount_list_and_unreadable_mark(top);
   test_create_during_attach(top);
+  test_rename_swap_holds(top);
+  test_pinned_open(top);
   test_indeterminate_owner(top);
   test_eject_open_directory(top);
   std::string rm = std::string("rm -rf '") + top + "'";

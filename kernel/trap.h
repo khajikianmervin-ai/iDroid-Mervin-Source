@@ -151,6 +151,7 @@ void hidden_folder_gone();
 class VolumePlaces {
  public:
   explicit VolumePlaces(const char* host_path);  // held when host_path is under the guest's /Volumes
+  VolumePlaces(const char* a, const char* b);    // held when either is (a rename: RENAME_SWAP makes both)
   VolumePlaces();                                // held (an attach)
   ~VolumePlaces();
   VolumePlaces(const VolumePlaces&) = delete;
@@ -159,6 +160,19 @@ class VolumePlaces {
  private:
   bool held_ = false;
 };
+
+// Whether a host path is in the guest's /Volumes (not /Volumes itself).
+bool under_volumes(const char* host_path);
+
+// A destructive open (write, create, truncate, append) of host_path under /Volumes, which may
+// wait (a FIFO's peer, a flock) and must not hold VolumePlaces meanwhile. Under it: the read-only
+// check, and the path's folder pinned (O_PATH). The open then goes through out
+// ("/proc/self/fd/N/name", the pinned folder's entry), with nothing held: never into a volume
+// placed at that folder in between, since the folder it replaced is gone (nothing is made or
+// found in it: ENOENT). Gives the pinned folder's descriptor (close it after the open; one of
+// the kernel's own, past fileport::kPrivate), -1 for a path not under /Volumes (open host_path
+// itself), or -2 with *err a Linux errno (EROFS: read-only; the folder's open error).
+int pin_volume_path(const char* host_path, char* out, size_t cap, int* err);
 // The mount point of the volume attached from the image file (dev, ino), if there is one.
 bool volume_of_image(uint64_t image_dev, uint64_t image_ino, char* on, size_t cap);
 bool is_volume(const char* on);

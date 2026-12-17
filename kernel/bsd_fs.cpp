@@ -1243,8 +1243,6 @@ bool remove_volume(const char* on) {
   return false;
 }
 
-namespace {
-// Whether a host path is in the guest's /Volumes (not /Volumes itself).
 bool under_volumes(const char* host_path) {
   if (!host_path) return false;
   size_t rl = path::root_len();
@@ -1252,7 +1250,6 @@ bool under_volumes(const char* host_path) {
   return strncmp(host_path, path::root(), rl) == 0 && strncmp(host_path + rl, "/Volumes/", 9) == 0 &&
          host_path[rl + 9] != 0;
 }
-}  // namespace
 
 // Taken once per thread: an attach started inside a call that holds it (DiskImageMounter's
 // open of an image, do_open: diskimage::opening) is already covered by it.
@@ -1263,6 +1260,43 @@ VolumePlaces::VolumePlaces(const char* host_path) {
     if (t_places_depth++ == 0) g_volumes->places.lock();
     held_ = true;
   }
+}
+
+VolumePlaces::VolumePlaces(const char* a, const char* b) {
+  if (g_volumes && (under_volumes(a) || under_volumes(b))) {
+    if (t_places_depth++ == 0) g_volumes->places.lock();
+    held_ = true;
+  }
+}
+
+int pin_volume_path(const char* host_path, char* out, size_t cap, int* err) {
+  if (!g_volumes || !under_volumes(host_path)) return -1;
+  VolumePlaces places(host_path);
+  if (d::is_read_only_host_path(host_path)) {
+    *err = EROFS;
+    return -2;
+  }
+  const char* slash = strrchr(host_path, '/');  // under /Volumes/: never the first
+  char parent[path::kMax];
+  snprintf(parent, sizeof parent, "%.*s", static_cast<int>(slash - host_path), host_path);
+  int dir = open(parent, O_PATH | O_DIRECTORY | O_CLOEXEC);
+  if (dir < 0) {
+    *err = errno;
+    return -2;
+  }
+  // Out of the guest's descriptor numbers (a spawn's file actions place descriptors by number).
+  int high = fcntl(dir, F_DUPFD_CLOEXEC, 2000 /* fileport::kPrivate */);
+  close(dir);
+  if (high < 0) {
+    *err = errno;
+    return -2;
+  }
+  if (snprintf(out, cap, "/proc/self/fd/%d/%s", high, slash + 1) >= static_cast<int>(cap)) {
+    close(high);
+    *err = ENAMETOOLONG;
+    return -2;
+  }
+  return high;
 }
 
 VolumePlaces::VolumePlaces() {
@@ -1731,7 +1765,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       const bool no_links = (fl & 0x10) != 0;
       if ((e = at(fd1, a[isat ? 1 : 0], false, hp, nullptr, no_links)) ||
           (e = at(fd2, a[isat ? 3 : 1], false, hp2, nullptr, no_links))) { *out = Sys::fail(e); return true; }
-      VolumePlaces places(hp2);  // the destination: an entry made (RENAME_SWAP: hp's too, checked alike)
+      VolumePlaces places(hp, hp2);  // the destination's entry made; with RENAME_SWAP the source's too
       if (d::is_read_only_host_path(hp) || d::is_read_only_host_path(hp2)) { *out = Sys::fail(d::EROFS_); return true; }
       if ((e = d::app_bundle_denies_rename(hp, hp2, proc::cred().euid, proc::cred().egid))) { *out = Sys::fail(e); return true; }
       // RENAME_SWAP 0x2 / RENAME_EXCL 0x4 -> Linux RENAME_EXCHANGE / RENAME_NOREPLACE
