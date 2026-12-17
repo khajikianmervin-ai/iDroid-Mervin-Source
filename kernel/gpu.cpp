@@ -149,6 +149,9 @@ std::atomic<pid_t> g_lock_owner{0};
 std::atomic<bool> g_exiting{false};
 // Set across POSIX_SPAWN_SETEXEC file actions until exec_image() resets the new image.
 std::atomic<bool> g_exec_blocked{false};
+// Host TID of the thread currently running SETEXEC/execve between begin_setexec() and
+// reset()/rollback/exit, so synchronous port-action surface cleanup never waits on itself.
+std::atomic<pid_t> g_exec_owner{0};
 bool g_exit_cleaned = false;  // g_lock: teardown_for_exit_locked() ran at most once
 int g_slot = -1;
 uint64_t g_window = 0;
@@ -248,7 +251,8 @@ std::condition_variable g_plain_cv;  // paired with g_plain_lock
 std::vector<int> g_plain;            // idle
 std::vector<int> g_plain_all;        // includes sockets being connected or waiting for a reply
 uint32_t g_plain_generation = 0;
-bool g_plain_exec_blocked = false;   // g_plain_lock: set across SETEXEC/execve until reset()
+// Written under g_plain_lock (or cleared on exit fallback) across SETEXEC/execve until reset().
+std::atomic<bool> g_plain_exec_blocked{false};
 
 // The surface RAM's file here: -1 before the first ask, -2 where the host has none.
 // Readers hold g_ram_use_lock (shared) across mmap/fallocate; begin_setexec() and reset()
@@ -258,7 +262,8 @@ std::mutex g_ram_lock;
 std::condition_variable g_ram_exec_cv;  // paired with g_ram_lock
 int g_ram_fd = -1;
 uint64_t g_ram_size = 0;
-bool g_ram_exec_blocked = false;  // g_ram_lock (cleared/set under exclusive g_ram_use_lock)
+// Written under g_ram_lock (set under exclusive g_ram_use_lock; cleared on reset/exit).
+std::atomic<bool> g_ram_exec_blocked{false};
 
 // This process's client at the host (g_lock).
 uint64_t g_client = 0, g_key = 0;
@@ -475,16 +480,17 @@ SetexecPrep teardown_client_for_exec_locked(bool allow_window_fallback, bool* mu
 }
 
 void unblock_exec_state() {
+  g_exec_owner.store(0, std::memory_order_release);
   g_exec_blocked.store(false, std::memory_order_release);
   {
     std::lock_guard<std::mutex> hold(g_plain_lock);
-    g_plain_exec_blocked = false;
+    g_plain_exec_blocked.store(false, std::memory_order_release);
   }
   g_plain_cv.notify_all();
   {
     std::unique_lock<std::shared_mutex> use(g_ram_use_lock);
     std::lock_guard<std::mutex> hold(g_ram_lock);
-    g_ram_exec_blocked = false;
+    g_ram_exec_blocked.store(false, std::memory_order_release);
   }
   g_ram_exec_cv.notify_all();
 }
@@ -600,12 +606,20 @@ void close_plain() {
 // socket per guest process and close burst overflow sockets on return.
 constexpr size_t kMaxIdlePlain = 1;
 
+enum class PlainMode {
+  kNormal,       // Fail fast while exec-blocked or exiting.
+  kWaitForExec,  // Wait across recoverable SETEXEC, fail if exiting.
+  kCleanup,      // Wait across SETEXEC (ephemeral for SETEXEC owner), allowed on exit.
+};
+
 void give_plain(int fd, uint32_t plain_gen, bool good) {
   bool drained = false;
   {
     std::lock_guard<std::mutex> hold(g_plain_lock);
-    if (good && plain_gen == g_plain_generation && !g_plain_exec_blocked &&
+    if (good && plain_gen == g_plain_generation &&
+        !g_plain_exec_blocked.load(std::memory_order_acquire) &&
         !g_exec_blocked.load(std::memory_order_acquire) &&
+        !g_exiting.load(std::memory_order_acquire) &&
         fd >= fileport::kPrivate && g_plain.size() < kMaxIdlePlain) {
       g_plain.push_back(fd);
       return;
@@ -617,22 +631,46 @@ void give_plain(int fd, uint32_t plain_gen, bool good) {
   if (drained) g_plain_cv.notify_all();
 }
 
-int take_plain(uint32_t* plain_gen, bool wait_for_exec = false) {
+int take_plain(uint32_t* plain_gen, PlainMode mode = PlainMode::kNormal) {
   int fd;
   {
     std::unique_lock<std::mutex> hold(g_plain_lock);
-    while (g_plain_exec_blocked || g_exec_blocked.load(std::memory_order_acquire)) {
-      if (!wait_for_exec || g_exiting.load(std::memory_order_acquire)) return -1;
-      g_plain_cv.wait_for(hold, std::chrono::milliseconds(50), [] {
-        return (!g_plain_exec_blocked && !g_exec_blocked.load(std::memory_order_acquire)) ||
-               g_exiting.load(std::memory_order_acquire);
+    while (g_plain_exec_blocked.load(std::memory_order_acquire)) {
+      if (mode == PlainMode::kNormal) return -1;
+      if (mode == PlainMode::kCleanup && g_exec_owner.load(std::memory_order_acquire) == gettid()) {
+        // The SETEXEC thread itself (e.g. a port action dropping the last IOSurface right
+        // before file actions) cannot wait for its own later gpu::reset(). Dial one unpooled
+        // socket that give_plain() closes immediately before file actions begin.
+        *plain_gen = g_plain_generation - 1;
+        hold.unlock();
+        return dial();
+      }
+      if (mode == PlainMode::kWaitForExec &&
+          (g_exiting.load(std::memory_order_acquire) ||
+           g_exec_owner.load(std::memory_order_acquire) == gettid())) {
+        return -1;
+      }
+      g_plain_cv.wait_for(hold, std::chrono::milliseconds(50), [&] {
+        return !g_plain_exec_blocked.load(std::memory_order_acquire) ||
+               (mode == PlainMode::kWaitForExec && g_exiting.load(std::memory_order_acquire));
       });
+    }
+    if (mode != PlainMode::kCleanup &&
+        (g_exec_blocked.load(std::memory_order_acquire) ||
+         g_exiting.load(std::memory_order_acquire))) {
+      return -1;
     }
     *plain_gen = g_plain_generation;
     if (!g_plain.empty()) {
       fd = g_plain.back();
       g_plain.pop_back();
       return fd;
+    }
+    if (mode == PlainMode::kCleanup && g_exiting.load(std::memory_order_acquire)) {
+      // Avoid heap growth in g_plain_all when exiting under a tight RLIMIT_AS.
+      *plain_gen = g_plain_generation - 1;
+      hold.unlock();
+      return dial();
     }
     // fork 必须看到所有已创建的连接，包括正在连接或等回复的。收发期间不持锁。
     fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
@@ -653,10 +691,10 @@ int take_plain(uint32_t* plain_gen, bool wait_for_exec = false) {
 }
 
 int32_t any_call(gpulink::Op op, std::initializer_list<uint64_t> in, uint64_t* out0 = nullptr,
-                 bool wait_for_exec = false) {
+                 PlainMode mode = PlainMode::kNormal) {
   if (g_host.empty()) return kIOReturnUnsupported;
   uint32_t plain_gen = 0;
-  const int fd = take_plain(&plain_gen, wait_for_exec);
+  const int fd = take_plain(&plain_gen, mode);
   if (fd < 0) return kIOReturnNotReady;
   const int32_t r = plain_call(fd, op, in, out0);
   // 断链时主机可能已经分配了事件名，不可重发同一请求。
@@ -666,7 +704,7 @@ int32_t any_call(gpulink::Op op, std::initializer_list<uint64_t> in, uint64_t* o
 
 // Tells the host of the ports that went since the last call.
 void tell_gone_ports() {
-  if (!g_gone || g_exec_blocked.load(std::memory_order_acquire)) return;
+  if (!g_gone || g_plain_exec_blocked.load(std::memory_order_acquire) || client_blocked()) return;
   std::vector<uint64_t> names;
   {
     shm::Hold hold(g_gone->lock);
@@ -683,7 +721,7 @@ void tell_gone_ports() {
   int fd = -1;
   uint32_t plain_gen = 0;
   for (size_t i = 0; i < names.size(); ++i) {
-    if (g_exec_blocked.load(std::memory_order_acquire)) {
+    if (g_plain_exec_blocked.load(std::memory_order_acquire) || client_blocked()) {
       if (fd >= 0) give_plain(fd, plain_gen, true);
       requeue(i);
       return;
@@ -934,10 +972,14 @@ void close(uint32_t type) {
 }
 
 SetexecPrep begin_setexec() {
-  g_exec_blocked.store(true, std::memory_order_seq_cst);
+  if (g_exiting.load(std::memory_order_acquire)) return SetexecPrep::kFailedIntact;
+  g_exec_owner.store(gettid(), std::memory_order_release);
+  // Set g_plain_exec_blocked before g_exec_blocked so concurrent surface_lock() calls
+  // wait across a recoverable SETEXEC instead of observing g_exec_blocked and failing.
   {
     std::lock_guard<std::mutex> hold(g_plain_lock);
-    g_plain_exec_blocked = true;
+    if (!g_exiting.load(std::memory_order_seq_cst))
+      g_plain_exec_blocked.store(true, std::memory_order_release);
     g_plain_generation++;
     for (int fd : g_plain) {
       std::erase(g_plain_all, fd);
@@ -945,10 +987,12 @@ SetexecPrep begin_setexec() {
     }
     g_plain.clear();
   }
+  g_exec_blocked.store(true, std::memory_order_seq_cst);
   {
     std::unique_lock<std::shared_mutex> use(g_ram_use_lock);
     std::lock_guard<std::mutex> hold(g_ram_lock);
-    g_ram_exec_blocked = true;
+    if (!g_exiting.load(std::memory_order_seq_cst))
+      g_ram_exec_blocked.store(true, std::memory_order_release);
     if (g_ram_fd >= 0) ::close(g_ram_fd);
     g_ram_fd = -1;
     g_ram_size = 0;
@@ -989,7 +1033,24 @@ SetexecPrep begin_setexec() {
   return prep;
 }
 
+void allow_exit_cleanup() {
+  g_exiting.store(true, std::memory_order_seq_cst);
+  g_exec_owner.store(0, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> hold(g_plain_lock);
+    g_plain_exec_blocked.store(false, std::memory_order_release);
+  }
+  g_plain_cv.notify_all();
+  {
+    std::unique_lock<std::shared_mutex> use(g_ram_use_lock);
+    std::lock_guard<std::mutex> hold(g_ram_lock);
+    g_ram_exec_blocked.store(false, std::memory_order_release);
+  }
+  g_ram_exec_cv.notify_all();
+}
+
 void reset() {
+  g_exec_owner.store(0, std::memory_order_release);
   {
     std::lock_guard<std::mutex> hold(g_calls_lock);
     g_calls = {};
@@ -1020,8 +1081,27 @@ void reset() {
 
 void reset_on_exit() {
   g_exiting.store(true, std::memory_order_seq_cst);
-  g_ram_exec_cv.notify_all();
+  g_exec_owner.store(0, std::memory_order_release);
+  if (g_plain_exec_blocked.load(std::memory_order_acquire)) {
+    std::unique_lock<std::mutex> hold(g_plain_lock, std::try_to_lock);
+    for (int i = 0; i < 50 && !hold.owns_lock(); ++i) {
+      if (i < 4) sched_yield();
+      else usleep(1000);
+      if (hold.try_lock()) break;
+    }
+    g_plain_exec_blocked.store(false, std::memory_order_release);
+  }
   g_plain_cv.notify_all();
+  if (g_ram_exec_blocked.load(std::memory_order_acquire)) {
+    std::unique_lock<std::mutex> hold(g_ram_lock, std::try_to_lock);
+    for (int i = 0; i < 50 && !hold.owns_lock(); ++i) {
+      if (i < 4) sched_yield();
+      else usleep(1000);
+      if (hold.try_lock()) break;
+    }
+    g_ram_exec_blocked.store(false, std::memory_order_release);
+  }
+  g_ram_exec_cv.notify_all();
   {
     std::unique_lock<std::mutex> hold(g_calls_lock, std::try_to_lock);
     if (hold.owns_lock()) g_calls = {};
@@ -1057,17 +1137,18 @@ void reset_after_fork() {
   g_lock_owner.store(0, std::memory_order_relaxed);
   g_exiting.store(false, std::memory_order_relaxed);
   g_exec_blocked.store(false, std::memory_order_relaxed);
+  g_exec_owner.store(0, std::memory_order_relaxed);
   g_exit_cleaned = false;
   g_busy_unclosed = 0;
   new (&g_plain_lock) std::mutex();
   new (&g_plain_cv) std::condition_variable();
-  g_plain_exec_blocked = false;
+  g_plain_exec_blocked.store(false, std::memory_order_relaxed);
   g_plain_generation++;
   close_plain();  // also called on execve without a fork
   new (&g_ram_use_lock) std::shared_mutex();
   new (&g_ram_lock) std::mutex();
   new (&g_ram_exec_cv) std::condition_variable();
-  g_ram_exec_blocked = false;
+  g_ram_exec_blocked.store(false, std::memory_order_relaxed);
   // Drop any inherited surface RAM fd so spawn file actions (e.g. CLOEXEC_DEFAULT)
   // cannot close or reassign it under the child; the child reacquires one on demand.
   if (g_ram_fd >= 0) ::close(g_ram_fd);
@@ -1296,16 +1377,40 @@ SurfaceRam acquire_surface_ram(bool wait_for_exec) {
   while (true) {
     std::shared_lock<std::shared_mutex> use(g_ram_use_lock);
     std::unique_lock<std::mutex> hold(g_ram_lock);
-    if (g_ram_exec_blocked) {
-      if (!wait_for_exec || g_exiting.load(std::memory_order_acquire)) return {};
+    if (g_ram_exec_blocked.load(std::memory_order_acquire)) {
+      if (!wait_for_exec) return {};
+      if (g_exec_owner.load(std::memory_order_acquire) == gettid()) {
+        // The SETEXEC thread itself (e.g. a port action dropping the last IOSurface right
+        // before file actions) cannot wait for its own later gpu::reset(). Fetch one uncached
+        // surface RAM fd that ~SurfaceRam() closes immediately before file actions begin.
+        hold.unlock();
+        use.unlock();
+        const int link = dial();
+        if (link < 0) return {};
+        gpulink::Request rq{};
+        rq.magic = gpulink::kMagic;
+        rq.op = gpulink::kSurfaceRam;
+        gpulink::Reply rp{};
+        std::vector<uint8_t> bytes;
+        int file = -1;
+        const bool ok = exchange(link, rq, nullptr, rp, bytes, &file) && rp.result == 0 &&
+                        file >= 0 && rp.out[0] != 0;
+        ::close(link);
+        if (!ok) {
+          if (file >= 0) ::close(file);
+          return {};
+        }
+        return SurfaceRam(file, rp.out[0], {}, /*owned=*/true);
+      }
       // Drop g_ram_use_lock before waiting so gpu::reset() can take it exclusively
       // and clear g_ram_exec_blocked without deadlocking.
       use.unlock();
       g_ram_exec_cv.wait_for(hold, std::chrono::milliseconds(50), [] {
-        return !g_ram_exec_blocked || g_exiting.load(std::memory_order_acquire);
+        return !g_ram_exec_blocked.load(std::memory_order_acquire);
       });
       continue;
     }
+    if (!wait_for_exec && client_blocked()) return {};
     if (g_ram_fd == -1) {
       g_ram_fd = -2;
       const int link = dial();
@@ -1340,10 +1445,14 @@ SurfaceRam acquire_surface_ram(bool wait_for_exec) {
   }
 }
 
-void surface_lock(uint32_t id, bool read_only) { any_call(gpulink::kSurfaceLock, {id, read_only ? 1u : 0u}); }
+bool surface_lock(uint32_t id, bool read_only) {
+  const int32_t r =
+      any_call(gpulink::kSurfaceLock, {id, read_only ? 1u : 0u}, nullptr, PlainMode::kWaitForExec);
+  return r == 0 || r == kIOReturnUnsupported;
+}
 
 bool surface_gone(uint32_t id) {
-  return any_call(gpulink::kSurfaceGone, {id}, nullptr, /*wait_for_exec=*/true) == 0;
+  return any_call(gpulink::kSurfaceGone, {id}, nullptr, PlainMode::kCleanup) == 0;
 }
 
 }  // namespace idroid::gpu

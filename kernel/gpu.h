@@ -12,6 +12,8 @@
 //    driver's start reads and the device info, as the host library gave them there): the
 //    features, device info, context and completion wait, and nothing the device would carry out.
 #pragma once
+#include <unistd.h>
+
 #include <cstdint>
 #include <shared_mutex>
 #include <string>
@@ -64,6 +66,9 @@ enum class SetexecPrep {
 // client or mapping change, or kFailedBroken if GPU state was partially torn down and the
 // caller must terminate the process instead of resuming the old image.
 SetexecPrep begin_setexec();
+// Unblocks final IOSurface cleanup when SETEXEC or execve terminates the process,
+// while keeping new GPU client opens permanently blocked.
+void allow_exit_cleanup();
 // Disconnects this process's GPU client on exit and blocks later re-opens.
 void reset_on_exit();
 // Keep clientless socket ownership stable across the host fork, including calls in flight.
@@ -132,20 +137,27 @@ struct SurfaceRam {
   uint64_t size = 0;
 
   SurfaceRam() = default;
-  SurfaceRam(int fd_, uint64_t size_, std::shared_lock<std::shared_mutex> hold = {})
-      : fd(fd_), size(size_), hold_(std::move(hold)) {}
+  SurfaceRam(int fd_, uint64_t size_, std::shared_lock<std::shared_mutex> hold = {}, bool owned = false)
+      : fd(fd_), size(size_), hold_(std::move(hold)), owned_(owned) {}
+  ~SurfaceRam() {
+    if (owned_ && fd >= 0) ::close(fd);
+  }
   SurfaceRam(SurfaceRam&& other) noexcept
-      : fd(other.fd), size(other.size), hold_(std::move(other.hold_)) {
+      : fd(other.fd), size(other.size), hold_(std::move(other.hold_)), owned_(other.owned_) {
     other.fd = -1;
     other.size = 0;
+    other.owned_ = false;
   }
   SurfaceRam& operator=(SurfaceRam&& other) noexcept {
     if (this != &other) {
+      if (owned_ && fd >= 0) ::close(fd);
       fd = other.fd;
       size = other.size;
       hold_ = std::move(other.hold_);
+      owned_ = other.owned_;
       other.fd = -1;
       other.size = 0;
+      other.owned_ = false;
     }
     return *this;
   }
@@ -155,15 +167,17 @@ struct SurfaceRam {
 
  private:
   std::shared_lock<std::shared_mutex> hold_;
+  bool owned_ = false;
 };
 
 // The surface RAM's file, pinned open in this process, and its size: falsy where the host
 // has none or POSIX_SPAWN_SETEXEC has blocked new borrows. With wait_for_exec, waits until
 // SETEXEC clears the block instead of returning empty (for final IOSurface cleanup).
 SurfaceRam acquire_surface_ram(bool wait_for_exec = false);
-// A CPU's lock of surface `id`, one a block in place was asked for: returns once its pages
-// hold what the GPU drew; a lock that writes has the GPU read them again.
-void surface_lock(uint32_t id, bool read_only);
+// A CPU's lock of surface `id`, one a block in place was asked for: returns true once its pages
+// hold what the GPU drew (or when there is no GPU host), and false if GPU sync could not run;
+// a lock that writes has the GPU read them again.
+bool surface_lock(uint32_t id, bool read_only);
 // Surface `id` is gone from every process. False where the host still uses its pages, which
 // then are no other surface's.
 bool surface_gone(uint32_t id);

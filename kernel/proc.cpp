@@ -1356,6 +1356,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
         logf("ikernel: posix_spawn SETEXEC %s: GPU teardown failed after partial mutation; "
              "terminating process",
              spawn_path);
+        gpu::allow_exit_cleanup();
         (void)finish(trap::Sys::ok());
         trap::guest_crashed(SIGKILL);
       }
@@ -1364,6 +1365,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     if (want_setpgroup && proc::setpgid(0, spawn_pgroup).err) {
       // XNU ends the process when SETEXEC cannot set the group (tests/abi/spawn_group.c).
       // Check before changing credentials, ports or files, and never enter the new image.
+      gpu::allow_exit_cleanup();
       trap::end_open_exec();
       (void)finish(trap::Sys::ok());
       trap::guest_crashed(SIGKILL);
@@ -1707,6 +1709,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
     if (gpu_prep == gpu::SetexecPrep::kFailedBroken) {
       logf("ikernel: execve %s: GPU teardown failed after partial mutation; terminating process",
            canonical);
+      gpu::allow_exit_cleanup();
       trap::guest_crashed(SIGKILL);
     }
     return trap::Sys::fail(d::ENOMEM_);

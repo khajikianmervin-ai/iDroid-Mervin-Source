@@ -34,6 +34,7 @@ namespace {
 
 constexpr int32_t kIOReturnBadArgument = static_cast<int32_t>(0xe00002c2);
 constexpr int32_t kIOReturnNoMemory = static_cast<int32_t>(0xe00002bd);
+constexpr int32_t kIOReturnNotReady = static_cast<int32_t>(0xe00002d8);
 constexpr int32_t kIOReturnNotFound = static_cast<int32_t>(0xe00002f0);
 constexpr int32_t kIOReturnUnsupported = static_cast<int32_t>(0xe00002c7);
 
@@ -1467,7 +1468,10 @@ uint64_t trap(uint32_t index, const uint64_t* p) {
       bool read_only = p[1] & 1;
       // A surface the GPU works on in place: its pixels hold what the GPU drew once the lock
       // is given, and what a CPU writes under it the GPU reads at its next use.
-      if (index == 2 && word(l, kStOnGpu)->load(std::memory_order_relaxed)) gpu::surface_lock(id, read_only);
+      if (index == 2 && word(l, kStOnGpu)->load(std::memory_order_relaxed) &&
+          !gpu::surface_lock(id, read_only)) {
+        return static_cast<uint32_t>(kIOReturnNotReady);
+      }
       uint32_t seed = (index == 3 && !read_only) ? word(l, kStSeed)->fetch_add(1) + 1 : word(l, kStSeed)->load();
       if (p[2]) memcpy(reinterpret_cast<void*>(p[2]), &seed, 4);
       return 0;
@@ -1537,13 +1541,13 @@ bool pages_for_gpu(uint32_t id, uint64_t base, uint64_t length, uint64_t* at, ui
 
 void cpu_reads(uint32_t id) {
   Local l;
-  if (local(id, &l) && word(l, kStOnGpu)->load(std::memory_order_relaxed)) gpu::surface_lock(id, true);
+  if (local(id, &l) && word(l, kStOnGpu)->load(std::memory_order_relaxed)) (void)gpu::surface_lock(id, true);
 }
 
 void cpu_writes(uint32_t id) {
   Local l;
   if (!local(id, &l)) return;
-  if (word(l, kStOnGpu)->load(std::memory_order_relaxed)) gpu::surface_lock(id, false);
+  if (word(l, kStOnGpu)->load(std::memory_order_relaxed)) (void)gpu::surface_lock(id, false);
   word(l, kStSeed)->fetch_add(1);
 }
 

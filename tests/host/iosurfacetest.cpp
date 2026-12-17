@@ -106,6 +106,7 @@ uint32_t g_rows = 64;
 int g_ram_fd = -1;
 uint64_t g_ram_size = 0;
 bool g_last_wait_for_exec = false;
+bool g_surface_lock_ok = true;
 uint32_t surface_row_alignment() { return g_rows; }
 SurfaceRam acquire_surface_ram(bool wait_for_exec) {
   g_last_wait_for_exec = wait_for_exec;
@@ -113,7 +114,7 @@ SurfaceRam acquire_surface_ram(bool wait_for_exec) {
   return SurfaceRam(g_ram_fd, g_ram_size);
 }
 bool surface_gone(uint32_t) { return true; }
-void surface_lock(uint32_t, bool) {}
+bool surface_lock(uint32_t, bool) { return g_surface_lock_ok; }
 }  // namespace gpu
 }  // namespace idroid
 
@@ -2410,6 +2411,51 @@ int main() {
             const uint64_t rel2[6] = {id2};
             iosurface::trap(5, rel2);
           }
+        }
+        gpu::g_ram_fd = -1;
+        gpu::g_ram_size = 0;
+        close(ram_fd);
+      } else if (ram_fd >= 0) {
+        close(ram_fd);
+      }
+    }
+    // When GPU synchronization fails on an in-place GPU surface, IOSurfaceLock must
+    // return kIOReturnNotReady instead of reporting success.
+    {
+      char ram_path[320];
+      snprintf(ram_path, sizeof ram_path, "%s/test-lock-ram", path::g_shm_dir);
+      int ram_fd = open(ram_path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+      unlink(ram_path);
+      const uint64_t ram_bytes = 4 * vm::kPage;
+      const bool ram_ready = ram_fd >= 0 && ftruncate(ram_fd, static_cast<off_t>(ram_bytes)) == 0;
+      check(ram_ready, "backing file for IOSurfaceLock failure propagation test");
+      if (ram_ready) {
+        gpu::g_ram_fd = ram_fd;
+        gpu::g_ram_size = ram_bytes;
+        iosurface::Props p{};
+        p.width = p.height = 16;
+        p.pixel_format = 0x42475241;
+        std::vector<uint64_t> out;
+        std::vector<uint8_t> made;
+        check(iosurface::method(0, {}, "", &p, out, made) == 0 && made.size() >= 0x28,
+              "create in-ram surface for IOSurfaceLock failure check");
+        if (made.size() >= 0x28) {
+          uint64_t px = 0;
+          uint32_t sid = 0;
+          memcpy(&px, made.data() + 0x00, 8);
+          memcpy(&sid, made.data() + 0x18, 4);
+          uint64_t gpu_at = 0, gpu_len = 0;
+          const bool bound_gpu = iosurface::pages_for_gpu(sid, px, vm::kPage, &gpu_at, &gpu_len);
+          uint32_t lock_seed = 0;
+          const uint64_t lock_args[6] = {sid, 1, reinterpret_cast<uint64_t>(&lock_seed)};
+          gpu::g_surface_lock_ok = false;
+          const uint64_t fail_ret = iosurface::trap(2, lock_args);
+          gpu::g_surface_lock_ok = true;
+          const uint64_t ok_ret = iosurface::trap(2, lock_args);
+          check(bound_gpu && fail_ret == 0xe00002d8u && ok_ret == 0,
+                "IOSurfaceLock returns kIOReturnNotReady when gpu::surface_lock fails");
+          const uint64_t rel[6] = {sid};
+          iosurface::trap(5, rel);
         }
         gpu::g_ram_fd = -1;
         gpu::g_ram_size = 0;
