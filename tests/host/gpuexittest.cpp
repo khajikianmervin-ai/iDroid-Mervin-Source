@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Host test of GPU client teardown on exec and exit (kernel/gpu.cpp):
+// Host test of GPU client teardown on exec and exit (kernel/gpu.cpp, kernel/proc.cpp):
 //   - gpu::reset() disconnects the host client, closes cached g_ram_fd, and drops open state.
 //   - gpu::event_method() enforces require_open across tell_gone_ports() (no TOCTOU re-open).
 //   - POSIX_SPAWN_SETEXEC ordering under RLIMIT_NOFILE <= 2000 avoids closing/aliasing low g_ram_fd.
 //   - gpu::begin_setexec() drains active SurfaceRam borrows and blocks repopulation until reset().
 //   - gpu::begin_setexec() retains returning/kAttach sockets until mappings are revoked, drains
-//     in-flight busy sockets before returning, preserves surface cleanup + gone-port queues, and
-//     rolls back cleanly if mapping revocation fails.
+//     in-flight client and clientless sockets before returning, blocks new clientless sockets
+//     during SETEXEC, preserves surface cleanup + gone-port queues, distinguishes intact vs
+//     broken failures, and runs before SETEXEC mutates process identity or Mach ports.
 //   - gpu::reset_on_exit(), begin_setexec(), and reset() revoke MAP_SHARED blocks before disconnect.
 //   - gpu::reset_on_exit() aborts in-flight calls, blocks re-opens, and avoids g_lock deadlock.
 //   scripts/test-host.sh
@@ -48,6 +49,24 @@
 #include "../../kernel/path.h"
 #include "../../kernel/shm.h"
 #include "../../kernel/vm.h"
+#if defined(__aarch64__)
+#include "../../kernel/battery.h"
+#include "../../kernel/bsd_aio.h"
+#include "../../kernel/commpage.h"
+#include "../../kernel/darwin.h"
+#include "../../kernel/hostlink.h"
+#include "../../kernel/identity.h"
+#include "../../kernel/iokit.h"
+#include "../../kernel/ipc.h"
+#include "../../kernel/kevent.h"
+#include "../../kernel/loader.h"
+#include "../../kernel/proc.h"
+#include "../../kernel/signals.h"
+#include "../../kernel/threads.h"
+#include "../../kernel/torch.h"
+#include "../../kernel/trap.h"
+#include "../../kernel/wifi.h"
+#endif
 
 namespace idroid {
 char g_exe_path[1024] = "/usr/bin/gpuexittest";
@@ -57,8 +76,32 @@ void logf(const char*, ...) {}
   va_list ap; va_start(ap, fmt); vfprintf(stderr, fmt, ap); va_end(ap);
   fputc('\n', stderr); abort();
 }
-namespace iosurface { bool pages_for_gpu(uint32_t, uint64_t, uint64_t, uint64_t*, uint64_t*) { return false; } }
-namespace path { const char* root() { return ""; } }
+namespace iosurface {
+bool pages_for_gpu(uint32_t, uint64_t, uint64_t, uint64_t*, uint64_t*) { return false; }
+#if defined(__aarch64__)
+void before_fork() {}
+void after_fork(bool) {}
+void reset_after_fork() {}
+void finish_fork_cleanup() {}
+void reset() {}
+#endif
+}  // namespace iosurface
+namespace path {
+const char* root() { return ""; }
+size_t root_len() { return 0; }
+#if defined(__aarch64__)
+const char* cwd() { return "/"; }
+const char* process_cwd() { return "/"; }
+int chdir(const char*, bool) { return 0; }
+void fork_child() {}
+int resolve(const char* guest, bool, char* host_out, char* guest_out, const char*, bool) {
+  if (!guest || !*guest) return darwin::ENOENT_;
+  if (host_out) snprintf(host_out, kMax, "%s", guest);
+  if (guest_out) snprintf(guest_out, kMax, "%s", guest);
+  return 0;
+}
+#endif
+}  // namespace path
 namespace vm {
 uint64_t allocate(uint64_t len, uint64_t, uint64_t) {
   void* p = mmap(nullptr, len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
@@ -67,16 +110,16 @@ uint64_t allocate(uint64_t len, uint64_t, uint64_t) {
 void release(uint64_t addr, uint64_t len) {
   if (addr) munmap(reinterpret_cast<void*>(addr), len);
 }
+#if defined(__aarch64__)
+void before_fork() {}
+void after_fork() {}
+#endif
 }  // namespace vm
 namespace shm {
-alignas(16) static uint8_t g_arena[65536];
-static std::atomic<size_t> g_arena_off{0};
 void* alloc(size_t size) {
-  const size_t n = (size + 15u) & ~size_t{15};
-  const size_t at = g_arena_off.fetch_add(n, std::memory_order_relaxed);
-  if (at + n > sizeof g_arena) fatal("gpuexittest: shm arena exhausted");
-  memset(g_arena + at, 0, n);
-  return g_arena + at;
+  void* p = calloc(1, size ? size : 16);
+  if (!p) fatal("gpuexittest: shm alloc failed");
+  return p;
 }
 void Lock::lock() {
   for (uint32_t exp = 0; !s_.compare_exchange_weak(exp, 1, std::memory_order_acquire, std::memory_order_relaxed); exp = 0)
@@ -85,8 +128,180 @@ void Lock::lock() {
 void Lock::unlock() { s_.store(0, std::memory_order_release); }
 void wake_all(std::atomic<uint32_t>*) {}
 bool wait(std::atomic<uint32_t>*, uint32_t, int64_t, bool*) { return false; }
+#if defined(__aarch64__)
+void reset_after_fork() {}
+void quiesce_others() {}
+#endif
 }  // namespace shm
+#if defined(__aarch64__)
+char g_log_only[256] = {};
+void log_program(const char*) {}
+void probes_before_fork() {}
+void probes_after_fork() {}
+void probes_enable(bool) {}
+bool guest_sigchld_autoreap() { return false; }
+void guest_signals_on_fork(ThreadHost*) {}
+void guest_signals_reset_default(uint32_t) {}
+void guest_signals_set_mask(ThreadHost*, uint32_t) {}
+void guest_signals_on_exec(ThreadHost*) {}
+ThreadHost* current_thread() { return nullptr; }
+ThreadHost* thread_prepare() { return nullptr; }
+namespace commpage {
+uint64_t absolute_time() { return 0; }
+void install() {}
+}  // namespace commpage
+namespace identity {
+bool mac() { return false; }
+bool phone() { return false; }
+bool watch() { return false; }
+}  // namespace identity
+namespace battery {
+void before_fork() {}
+void after_fork(bool) {}
+}  // namespace battery
+namespace hostlink {
+void battery_before_fork() {}
+void battery_after_fork(bool) {}
+void volume_before_fork() {}
+void volume_after_fork(bool) {}
+void torch_before_fork() {}
+void torch_after_fork(bool) {}
+void wifi_before_fork() {}
+void wifi_after_fork(bool) {}
+}  // namespace hostlink
+namespace torch {
+void before_fork() {}
+void after_fork(bool) {}
+void on_process_exit() {}
+void release_process(int32_t) {}
+}  // namespace torch
+namespace wifi {
+void before_fork() {}
+void after_fork(bool) {}
+}  // namespace wifi
+namespace fileport {
+void before_fork() {}
+void after_fork(bool) {}
+bool is_endpoint(int) { return false; }
+}  // namespace fileport
+namespace iokit {
+void reset_after_fork() {}
+}  // namespace iokit
+namespace bsd_aio {
+void reset() {}
+}  // namespace bsd_aio
+namespace kevent {
+void watch_processes() {}
+void reset_after_fork() {}
+void fd_gone(int) {}
+void fd_duplicated(int, int) {}
+}  // namespace kevent
+namespace threads {
+void reset_after_fork() {}
+void kill_others() {}
+}  // namespace threads
+namespace loader {
+const char* shared_cache_dir() { return ""; }
+void reset_and_map_shared_cache(const char*) {}
+int map_executable(const char*, Image*) { return ENOEXEC; }
+uint64_t build_stack(const Image&, const char*, int, const char* const*, const char* const*,
+                     uint64_t*, uint64_t*, uint32_t) {
+  return 0;
+}
+int map_dylinker(const char*, Image*) { return ENOEXEC; }
+}  // namespace loader
+
+static std::atomic<int> g_open_exec_depth{0};
+static std::atomic<int> g_open_exec_begins{0};
+static std::atomic<int> g_open_exec_ends{0};
+static std::atomic<int> g_special_port_set_calls{0};
+static std::atomic<int> g_registered_set_calls{0};
+static std::atomic<int> g_close_guest_slot_calls{0};
+static std::atomic<int> g_guest_crashed_calls{0};
+static std::atomic<int> g_task_destroy_calls{0};
+static std::atomic<bool> g_expect_broken_crash{false};
+
+namespace ipc {
+int current_task() { return 0; }
+void set_task_comm(int, const char*) {}
+int task_create_for_spawn(int32_t, int, bool) { return -1; }
+void become_task(int) {}
+void task_destroy(int, int32_t) { g_task_destroy_calls.fetch_add(1, std::memory_order_relaxed); }
+void set_reclaim_buffer(uint64_t, uint64_t) {}
+int special_port_set(int, int, uint32_t) {
+  g_special_port_set_calls.fetch_add(1, std::memory_order_relaxed);
+  return 0;
+}
+int registered_set(int, int, uint32_t) {
+  g_registered_set_calls.fetch_add(1, std::memory_order_relaxed);
+  return 0;
+}
+mig::Kobj kobject_of(uint32_t port, uint64_t* data) {
+  if (port == 0x703u) {
+    if (data) *data = 777777;
+    return mig::Kobj::kAuditSession;
+  }
+  return mig::Kobj::kNone;
+}
+void kobject_destroy(uint32_t) {}
+int port_deallocate(uint32_t) { return 0; }
+uint32_t kobject_port(mig::Kobj, uint64_t) { return 0; }
+}  // namespace ipc
+
+namespace trap {
+bool entitlement(const char*, const char*, char*, size_t) { return false; }
+bool begin_open_exec() {
+  if (g_open_exec_depth.fetch_add(1, std::memory_order_acq_rel) != 0) {
+    g_open_exec_depth.fetch_sub(1, std::memory_order_acq_rel);
+    return false;
+  }
+  g_open_exec_begins.fetch_add(1, std::memory_order_relaxed);
+  return true;
+}
+void end_open_exec() {
+  g_open_exec_depth.fetch_sub(1, std::memory_order_acq_rel);
+  g_open_exec_ends.fetch_add(1, std::memory_order_relaxed);
+}
+[[noreturn]] void guest_crashed(int sig) {
+  g_guest_crashed_calls.fetch_add(1, std::memory_order_relaxed);
+  if (g_expect_broken_crash.load(std::memory_order_acquire)) {
+    const bool clean_before_crash =
+        sig == SIGKILL &&
+        g_open_exec_depth.load(std::memory_order_acquire) == 0 &&
+        g_special_port_set_calls.load(std::memory_order_acquire) == 0 &&
+        g_registered_set_calls.load(std::memory_order_acquire) == 0 &&
+        g_close_guest_slot_calls.load(std::memory_order_acquire) == 0 &&
+        proc::persona_of_pid(proc::self_pid()) == proc::kNoPersona &&
+        !proc::sandboxed(proc::self_pid());
+    proc::on_exit(proc::linux_signal_to_darwin(sig));
+    const bool exit_ran = g_task_destroy_calls.load(std::memory_order_acquire) == 1;
+    _exit((clean_before_crash && exit_ran) ? 77 : 78);
+  }
+  _exit(128 + sig);
+}
+void open_before_fork() {}
+void open_after_fork(bool) {}
+void reset_fd_slots_after_fork() {}
+void reset_sync_after_fork() {}
+void necp_before_fork() {}
+void necp_after_fork() {}
+void necp_reset(NecpReset) {}
+void necp_duplicated(int, int, bool, bool) {}
+void net_fd_closed(int) {}
+int spawn_open(const char*, int, unsigned) { return -1; }
+int replace_guest_slot(int, int, int) { return -1; }
+int close_guest_slot(int) {
+  g_close_guest_slot_calls.fetch_add(1, std::memory_order_relaxed);
+  return 0;
+}
+}  // namespace trap
+#endif
 }  // namespace idroid
+
+#if defined(__aarch64__)
+extern "C" void idroid_enter_guest_regs(const uint64_t*) __attribute__((noreturn));
+extern "C" void idroid_enter_guest_regs(const uint64_t*) { _exit(99); }
+#endif
 
 using namespace idroid;
 
@@ -97,10 +312,12 @@ constexpr int32_t kIOReturnNotOpen = static_cast<int32_t>(0xE00002CD);
 constexpr int32_t kIOReturnAborted = static_cast<int32_t>(0xE00002EB);
 constexpr uint32_t kRgfxSelOpenContext = 0x100;
 constexpr uint32_t kTestSelMapBlock = 0x101;
+constexpr uint32_t kTestSelMapBlock2 = 0x103;
 constexpr uint64_t kRamSize = 64 * 1024;
 constexpr uint64_t kRegionSize = 16ull << 20;
 constexpr uint64_t kRegionBackingSize = 64 * 1024;
 constexpr uint64_t kTestBlockOffset = 16 * 1024;
+constexpr uint64_t kTestBlock2Offset = 32 * 1024;
 constexpr uint64_t kTestBlockSize = 16 * 1024;
 
 struct DeviceRecord {
@@ -179,6 +396,14 @@ bool map_test_block(uint64_t* window_out, uint64_t* block_out) {
   if (gpu::method(gpu::kBundleClient, kTestSelMapBlock, {}, "", 0, alloc_out, so) != 0) return false;
   *window_out = ctx_out[3];
   *block_out = ctx_out[3] + kTestBlockOffset;
+  return true;
+}
+
+bool map_second_test_block(uint64_t window, uint64_t* block2_out) {
+  std::vector<uint64_t> alloc_out(1, 0);
+  std::vector<uint8_t> so;
+  if (gpu::method(gpu::kBundleClient, kTestSelMapBlock2, {}, "", 0, alloc_out, so) != 0) return false;
+  *block2_out = window + kTestBlock2Offset;
   return true;
 }
 
@@ -349,6 +574,9 @@ struct FakeGpuHost {
           if (rq.selector == kTestSelMapBlock) {
             rp.map_offset = kTestBlockOffset;
             rp.map_size = kTestBlockSize;
+          } else if (rq.selector == kTestSelMapBlock2) {
+            rp.map_offset = kTestBlock2Offset;
+            rp.map_size = kTestBlockSize;
           }
           break;
         case gpulink::kSurfaceRam:
@@ -412,7 +640,7 @@ int run_in_child(void (*fn)(SharedState*), SharedState* st) {
   gpu::after_fork(pid == 0);
   if (pid < 0) return -1;
   if (pid == 0) {
-    bound_child(parent_pid, 20);
+    bound_child(parent_pid, 25);
     gpu::reset_after_fork();
     failures = 0;
     fn(st);
@@ -471,7 +699,10 @@ void test_revoke_blocks_on_exit(SharedState* st) {
 
 void test_revoke_blocks_on_exec(SharedState* st) {
   verify_block_revoked(st, 0x6b,
-                       +[] { check(gpu::begin_setexec(), "begin_setexec returns true on valid revocation"); },
+                       +[] {
+                         check(gpu::begin_setexec() == gpu::SetexecPrep::kOk,
+                               "begin_setexec returns kOk on valid revocation");
+                       },
                        "begin_setexec revokes MAP_SHARED block to PROT_NONE before disconnect");
   gpu::reset();
   verify_block_revoked(st, 0x7c, &gpu::reset,
@@ -513,10 +744,11 @@ void test_setexec_retains_returning_and_attach(SharedState* st) {
   check(wait_until([&] { return st->pause_hit2.load(std::memory_order_acquire) >= 1; }),
         "worker2 reaches paused kAttach on second socket");
 
-  std::atomic<bool> setexec_started{false}, setexec_done{false}, setexec_ok{false};
+  std::atomic<bool> setexec_started{false}, setexec_done{false};
+  std::atomic<gpu::SetexecPrep> setexec_prep{gpu::SetexecPrep::kFailedBroken};
   std::thread execer([&] {
     setexec_started.store(true, std::memory_order_release);
-    setexec_ok.store(gpu::begin_setexec(), std::memory_order_release);
+    setexec_prep.store(gpu::begin_setexec(), std::memory_order_release);
     setexec_done.store(true, std::memory_order_release);
   });
   check(wait_until([&] { return setexec_started.load(std::memory_order_acquire); }),
@@ -551,7 +783,7 @@ void test_setexec_retains_returning_and_attach(SharedState* st) {
   borrower.join();
   execer.join();
   char perms_after[5] = {};
-  check(setexec_ok.load(std::memory_order_acquire) &&
+  check(setexec_prep.load(std::memory_order_acquire) == gpu::SetexecPrep::kOk &&
             wait_until([&] { return st->active_clients.load(std::memory_order_acquire) == 0; }) &&
             mapping_perms(block, perms_after) && strcmp(perms_after, "---p") == 0,
         "begin_setexec revokes block and closes pooled returning/kAttach sockets once borrower exits");
@@ -599,9 +831,10 @@ void test_setexec_drains_busy_fds(SharedState* st) {
   check(wait_until([&] { return g_sig_entered.load(std::memory_order_acquire) == 1; }),
         "worker pauses in SIGUSR1 before give_connection closes busy fd");
 
-  std::atomic<bool> setexec_done{false}, setexec_ok{false};
+  std::atomic<bool> setexec_done{false};
+  std::atomic<gpu::SetexecPrep> setexec_prep{gpu::SetexecPrep::kFailedBroken};
   std::thread execer([&] {
-    setexec_ok.store(gpu::begin_setexec(), std::memory_order_release);
+    setexec_prep.store(gpu::begin_setexec(), std::memory_order_release);
     setexec_done.store(true, std::memory_order_release);
   });
   check(wait_until([&] { return st->active_clients.load(std::memory_order_acquire) == 0; }),
@@ -614,7 +847,7 @@ void test_setexec_drains_busy_fds(SharedState* st) {
   st->pause_op.store(0, std::memory_order_release);
   g_sig_release.store(1, std::memory_order_release);
   execer.join();
-  check(setexec_ok.load(std::memory_order_acquire) &&
+  check(setexec_prep.load(std::memory_order_acquire) == gpu::SetexecPrep::kOk &&
             fcntl(busy_fd, F_GETFD) == -1 && errno == EBADF,
         "busy socket fd is already closed when begin_setexec returns");
 
@@ -640,8 +873,11 @@ void test_setexec_drains_busy_fds(SharedState* st) {
 }
 
 void test_setexec_cleanup_and_gone_ports(SharedState* st) {
-  check(gpu::begin_setexec(), "cleanup child enters SETEXEC");
+  st->unname_count.store(0, std::memory_order_release);
+  for (int i = 0; i < 16; ++i) st->unname_log[i].store(0, std::memory_order_release);
+  check(gpu::begin_setexec() == gpu::SetexecPrep::kOk, "cleanup child enters SETEXEC");
   const int ram_before = st->surface_ram_count.load(std::memory_order_acquire);
+  const int gone_before = st->surface_gone_count.load(std::memory_order_acquire);
 
   // Normal borrow fails immediately during SETEXEC; final cleanup (wait_for_exec=true) waits.
   auto immediate = gpu::acquire_surface_ram();
@@ -657,24 +893,36 @@ void test_setexec_cleanup_and_gone_ports(SharedState* st) {
     cleanup_ok.store(ok, std::memory_order_release);
     cleanup_done.store(true, std::memory_order_release);
   });
+  std::atomic<bool> gone_done{false}, gone_ok{false};
+  std::thread gone_worker([&] {
+    gone_ok.store(gpu::surface_gone(42), std::memory_order_release);
+    gone_done.store(true, std::memory_order_release);
+  });
+  // Non-waiting clientless calls must fail fast during SETEXEC and keep gone ports queued.
+  gpu::event_port_gone(88);
+  const uint64_t ev_during = gpu::event_port_open();
   usleep(30000);
   check(!cleanup_done.load(std::memory_order_acquire) &&
+            !gone_done.load(std::memory_order_acquire) &&
+            ev_during == 0 &&
+            st->unname_count.load(std::memory_order_acquire) == 0 &&
+            st->surface_gone_count.load(std::memory_order_acquire) == gone_before &&
             st->surface_ram_count.load(std::memory_order_acquire) == ram_before,
-        "wait_for_exec acquire_surface_ram waits without repopulating g_ram_fd during SETEXEC");
+        "surface_gone and final SurfaceRam cleanup wait during SETEXEC while event_port_open stays blocked");
 
-  // surface_gone() must continue working during SETEXEC without stranding GPU surface slots.
-  const int gone_before = st->surface_gone_count.load(std::memory_order_acquire);
-  check(gpu::surface_gone(42) &&
-            st->surface_gone_count.load(std::memory_order_acquire) == gone_before + 1 &&
-            st->surface_ram_count.load(std::memory_order_acquire) == ram_before,
-        "gpu::surface_gone succeeds during SETEXEC without repopulating surface RAM");
-
-  // gpu::reset() clears the SETEXEC block and wakes waiting final cleanup.
+  // gpu::reset() clears the SETEXEC block and wakes waiting final cleanup and surface_gone.
   gpu::reset();
   cleaner.join();
+  gone_worker.join();
   check(cleanup_done.load(std::memory_order_acquire) && cleanup_ok.load(std::memory_order_acquire) &&
-            st->surface_ram_count.load(std::memory_order_acquire) == ram_before + 1,
-        "wait_for_exec acquire_surface_ram completes cleanly after gpu::reset()");
+            gone_done.load(std::memory_order_acquire) && gone_ok.load(std::memory_order_acquire) &&
+            st->surface_ram_count.load(std::memory_order_acquire) == ram_before + 1 &&
+            st->surface_gone_count.load(std::memory_order_acquire) == gone_before + 1,
+        "wait_for_exec acquire_surface_ram and surface_gone complete cleanly after gpu::reset()");
+  check(gpu::event_port_open() != 0 &&
+            st->unname_count.load(std::memory_order_acquire) == 1 &&
+            st->unname_log[0].load(std::memory_order_acquire) == 88,
+        "gone ports queued during SETEXEC drain once gpu::reset() clears the block");
 
   // tell_gone_ports() must restore unsent names when the host link breaks mid-batch.
   st->unname_count.store(0, std::memory_order_release);
@@ -697,6 +945,124 @@ void test_setexec_cleanup_and_gone_ports(SharedState* st) {
   gpu::reset();
 }
 
+void test_setexec_plain_socket_drain_and_block(SharedState* st) {
+  struct rlimit rl{};
+  if (getrlimit(RLIMIT_NOFILE, &rl) == 0) {
+    rl.rlim_cur = (rl.rlim_max != RLIM_INFINITY && rl.rlim_max < 1024) ? rl.rlim_max : 1024;
+    setrlimit(RLIMIT_NOFILE, &rl);
+  }
+  check(gpu::open(gpu::kBundleClient) == 0 && call_method() == 0 &&
+            st->active_clients.load(std::memory_order_acquire) == 1,
+        "plain-drain child opens host client");
+
+  bool had_before_gone[1024] = {};
+  for (int fd = 0; fd < 1024; ++fd) had_before_gone[fd] = fcntl(fd, F_GETFD) >= 0;
+
+  st->pause_hit = 0; st->pause_release = 0;
+  st->pause_op.store(gpulink::kSurfaceGone, std::memory_order_release);
+  std::atomic<bool> inflight_ok{false}, inflight_done{false};
+  std::thread inflight_gone([&] {
+    inflight_ok.store(gpu::surface_gone(77), std::memory_order_release);
+    inflight_done.store(true, std::memory_order_release);
+  });
+  check(wait_until([&] { return st->pause_hit.load(std::memory_order_acquire) >= 1; }),
+        "in-flight surface_gone reaches paused fake gpu-host");
+
+  int plain_fd = -1;
+  for (int fd = 0; fd < 1024; ++fd) {
+    if (had_before_gone[fd]) continue;
+    struct stat fst{};
+    if (fstat(fd, &fst) == 0 && S_ISSOCK(fst.st_mode)) { plain_fd = fd; break; }
+  }
+  check(plain_fd >= 0 && plain_fd < 1024, "in-flight surface_gone uses low fd when RLIMIT_NOFILE <= 2000");
+  if (plain_fd < 0) {
+    st->pause_release.store(1, std::memory_order_release);
+    st->pause_op.store(0, std::memory_order_release);
+    inflight_gone.join();
+    return;
+  }
+
+  std::atomic<bool> setexec_done{false};
+  std::atomic<gpu::SetexecPrep> setexec_prep{gpu::SetexecPrep::kFailedBroken};
+  std::thread execer([&] {
+    setexec_prep.store(gpu::begin_setexec(), std::memory_order_release);
+    setexec_done.store(true, std::memory_order_release);
+  });
+  // Client disconnect runs before plain-socket drain so gpu-host drops this process's
+  // blocks without making kSurfaceGone wait for its 3 s timeout.
+  check(wait_until([&] { return st->active_clients.load(std::memory_order_acquire) == 0; }),
+        "begin_setexec disconnects host client while in-flight surface_gone is still pending");
+  usleep(30000);
+  check(!setexec_done.load(std::memory_order_acquire) &&
+            !inflight_done.load(std::memory_order_acquire) &&
+            fcntl(plain_fd, F_GETFD) >= 0,
+        "begin_setexec waits for in-flight low clientless socket without shutting it down");
+
+  st->pause_release.store(1, std::memory_order_release);
+  st->pause_op.store(0, std::memory_order_release);
+  inflight_gone.join();
+  execer.join();
+  check(inflight_ok.load(std::memory_order_acquire) &&
+            setexec_prep.load(std::memory_order_acquire) == gpu::SetexecPrep::kOk &&
+            fcntl(plain_fd, F_GETFD) == -1 && errno == EBADF,
+        "in-flight surface_gone succeeds and closes its low fd before begin_setexec returns");
+
+  // Simulate a SETEXEC file action installing a guest pipe at plain_fd.
+  int pipefd[2] = {-1, -1};
+  const char msg[] = "plain";
+  const bool pipe_ok = pipe(pipefd) == 0;
+  int rfd = pipefd[0], wfd = pipefd[1];
+  if (pipe_ok && wfd == plain_fd) { wfd = dup(wfd); close(pipefd[1]); }
+  if (pipe_ok && rfd != plain_fd && dup2(rfd, plain_fd) == plain_fd) { close(rfd); rfd = plain_fd; }
+  const bool wrote = pipe_ok && rfd == plain_fd && wfd >= 0 &&
+                     write(wfd, msg, sizeof msg) == static_cast<ssize_t>(sizeof msg);
+  if (wfd >= 0) close(wfd);
+
+  bool had_during[1024] = {};
+  for (int fd = 0; fd < 1024; ++fd) had_during[fd] = fcntl(fd, F_GETFD) >= 0;
+
+  const int gone_before = st->surface_gone_count.load(std::memory_order_acquire);
+  std::atomic<bool> blocked_done{false}, blocked_ok{false};
+  std::thread blocked_gone([&] {
+    blocked_ok.store(gpu::surface_gone(78), std::memory_order_release);
+    blocked_done.store(true, std::memory_order_release);
+  });
+  gpu::surface_lock(1, true);
+  (void)gpu::event_port_open();
+  usleep(40000);
+
+  bool allocated_low_fd = false;
+  for (int fd = 0; fd < 1024; ++fd) {
+    if (!had_during[fd] && fcntl(fd, F_GETFD) >= 0) { allocated_low_fd = true; break; }
+  }
+  check(wrote && !allocated_low_fd && !blocked_done.load(std::memory_order_acquire) &&
+            st->surface_gone_count.load(std::memory_order_acquire) == gone_before &&
+            fcntl(plain_fd, F_GETFD) >= 0,
+        "no low clientless socket fd is allocated during blocked SETEXEC interval");
+
+  gpu::reset();
+  blocked_gone.join();
+  char buf[sizeof msg] = {};
+  check(blocked_ok.load(std::memory_order_acquire) &&
+            st->surface_gone_count.load(std::memory_order_acquire) == gone_before + 1 &&
+            fcntl(plain_fd, F_GETFD) >= 0 &&
+            read(plain_fd, buf, sizeof buf) == static_cast<ssize_t>(sizeof msg) &&
+            memcmp(buf, msg, sizeof msg) == 0,
+        "blocked surface_gone completes after gpu::reset() while replaced guest fd stays intact");
+  if (rfd >= 0) close(rfd);
+  gpu::reset();
+}
+
+uint64_t current_vm_bytes() {
+  FILE* f = fopen("/proc/self/statm", "re");
+  if (!f) return 0;
+  unsigned long pages = 0;
+  const bool ok = fscanf(f, "%lu", &pages) == 1;
+  fclose(f);
+  const long pg = sysconf(_SC_PAGESIZE);
+  return (ok && pg > 0) ? static_cast<uint64_t>(pages) * static_cast<uint64_t>(pg) : 0;
+}
+
 bool rlimit_as_fails_map_fixed() {
   void* p = mmap(nullptr, 16384, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
   if (p == MAP_FAILED) return false;
@@ -716,90 +1082,154 @@ bool rlimit_as_fails_map_fixed() {
   return fails;
 }
 
-void test_setexec_revoke_failure(SharedState* st) {
+void test_setexec_revoke_failure_intact_and_broken(SharedState* st) {
   if (!rlimit_as_fails_map_fixed()) {
-    // Emulators such as qemu-user ignore RLIMIT_AS; verify begin_setexec() failure and
-    // rollback via an unclosed busy worker timing out the SETEXEC drain instead.
-    check(gpu::open(gpu::kBundleClient) == 0 && call_method() == 0 &&
-              st->active_clients.load(std::memory_order_acquire) == 1,
-          "drain-timeout child opens host client");
-    struct sigaction sa{}, old_sa{};
-    sa.sa_handler = sigusr1_pause;
-    sigemptyset(&sa.sa_mask);
-    sa.sa_flags = 0;
-    check(sigaction(SIGUSR1, &sa, &old_sa) == 0, "drain-timeout child installs SIGUSR1 handler");
-    g_sig_entered.store(0, std::memory_order_release);
-    g_sig_release.store(0, std::memory_order_release);
-    st->pause_hit = 0; st->pause_release = 0;
-    st->pause_op.store(gpulink::kMethod, std::memory_order_release);
-    std::atomic<int32_t> worker_ret{0};
-    std::thread worker([&] { worker_ret.store(call_method(), std::memory_order_release); });
-    check(wait_until([&] { return st->pause_hit.load(std::memory_order_acquire) >= 1; }),
-          "drain-timeout worker pauses in-flight at fake gpu-host");
-    pthread_kill(worker.native_handle(), SIGUSR1);
-    check(wait_until([&] { return g_sig_entered.load(std::memory_order_acquire) == 1; }),
-          "drain-timeout worker enters SIGUSR1 pause");
+    printf("ok   skipping RLIMIT_AS revocation failure subtests (host ignores RLIMIT_AS)\n");
+    return;
+  }
 
-    const bool failed_ok = gpu::begin_setexec();
+  // 1. Single-block failure on the first block mutates nothing -> kFailedIntact.
+  {
+    int pfd[2] = {-1, -1};
+    check(pipe(pfd) == 0, "intact revoke child creates pipe");
+    uint64_t window = 0, block = 0;
+    check(map_test_block(&window, &block) && st->active_clients.load(std::memory_order_acquire) == 1,
+          "intact revoke child maps block on active host client");
+    const uint8_t m1 = 0x33;
+    uint8_t got = 0;
+    check(write(pfd[1], &m1, 1) == 1 && read(pfd[0], reinterpret_cast<void*>(block), 1) == 1,
+          "intact revoke child writes initial marker");
+    {
+      auto ram = gpu::acquire_surface_ram();
+      check(static_cast<bool>(ram), "intact revoke child caches surface RAM before failure");
+    }
+
+    // Unmap the tail of the block and clamp RLIMIT_AS so both per-block and whole-window
+    // PROT_NONE MAP_FIXED replacements fail with ENOMEM on VMA expansion.
+    check(munmap(reinterpret_cast<void*>(block + 4096), kTestBlockSize - 4096) == 0,
+          "intact revoke child creates hole inside mapped block");
+    struct rlimit saved_as{};
+    check(getrlimit(RLIMIT_AS, &saved_as) == 0, "intact revoke child reads RLIMIT_AS");
+    struct rlimit tight_as = saved_as;
+    tight_as.rlim_cur = 1;
+    check(setrlimit(RLIMIT_AS, &tight_as) == 0, "intact revoke child clamps RLIMIT_AS");
+
+    const gpu::SetexecPrep prep = gpu::begin_setexec();
+    check(setrlimit(RLIMIT_AS, &saved_as) == 0, "intact revoke child restores RLIMIT_AS");
+
+    char perms_still[5] = {};
     bool ram_recovered = false;
     {
       auto ram = gpu::acquire_surface_ram();
       ram_recovered = static_cast<bool>(ram) && ram.size == kRamSize;
     }
-    check(!failed_ok && ram_recovered && gpu::open(gpu::kBundleClient) == 0,
-          "begin_setexec returns false and rolls back block when busy drain times out");
+    const uint8_t m2 = 0x44;
+    const bool rw_intact =
+        write(pfd[1], reinterpret_cast<const void*>(block), 1) == 1 &&
+        read(pfd[0], &got, 1) == 1 && got == m1 &&
+        write(pfd[1], &m2, 1) == 1 &&
+        read(pfd[0], reinterpret_cast<void*>(block), 1) == 1 &&
+        write(pfd[1], reinterpret_cast<const void*>(block), 1) == 1 &&
+        read(pfd[0], &got, 1) == 1 && got == m2;
+    check(prep == gpu::SetexecPrep::kFailedIntact &&
+              st->active_clients.load(std::memory_order_acquire) == 1 &&
+              mapping_perms(block, perms_still) && strcmp(perms_still, "rw-s") == 0 &&
+              rw_intact && ram_recovered && gpu::surface_gone(44) && call_method() == 0,
+          "first-block revocation failure returns kFailedIntact with mapping and client intact");
 
-    st->pause_release.store(1, std::memory_order_release);
-    st->pause_op.store(0, std::memory_order_release);
-    g_sig_release.store(1, std::memory_order_release);
-    worker.join();
-    sigaction(SIGUSR1, &old_sa, nullptr);
-    check(worker_ret.load() == kIOReturnAborted && gpu::begin_setexec(),
-          "begin_setexec succeeds once stalled worker closes its busy socket");
+    // Once RLIMIT_AS is restored, a retry of begin_setexec succeeds and revokes cleanly.
+    char perms_after[5] = {};
+    check(gpu::begin_setexec() == gpu::SetexecPrep::kOk &&
+              wait_until([&] { return st->active_clients.load(std::memory_order_acquire) == 0; }) &&
+              mapping_perms(block, perms_after) && strcmp(perms_after, "---p") == 0,
+          "subsequent begin_setexec succeeds after kFailedIntact rollback");
+    close(pfd[0]); close(pfd[1]);
+    munmap(reinterpret_cast<void*>(window), kRegionSize);
     gpu::reset();
-    return;
   }
 
+  // 2. Multi-block partial revocation (block 0 revoked to PROT_NONE, block 1 fails) -> kFailedBroken.
+  {
+    uint64_t window = 0, block0 = 0, block1 = 0;
+    check(map_test_block(&window, &block0) && map_second_test_block(window, &block1) &&
+              st->active_clients.load(std::memory_order_acquire) == 1,
+          "partial revoke child maps two blocks on active host client");
+    char p0[5] = {}, p1[5] = {};
+    check(mapping_perms(block0, p0) && strcmp(p0, "rw-s") == 0 &&
+              mapping_perms(block1, p1) && strcmp(p1, "rw-s") == 0,
+          "both blocks start rw-s");
+
+    // Leave block0 whole so its PROT_NONE replacement succeeds with zero VMA expansion at
+    // RLIMIT_AS == current VmSize, while block1 (with a 12 KiB hole) and the whole-window
+    // fallback both require VMA expansion and fail with ENOMEM.
+    check(munmap(reinterpret_cast<void*>(block1 + 4096), kTestBlockSize - 4096) == 0,
+          "partial revoke child creates hole inside second block only");
+    struct rlimit saved_as{};
+    const uint64_t vm_now = current_vm_bytes();
+    check(vm_now > 0 && getrlimit(RLIMIT_AS, &saved_as) == 0,
+          "partial revoke child reads current VmSize and RLIMIT_AS");
+    struct rlimit tight_as = saved_as;
+    tight_as.rlim_cur = static_cast<rlim_t>(vm_now);
+    if (saved_as.rlim_max != RLIM_INFINITY && tight_as.rlim_cur > saved_as.rlim_max)
+      tight_as.rlim_cur = saved_as.rlim_max;
+    check(setrlimit(RLIMIT_AS, &tight_as) == 0, "partial revoke child clamps RLIMIT_AS to VmSize");
+
+    const gpu::SetexecPrep prep = gpu::begin_setexec();
+    check(setrlimit(RLIMIT_AS, &saved_as) == 0, "partial revoke child restores RLIMIT_AS");
+
+    char p0_after[5] = {}, p1_after[5] = {};
+    auto ram_after = gpu::acquire_surface_ram();
+    check(prep == gpu::SetexecPrep::kFailedBroken &&
+              mapping_perms(block0, p0_after) && strcmp(p0_after, "---p") == 0 &&
+              mapping_perms(block1, p1_after) && strcmp(p1_after, "rw-s") == 0 &&
+              st->active_clients.load(std::memory_order_acquire) == 1 &&
+              !ram_after && gpu::open(gpu::kBundleClient) == kIOReturnNotOpen,
+          "multi-block partial revocation returns kFailedBroken without rolling back");
+
+    gpu::reset_on_exit();
+    munmap(reinterpret_cast<void*>(window), kRegionSize);
+  }
+}
+
+void test_setexec_busy_drain_timeout_broken(SharedState* st) {
   uint64_t window = 0, block = 0;
   check(map_test_block(&window, &block) && st->active_clients.load(std::memory_order_acquire) == 1,
-        "revoke-failure child maps block on active host client");
-  {
-    auto ram = gpu::acquire_surface_ram();
-    check(static_cast<bool>(ram), "revoke-failure child caches surface RAM before failure");
-  }
+        "drain-timeout child maps block on active host client");
+  struct sigaction sa{}, old_sa{};
+  sa.sa_handler = sigusr1_pause;
+  sigemptyset(&sa.sa_mask);
+  sa.sa_flags = 0;
+  check(sigaction(SIGUSR1, &sa, &old_sa) == 0, "drain-timeout child installs SIGUSR1 handler");
+  g_sig_entered.store(0, std::memory_order_release);
+  g_sig_release.store(0, std::memory_order_release);
+  st->pause_hit = 0; st->pause_release = 0;
+  st->pause_op.store(gpulink::kMethod, std::memory_order_release);
+  std::atomic<int32_t> worker_ret{0};
+  std::thread worker([&] { worker_ret.store(call_method(), std::memory_order_release); });
+  check(wait_until([&] { return st->pause_hit.load(std::memory_order_acquire) >= 1; }),
+        "drain-timeout worker pauses in-flight at fake gpu-host");
+  pthread_kill(worker.native_handle(), SIGUSR1);
+  check(wait_until([&] { return g_sig_entered.load(std::memory_order_acquire) == 1; }),
+        "drain-timeout worker enters SIGUSR1 pause");
 
-  // Unmap the tail of the block and clamp RLIMIT_AS so both per-block and whole-window
-  // PROT_NONE MAP_FIXED replacements fail with ENOMEM on VMA expansion.
-  check(munmap(reinterpret_cast<void*>(block + 4096), kTestBlockSize - 4096) == 0,
-        "revoke-failure child creates hole inside mapped block");
-  struct rlimit saved_as{};
-  check(getrlimit(RLIMIT_AS, &saved_as) == 0, "revoke-failure child reads RLIMIT_AS");
-  struct rlimit tight_as = saved_as;
-  tight_as.rlim_cur = 1;
-  check(setrlimit(RLIMIT_AS, &tight_as) == 0, "revoke-failure child clamps RLIMIT_AS");
-
-  const bool failed_ok = gpu::begin_setexec();
-  check(setrlimit(RLIMIT_AS, &saved_as) == 0, "revoke-failure child restores RLIMIT_AS");
-
-  char perms_still[5] = {};
-  bool ram_recovered = false;
-  {
-    auto ram = gpu::acquire_surface_ram();
-    ram_recovered = static_cast<bool>(ram) && ram.size == kRamSize;
-  }
-  check(!failed_ok && st->active_clients.load(std::memory_order_acquire) == 1 &&
-            mapping_perms(block, perms_still) && strcmp(perms_still, "rw-s") == 0 &&
-            ram_recovered && call_method() == 0,
-        "begin_setexec returns false, keeps client open, and rolls back block on revocation failure");
-
-  // Once RLIMIT_AS is restored, a retry of begin_setexec succeeds and revokes cleanly.
+  const gpu::SetexecPrep prep = gpu::begin_setexec();
   char perms_after[5] = {};
-  check(gpu::begin_setexec() &&
-            wait_until([&] { return st->active_clients.load(std::memory_order_acquire) == 0; }) &&
-            mapping_perms(block, perms_after) && strcmp(perms_after, "---p") == 0,
-        "subsequent begin_setexec succeeds after revocation failure rollback");
+  auto ram_after = gpu::acquire_surface_ram();
+  check(prep == gpu::SetexecPrep::kFailedBroken &&
+            st->active_clients.load(std::memory_order_acquire) == 0 &&
+            mapping_perms(block, perms_after) && strcmp(perms_after, "---p") == 0 &&
+            !ram_after && gpu::open(gpu::kBundleClient) == kIOReturnNotOpen,
+        "post-teardown busy-drain timeout returns kFailedBroken without rolling back");
+
+  st->pause_release.store(1, std::memory_order_release);
+  st->pause_op.store(0, std::memory_order_release);
+  g_sig_release.store(1, std::memory_order_release);
+  worker.join();
+  sigaction(SIGUSR1, &old_sa, nullptr);
+  gpu::reset_on_exit();
   munmap(reinterpret_cast<void*>(window), kRegionSize);
-  gpu::reset();
+  check(worker_ret.load() == kIOReturnAborted,
+        "stalled worker observes kIOReturnAborted once released after kFailedBroken");
 }
 
 void test_setexec_low_nofile(SharedState* st) {
@@ -821,7 +1251,7 @@ void test_setexec_low_nofile(SharedState* st) {
         "setexec opens host GPU client");
 
   // POSIX_SPAWN_SETEXEC runs gpu::begin_setexec() before file actions / CLOEXEC_DEFAULT.
-  check(gpu::begin_setexec(), "SETEXEC pre-file-action begin_setexec() returns true");
+  check(gpu::begin_setexec() == gpu::SetexecPrep::kOk, "SETEXEC pre-file-action begin_setexec() returns kOk");
   check(wait_until([&] { return st->active_clients.load() == 0; }) &&
             fcntl(ram1, F_GETFD) == -1 && errno == EBADF,
         "SETEXEC pre-file-action begin_setexec() disconnects client and closes low g_ram_fd");
@@ -882,10 +1312,11 @@ void test_setexec_surface_ram_pin(SharedState* st) {
             borrowed_fd.load(std::memory_order_acquire) >= 0,
         "borrower holds active SurfaceRam pin");
 
-  std::atomic<bool> setexec_started{false}, setexec_done{false}, setexec_ok{false};
+  std::atomic<bool> setexec_started{false}, setexec_done{false};
+  std::atomic<gpu::SetexecPrep> setexec_prep{gpu::SetexecPrep::kFailedBroken};
   std::thread execer([&] {
     setexec_started.store(true, std::memory_order_release);
-    setexec_ok.store(gpu::begin_setexec(), std::memory_order_release);
+    setexec_prep.store(gpu::begin_setexec(), std::memory_order_release);
     setexec_done.store(true, std::memory_order_release);
   });
   check(wait_until([&] { return setexec_started.load(std::memory_order_acquire); }),
@@ -899,7 +1330,8 @@ void test_setexec_surface_ram_pin(SharedState* st) {
   borrower.join();
   execer.join();
   check(borrower_ok.load(std::memory_order_acquire) && setexec_done.load(std::memory_order_acquire) &&
-            setexec_ok.load(std::memory_order_acquire) && fcntl(fd_held, F_GETFD) == -1 && errno == EBADF,
+            setexec_prep.load(std::memory_order_acquire) == gpu::SetexecPrep::kOk &&
+            fcntl(fd_held, F_GETFD) == -1 && errno == EBADF,
         "begin_setexec closes g_ram_fd once SurfaceRam borrower releases");
 
   const int ram_calls_before = st->surface_ram_count.load(std::memory_order_acquire);
@@ -965,10 +1397,256 @@ void test_reset_on_exit_contended(SharedState* st) {
         "contended reset_on_exit avoids deadlock and stalled kOpen drops client");
 }
 
+#if defined(__aarch64__)
+struct SpawnFixture {
+  char exe_path[256] = {};
+  uint8_t attr[32] = {};
+  uint8_t fa[8 + 1040] = {};
+  uint8_t pa[8 + 3 * 24] = {};
+  uint8_t mx[8 + 144] = {};
+  uint32_t persona[4] = {42u, 0x30000u, 501u, 501u};
+  uint64_t desc[12] = {};
+  const char* argv[2] = {};
+  const char* envp[2] = {};
+
+  bool init() {
+    const char* dir = getenv("TMPDIR");
+    if (!dir || !*dir) dir = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
+    snprintf(exe_path, sizeof exe_path, "%s/gpuexittest-bin-XXXXXX", dir);
+    int fd = mkstemp(exe_path);
+    if (fd < 0) return false;
+    close(fd);
+    if (chmod(exe_path, 0755) != 0) {
+      unlink(exe_path);
+      exe_path[0] = '\0';
+      return false;
+    }
+    // POSIX_SPAWN_SETEXEC (0x40) | POSIX_SPAWN_SETPGROUP (0x02) with pgroup 0 on a session
+    // leader: calling proc::setpgid before gpu::begin_setexec() would kill the process.
+    const int16_t flags = static_cast<int16_t>(0x40 | 0x02);
+    const int32_t pgroup = 0;
+    memcpy(attr + 0, &flags, sizeof flags);
+    memcpy(attr + 12, &pgroup, sizeof pgroup);
+
+    // File action: CLOSE fd 5.
+    const int32_t fa_count = 1, fa_type = 1, fa_fd = 5;
+    memcpy(fa + 4, &fa_count, 4);
+    memcpy(fa + 8 + 0, &fa_type, 4);
+    memcpy(fa + 8 + 4, &fa_fd, 4);
+
+    // Port actions: PSPA_SPECIAL (0), PSPA_AU_SESSION (2), PSPA_REGISTERED_PORTS (4).
+    const int32_t pa_count = 3;
+    memcpy(pa + 4, &pa_count, 4);
+    auto set_pa = [&](int idx, int32_t type, uint32_t port, int32_t which) {
+      uint8_t* p = pa + 8 + idx * 24;
+      memcpy(p + 0, &type, 4);
+      memcpy(p + 8, &port, 4);
+      memcpy(p + 20, &which, 4);
+    };
+    set_pa(0, 0, 0x503u, 4);
+    set_pa(1, 2, 0x703u, 0);
+    set_pa(2, 4, 0x603u, 0);
+
+    // Sandbox mac policy extension.
+    const int32_t mx_count = 1;
+    memcpy(mx + 4, &mx_count, 4);
+    snprintf(reinterpret_cast<char*>(mx + 8), 128, "Sandbox");
+
+    desc[1] = reinterpret_cast<uint64_t>(attr);
+    desc[3] = reinterpret_cast<uint64_t>(fa);
+    desc[5] = reinterpret_cast<uint64_t>(pa);
+    desc[6] = sizeof mx;
+    desc[7] = reinterpret_cast<uint64_t>(mx);
+    desc[10] = sizeof persona;
+    desc[11] = reinterpret_cast<uint64_t>(persona);
+
+    argv[0] = exe_path;
+    argv[1] = nullptr;
+    envp[0] = "HOME=/private/var/mobile/Containers/Data/Application/TEST-UUID";
+    envp[1] = nullptr;
+    return true;
+  }
+
+  ~SpawnFixture() {
+    if (exe_path[0]) unlink(exe_path);
+  }
+};
+
+void reset_proc_stub_counters() {
+  g_open_exec_depth.store(0, std::memory_order_release);
+  g_open_exec_begins.store(0, std::memory_order_release);
+  g_open_exec_ends.store(0, std::memory_order_release);
+  g_special_port_set_calls.store(0, std::memory_order_release);
+  g_registered_set_calls.store(0, std::memory_order_release);
+  g_close_guest_slot_calls.store(0, std::memory_order_release);
+  g_guest_crashed_calls.store(0, std::memory_order_release);
+  g_task_destroy_calls.store(0, std::memory_order_release);
+  g_expect_broken_crash.store(false, std::memory_order_release);
+}
+
+void test_proc_setexec_intact_preserves_state(SharedState* st) {
+  SpawnFixture fx;
+  check(fx.init(), "proc SETEXEC intact test creates dummy executable");
+  if (!fx.exe_path[0]) return;
+  proc::init_first(100);
+  reset_proc_stub_counters();
+
+  uint64_t window = 0, block = 0;
+  struct rlimit saved_as{};
+  bool used_rlimit = false;
+  std::thread stalled_plain;
+  std::atomic<bool> plain_ok{false};
+
+  if (rlimit_as_fails_map_fixed()) {
+    used_rlimit = true;
+    check(map_test_block(&window, &block) && st->active_clients.load(std::memory_order_acquire) == 1,
+          "proc SETEXEC intact child maps GPU block");
+    check(munmap(reinterpret_cast<void*>(block + 4096), kTestBlockSize - 4096) == 0 &&
+              getrlimit(RLIMIT_AS, &saved_as) == 0,
+          "proc SETEXEC intact child prepares single-block revocation failure");
+    struct rlimit tight_as = saved_as;
+    tight_as.rlim_cur = 1;
+    check(setrlimit(RLIMIT_AS, &tight_as) == 0, "proc SETEXEC intact child clamps RLIMIT_AS");
+  } else {
+    // Under qemu-user (where RLIMIT_AS does not fail MAP_FIXED), trigger kFailedIntact via
+    // an in-flight clientless socket timeout with no active GPU client.
+    st->pause_hit = 0; st->pause_release = 0;
+    st->pause_op.store(gpulink::kSurfaceGone, std::memory_order_release);
+    stalled_plain = std::thread([&] {
+      plain_ok.store(gpu::surface_gone(91), std::memory_order_release);
+    });
+    check(wait_until([&] { return st->pause_hit.load(std::memory_order_acquire) >= 1; }),
+          "proc SETEXEC intact child pauses in-flight surface_gone");
+  }
+
+  trap::Ctx ctx{};
+  uint64_t args[5] = {
+      0,
+      reinterpret_cast<uint64_t>(fx.exe_path),
+      reinterpret_cast<uint64_t>(fx.desc),
+      reinterpret_cast<uint64_t>(fx.argv),
+      reinterpret_cast<uint64_t>(fx.envp),
+  };
+  const trap::Sys r = proc::posix_spawn(ctx, args);
+
+  if (used_rlimit) {
+    check(setrlimit(RLIMIT_AS, &saved_as) == 0, "proc SETEXEC intact child restores RLIMIT_AS");
+  } else {
+    st->pause_release.store(1, std::memory_order_release);
+    st->pause_op.store(0, std::memory_order_release);
+    stalled_plain.join();
+    check(plain_ok.load(std::memory_order_acquire), "stalled surface_gone completes after release");
+  }
+
+  char container[512] = {};
+  const proc::Cred cr = proc::cred();
+  check(r.err == darwin::ENOMEM_ &&
+            g_guest_crashed_calls.load(std::memory_order_acquire) == 0 &&
+            g_open_exec_begins.load(std::memory_order_acquire) == 1 &&
+            g_open_exec_ends.load(std::memory_order_acquire) == 1 &&
+            g_open_exec_depth.load(std::memory_order_acquire) == 0 &&
+            proc::pgid_of(100) == 100 &&
+            proc::persona_of_pid(100) == proc::kNoPersona &&
+            cr.ruid == 0 && cr.euid == 0 && cr.rgid == 0 && cr.egid == 0 &&
+            !proc::sandboxed(100) &&
+            !proc::container_of_pid(100, container, sizeof container) &&
+            proc::asid_of_pid(100) == 100000 &&
+            g_special_port_set_calls.load(std::memory_order_acquire) == 0 &&
+            g_registered_set_calls.load(std::memory_order_acquire) == 0 &&
+            g_close_guest_slot_calls.load(std::memory_order_acquire) == 0,
+        "posix_spawn SETEXEC leaves pgid, persona, cred, sandbox, container, asid, ports, and fds intact on kFailedIntact");
+
+  if (window) munmap(reinterpret_cast<void*>(window), kRegionSize);
+  gpu::reset();
+}
+
+void run_proc_broken_case(SharedState* st, bool use_execve, const char* label) {
+  SpawnFixture fx;
+  check(fx.init(), use_execve ? "proc execve broken test creates dummy executable"
+                              : "proc SETEXEC broken test creates dummy executable");
+  if (!fx.exe_path[0]) return;
+  const pid_t parent_pid = getpid();
+  fflush(stdout); fflush(stderr);
+  gpu::before_fork();
+  pid_t pid = fork();
+  gpu::after_fork(pid == 0);
+  if (pid < 0) { check(false, label); return; }
+  if (pid == 0) {
+    bound_child(parent_pid, 20);
+    gpu::reset_after_fork();
+    proc::init_first(101);
+    reset_proc_stub_counters();
+    g_expect_broken_crash.store(true, std::memory_order_release);
+
+    uint64_t window = 0, block0 = 0, block1 = 0;
+    std::thread worker;
+    if (rlimit_as_fails_map_fixed()) {
+      if (!map_test_block(&window, &block0) || !map_second_test_block(window, &block1)) _exit(81);
+      if (munmap(reinterpret_cast<void*>(block1 + 4096), kTestBlockSize - 4096) != 0) _exit(82);
+      struct rlimit saved_as{};
+      const uint64_t vm_now = current_vm_bytes();
+      if (vm_now == 0 || getrlimit(RLIMIT_AS, &saved_as) != 0) _exit(83);
+      struct rlimit tight_as = saved_as;
+      tight_as.rlim_cur = static_cast<rlim_t>(vm_now);
+      if (saved_as.rlim_max != RLIM_INFINITY && tight_as.rlim_cur > saved_as.rlim_max)
+        tight_as.rlim_cur = saved_as.rlim_max;
+      if (setrlimit(RLIMIT_AS, &tight_as) != 0) _exit(84);
+    } else {
+      if (!map_test_block(&window, &block0)) _exit(85);
+      struct sigaction sa{};
+      sa.sa_handler = sigusr1_pause;
+      sigemptyset(&sa.sa_mask);
+      if (sigaction(SIGUSR1, &sa, nullptr) != 0) _exit(86);
+      g_sig_entered.store(0, std::memory_order_release);
+      g_sig_release.store(0, std::memory_order_release);
+      st->pause_hit = 0; st->pause_release = 0;
+      st->pause_op.store(gpulink::kMethod, std::memory_order_release);
+      worker = std::thread([] { (void)call_method(); });
+      if (!wait_until([&] { return st->pause_hit.load(std::memory_order_acquire) >= 1; })) _exit(87);
+      pthread_kill(worker.native_handle(), SIGUSR1);
+      if (!wait_until([&] { return g_sig_entered.load(std::memory_order_acquire) == 1; })) _exit(88);
+    }
+
+    trap::Ctx ctx{};
+    if (use_execve) {
+      uint64_t a[3] = {
+          reinterpret_cast<uint64_t>(fx.exe_path),
+          reinterpret_cast<uint64_t>(fx.argv),
+          reinterpret_cast<uint64_t>(fx.envp),
+      };
+      (void)proc::execve(ctx, a);
+    } else {
+      uint64_t a[5] = {
+          0,
+          reinterpret_cast<uint64_t>(fx.exe_path),
+          reinterpret_cast<uint64_t>(fx.desc),
+          reinterpret_cast<uint64_t>(fx.argv),
+          reinterpret_cast<uint64_t>(fx.envp),
+      };
+      (void)proc::posix_spawn(ctx, a);
+    }
+    // Must never return to the old guest image after kFailedBroken.
+    _exit(89);
+  }
+  int status = 0;
+  while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+  st->pause_release.store(1, std::memory_order_release);
+  st->pause_op.store(0, std::memory_order_release);
+  check(WIFEXITED(status) && WEXITSTATUS(status) == 77, label);
+}
+
+void test_proc_setexec_and_execve_broken_terminate(SharedState* st) {
+  run_proc_broken_case(st, /*use_execve=*/false,
+                       "posix_spawn SETEXEC terminates via SIGKILL without mutating state on kFailedBroken");
+  run_proc_broken_case(st, /*use_execve=*/true,
+                       "execve terminates via SIGKILL instead of resuming old image on kFailedBroken");
+}
+#endif
+
 }  // namespace
 
 int main() {
-  alarm(60);
+  alarm(90);
   struct rlimit rl{};
   bool can_promote = false;
   if (getrlimit(RLIMIT_NOFILE, &rl) == 0) {
@@ -994,7 +1672,7 @@ int main() {
   pid_t host_pid = fork();
   if (host_pid < 0) { perror("fork"); return 2; }
   if (host_pid == 0) {
-    bound_child(parent_pid, 60);
+    bound_child(parent_pid, 90);
     FakeGpuHost host;
     host.run(st, sock_name);
     _exit(0);
@@ -1068,7 +1746,8 @@ int main() {
   check(run_in_child(test_setexec_surface_ram_pin, st) == 0, "SETEXEC SurfaceRam pin child passed");
 
   // 4. MAP_SHARED GPU block revocation before disconnect (exit, begin_setexec, reset),
-  //    returning/kAttach retention, busy fd drain, cleanup + gone-port queues, and revocation failure.
+  //    returning/kAttach retention, busy/plain fd drain, cleanup + gone-port queues, and
+  //    intact vs broken failure handling.
   check(run_in_child(test_revoke_blocks_on_exit, st) == 0, "exit MAP_SHARED block revocation child passed");
   check(run_in_child(test_revoke_blocks_on_exec, st) == 0, "exec MAP_SHARED block revocation child passed");
   check(run_in_child(test_setexec_retains_returning_and_attach, st) == 0,
@@ -1077,12 +1756,24 @@ int main() {
         "SETEXEC drains busy GPU sockets child passed");
   check(run_in_child(test_setexec_cleanup_and_gone_ports, st) == 0,
         "SETEXEC surface cleanup and gone-port retention child passed");
-  check(run_in_child(test_setexec_revoke_failure, st) == 0,
-        "SETEXEC revocation failure rollback child passed");
+  check(run_in_child(test_setexec_plain_socket_drain_and_block, st) == 0,
+        "SETEXEC drains and blocks clientless GPU sockets child passed");
+  check(run_in_child(test_setexec_revoke_failure_intact_and_broken, st) == 0,
+        "SETEXEC single-block intact and multi-block broken revocation child passed");
+  check(run_in_child(test_setexec_busy_drain_timeout_broken, st) == 0,
+        "SETEXEC post-teardown busy-drain timeout broken child passed");
 
   // 5. gpu::reset_on_exit() in-flight teardown and contended g_lock.
   check(run_in_child(test_reset_on_exit_inflight, st) == 0, "reset_on_exit in-flight child passed");
   check(run_in_child(test_reset_on_exit_contended, st) == 0, "reset_on_exit contended child passed");
+
+#if defined(__aarch64__)
+  // 6. proc::posix_spawn(SETEXEC) and proc::execve() ordering and kFailedBroken termination.
+  check(run_in_child(test_proc_setexec_intact_preserves_state, st) == 0,
+        "proc posix_spawn SETEXEC kFailedIntact preserves identity and ports child passed");
+  check(run_in_child(test_proc_setexec_and_execve_broken_terminate, st) == 0,
+        "proc SETEXEC and execve kFailedBroken termination child passed");
+#endif
 
   st->host_stop.store(1, std::memory_order_release);
   int host_status = 0;

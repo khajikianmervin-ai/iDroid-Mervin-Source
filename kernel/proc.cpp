@@ -1279,31 +1279,24 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   bool setexec = flags & 0x40;
   const bool want_setpgroup = (flags & 0x02) && !(flags & 0x400);
   if (want_setpgroup && spawn_pgroup < 0) return trap::Sys::fail(d::EINVAL_);
-  if (setexec && !trap::begin_open_exec()) return trap::Sys::fail(d::EBUSY_);
-  if (want_setpgroup) {
-    if (setexec) {
-      // XNU ends the process when SETEXEC cannot set the group (tests/abi/spawn_group.c).
-      // Check before changing credentials, ports or files, and never enter the new image.
-      if (proc::setpgid(0, spawn_pgroup).err) trap::guest_crashed(SIGKILL);
-    } else if (spawn_pgroup > 0) {
-      shm::Hold h(g->lock);
-      int32_t self_sid = self().sid ? self().sid : kProcessGroup;
-      bool found = false;
-      for (const auto& p : g->procs) {
-        if (p.used && !p.exited && p.pgid == spawn_pgroup &&
-            (p.sid ? p.sid : kProcessGroup) == self_sid && p.host_pgid > 0) {
-          found = true;
-          break;
-        }
+  if (want_setpgroup && !setexec && spawn_pgroup > 0) {
+    shm::Hold h(g->lock);
+    int32_t self_sid = self().sid ? self().sid : kProcessGroup;
+    bool found = false;
+    for (const auto& p : g->procs) {
+      if (p.used && !p.exited && p.pgid == spawn_pgroup &&
+          (p.sid ? p.sid : kProcessGroup) == self_sid && p.host_pgid > 0) {
+        found = true;
+        break;
       }
-      if (!found) {
-        Proc* leader = by_pid(spawn_pgroup);
-        if (leader && !leader->exited &&
-            (leader->sid ? leader->sid : kProcessGroup) == self_sid && leader->host_pid > 0)
-          found = true;
-      }
-      if (!found) return trap::Sys::fail(d::EPERM_);
     }
+    if (!found) {
+      Proc* leader = by_pid(spawn_pgroup);
+      if (leader && !leader->exited &&
+          (leader->sid ? leader->sid : kProcessGroup) == self_sid && leader->host_pid > 0)
+        found = true;
+    }
+    if (!found) return trap::Sys::fail(d::EPERM_);
   }
   char** argv = copy_strings(a[3]);
   // A relative spawn with a CHDIR/FCHDIR file action resolves in the child's new cwd at
@@ -1325,6 +1318,13 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   const char* added[18];
   const int nadded = guest_env(spawn_path, added);
   char** envp = copy_strings(a[4], added, nadded);
+  auto finish = [&](trap::Sys result) {
+    for (char** s = argv; *s; ++s) free(*s);
+    for (char** s = envp; *s; ++s) free(*s);
+    free(argv);
+    free(envp);
+    return result;
+  };
   if (!spawn_container[0] && envp) {
     // Fallback when launchd/runningboardd passes the app's Data container via
     // CFFIXED_USER_HOME or HOME without sandbox_spawnattrs_setcontainer.
@@ -1342,6 +1342,32 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       if (!found && strncmp(*s, "HOME=", 5) == 0 && is_container_home(*s + 5)) found = *s + 5;
     }
     if (found) snprintf(spawn_container, sizeof spawn_container, "%s", found);
+  }
+
+  if (setexec) {
+    stay_if_ending();
+    if (!trap::begin_open_exec()) return finish(trap::Sys::fail(d::EBUSY_));
+    // Run fallible GPU teardown before mutating pgid, persona, sandbox, container, ports,
+    // or descriptors so an intact failure still returns ENOMEM without touching process state.
+    const gpu::SetexecPrep gpu_prep = gpu::begin_setexec();
+    if (gpu_prep != gpu::SetexecPrep::kOk) {
+      trap::end_open_exec();
+      if (gpu_prep == gpu::SetexecPrep::kFailedBroken) {
+        logf("ikernel: posix_spawn SETEXEC %s: GPU teardown failed after partial mutation; "
+             "terminating process",
+             spawn_path);
+        (void)finish(trap::Sys::ok());
+        trap::guest_crashed(SIGKILL);
+      }
+      return finish(trap::Sys::fail(d::ENOMEM_));
+    }
+    if (want_setpgroup && proc::setpgid(0, spawn_pgroup).err) {
+      // XNU ends the process when SETEXEC cannot set the group (tests/abi/spawn_group.c).
+      // Check before changing credentials, ports or files, and never enter the new image.
+      trap::end_open_exec();
+      (void)finish(trap::Sys::ok());
+      trap::guest_crashed(SIGKILL);
+    }
   }
 
   int32_t pid;
@@ -1366,10 +1392,10 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     pslot = -1;
     for (int k = 0; k < kMaxProcs; ++k)
       if (!g->procs[k].used) { pslot = k; break; }
-    if (pslot < 0) return trap::Sys::fail(d::EAGAIN_);
+    if (pslot < 0) return finish(trap::Sys::fail(d::EAGAIN_));
     pid = g->next_pid++;
     slot = ipc::task_create_for_spawn(pid, self().task);
-    if (slot < 0) return trap::Sys::fail(d::EAGAIN_);
+    if (slot < 0) return finish(trap::Sys::fail(d::EAGAIN_));
     Proc& p = g->procs[pslot];
     memset(static_cast<void*>(&p), 0, sizeof p);
     p.used = true;
@@ -1422,13 +1448,6 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     }
   }
 
-  auto finish = [&](trap::Sys result) {
-    for (char** s = argv; *s; ++s) free(*s);
-    for (char** s = envp; *s; ++s) free(*s);
-    free(argv);
-    free(envp);
-    return result;
-  };
   pid_t host = setexec ? 0 : fork_guest();
   if (host < 0) {
     int e = errno;
@@ -1486,15 +1505,6 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     trap::reset_sync_after_fork();
     guest_signals_on_fork(current_thread());
     trap::necp_reset(trap::NecpReset::Spawn);
-  } else {
-    // Drain surface RAM borrowers, block new GPU/RAM opens, revoke mapped blocks,
-    // disconnect the GPU client, and drain busy sockets and cached fds (low-range client
-    // sockets and g_region_fd, plus g_ram_fd when RLIMIT_NOFILE <= 2000) before file
-    // actions and CLOEXEC_DEFAULT can close or alias them.
-    if (!gpu::begin_setexec()) {
-      trap::end_open_exec();
-      return finish(trap::Sys::fail(d::ENOMEM_));
-    }
   }
   // File actions.
   bool keep[1025] = {};
@@ -1674,19 +1684,31 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   const char* gpath = reinterpret_cast<const char*>(a[0]);
   if (int e = path::resolve(gpath, true, hpath, canonical)) return trap::Sys::fail(e);
   if (access(hpath, X_OK) != 0) return trap::Sys::fail(d::err(errno));
-  if (!trap::begin_open_exec()) return trap::Sys::fail(d::EBUSY_);
   char** argv = copy_strings(a[1]);
   const char* added[18];
   const int nadded = guest_env(canonical, added);
   char** envp = copy_strings(a[2], added, nadded);
-  // Other threads of the old image end with it (exec keeps only the calling thread).
-  stay_if_ending();
-  if (!gpu::begin_setexec()) {
-    trap::end_open_exec();
+  auto free_strings = [&] {
     for (char** s = argv; *s; ++s) free(*s);
     for (char** s = envp; *s; ++s) free(*s);
     free(argv);
     free(envp);
+  };
+  // Other threads of the old image end with it (exec keeps only the calling thread).
+  stay_if_ending();
+  if (!trap::begin_open_exec()) {
+    free_strings();
+    return trap::Sys::fail(d::EBUSY_);
+  }
+  const gpu::SetexecPrep gpu_prep = gpu::begin_setexec();
+  if (gpu_prep != gpu::SetexecPrep::kOk) {
+    trap::end_open_exec();
+    free_strings();
+    if (gpu_prep == gpu::SetexecPrep::kFailedBroken) {
+      logf("ikernel: execve %s: GPU teardown failed after partial mutation; terminating process",
+           canonical);
+      trap::guest_crashed(SIGKILL);
+    }
     return trap::Sys::fail(d::ENOMEM_);
   }
   threads::kill_others();

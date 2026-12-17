@@ -52,11 +52,18 @@ int32_t open(uint32_t type);
 void close(uint32_t type);
 // Forgets this process's context (exec: the address space is gone).
 void reset();
-// Drains surface RAM borrowers, blocks new GPU/RAM opens, revokes mapped blocks,
-// disconnects the host client, and drains in-flight client sockets before
-// POSIX_SPAWN_SETEXEC file actions run. Returns false (and undoes the block) if
-// mappings could not be revoked or busy descriptors did not drain.
-bool begin_setexec();
+enum class SetexecPrep {
+  kOk,
+  kFailedIntact,
+  kFailedBroken,
+};
+// Drains surface RAM borrowers, blocks new GPU/RAM/clientless opens, revokes mapped blocks,
+// disconnects the host client, and drains in-flight client and clientless sockets before
+// POSIX_SPAWN_SETEXEC or execve mutates process state or runs file actions.
+// Returns kFailedIntact (and undoes the block) if preparation failed before any irreversible
+// client or mapping change, or kFailedBroken if GPU state was partially torn down and the
+// caller must terminate the process instead of resuming the old image.
+SetexecPrep begin_setexec();
 // Disconnects this process's GPU client on exit and blocks later re-opens.
 void reset_on_exit();
 // Keep clientless socket ownership stable across the host fork, including calls in flight.

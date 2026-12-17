@@ -219,7 +219,7 @@ if [ -x "$CXX" ]; then
   link_test clipboardrestoretest tests/host/clipboardrestoretest.cpp
   link_test coalitionpolicytest tests/host/coalitionpolicytest.cpp "$OBJ/proc.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/commpage.o"
   link_test systemeventtest tests/host/systemeventtest.cpp
-  link_test gpuexittest    tests/host/gpuexittest.cpp "$OBJ/gpu.o"
+  link_test gpuexittest    tests/host/gpuexittest.cpp "$OBJ/gpu.o" "$OBJ/proc.o" "$OBJ/darwin.o" "$OBJ/cred.o"
   wait_pool
   rm -rf "$OBJ"
 elif [ "$1" = build ] || [ "$TARGET" != local ]; then
@@ -440,7 +440,8 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/gpuexittest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
-    tests/host/gpuexittest.cpp kernel/gpu.cpp -o build/host/gpuexittest
+    tests/host/gpuexittest.cpp kernel/gpu.cpp kernel/proc.cpp kernel/darwin.cpp kernel/cred.cpp \
+    -o build/host/gpuexittest
 fi
 # Exercise the native Linux workqueue and its guest upcall, with no firmware.
 if [ "$TARGET" = local ] && [ ! -x build/host/workqtest ]; then

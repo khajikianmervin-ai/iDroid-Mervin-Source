@@ -244,9 +244,11 @@ std::string g_host;
 // Connections of no client's, for surface and shared event calls from any thread: one a call
 // or batch in flight, kept for the next. A fork's child has none of its parent's.
 std::mutex g_plain_lock;
-std::vector<int> g_plain;      // idle
-std::vector<int> g_plain_all;  // includes sockets being connected or waiting for a reply
+std::condition_variable g_plain_cv;  // paired with g_plain_lock
+std::vector<int> g_plain;            // idle
+std::vector<int> g_plain_all;        // includes sockets being connected or waiting for a reply
 uint32_t g_plain_generation = 0;
+bool g_plain_exec_blocked = false;   // g_plain_lock: set across SETEXEC/execve until reset()
 
 // The surface RAM's file here: -1 before the first ask, -2 where the host has none.
 // Readers hold g_ram_use_lock (shared) across mmap/fallocate; begin_setexec() and reset()
@@ -375,26 +377,28 @@ bool exchange(int fd, const gpulink::Request& rq, const void* struct_in, gpulink
 }
 
 // Replaces every writable MAP_SHARED region block in g_window with an isolated PROT_NONE
-// guard mapping before end_client() lets gpu-host reclaim those blocks. Returns false if
-// any block could not be revoked (caller must leave the host client open in that case).
-bool revoke_blocks_locked() {
+// guard mapping before end_client() lets gpu-host reclaim those blocks. Stops on the first
+// failure without dropping g_blocks entries; sets *any_mutated if any block was already
+// replaced with PROT_NONE before failing.
+bool revoke_blocks_locked(bool* any_mutated = nullptr) {
+  if (any_mutated) *any_mutated = false;
   if (!g_window || g_blocks.empty()) return true;
-  bool all_revoked = true;
-  bool any_revoked = false;
-  for (auto it = g_blocks.begin(); it != g_blocks.end();) {
-    if (mmap(reinterpret_cast<void*>(g_window + it->first), it->second, PROT_NONE,
+  bool mutated = false;
+  for (const auto& [off, len] : g_blocks) {
+    if (mmap(reinterpret_cast<void*>(g_window + off), len, PROT_NONE,
              MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) == MAP_FAILED) {
       logf("ikernel: failed to revoke GPU region block at %#llx (%llu bytes, errno %d)",
-           (unsigned long long)it->first, (unsigned long long)it->second, errno);
-      all_revoked = false;
-      ++it;
-    } else {
-      any_revoked = true;
-      it = g_blocks.erase(it);
+           (unsigned long long)off, (unsigned long long)len, errno);
+      if (mutated) memobj::bump_maps_gen();
+      if (any_mutated) *any_mutated = mutated;
+      return false;
     }
+    mutated = true;
   }
-  if (any_revoked) memobj::bump_maps_gen();
-  return all_revoked;
+  g_blocks.clear();
+  memobj::bump_maps_gen();
+  if (any_mutated) *any_mutated = true;
+  return true;
 }
 
 // The client's end here (g_lock held): its connections closed, which is its close at the
@@ -433,22 +437,32 @@ void teardown_for_exit_locked() {
   }
 }
 
-bool teardown_client_for_exec_locked(bool allow_window_fallback) {
+SetexecPrep teardown_client_for_exec_locked(bool allow_window_fallback, bool* mutated_out = nullptr) {
+  if (mutated_out) *mutated_out = false;
   if (!g_host.empty()) {
-    if (!revoke_blocks_locked()) {
+    bool any_revoked = false;
+    if (!revoke_blocks_locked(&any_revoked)) {
       if (!allow_window_fallback || !g_window ||
           mmap(reinterpret_cast<void*>(g_window), g_record.region_size, PROT_NONE,
                MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) == MAP_FAILED) {
-        return false;
+        if (mutated_out) *mutated_out = any_revoked;
+        return any_revoked ? SetexecPrep::kFailedBroken : SetexecPrep::kFailedIntact;
       }
       g_blocks.clear();
       memobj::bump_maps_gen();
+      any_revoked = true;
     }
-    g_opens = 0;
-    end_client();
-    g_window = 0;  // vm::reset drops the PROT_NONE reservation
-    return true;
+    const bool had_state = any_revoked || g_opens != 0 || g_client != 0 || g_region_fd >= 0 ||
+                           g_window != 0 || !g_idle.empty() || !g_parked.empty() || !g_busy.empty();
+    if (had_state) {
+      g_opens = 0;
+      end_client();
+      g_window = 0;  // vm::reset drops the PROT_NONE reservation
+    }
+    if (mutated_out) *mutated_out = had_state;
+    return SetexecPrep::kOk;
   }
+  const bool had_state = g_opens != 0 || g_window != 0 || g_slot >= 0;
   g_opens = 0;
   g_window = 0;  // vm::reset drops it
   if (g_slot >= 0) {
@@ -456,7 +470,23 @@ bool teardown_client_for_exec_locked(bool allow_window_fallback) {
     g_closes.fetch_add(1);
     shm::wake_all(&g_closes);
   }
-  return true;
+  if (mutated_out) *mutated_out = had_state;
+  return SetexecPrep::kOk;
+}
+
+void unblock_exec_state() {
+  g_exec_blocked.store(false, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> hold(g_plain_lock);
+    g_plain_exec_blocked = false;
+  }
+  g_plain_cv.notify_all();
+  {
+    std::unique_lock<std::shared_mutex> use(g_ram_use_lock);
+    std::lock_guard<std::mutex> hold(g_ram_lock);
+    g_ram_exec_blocked = false;
+  }
+  g_ram_exec_cv.notify_all();
 }
 
 // A connection of this process's client for one call, the client opened at the first.
@@ -571,21 +601,33 @@ void close_plain() {
 constexpr size_t kMaxIdlePlain = 1;
 
 void give_plain(int fd, uint32_t plain_gen, bool good) {
-  std::lock_guard<std::mutex> hold(g_plain_lock);
-  if (good && plain_gen == g_plain_generation &&
-      !g_exec_blocked.load(std::memory_order_acquire) &&
-      fd >= fileport::kPrivate && g_plain.size() < kMaxIdlePlain) {
-    g_plain.push_back(fd);
-    return;
-  }
-  std::erase(g_plain_all, fd);
-  ::close(fd);
-}
-
-int take_plain(uint32_t* plain_gen) {
-  int fd;
+  bool drained = false;
   {
     std::lock_guard<std::mutex> hold(g_plain_lock);
+    if (good && plain_gen == g_plain_generation && !g_plain_exec_blocked &&
+        !g_exec_blocked.load(std::memory_order_acquire) &&
+        fd >= fileport::kPrivate && g_plain.size() < kMaxIdlePlain) {
+      g_plain.push_back(fd);
+      return;
+    }
+    std::erase(g_plain_all, fd);
+    ::close(fd);
+    drained = g_plain_all.empty();
+  }
+  if (drained) g_plain_cv.notify_all();
+}
+
+int take_plain(uint32_t* plain_gen, bool wait_for_exec = false) {
+  int fd;
+  {
+    std::unique_lock<std::mutex> hold(g_plain_lock);
+    while (g_plain_exec_blocked || g_exec_blocked.load(std::memory_order_acquire)) {
+      if (!wait_for_exec || g_exiting.load(std::memory_order_acquire)) return -1;
+      g_plain_cv.wait_for(hold, std::chrono::milliseconds(50), [] {
+        return (!g_plain_exec_blocked && !g_exec_blocked.load(std::memory_order_acquire)) ||
+               g_exiting.load(std::memory_order_acquire);
+      });
+    }
     *plain_gen = g_plain_generation;
     if (!g_plain.empty()) {
       fd = g_plain.back();
@@ -610,10 +652,11 @@ int take_plain(uint32_t* plain_gen) {
   return -1;
 }
 
-int32_t any_call(gpulink::Op op, std::initializer_list<uint64_t> in, uint64_t* out0 = nullptr) {
+int32_t any_call(gpulink::Op op, std::initializer_list<uint64_t> in, uint64_t* out0 = nullptr,
+                 bool wait_for_exec = false) {
   if (g_host.empty()) return kIOReturnUnsupported;
   uint32_t plain_gen = 0;
-  const int fd = take_plain(&plain_gen);
+  const int fd = take_plain(&plain_gen, wait_for_exec);
   if (fd < 0) return kIOReturnNotReady;
   const int32_t r = plain_call(fd, op, in, out0);
   // 断链时主机可能已经分配了事件名，不可重发同一请求。
@@ -623,7 +666,7 @@ int32_t any_call(gpulink::Op op, std::initializer_list<uint64_t> in, uint64_t* o
 
 // Tells the host of the ports that went since the last call.
 void tell_gone_ports() {
-  if (!g_gone) return;
+  if (!g_gone || g_exec_blocked.load(std::memory_order_acquire)) return;
   std::vector<uint64_t> names;
   {
     shm::Hold hold(g_gone->lock);
@@ -640,6 +683,11 @@ void tell_gone_ports() {
   int fd = -1;
   uint32_t plain_gen = 0;
   for (size_t i = 0; i < names.size(); ++i) {
+    if (g_exec_blocked.load(std::memory_order_acquire)) {
+      if (fd >= 0) give_plain(fd, plain_gen, true);
+      requeue(i);
+      return;
+    }
     if (fd < 0) fd = take_plain(&plain_gen);
     if (fd < 0) {
       requeue(i);
@@ -885,14 +933,11 @@ void close(uint32_t type) {
   shm::wake_all(&g_closes);
 }
 
-bool begin_setexec() {
+SetexecPrep begin_setexec() {
   g_exec_blocked.store(true, std::memory_order_seq_cst);
   {
-    std::lock_guard<std::mutex> hold(g_calls_lock);
-    g_calls = {};
-  }
-  {
     std::lock_guard<std::mutex> hold(g_plain_lock);
+    g_plain_exec_blocked = true;
     g_plain_generation++;
     for (int fd : g_plain) {
       std::erase(g_plain_all, fd);
@@ -908,29 +953,40 @@ bool begin_setexec() {
     g_ram_fd = -1;
     g_ram_size = 0;
   }
-  bool ok = false;
+  bool client_mutated = false;
+  SetexecPrep prep = SetexecPrep::kOk;
   {
     ClientLock hold;
-    if (teardown_client_for_exec_locked(/*allow_window_fallback=*/true)) {
-      ok = hold.wait_for(g_busy_cv, std::chrono::seconds(5),
-                         [] { return g_busy_unclosed == 0; });
-      if (!ok) {
+    prep = teardown_client_for_exec_locked(/*allow_window_fallback=*/true, &client_mutated);
+    if (prep == SetexecPrep::kOk) {
+      const bool busy_drained = hold.wait_for(g_busy_cv, std::chrono::seconds(5),
+                                              [] { return g_busy_unclosed == 0; });
+      if (!busy_drained) {
         logf("ikernel: timed out waiting for %zu in-flight GPU connection(s) before SETEXEC",
              g_busy_unclosed);
+        prep = client_mutated ? SetexecPrep::kFailedBroken : SetexecPrep::kFailedIntact;
       }
     }
   }
-  if (!ok) {
-    {
-      std::unique_lock<std::shared_mutex> use(g_ram_use_lock);
-      std::lock_guard<std::mutex> hold(g_ram_lock);
-      g_ram_exec_blocked = false;
+  if (prep == SetexecPrep::kOk) {
+    // Drain in-flight clientless sockets after end_client() so gpu-host has already
+    // dropped this process's blocks and any pending kSurfaceGone can return right away.
+    std::unique_lock<std::mutex> hold(g_plain_lock);
+    const bool plain_drained = g_plain_cv.wait_for(hold, std::chrono::seconds(5),
+                                                   [] { return g_plain_all.empty(); });
+    if (!plain_drained) {
+      logf("ikernel: timed out waiting for %zu in-flight clientless GPU socket(s) before SETEXEC",
+           g_plain_all.size());
+      prep = client_mutated ? SetexecPrep::kFailedBroken : SetexecPrep::kFailedIntact;
     }
-    g_ram_exec_cv.notify_all();
-    g_exec_blocked.store(false, std::memory_order_release);
-    return false;
   }
-  return true;
+  if (prep == SetexecPrep::kOk) {
+    std::lock_guard<std::mutex> hold(g_calls_lock);
+    g_calls = {};
+    return SetexecPrep::kOk;
+  }
+  if (prep == SetexecPrep::kFailedIntact) unblock_exec_state();
+  return prep;
 }
 
 void reset() {
@@ -953,18 +1009,19 @@ void reset() {
     if (g_ram_fd >= 0) ::close(g_ram_fd);
     g_ram_fd = -1;
     g_ram_size = 0;
-    g_ram_exec_blocked = false;
   }
-  g_ram_exec_cv.notify_all();
-  ClientLock hold;
-  if (teardown_client_for_exec_locked(/*allow_window_fallback=*/true)) {
-    g_exec_blocked.store(false, std::memory_order_release);
+  bool client_ok = false;
+  {
+    ClientLock hold;
+    client_ok = teardown_client_for_exec_locked(/*allow_window_fallback=*/true) == SetexecPrep::kOk;
   }
+  if (client_ok) unblock_exec_state();
 }
 
 void reset_on_exit() {
   g_exiting.store(true, std::memory_order_seq_cst);
   g_ram_exec_cv.notify_all();
+  g_plain_cv.notify_all();
   {
     std::unique_lock<std::mutex> hold(g_calls_lock, std::try_to_lock);
     if (hold.owns_lock()) g_calls = {};
@@ -1003,6 +1060,8 @@ void reset_after_fork() {
   g_exit_cleaned = false;
   g_busy_unclosed = 0;
   new (&g_plain_lock) std::mutex();
+  new (&g_plain_cv) std::condition_variable();
+  g_plain_exec_blocked = false;
   g_plain_generation++;
   close_plain();  // also called on execve without a fork
   new (&g_ram_use_lock) std::shared_mutex();
@@ -1283,6 +1342,8 @@ SurfaceRam acquire_surface_ram(bool wait_for_exec) {
 
 void surface_lock(uint32_t id, bool read_only) { any_call(gpulink::kSurfaceLock, {id, read_only ? 1u : 0u}); }
 
-bool surface_gone(uint32_t id) { return any_call(gpulink::kSurfaceGone, {id}) == 0; }
+bool surface_gone(uint32_t id) {
+  return any_call(gpulink::kSurfaceGone, {id}, nullptr, /*wait_for_exec=*/true) == 0;
+}
 
 }  // namespace idroid::gpu
