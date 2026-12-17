@@ -165,8 +165,9 @@ func TestDNSJob(t *testing.T) {
 // services, v19 dmd, v20 homed, v21 biomed and spotlight.IndexAgent, and v22 searchd
 // and rapportd. v23 kept lskdd. v24 still pruned weatherd's background events.
 // v25 disabled accessoryd. v26 still pruned the RunAtLoad of remindd and mobiletimerd (#740).
+// v27 kept com.apple.fileindexerd, which crash-loops on ENODEV during boot.
 func TestJobRepruneOldRoot(t *testing.T) {
-	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", "p1-2-v16\n", "p1-2-v17\n", "p1-2-v18\n", "p1-2-v19\n", "p1-2-v20\n", "p1-2-v21\n", "p1-2-v22\n", "p1-2-v23\n", "p1-2-v24\n", "p1-2-v25\n", "p1-2-v26\n", ""} {
+	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", "p1-2-v16\n", "p1-2-v17\n", "p1-2-v18\n", "p1-2-v19\n", "p1-2-v20\n", "p1-2-v21\n", "p1-2-v22\n", "p1-2-v23\n", "p1-2-v24\n", "p1-2-v25\n", "p1-2-v26\n", "p1-2-v27\n", ""} {
 		name := strings.TrimSpace(stamp)
 		if name == "" {
 			name = "unstamped"
@@ -305,6 +306,9 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 	const lskdd = "com.apple.lskdd"
 	original[jobKey(lskdd)] = map[string]any{
 		"Label": lskdd, "MachServices": map[string]any{"com.apple.lskdd.xpc": true}}
+	const fileindexerd = "com.apple.fileindexerd"
+	original[jobKey(fileindexerd)] = map[string]any{
+		"Label": fileindexerd, "MachServices": map[string]any{"com.apple.FileIndexer": true}}
 	const poster = "/System/Library/ExtensionKit/Extensions/CollectionsPoster.appex"
 	cache := filepath.Join(xpc, "launchd.plist")
 	firmware := map[string]any{
@@ -392,6 +396,9 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 	if jobs[jobKey(lskdd)] != nil {
 		t.Error("lskdd still holds its Mach services")
 	}
+	if jobs[jobKey(fileindexerd)] != nil {
+		t.Error("fileindexerd still holds its Mach services")
+	}
 	if _, ok := doc["AppExtensions"].(map[string]any)[poster]; !ok {
 		t.Error("poster extension still pruned")
 	}
@@ -413,6 +420,9 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 	}
 	if disabled[lskdd] != true {
 		t.Error("lskdd not in disabled.plist")
+	}
+	if disabled[fileindexerd] != true {
+		t.Error("fileindexerd not in disabled.plist")
 	}
 	if !fresh && disabled["com.example.kept"] != true {
 		t.Error("unrelated disabled override was lost")
@@ -570,6 +580,57 @@ func TestPruneLaunchdCacheRebuildsZeroedOrMissing(t *testing.T) {
 	}
 	if !validBinaryPlist(cache) {
 		t.Fatal("rebuilt missing launchd.plist is not a valid binary plist")
+	}
+}
+
+func TestValidBinaryPlistStructuralChecks(t *testing.T) {
+	dir := t.TempDir()
+	valid := filepath.Join(dir, "valid.plist")
+	if err := writePlist(valid, map[string]any{"LaunchDaemons": map[string]any{"a": "b"}}); err != nil {
+		t.Fatal(err)
+	}
+	if !validBinaryPlist(valid) {
+		t.Fatal("rejected valid binary plist dict")
+	}
+
+	raw, err := os.ReadFile(valid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name string
+		data []byte
+	}{
+		{"empty", nil},
+		{"short", []byte("bplist00")},
+		{"zeroed", make([]byte, 8192)},
+		{"xml", []byte(`<?xml version="1.0"?><plist version="1.0"><dict/></plist>`)},
+		{"truncated", raw[:len(raw)-16]},
+		{"trailing_garbage", append(append([]byte{}, raw...), 0x00)},
+	}
+	for _, tc := range cases {
+		p := filepath.Join(dir, tc.name+".plist")
+		if err := os.WriteFile(p, tc.data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if validBinaryPlist(p) {
+			t.Errorf("accepted invalid binary plist case %q", tc.name)
+		}
+	}
+
+	arrPath := filepath.Join(dir, "array.plist")
+	arrBytes, err := plist.Marshal([]any{"not", "a", "dict"}, plist.BinaryFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(arrPath, arrBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if validBinaryPlist(arrPath) {
+		t.Error("accepted binary plist whose top object is an array")
+	}
+	if validBinaryPlist(filepath.Join(dir, "missing.plist")) {
+		t.Error("accepted missing file")
 	}
 }
 
