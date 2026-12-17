@@ -307,6 +307,12 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens) ([]byte
 			if p == "Common" {
 				continue
 			}
+			// The bridge captures at 30 fps: a 60 fps preset would only offer a mode
+			// that drops frames, so it is left out of the menu entirely.
+			if strings.HasSuffix(p, "High60") {
+				delete(presets, p)
+				continue
+			}
 			f := highestVideo
 			if strings.Contains(p, "Photo") {
 				f = "12MP"

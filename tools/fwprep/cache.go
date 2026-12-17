@@ -238,12 +238,13 @@ type cameraPatchParams struct {
 var activeCameraPatchParams cameraPatchParams
 
 // cameraPatchSignature is the inventory's part of the cache-patch version stamp; empty where
-// there are no such lenses (an unprepared root, or one before its camera inventory exists).
+// there is no inventory. Presence alone changes the selection (the 720p30 menu fix applies
+// to a wide-only phone too), so a wide-only inventory stamps as well.
 func cameraPatchSignature(p cameraPatchParams) string {
-	if !p.ultra && !p.tele {
+	if !p.present {
 		return ""
 	}
-	s := ""
+	s := "|camera"
 	if p.ultra {
 		s += fmt.Sprintf("|u%g", p.ultraDisplay)
 	}
@@ -405,14 +406,6 @@ func cameraCapabilityPatches(p cameraPatchParams) []codePatch {
 		bits := math.Float64bits(v)
 		return []uint32{0x5C000040, 0xD65F03C0, uint32(bits), uint32(bits >> 32)}
 	}
-	// The telephoto relative factor stub: reads the caller's raw factor at an
-	// instruction-aligned byte offset, scales it by the wide-dual switch-over factor and
-	// a literal carrying the telephoto display zoom, and returns the product.
-	tripleMaxStub := func(rawOff uint32) []uint32 {
-		bits := math.Float64bits(p.teleDisplay)
-		return []uint32{0xFD400000 | (rawOff/8)<<10, 0xFD421401, 0x1E610800, 0x5C000061,
-			0x1E610800, 0xD65F03C0, uint32(bits), uint32(bits >> 32)}
-	}
 	dead := []uint32{0xD65F03C0, 0xD503201F, 0xD503201F, 0xD503201F}
 	patches := []codePatch{}
 	if p.ultra || p.tele {
@@ -448,41 +441,6 @@ func cameraCapabilityPatches(p cameraPatchParams) []codePatch {
 			codePatch{addr: telephotoPtr,
 				sum:   "86bb84e2c986791517474e4c9d66405c59e7d57fb66b00433d2d7792dac9ce55",
 				words: []uint32{branch(telephotoPtr, slotAddr+16)}},
-			// With a telephoto display zoom in the picture, the video 60 fps zoom control
-			// resolves three significant stops where every other video format has at most
-			// two. The control lays itself out as a row of buttons instead of a single
-			// button with a dial exactly when its mode selector may take the max-zoom
-			// button flag; video never asks for that button. Follow that flag alone so
-			// video keeps the single-button dial: the selector becomes the flag value.
-			codePatch{addr: 0x1BF2E3868,
-				sum:   "53530b415c05ba1c6e565b20977348669ecf8c6d1c4bb525d0e7bdd337244e15",
-				words: []uint32{0x2A1703E8}},
-			// Video 60 fps emulates the triple camera's zoom (the triple itself has no
-			// 60 fps graph). Its zoom points are built from the telephoto relative factor
-			// and the triple maximum zoom factors, which the dual-camera profile leaves
-			// at 1.0: with those the final zoom point falls back below the first and the
-			// dial clamps to its minimum. Give the wide-dual switch-over getter the
-			// telephoto display zoom (the stub slot right after the display stubs), and
-			// let the triple maximum getters return the single telephoto device's own
-			// maximum display through the two tripleMax stubs.
-			codePatch{addr: 0x1BF3D2140,
-				sum:   "7e2b6d40dbb32d40d6f26e2cab9dc5e81728d7fea62e99687f2e519a2224b607",
-				words: []uint32{branch(0x1BF3D2140, 0x1BF2AA4FC), 0xD65F03C0}},
-			codePatch{addr: 0x1BF2AA4FC,
-				sum:   "d9deeed2ca1d749491f8ab009b5c79adf4fbcd0680e43bb855d8582c3db1b821",
-				words: stub(p.teleDisplay)},
-			codePatch{addr: 0x1BF3CF278,
-				sum:   "ca3369131999d248a6ec757e433afb7cab6122bca763ea66683d38057aded9d5",
-				words: []uint32{0x97FB6CA5}},
-			codePatch{addr: 0x1BF3CF220,
-				sum:   "ae98fc47dd9836b3381806f89df0bd883b51bcc149afac196eac280716929093",
-				words: []uint32{0x97FB6CC3}},
-			codePatch{addr: 0x1BF2AA50C,
-				sum:   "dda5cba4443e836212765eaf0cbf28136cbfd18c7bf23c7262148e1a3e81b1ac",
-				words: tripleMaxStub(0x3A0)},
-			codePatch{addr: 0x1BF2AA52C,
-				sum:   "4cdacac02b2a2736404f99146e9ba9b3f6062550c306e09aec4e066ed4214fd0",
-				words: tripleMaxStub(0x390)},
 			// Photo mode's dial stays inside one physical lens because the emulated
 			// triple-zoom check refuses early for a supported triple. Send the mode and
 			// camera-position test to a stub that answers "not triple" for Photo on the
@@ -1710,8 +1668,8 @@ func patchCache(dir string) error {
 // (`fwprep job`): the cache's files are patched in place, as `cache -patch-only` does, once for
 // each version of the list (a patch already made is left). The Data volume is not touched.
 const (
-	watchCachePatchVersion = "2\n"                     // 1: the empty face gallery; 2: appsRestoreFile
-	phoneCachePatchVersion = "phone-15-library-clock-zoom\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search; 8: Clock and Calendar bases; 9: three-lens CameraUI defaults (1x zoom); 10: 720p30 in the video format menu; 11: video 60 fps keeps the single zoom button with dial; 12: video 60 fps zoom stops from the telephoto and aggregate device; 13: video 60 fps emulated triple max zoom follows the telephoto; 14: photo mode emulated triple zoom (continuous lens switching); 15: video 30 fps emulated triple zoom (continuous lens switching)
+	watchCachePatchVersion = "2\n"       // 1: the empty face gallery; 2: appsRestoreFile
+	phoneCachePatchVersion = "phone-9\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search; 8: Clock and Calendar bases; 9: three-lens CameraUI defaults (1x zoom), the 720p30 menu fix and the emulated triple zoom for photo and 30 fps video from the camera inventory
 )
 
 func refreshCachePatches(root string) error {
