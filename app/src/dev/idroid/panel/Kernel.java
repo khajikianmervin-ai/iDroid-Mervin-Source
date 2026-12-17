@@ -36,6 +36,7 @@ final class Kernel {
     private static final String AVC_DECODER = "--avc-decoder";
     private static final String HEVC_DECODER = "--hevc-decoder";
     private static VideoDecoderLink video;  // owned by this boot, not by an Activity
+    private static boolean shuttingDown;  // terminal for this app process, guarded by Kernel.class
     private static volatile int generation;  // one more for each boot, to tell a watcher its boot is gone
     private static final Object bootLock = new Object();  // a boot beginning and a watcher reporting do not cross
 
@@ -62,10 +63,12 @@ final class Kernel {
 
     /** Boots iOS unless it is running already (from this or an earlier app process). */
     static synchronized State boot(Context c) {
+        if (shuttingDown) return State.FAILED;
         return boot(c, false);
     }
 
     static synchronized State safeBoot(Context c) throws IOException {
+        if (shuttingDown) return State.FAILED;
         if (Device.current(c) != Device.PHONE || !hasFirmware(c) || Setup.needed(c))
             throw new IOException(c.getString(R.string.safe_setup));
         if (DownloadService.running())
@@ -816,6 +819,7 @@ final class Kernel {
      * reclaim all of iDroid's memory.
      */
     static synchronized void shutdownAll() {
+        shuttingDown = true;  // watchEnd may already have accepted a restart under bootLock
         synchronized (bootLock) { ++generation; }  // a watcher's end belongs to this boot, not a failure
         shutdown();
     }

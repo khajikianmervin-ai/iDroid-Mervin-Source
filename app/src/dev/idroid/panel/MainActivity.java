@@ -601,6 +601,8 @@ public final class MainActivity extends Activity {
     }
 
     static final String PIP = "picture-in-picture";
+    /** Opt-in: normal AudioTrack path so system audio effects (Dolby, spatial) apply. */
+    static final String AUDIO_EFFECTS = "audio-effects";
     private boolean resumed;
 
     static boolean hasPip(android.content.Context c) {
@@ -728,6 +730,17 @@ public final class MainActivity extends Activity {
         else WindowBrightness.apply(this);
     }
 
+    /**
+     * Settings flipped "Use guest brightness": re-apply on the visible panel. GUEST is already
+     * re-read on every IDPW apply (SharedPreferences cache); this only covers the gap until the
+     * next event / onResume. No listener — one call per toggle.
+     */
+    static void refreshBrightnessFromPrefs() {
+        MainActivity a = visible == null ? null : visible.get();
+        if (a == null || a.isFinishing() || a.isDestroyed()) return;
+        a.runOnUiThread(a::applyPanelBrightness);
+    }
+
     @Override
     protected void onResume() {
         super.onResume();
@@ -831,7 +844,7 @@ public final class MainActivity extends Activity {
             if (orientationLock != null) orientationLock.onBootObserved(current, previous != current);
             if (state != Kernel.State.FAILED) {
                 startLink.start(PanelLink.socketPath(app));
-                startSound.start(AudioLink.socketPath(app));
+                startSound.start(app, AudioLink.socketPath(app));
             }
             if (homeReady != null) {
                 // A new boot has now removed the previous marker. onStop retires the link

@@ -197,6 +197,8 @@ jobs:
             app/src/dev/idroid/panel/ExitSummary.java tests/android/ExitSummaryTest.java \
             app/src/dev/idroid/panel/HapticDetector.java tests/android/HapticDetectorTest.java \
             app/src/dev/idroid/panel/NetworkReport.java tests/android/NetworkReportTest.java \
+            app/src/dev/idroid/panel/UpdateSite.java app/src/dev/idroid/panel/UpdateFeed.java \
+            tests/android/UpdateSiteTest.java tests/android/UpdateFeedTest.java \
             app/src/dev/idroid/panel/NetworkSummary.java tests/host/NetworkSummaryTest.java
           for cls in SileoBootstrapTest PhoneDisplayTest PosterCacheTest MacDesktopTest ScrollPacingTest MacKeyMapTest \
                      ExternalTrackpadTest AvcProtocolTest TorchLinkTest FirmwareChunkLogTest \
@@ -204,7 +206,7 @@ jobs:
                      InstallJobsTest MotionAxesTest BundleAssetsTest FirmwareRangeTest PanelOutboxTest VolumeKeysTest \
                      OrientationLockSyncTest IosFileTreeTest FirmwareStagingTest AppCrashesTest \
                      BootStatsTest GpuCacheKeyTest BootWaitTest CameraYuvTest ExitSummaryTest HapticDetectorTest NetworkReportTest \
-                     NetworkSummaryTest MacKeyMapCharTest; do
+                     UpdateSiteTest UpdateFeedTest NetworkSummaryTest MacKeyMapCharTest; do
             java -cp build/host/java-classes "dev.idroid.panel.$cls"
           done
 

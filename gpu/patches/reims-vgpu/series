@@ -34,4 +34,5 @@ copied-skip-merge_back-on-read-only-shader-buffers-a.patch
 Declaring-an-escaped-import-alone-takes-no-cache-mai.patch
 Android-run-command-buffer-decoders-at-render-priori.patch
 bundle-use-a-built-in-surface-turn-library-when-avai.patch
+Collect-deferred-pipeline-answers-in-a-single-table-.patch
 copied-compare-clean-chunks-before-taking-a-snapshot.patch

@@ -30,6 +30,7 @@ import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.VelocityTracker;
+import android.view.ViewGroup;
 import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.Window;
@@ -177,6 +178,19 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             }
         }
         if (resetOrientation) removeCallbacks(orientationResync);
+        // Keep the last guest level across reconnects to the same boot. A replacement
+        // BootStats is a new guest: drop the cached level even when this observation is
+        // not marked fresh. A retired link can skip the first fresh observe, and the
+        // next start then passes fresh=false while Kernel.stats is already the new boot.
+        post(() -> {
+            synchronized (lock) {
+                if (link != source) return;
+            }
+            if (guestBrightnessBoot == boot) return;
+            guestBrightnessBoot = boot;
+            guestBrightness = -1;
+            if (getContext() instanceof Activity) applyBrightness((Activity) getContext());
+        });
     }
 
     void sampleFrames() {
@@ -218,6 +232,30 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private int cursorX, cursorY, cursorW, cursorH, cursorPanelW, cursorPanelH;  // guarded by lock
     private boolean cursorVisible;  // guarded by lock
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    /**
+     * Cosmetic only: on a phone, a cutout is a persistent overlay (CutoutView) above the panel, not
+     * part of its frame drawing, so it stays whatever the guest or the GPU layer draws. Island: a
+     * Dynamic-Island pill. Notch: iPhone 14's notch, hung from the panel's top edge. Portrait only.
+     * Sizes are fractions of the panel's width; the centre follows the camera hole when the window
+     * reports one in its top band (see punchHole()), else the middle of the panel.
+     */
+    static final String NOTCH_STYLE = "notch_style";  // "off", "island" or "notch"
+    static final int CUTOUT_OFF = 0, CUTOUT_ISLAND = 1, CUTOUT_NOTCH = 2;
+    // iPhone 14 Pro proportions: the island pill is ~378 x ~111 px on the 1179-px panel (32% x 9.4%
+    // of panel width), sitting just under the status bar. The notch is 485 x 101 px (41.5% x 8.6%).
+    static final float ISLAND_WIDTH_FRAC = 0.32f, ISLAND_HEIGHT_FRAC = 0.094f, ISLAND_MARGIN_FRAC = 0.03f;
+    static final float NOTCH_WIDTH_FRAC = 0.415f, NOTCH_HEIGHT_FRAC = 0.086f;  // iPhone 14: 485x101 px
+    static final float NOTCH_CORNER = 0.4f;  // bottom corner radius, a share of the notch's height; top corners square
+    private final SharedPreferences islandPrefs;
+    private final SharedPreferences.OnSharedPreferenceChangeListener islandChanged = (prefs, key) -> {
+        if (key == null || NOTCH_STYLE.equals(key)) refreshDynamicIsland(prefs);
+    };
+    private volatile int cutout;  // CUTOUT_*
+    private volatile int cutoutQuadrant;  // the panel's quarter-turns when islandPill was last laid out
+    private volatile float[] cachedHole;  // the camera hole, cached on the UI thread (layoutScreen runs off it)
+    private final RectF islandPill = new RectF();  // guarded by lock, in this view's coordinates, empty when off
+    private final Paint islandPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private CutoutView cutoutView;  // phone only: the overlay that carries islandPill above the panel
     static final String MAC_TRACKPAD = "mac_trackpad";
     private final SharedPreferences macTouchPrefs;
     private final SharedPreferences.OnSharedPreferenceChangeListener macTouchChanged = (prefs, key) -> {
@@ -297,6 +335,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 ? context.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE) : null;
         macTouchPrefs = mac ? context.getSharedPreferences("panel", Context.MODE_PRIVATE) : null;
         padZoomPrefs = device == Device.PAD ? context.getSharedPreferences("panel", Context.MODE_PRIVATE) : null;
+        islandPrefs = device == Device.PHONE ? context.getSharedPreferences("panel", Context.MODE_PRIVATE) : null;
+        cutout = islandPrefs != null ? cutoutStyle(islandPrefs) : CUTOUT_OFF;
+        islandPaint.setColor(Color.BLACK);
+        cutoutView = islandPrefs != null ? new CutoutView(context) : null;
         if (mac) {
             setPointerIcon(PointerIcon.getSystemIcon(context, PointerIcon.TYPE_NULL));
             naturalScroll = MacDesktop.effectiveNaturalScroll(MacDesktopPrefs.load(context));
@@ -332,6 +374,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         if (padZoomPrefs != null)
             padZoomPrefs.registerOnSharedPreferenceChangeListener(padZoomChanged);
+        if (islandPrefs != null) {
+            islandPrefs.registerOnSharedPreferenceChangeListener(islandChanged);
+            post(attachCutout);
+        }
         getContext().getContentResolver().registerContentObserver(
                 Settings.Global.getUriFor("low_power"), false, saverObserver);
         if (requestedHz > 0) applyRateNow();
@@ -344,6 +390,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         if (macTouchPrefs != null) macTouchPrefs.unregisterOnSharedPreferenceChangeListener(macTouchChanged);
         if (padZoomPrefs != null) padZoomPrefs.unregisterOnSharedPreferenceChangeListener(padZoomChanged);
+        if (islandPrefs != null) {
+            islandPrefs.unregisterOnSharedPreferenceChangeListener(islandChanged);
+            post(detachCutout);
+        }
         getContext().getContentResolver().unregisterContentObserver(saverObserver);
         super.onDetachedFromWindow();
     }
@@ -470,6 +520,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     @Override
     protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
         super.onLayout(changed, left, top, right, bottom);
+        if (cutoutView != null) cutoutView.invalidate();
         if (Build.VERSION.SDK_INT >= 29) updateGestureExclusion(right - left, bottom - top);
     }
 
@@ -653,6 +704,73 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         syncRotation();
     }
 
+    /** The cutout the preferences choose (CUTOUT_*); the older Dynamic Island switch when the style is unset. */
+    static int cutoutStyle(SharedPreferences prefs) {
+        String style = prefs.getString(NOTCH_STYLE, null);
+        return "island".equals(style) ? CUTOUT_ISLAND : "notch".equals(style) ? CUTOUT_NOTCH : CUTOUT_OFF;
+    }
+
+    private void refreshDynamicIsland(SharedPreferences prefs) {
+        int style = cutoutStyle(prefs);
+        if (style == cutout) return;
+        cancelTouches();
+        cutout = style;
+        if (cutoutView != null) cutoutView.setVisibility(style == CUTOUT_OFF ? INVISIBLE : VISIBLE);
+        syncRotation();
+    }
+
+    /** Puts the cutout overlay above the panel in its parent, once the panel has one. */
+    private final Runnable attachCutout = () -> {
+        ViewGroup parent = getParent() instanceof ViewGroup ? (ViewGroup) getParent() : null;
+        if (cutoutView == null || parent == null || cutoutView.getParent() != null || !isAttachedToWindow()) return;
+        parent.addView(cutoutView, parent.indexOfChild(this) + 1,
+                new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        cutoutView.setVisibility(cutout == CUTOUT_OFF ? INVISIBLE : VISIBLE);
+        cutoutView.invalidate();
+    };
+
+    /** Takes the overlay out again when the panel leaves its window, after the parent's traversal. */
+    private final Runnable detachCutout = () -> {
+        if (cutoutView == null || isAttachedToWindow() || !(cutoutView.getParent() instanceof ViewGroup)) return;
+        ((ViewGroup) cutoutView.getParent()).removeView(cutoutView);
+    };
+
+    /**
+     * The centre of the camera hole in this view's coordinates, when the window reports a cutout
+     * in its top eighth; null otherwise (no cutout, or before the window has insets).
+     */
+    private float[] punchHole() {
+        // layoutScreen runs on the panel-link reader thread too, where getRootWindowInsets is not
+        // safe to query repeatedly; use the hole the UI thread last cached, refreshing only on it.
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            float[] found = findPunchHole();
+            cachedHole = found;
+            return found;
+        }
+        return cachedHole;
+    }
+
+    /** The camera hole in view coordinates {centerX, centerY, width, height}, null if none. */
+    private float[] findPunchHole() {
+        if (Build.VERSION.SDK_INT < 28) return null;
+        android.view.WindowInsets insets = getRootWindowInsets();
+        android.view.DisplayCutout dc = insets != null ? insets.getDisplayCutout() : null;
+        if (dc == null) return null;
+        int windowH = getRootView().getHeight(), windowW = getRootView().getWidth();
+        int[] at = new int[2];
+        getLocationInWindow(at);
+        for (Rect r : dc.getBoundingRects()) {
+            // Accept the cutout on whichever edge Android reports it: top band in portrait, a side
+            // band in landscape (the phone turned), or the bottom band upside-down.
+            boolean inTop = r.centerY() < windowH / 8f;
+            boolean inBottom = r.centerY() > windowH * 7 / 8f;
+            boolean inSide = r.centerX() < windowW / 8f || r.centerX() > windowW * 7 / 8f;
+            if (inTop || inBottom || inSide)
+                return new float[] {r.centerX() - at[0], r.centerY() - at[1], r.width(), r.height()};
+        }
+        return null;
+    }
+
     /** The panel's rectangle, centered in the view. */
     private void layoutScreen(int width, int height) {
         int q = updateQuarterTurns(width, height);
@@ -705,7 +823,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             h = height;
         }
         laidOutSize = hostSize;  // 0 where the rectangle is not made for the host's pictures
-        float left = (width - w) / 2, top = (height - h) / 2;
+        float left = (width - w) / 2, top = (height - h) / 2, bottom = top + h;
         int l, t, r, b;
         synchronized (lock) {
             if (zoomButton != null && zoom > 1f) {
@@ -717,6 +835,78 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 top = h <= height ? (height - h) / 2 : Math.max(height - h, Math.min(0, height / 2f - zoomY * h));
                 zoomX = (width / 2f - left) / w;
                 zoomY = (height / 2f - top) / h;
+            }
+            // Top cutout (phone): the overlay's pill, in this view's coordinates. It is not drawn
+            // with the picture, so it does not depend on the frame or the GPU layer. The notch is
+            // portrait-only (a real iPhone de-emphasizes it in landscape); the Dynamic Island stays,
+            // turning to the camera's side in landscape as the real one does.
+            islandPill.setEmpty();
+            if (cutout != CUTOUT_OFF) {
+                boolean notch = cutout == CUTOUT_NOTCH;
+                float[] hole = punchHole();  // {centerX, centerY, width, height} in view coords, or null
+                if (q == 0 || q == 2) {
+                    // Portrait or upside-down: the cutout is on the guest's top/bottom edge, over the
+                    // camera hole, sized off the panel width. The island floats below the status bar;
+                    // the notch hugs the edge.
+                    float pw = w * (notch ? NOTCH_WIDTH_FRAC : ISLAND_WIDTH_FRAC);
+                    float ph = w * (notch ? NOTCH_HEIGHT_FRAC : ISLAND_HEIGHT_FRAC);
+                    // Use the camera only when the hole rect actually overlaps the panel on the
+                    // expected edge; a side-edge or off-panel camera falls back to the centred
+                    // margin placement so the cutout is not dragged into the guest's middle or a
+                    // corner.
+                    boolean topEdge = hole != null && hole[1] - hole[3] / 2f < top + h * 0.25f
+                            && hole[1] + hole[3] / 2f > top;
+                    boolean bottomEdge = hole != null && hole[1] + hole[3] / 2f > bottom - h * 0.25f
+                            && hole[1] - hole[3] / 2f < bottom;
+                    boolean overlapsX = hole != null && hole[0] + hole[2] / 2f > left
+                            && hole[0] - hole[2] / 2f < left + w;
+                    boolean useHole = (q == 2 ? bottomEdge : topEdge) && overlapsX;
+                    float cx = useHole ? hole[0] : left + w / 2f;
+                    float pillLeft = Math.max(left, Math.min(left + w - pw, cx - pw / 2f));
+                    if (q == 2) {  // upside-down: the camera is at the bottom
+                        float pillBottom = bottom - w * ISLAND_MARGIN_FRAC;
+                        if (!notch && useHole) {
+                            // Centre the pill on the hole so both its edges are covered.
+                            pillBottom = hole[1] + ph / 2f;
+                            pillBottom = Math.min(bottom, Math.max(top + ph, pillBottom));
+                        }
+                        islandPill.set(pillLeft, notch ? bottom - ph : pillBottom - ph, pillLeft + pw, notch ? bottom : pillBottom);
+                    } else {
+                        float pillTop = top + w * ISLAND_MARGIN_FRAC;
+                        if (!notch && useHole) {
+                            // Centre the pill on the hole so both its edges are covered.
+                            pillTop = hole[1] - ph / 2f;
+                            pillTop = Math.max(top, Math.min(top + h - ph, pillTop));
+                        }
+                        islandPill.set(pillLeft, notch ? top : pillTop, pillLeft + pw, (notch ? top : pillTop) + ph);
+                    }
+                    cutoutQuadrant = q;
+                } else {
+                    // Landscape: the island rotates to the guest's top edge (centred on the panel,
+                    // portrait pill size); the notch is a HARDWARE cutout at the camera's side edge —
+                    // it stays over the physical hole, which Android now reports on a side edge.
+                    if (notch) {
+                        float pw = h * NOTCH_HEIGHT_FRAC, ph = h * NOTCH_WIDTH_FRAC;  // rotated 90°
+                        float cy = hole != null ? hole[1] : top + h / 2f;  // centre on the hole vertically
+                        boolean leftEdge = q == 1;  // camera side
+                        float sideX = leftEdge ? left : left + w - pw;
+                        if (hole != null) {
+                            // The hole's centre along the panel's vertical axis, mapped from the
+                            // window's side-edge cutout. Left edge in landscape = top in portrait.
+                            float along = leftEdge ? hole[1] : hole[1];
+                            cy = Math.max(top + ph / 2f, Math.min(top + h - ph / 2f, along));
+                        }
+                        float pillTop = Math.max(top, Math.min(top + h - ph, cy - ph / 2f));
+                        islandPill.set(sideX, pillTop, sideX + pw, pillTop + ph);
+                    } else {
+                        // Island: top-centre of the panel, portrait pill size (sized off the height).
+                        float pw = h * ISLAND_WIDTH_FRAC, ph = h * ISLAND_HEIGHT_FRAC;
+                        float pillLeft = left + (w - pw) / 2f;
+                        islandPill.set(pillLeft, top + h * ISLAND_MARGIN_FRAC, pillLeft + pw,
+                                top + h * ISLAND_MARGIN_FRAC + ph);
+                    }
+                    cutoutQuadrant = q;
+                }
             }
             l = Math.round(left);
             t = Math.round(top);
@@ -735,6 +925,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             outline.rewind();
             if (watch) outline.addRoundRect(screen, (r - l) * WATCH_CORNER, (r - l) * WATCH_CORNER, android.graphics.Path.Direction.CW);
         }
+        if (cutoutView != null) cutoutView.postInvalidate();
         pixelScale = panelWidth > 0 ? (r - l) / (float) panelWidth : 0;
         placeLayer();
         Runnable told = onLayout;
@@ -1032,6 +1223,52 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         layout.leftMargin = layout.bottomMargin = Math.round(ZOOM_BUTTON_MARGIN_DP * d);
         all.addView(zoomButton, layout);
         return all;
+    }
+
+    /**
+     * The phone's cutout, drawn above the panel by its parent (the window), not by the panel: it is
+     * always there while the style is on, whatever the frame or GPU layer draws, and it takes no touches.
+     */
+    private final class CutoutView extends View {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF pill = new RectF();
+
+        CutoutView(Context context) {
+            super(context);
+            setClickable(false);
+            setFocusable(false);
+            setVisibility(INVISIBLE);
+        }
+
+        @Override
+        protected void onDraw(Canvas c) {
+            synchronized (lock) {
+                if (islandPill.isEmpty()) return;
+                pill.set(islandPill);
+            }
+            // The pill is in the panel's coordinates; the panel and this view share the parent's origin.
+            c.translate(PanelView.this.getLeft() - getLeft(), PanelView.this.getTop() - getTop());
+            float r = pill.height() / 2f;
+            if (cutout == CUTOUT_NOTCH) {
+                boolean landscape = (cutoutQuadrant & 1) != 0;
+                r = (landscape ? pill.width() : pill.height()) * NOTCH_CORNER;
+                c.drawRoundRect(pill, r, r, islandPaint);
+                if (landscape) {
+                    // On the camera's side edge: the corner toward the screen's bezel is square; the
+                    // outward-facing side is rounded, matching the portrait notch's bottom corners.
+                    if ((cutoutQuadrant & 1) != 0 && cutoutQuadrant == 1) c.drawRect(pill.left, pill.top, pill.left + r, pill.bottom, islandPaint);
+                    else c.drawRect(pill.right - r, pill.top, pill.right, pill.bottom, islandPaint);
+                } else if (cutoutQuadrant == 2) {
+                    // Upside-down: the notch sits at the bottom edge, so square the BOTTOM corners.
+                    c.drawRect(pill.left, pill.bottom - r, pill.right, pill.bottom, islandPaint);
+                } else {
+                    // Portrait: the notch sits at the top edge, so square the TOP corners.
+                    c.drawRect(pill.left, pill.top, pill.right, pill.top + r, islandPaint);
+                }
+            } else {
+                c.drawRoundRect(pill, r, r, islandPaint);
+            }
+        }
     }
 
     private final class ZoomButton extends View {
@@ -1396,6 +1633,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     private int guestBrightness = -1;  // main thread
+    private BootStats guestBrightnessBoot;  // boot that supplied guestBrightness; main thread
 
     void applyBrightness(Activity a) {
         WindowBrightness.apply(a, guestBrightness);
@@ -1404,9 +1642,12 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     @Override
     public void onBrightness(PanelLink source, int percent) {
         post(() -> {
+            BootStats boot;
             synchronized (lock) {
                 if (link != source) return;
+                boot = stats;
             }
+            guestBrightnessBoot = boot;
             guestBrightness = percent;
             if (getContext() instanceof Activity) applyBrightness((Activity) getContext());
         });
@@ -1541,7 +1782,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (!isConnected) cursorVisible = false;
             if (wasUp) downSince = now;
         }
-        if (!isConnected) onBrightness(source, -1);
+        // Keep the last guest level across brief panel reconnects; a fresh IDPW updates it.
+        // Clearing to -1 here forced Settings prefs / window back to a stale KEY mid-boot.
         if (previous != null) removeCallbacks(previous);
         if (isConnected) {
             int q;
