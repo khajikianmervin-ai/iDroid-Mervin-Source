@@ -28,6 +28,7 @@
 #import <objc/runtime.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <pthread.h>
 #include <string.h>
 #include <time.h>
 
@@ -86,6 +87,11 @@ static NSString *const kSyntheticIccid = @"89000000000000000001";
 static NSString *const kSyntheticImei = @"350000000000001";
 
 static dispatch_queue_t gStateQueue;
+static dispatch_queue_t gStatusPublishQueue; // Dedicated queue for SystemStatus XPC (never blocks gStateQueue)
+static pthread_mutex_t gPublishSlotLock = PTHREAD_MUTEX_INITIALIZER;
+static id gPendingPublishData;
+static BOOL gPendingPublishForce;
+static BOOL gPublishScheduled;
 static CellState gState;
 static NSUUID *gSimUUID;
 static NSMutableSet<IDroidXPCConnection *> *gClients;
@@ -529,8 +535,6 @@ static void probe_system_status_service_states(void *stHandle) {
 static void push_system_status_locked(BOOL forceReplace);
 
 static void init_system_status_publisher(void) {
-  void *stHandle = dlopen("/System/Library/PrivateFrameworks/SystemStatus.framework/SystemStatus", RTLD_LAZY);
-  probe_system_status_service_states(stHandle);
   Class pubCls = NSClassFromString(@"STTelephonyStatusDomainPublisher");
   if (!pubCls) {
     NSLog(@"idroid-telephonyd: STTelephonyStatusDomainPublisher unavailable (using CoreTelephony XPC only)");
@@ -643,35 +647,75 @@ static id build_telephony_domain_data_locked(void) {
   return mutableData;
 }
 
-static void push_system_status_locked(BOOL forceReplace) {
-  if (!gStatusDomainPublisher) return;
-  id freshData = build_telephony_domain_data_locked();
-  if (!freshData) return;
-
-  SEL setDataSel = NSSelectorFromString(@"setData:");
-  SEL updateSel = NSSelectorFromString(@"updateDataWithBlock:");
-
-  // When forceReplace is YES (SpringBoard overwrote systemstatusd's server state while our
-  // publisher's local cache still matches freshData), clear local cache with nil first so
-  // setData: unconditionally transmits freshData over XPC to systemstatusd.
-  if ([gStatusDomainPublisher respondsToSelector:setDataSel]) {
-    if (forceReplace) {
-      ((void (*)(id, SEL, id))objc_msgSend)(gStatusDomainPublisher, setDataSel, nil);
+static void drain_system_status_publish(void) {
+  for (;;) {
+    id freshData = nil;
+    BOOL forceReplace = NO;
+    pthread_mutex_lock(&gPublishSlotLock);
+    freshData = gPendingPublishData;
+    forceReplace = gPendingPublishForce;
+    gPendingPublishData = nil;
+    gPendingPublishForce = NO;
+    if (!freshData) {
+      gPublishScheduled = NO;
+      pthread_mutex_unlock(&gPublishSlotLock);
+      return;
     }
-    ((void (*)(id, SEL, id))objc_msgSend)(gStatusDomainPublisher, setDataSel, freshData);
-    return;
-  }
+    pthread_mutex_unlock(&gPublishSlotLock);
 
-  if ([gStatusDomainPublisher respondsToSelector:updateSel]) {
-    void (^block)(id) = ^(id mutableData) {
-      if (!mutableData) return;
-      id simOne = [freshData valueForKey:@"SIMOneInfo"];
-      safe_set_bool(mutableData, @"setCellularRadioCapabilityEnabled:", YES);
-      safe_set_bool(mutableData, @"setDualSIMEnabled:", NO);
-      safe_set_bool(mutableData, @"setRadioModuleDead:", NO);
-      safe_set_obj(mutableData, @"setSIMOneInfo:", simOne);
-    };
-    ((void (*)(id, SEL, id))objc_msgSend)(gStatusDomainPublisher, updateSel, block);
+    if (!gStatusDomainPublisher) continue;
+
+    SEL setDataSel = NSSelectorFromString(@"setData:");
+    SEL updateSel = NSSelectorFromString(@"updateDataWithBlock:");
+
+    // When forceReplace is YES (SpringBoard overwrote systemstatusd's server state while our
+    // publisher's local cache still matches freshData), clear local cache with nil first so
+    // setData: unconditionally transmits freshData over XPC to systemstatusd.
+    if ([gStatusDomainPublisher respondsToSelector:setDataSel]) {
+      if (forceReplace) {
+        ((void (*)(id, SEL, id))objc_msgSend)(gStatusDomainPublisher, setDataSel, nil);
+      }
+      ((void (*)(id, SEL, id))objc_msgSend)(gStatusDomainPublisher, setDataSel, freshData);
+      continue;
+    }
+
+    if ([gStatusDomainPublisher respondsToSelector:updateSel]) {
+      void (^block)(id) = ^(id mutableData) {
+        if (!mutableData) return;
+        id simOne = [freshData valueForKey:@"SIMOneInfo"];
+        safe_set_bool(mutableData, @"setCellularRadioCapabilityEnabled:", YES);
+        safe_set_bool(mutableData, @"setDualSIMEnabled:", NO);
+        safe_set_bool(mutableData, @"setRadioModuleDead:", NO);
+        safe_set_obj(mutableData, @"setSIMOneInfo:", simOne);
+      };
+      ((void (*)(id, SEL, id))objc_msgSend)(gStatusDomainPublisher, updateSel, block);
+    }
+  }
+}
+
+static void push_system_status_locked(BOOL forceReplace) {
+  id freshData = build_telephony_domain_data_locked();
+  if (!freshData || !gStatusPublishQueue) return;
+
+  // Coalesce and dispatch SystemStatus XPC asynchronously onto gStatusPublishQueue so
+  // gStateQueue never blocks on a synchronous SystemStatus round-trip while SpringBoard
+  // is calling into CoreTelephony XPC during boot.
+  BOOL schedule = NO;
+  pthread_mutex_lock(&gPublishSlotLock);
+  gPendingPublishData = freshData;
+  if (forceReplace) gPendingPublishForce = YES;
+  if (!gPublishScheduled) {
+    gPublishScheduled = YES;
+    schedule = YES;
+  }
+  pthread_mutex_unlock(&gPublishSlotLock);
+
+  if (schedule) {
+    dispatch_async(gStatusPublishQueue, ^{
+      @autoreleasepool {
+        drain_system_status_publish();
+      }
+    });
   }
 }
 
@@ -1392,6 +1436,7 @@ static void copy_json_str(NSDictionary *d, NSString *key, char *dst, size_t dstS
 
 void idroid_ct_xpc_init(void) {
   gStateQueue = dispatch_queue_create("dev.idroid.telephonyd.ct", DISPATCH_QUEUE_SERIAL);
+  gStatusPublishQueue = dispatch_queue_create("dev.idroid.telephonyd.sysstatus", DISPATCH_QUEUE_SERIAL);
   gSimUUID = [[NSUUID alloc] initWithUUIDString:@"D27A0001-0001-4000-8000-000000000001"];
   gClients = [NSMutableSet set];
 
@@ -1408,7 +1453,17 @@ void idroid_ct_xpc_init(void) {
   NSLog(@"idroid-telephonyd: CT consts regHome='%@' simReady='%@'",
         ct_const("kCTRegistrationStatusRegisteredHome", @"(fallback)"),
         ct_const("kCTSIMSupportSIMStatusReady", @"(fallback)"));
-  init_system_status_publisher();
+  // Load SystemStatus framework and probe local serviceState enum descriptions synchronously
+  // (no XPC), then initialize the XPC publisher/observer on gStatusPublishQueue so gStateQueue
+  // never blocks on SystemStatus XPC during SpringBoard startup.
+  void *stHandle = dlopen("/System/Library/PrivateFrameworks/SystemStatus.framework/SystemStatus", RTLD_LAZY);
+  probe_system_status_service_states(stHandle);
+  dispatch_async(gStatusPublishQueue, ^{
+    init_system_status_publisher();
+    dispatch_async(gStateQueue, ^{
+      if (gState.has_snapshot) push_system_status_locked(NO);
+    });
+  });
 
   gServiceObj = [IDroidCTXPCService new];
   gServiceObj.serviceProtocol = NSProtocolFromString(@"CTXPCServiceInterface");

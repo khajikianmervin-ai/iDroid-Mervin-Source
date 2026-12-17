@@ -152,16 +152,16 @@ final class CellStatusMonitor implements TelephonyLink.FrameHandler {
 
     private int resolveDefaultSubId() {
         int subId = SubscriptionManager.getDefaultDataSubscriptionId();
-        if (!SubscriptionManager.isValidSubscriptionId(subId)) {
+        if (!CellStatusState.isValidSubId(subId)) {
             subId = SubscriptionManager.getDefaultVoiceSubscriptionId();
         }
-        return SubscriptionManager.isValidSubscriptionId(subId) ? subId : CellStatusState.INVALID_SUB_ID;
+        return CellStatusState.isValidSubId(subId) ? subId : CellStatusState.INVALID_SUB_ID;
     }
 
     private TelephonyManager telephonyManagerForSub(int subId) {
         TelephonyManager tm = app.getSystemService(TelephonyManager.class);
         if (tm == null) return null;
-        if (SubscriptionManager.isValidSubscriptionId(subId)) {
+        if (CellStatusState.isValidSubId(subId)) {
             return tm.createForSubscriptionId(subId);
         }
         return tm;
@@ -233,6 +233,8 @@ final class CellStatusMonitor implements TelephonyLink.FrameHandler {
         BroadcastReceiver r = new BroadcastReceiver() {
             @Override
             public void onReceive(Context context, Intent intent) {
+                // Ignore all intent extras; re-read authoritative Android SubscriptionManager /
+                // Settings.Global state on our worker executor.
                 reconcileAndPublish(false);
             }
         };
@@ -242,7 +244,9 @@ final class CellStatusMonitor implements TelephonyLink.FrameHandler {
         f.addAction("android.intent.action.ACTION_DEFAULT_VOICE_SUBSCRIPTION_CHANGED");
         try {
             if (Build.VERSION.SDK_INT >= 33) {
-                app.registerReceiver(r, f, Context.RECEIVER_NOT_EXPORTED);
+                // Default-subscription broadcasts originate from com.android.phone (telephony UID),
+                // which RECEIVER_NOT_EXPORTED drops on Android 13+.
+                app.registerReceiver(r, f, Context.RECEIVER_EXPORTED);
             } else {
                 app.registerReceiver(r, f);
             }
@@ -407,25 +411,15 @@ final class CellStatusMonitor implements TelephonyLink.FrameHandler {
             synchronized (lock) {
                 if (!started || !state.isPermissionGranted() || state.generation() != gen) return;
             }
-            PhoneStateListener psl = new PhoneStateListener() {
-                @Override
-                public void onSignalStrengthsChanged(SignalStrength s) {
-                    exec.execute(() -> handleSignalStrength(subId, gen, s));
-                }
-
-                @Override
-                public void onServiceStateChanged(ServiceState ss) {
-                    exec.execute(() -> handleServiceState(subId, gen, ss));
-                }
-
-                @Override
-                public void onDataConnectionStateChanged(int dataState, int networkType) {
-                    exec.execute(() -> handleDisplayInfo(subId, gen, networkType, CellStatusState.OVERRIDE_NONE));
-                }
-            };
+            PhoneStateListener psl = Build.VERSION.SDK_INT >= 30
+                    ? createApi30PhoneStateListener(subId, gen)
+                    : createPreApi30PhoneStateListener(subId, gen);
             int events = PhoneStateListener.LISTEN_SIGNAL_STRENGTHS
                     | PhoneStateListener.LISTEN_SERVICE_STATE
                     | PhoneStateListener.LISTEN_DATA_CONNECTION_STATE;
+            if (Build.VERSION.SDK_INT >= 30) {
+                events |= api30DisplayInfoEventFlag();
+            }
             try {
                 tm.listen(psl, events);
                 synchronized (lock) {
@@ -442,6 +436,61 @@ final class CellStatusMonitor implements TelephonyLink.FrameHandler {
                 Log.w(TAG, "Cannot register legacy PhoneStateListener", e);
             }
         });
+    }
+
+    @TargetApi(30)
+    @SuppressWarnings("deprecation")
+    private static int api30DisplayInfoEventFlag() {
+        return PhoneStateListener.LISTEN_DISPLAY_INFO_CHANGED;
+    }
+
+    @TargetApi(30)
+    @SuppressWarnings("deprecation")
+    private PhoneStateListener createApi30PhoneStateListener(int subId, long gen) {
+        return new PhoneStateListener() {
+            @Override
+            public void onSignalStrengthsChanged(SignalStrength s) {
+                exec.execute(() -> handleSignalStrength(subId, gen, s));
+            }
+
+            @Override
+            public void onServiceStateChanged(ServiceState ss) {
+                exec.execute(() -> handleServiceState(subId, gen, ss));
+            }
+
+            @Override
+            public void onDisplayInfoChanged(TelephonyDisplayInfo info) {
+                if (info == null) return;
+                int nt = info.getNetworkType();
+                int ovr = info.getOverrideNetworkType();
+                exec.execute(() -> handleDisplayInfo(subId, gen, nt, ovr));
+            }
+
+            @Override
+            public void onDataConnectionStateChanged(int dataState, int networkType) {
+                exec.execute(() -> handleDataConnectionNetworkType(subId, gen, networkType));
+            }
+        };
+    }
+
+    @SuppressWarnings("deprecation")
+    private PhoneStateListener createPreApi30PhoneStateListener(int subId, long gen) {
+        return new PhoneStateListener() {
+            @Override
+            public void onSignalStrengthsChanged(SignalStrength s) {
+                exec.execute(() -> handleSignalStrength(subId, gen, s));
+            }
+
+            @Override
+            public void onServiceStateChanged(ServiceState ss) {
+                exec.execute(() -> handleServiceState(subId, gen, ss));
+            }
+
+            @Override
+            public void onDataConnectionStateChanged(int dataState, int networkType) {
+                exec.execute(() -> handleDataConnectionNetworkType(subId, gen, networkType));
+            }
+        };
     }
 
     private void registerMobileDataObserver(int subId, long gen) {
@@ -461,7 +510,7 @@ final class CellStatusMonitor implements TelephonyLink.FrameHandler {
         try {
             Uri globalUri = Settings.Global.getUriFor("mobile_data");
             if (globalUri != null) cr.registerContentObserver(globalUri, false, obs);
-            if (SubscriptionManager.isValidSubscriptionId(subId)) {
+            if (CellStatusState.isValidSubId(subId)) {
                 Uri subUri = Settings.Global.getUriFor("mobile_data" + subId);
                 if (subUri != null) cr.registerContentObserver(subUri, false, obs);
             }
@@ -560,6 +609,14 @@ final class CellStatusMonitor implements TelephonyLink.FrameHandler {
         if (accepted) publishLive(subId, false);
     }
 
+    private void handleDataConnectionNetworkType(int subId, long gen, int netType) {
+        boolean accepted;
+        synchronized (lock) {
+            accepted = state.onDataConnectionNetworkType(subId, gen, netType);
+        }
+        if (accepted) publishLive(subId, false);
+    }
+
     private void handleMobileDataCallback(int subId, long gen, boolean enabled) {
         boolean accepted;
         synchronized (lock) {
@@ -594,7 +651,7 @@ final class CellStatusMonitor implements TelephonyLink.FrameHandler {
         }
         ContentResolver cr = app.getContentResolver();
         if (cr != null) {
-            if (SubscriptionManager.isValidSubscriptionId(subId)) {
+            if (CellStatusState.isValidSubId(subId)) {
                 int v = Settings.Global.getInt(cr, "mobile_data" + subId, -1);
                 if (v != -1) {
                     outKnown[0] = true;

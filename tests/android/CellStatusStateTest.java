@@ -220,6 +220,41 @@ public final class CellStatusStateTest {
                 "UNKNOWN should map to NONE");
     }
 
+    private static void testApi30DisplayOverrideAndSubIdValidation() {
+        check(!CellStatusState.isValidSubId(CellStatusState.INVALID_SUB_ID), "INVALID_SUB_ID must be invalid");
+        check(!CellStatusState.isValidSubId(-42), "negative subId must be invalid");
+        check(CellStatusState.isValidSubId(0), "subId 0 must be valid");
+        check(CellStatusState.isValidSubId(1), "subId 1 must be valid");
+
+        // API 30: TelephonyDisplayInfo reports LTE + NR_NSA -> 5G; subsequent
+        // onDataConnectionStateChanged(LTE) must NOT overwrite the live 5G override.
+        CellStatusState st = new CellStatusState();
+        st.setPermissionGranted(true);
+        long gen = st.switchSubscription(1);
+        st.onServiceState(1, gen, CellStatusState.SERVICE_IN_SERVICE, false, "CarrierA", "CarrierA", "20820");
+        st.onSignalStrength(1, gen, 4, -85);
+
+        CellStatusState.PollReadings api30Poll = readyPoll();
+        api30Poll.sdkInt = 30;
+        api30Poll.polledNetworkType = CellStatusState.NETWORK_TYPE_LTE;
+
+        // Before display info arrives, data-connection fallback updates networkType.
+        check(st.onDataConnectionNetworkType(1, gen, CellStatusState.NETWORK_TYPE_LTE),
+                "pre-displayInfo data connection network type should be accepted");
+        check("LTE".equals(st.buildSnapshot(api30Poll).networkType), "expected LTE before displayInfo");
+
+        // DisplayInfo arrives with LTE + NR_NSA -> 5G.
+        check(st.onDisplayInfo(1, gen, CellStatusState.NETWORK_TYPE_LTE, CellStatusState.OVERRIDE_NR_NSA),
+                "API 30 displayInfo should be accepted");
+        check("5G".equals(st.buildSnapshot(api30Poll).networkType), "API 30 NR_NSA must map to 5G");
+
+        // Later data-connection callback must NOT clobber NR_NSA back to OVERRIDE_NONE (LTE).
+        check(!st.onDataConnectionNetworkType(1, gen, CellStatusState.NETWORK_TYPE_LTE),
+                "data connection callback must not clobber live displayInfo override");
+        check("5G".equals(st.buildSnapshot(api30Poll).networkType),
+                "5G override must stay preserved after data-connection callback");
+    }
+
     public static void main(String[] args) {
         testPermissionGatingAndRevocation();
         testMobileDataToggleIndependentOfRegistration();
@@ -227,6 +262,7 @@ public final class CellStatusStateTest {
         testExplicitEmergencyAndOutOfServiceStates();
         testMeasuredZeroBarsVsUnknown();
         testRatMappingAcrossSdkLevels();
+        testApi30DisplayOverrideAndSubIdValidation();
         System.out.println("CellStatusState OK");
     }
 }

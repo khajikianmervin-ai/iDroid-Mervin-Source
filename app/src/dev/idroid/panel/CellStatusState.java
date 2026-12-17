@@ -151,8 +151,14 @@ final class CellStatusState {
     private String operatorNumeric = "";
     private int networkType = NETWORK_TYPE_UNKNOWN;
     private int overrideNetworkType = OVERRIDE_NONE;
+    private boolean hasDisplayInfo;
     private boolean hasMobileDataCallback;
     private boolean mobileDataCallbackEnabled;
+
+    /** API 26-compatible equivalent of SubscriptionManager.isValidSubscriptionId (API 29+). */
+    static boolean isValidSubId(int subId) {
+        return subId >= 0 && subId != INVALID_SUB_ID;
+    }
 
     boolean isPermissionGranted() {
         return permissionGranted;
@@ -211,6 +217,7 @@ final class CellStatusState {
         operatorNumeric = "";
         networkType = NETWORK_TYPE_UNKNOWN;
         overrideNetworkType = OVERRIDE_NONE;
+        hasDisplayInfo = false;
         hasMobileDataCallback = false;
         mobileDataCallbackEnabled = false;
     }
@@ -241,8 +248,22 @@ final class CellStatusState {
 
     boolean onDisplayInfo(int subId, long gen, int netType, int overrideType) {
         if (!matchesCallback(subId, gen)) return false;
+        hasDisplayInfo = true;
         networkType = netType;
         overrideNetworkType = overrideType;
+        return true;
+    }
+
+    /**
+     * Fallback for PhoneStateListener.onDataConnectionStateChanged on API 26-30.
+     * Once TelephonyDisplayInfo has reported (API 30+), avoid overwriting a live 5G override
+     * with OVERRIDE_NONE.
+     */
+    boolean onDataConnectionNetworkType(int subId, long gen, int netType) {
+        if (!matchesCallback(subId, gen)) return false;
+        if (hasDisplayInfo) return false;
+        networkType = netType;
+        overrideNetworkType = OVERRIDE_NONE;
         return true;
     }
 
