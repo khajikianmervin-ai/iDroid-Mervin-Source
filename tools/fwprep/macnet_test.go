@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/blacktop/go-plist"
@@ -364,5 +365,30 @@ func TestSyncMacEthernetSelectsActiveSource(t *testing.T) {
 	}
 	if got := readServices(t, path)["S1"].(map[string]any)["IPv4"]; !reflect.DeepEqual(got, wantFallback) {
 		t.Fatalf("fallback not selected: got %v, want %v", got, wantFallback)
+	}
+}
+
+// macOS has no preferences before its first boot, and Setup Assistant needs the network then.
+func TestSyncMacEthernetFirstBoot(t *testing.T) {
+	root, path := macNetFixture(t, nil, testV4)
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncMacEthernet(root); err != nil {
+		t.Fatal(err)
+	}
+	services := readServices(t, path)
+	if len(services) != 1 {
+		t.Fatalf("services = %v", services)
+	}
+	for id, s := range services {
+		svc := s.(map[string]any)
+		if got := svc["IPv4"].(map[string]any)["Addresses"]; !reflect.DeepEqual(got, []any{"192.168.1.105"}) {
+			t.Errorf("addresses = %v", got)
+		}
+		raw, _ := os.ReadFile(path)
+		if !strings.Contains(string(raw), "/NetworkServices/"+id) {
+			t.Error("the location does not have the service")
+		}
 	}
 }

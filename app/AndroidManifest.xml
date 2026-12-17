@@ -35,6 +35,9 @@
         <package android:name="moe.shizuku.privileged.api" />
     </queries>
 
+    <!-- The folder of the phone's storage that a Mac has as a volume (MacShare). -->
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+
     <application
         android:name=".IdroidApp"
         android:label="iDroid"

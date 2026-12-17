@@ -204,6 +204,7 @@ public final class MainActivity extends Activity {
         MacControls controls = new MacControls(this, () -> link);
         if (macExternal != null) controls.setOnExternalToggle(macExternal::toggle);
         controls.setOnBarChange(() -> syncPerformanceOverlay(isInPictureInPictureMode()));
+        controls.setOnKeyboardCover(px -> { if (panel != null) panel.setKeyboardCover(px); });
         return controls;
     }
 

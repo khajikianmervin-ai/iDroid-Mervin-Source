@@ -9,6 +9,7 @@
 // a futex lock, executes I/O unlocked (so concurrent aio_error/aio_suspend/aio_cancel
 // observe EINPROGRESS / AIO_NOTCANCELED and wake on completion), records its result, and
 // retains the completion entry until aio_return() consumes it.
+#include "netfs.h"
 #include "bsd_aio.h"
 
 #include <fcntl.h>
@@ -197,6 +198,10 @@ int execute_validated(uint64_t uaiocbp, const DarwinAiocb& cb, Kind kind, const 
     // as an I/O EFAULT completion without touching host memory, matching unmapped guest pages.
     r = -1;
     errno = EFAULT;
+  } else if (int e = !netfs::any() ? 0 : kind == Kind::kRead ? netfs::reading(cb.fildes, cb.offset, nbytes)
+                                       : kind == Kind::kWrite ? netfs::changing(cb.fildes) : netfs::flush(cb.fildes)) {
+    r = -1;
+    errno = e == d::EIO_ ? EIO : e == d::ENOSPC_ ? ENOSPC : EACCES;
   } else if (kind == Kind::kRead) {
     do {
       r = pread(cb.fildes, reinterpret_cast<void*>(cb.buf), nbytes, static_cast<off_t>(cb.offset));

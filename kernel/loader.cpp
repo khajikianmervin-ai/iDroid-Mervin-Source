@@ -27,6 +27,7 @@
 #include "memobj.h"
 #include "macho.h"
 #include "pacga.h"
+#include "netfs.h"
 #include "path.h"
 #include "signals.h"
 #include "trap.h"
@@ -904,6 +905,8 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   *out = Image{};
   char host[path::kMax], canonical[path::kMax];
   if (int e = path::resolve(guest_path, true, host, canonical)) return e;
+  if (netfs::any())
+    if (int e = netfs::whole(host)) return e;
   int fd = open(host, O_RDONLY | O_CLOEXEC);
   if (fd < 0) return darwin::err(errno);
   struct stat st;

@@ -95,6 +95,22 @@ final class DisplayLink {
         return LOADED ? frameSizeNative() : 0;
     }
 
+    /** A copy of the picture on the screen, without the pointer; null where there is none to be had. */
+    static android.graphics.Bitmap picture() {
+        android.hardware.HardwareBuffer buffer = LOADED ? frontBuffer() : null;
+        if (buffer == null) return null;
+        try {
+            android.graphics.Bitmap there = android.graphics.Bitmap.wrapHardwareBuffer(buffer,
+                    android.graphics.ColorSpace.get(android.graphics.ColorSpace.Named.SRGB));
+            if (there == null) return null;
+            android.graphics.Bitmap copy = there.copy(android.graphics.Bitmap.Config.ARGB_8888, false);
+            there.recycle();
+            return copy;
+        } finally {
+            buffer.close();
+        }
+    }
+
     /** Whether the layer currently has a committed frame shown on SurfaceFlinger. */
     static synchronized boolean onScreen(PanelView view) {
         return LOADED && view == owner && onScreenNative();
@@ -151,6 +167,8 @@ final class DisplayLink {
     private static native void setAlpha(float alpha);
 
     private static native long frameCount();
+
+    private static native android.hardware.HardwareBuffer frontBuffer();
 
     private static native long frameSizeNative();
 

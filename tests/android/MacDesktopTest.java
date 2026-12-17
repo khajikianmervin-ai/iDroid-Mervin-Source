@@ -135,5 +135,20 @@ public final class MacDesktopTest {
 
         cfg.mode = MacDesktop.Mode.EXTERNAL_DISPLAY;
         checkEq(MacDesktop.buildCommand(cfg, 1080, 2400, 420, 35), "", "EXTERNAL_DISPLAY empty command");
+
+        // A Mac's 16:9 on a phone's own screen: the whole of its height, or of its width.
+        checkEq(java.util.Arrays.toString(MacDesktop.fit16by9(3168, 1440)), "[2560, 1440]", "a long phone");
+        checkEq(java.util.Arrays.toString(MacDesktop.fit16by9(1920, 1080)), "[1920, 1080]", "16:9 as it is");
+        checkEq(java.util.Arrays.toString(MacDesktop.fit16by9(2208, 1840)), "[2208, 1242]", "a foldable's inner screen");
+
+        // Above the keyboard: a picture as high as the view, the lower 800 of 1440 covered.
+        final float h = 1440, seen = 640, margin = 170;
+        checkEq(MacDesktop.topAboveKeyboard(0, h, 1440, 800, 0.1f, margin), 0f, "typing at the top: nothing moves");
+        float top = MacDesktop.topAboveKeyboard(0, h, 1440, 800, 0.5f, margin);
+        check(Math.abs(top + 0.5f * h - (seen - margin)) < 1, "typing in the middle: moved up just above the keys");
+        checkEq(MacDesktop.topAboveKeyboard(0, h, 1440, 800, 1f, margin), seen - h, "typing at the foot: its end on the keys");
+        checkEq(MacDesktop.topAboveKeyboard(top, h, 1440, 800, 0.45f, margin), top, "a little further up: still in sight");
+        checkEq(MacDesktop.topAboveKeyboard(top, h, 1440, 800, 0f, margin), 0f, "back to the top: no gap above it");
+        checkEq(MacDesktop.topAboveKeyboard(-300, 500, 1440, 800, 1f, margin), 70f, "a picture that fits: in the middle of what is left");
     }
 }

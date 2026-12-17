@@ -68,9 +68,11 @@ HOST_TESTS="
   vulkanadapttest
   gpuperftest
   cputopotest
+  specstest
   iosurfacetest
   plainformtest
   panelreadtest
+  padtest
   regiontest
   akstest
   acmtest
@@ -147,17 +149,24 @@ if [ -x "$CXX" ]; then
   # Compile each shared kernel source once in parallel, then build all host tests in parallel.
   # --gc-sections: each test calls into the kernel's own files and drops what it does not use.
   KFLAGS="--target=aarch64-linux-android33 -std=gnu++20 -O2 -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections -pthread"
-  for k in bsd_aio bsd_fd bsd_fs bsd_lock bsd_net commpage counter cred darwin fileport hostlink \
+  for k in acm bsd_aio bsd_fd bsd_fs bsd_lock bsd_net commpage counter cred darwin fileport hostlink \
            identity iokit iosurface ipc kevent log memobj mig path proc scaler sem sensors shm signals \
            torch vm wifi; do
     # shellcheck disable=SC2086
     spawn "$CXX" $KFLAGS -c "kernel/$k.cpp" -o "$OBJ/$k.o"
   done
+  for t in netfs_none share_none; do
+    # shellcheck disable=SC2086
+    spawn "$CXX" $KFLAGS -c "tests/host/$t.cpp" -o "$OBJ/$t.o"
+  done
   wait_pool
   link_test() {
     out="$1"; shift
     # shellcheck disable=SC2086
-    spawn "$CXX" $KFLAGS -static -Wl,--gc-sections "$@" -o "build/host/$out"
+    # --start-lib: what the kernel's files call in one another, taken only where a test lacks it.
+    spawn "$CXX" $KFLAGS -static -Wl,--gc-sections "$@" \
+      -Wl,--start-lib "$OBJ/netfs_none.o" "$OBJ/share_none.o" "$OBJ/acm.o" -Wl,--end-lib \
+      -o "build/host/$out"
   }
   link_test locktest       tests/host/locktest.cpp "$OBJ/commpage.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/bsd_lock.o" "$OBJ/proc.o" "$OBJ/darwin.o"
   link_test procsignaltest -Wl,--wrap=kill tests/host/procsignaltest.cpp "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o" "$OBJ/log.o"
@@ -199,9 +208,11 @@ if [ -x "$CXX" ]; then
     tests/host/vulkanadapttest.c -o build/host/vulkanadapttest
   link_test gpuperftest    tests/host/gpuperftest.cpp
   link_test cputopotest    tests/host/cputopotest.cpp
+  link_test specstest      tests/host/specstest.cpp "$OBJ/log.o"
   link_test iosurfacetest  tests/host/iosurfacetest.cpp "$OBJ/iosurface.o"
   link_test plainformtest  tests/host/plainformtest.cpp
   link_test panelreadtest  tests/host/panelreadtest.cpp
+  link_test padtest        tests/host/padtest.cpp
   link_test regiontest     tests/host/regiontest.cpp
   link_test akstest        tests/host/akstest.cpp
   link_test acmtest        tests/host/acmtest.cpp
@@ -237,12 +248,12 @@ fi
 # fdtest, xattrtest and machotest need nothing of Android: without the NDK, this machine builds them.
 if [ "$TARGET" = local ] && [ ! -x build/host/fdtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
-    tests/host/fdtest.cpp kernel/bsd_fd.cpp kernel/darwin.cpp kernel/path.cpp -o build/host/fdtest
+    tests/host/fdtest.cpp tests/host/netfs_none.cpp kernel/bsd_fd.cpp kernel/darwin.cpp kernel/path.cpp -o build/host/fdtest
 fi
 # socktest needs nothing of Android either.
 if [ "$TARGET" = local ] && [ ! -x build/host/socktest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
-    -Wl,--wrap=unlink tests/host/socktest.cpp kernel/bsd_net.cpp kernel/shm.cpp kernel/counter.cpp kernel/darwin.cpp -o build/host/socktest
+    -Wl,--wrap=unlink tests/host/socktest.cpp tests/host/netfs_none.cpp kernel/bsd_net.cpp kernel/shm.cpp kernel/counter.cpp kernel/darwin.cpp -o build/host/socktest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/fileporttest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
@@ -255,7 +266,7 @@ if [ "$TARGET" = local ] && [ ! -x build/host/machotest ]; then
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/xattrtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
-    tests/host/xattrtest.cpp kernel/darwin.cpp kernel/path.cpp -o build/host/xattrtest
+    tests/host/xattrtest.cpp tests/host/netfs_none.cpp kernel/darwin.cpp kernel/path.cpp -o build/host/xattrtest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/pkgspawntest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
@@ -263,7 +274,7 @@ if [ "$TARGET" = local ] && [ ! -x build/host/pkgspawntest ]; then
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/bundletest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
-    tests/host/bundletest.cpp kernel/darwin.cpp kernel/path.cpp kernel/log.cpp -o build/host/bundletest
+    tests/host/bundletest.cpp tests/host/netfs_none.cpp kernel/darwin.cpp kernel/path.cpp kernel/log.cpp -o build/host/bundletest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/msgtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
@@ -289,7 +300,7 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/identitytest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
-    tests/host/identitytest.cpp kernel/identity.cpp kernel/path.cpp kernel/darwin.cpp -o build/host/identitytest
+    tests/host/identitytest.cpp tests/host/netfs_none.cpp kernel/identity.cpp kernel/path.cpp kernel/darwin.cpp -o build/host/identitytest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/signtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
@@ -318,13 +329,13 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/keventidletest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
-    tests/host/keventidletest.cpp kernel/kevent.cpp kernel/commpage.cpp kernel/counter.cpp kernel/darwin.cpp kernel/shm.cpp kernel/log.cpp \
+    tests/host/keventidletest.cpp tests/host/netfs_none.cpp tests/host/share_none.cpp kernel/kevent.cpp kernel/commpage.cpp kernel/counter.cpp kernel/darwin.cpp kernel/shm.cpp kernel/log.cpp \
     -o build/host/keventidletest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/signalkevtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
-    tests/host/signalkevtest.cpp kernel/kevent.cpp kernel/commpage.cpp kernel/counter.cpp kernel/darwin.cpp kernel/shm.cpp kernel/log.cpp \
+    tests/host/signalkevtest.cpp tests/host/netfs_none.cpp tests/host/share_none.cpp kernel/kevent.cpp kernel/commpage.cpp kernel/counter.cpp kernel/darwin.cpp kernel/shm.cpp kernel/log.cpp \
     -o build/host/signalkevtest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/gpuperftest ]; then
@@ -334,6 +345,10 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/cputopotest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/cputopotest.cpp -o build/host/cputopotest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/specstest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/specstest.cpp kernel/log.cpp -o build/host/specstest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/iosurfacetest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
@@ -371,7 +386,7 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/aiotest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
-    tests/host/aiotest.cpp kernel/bsd_aio.cpp kernel/shm.cpp kernel/counter.cpp kernel/darwin.cpp -o build/host/aiotest
+    tests/host/aiotest.cpp tests/host/netfs_none.cpp kernel/bsd_aio.cpp kernel/shm.cpp kernel/counter.cpp kernel/darwin.cpp -o build/host/aiotest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/shareabletest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
@@ -391,24 +406,24 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/keventservicetest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -static -pthread \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
-    tests/host/keventservicetest.cpp kernel/kevent.cpp -o build/host/keventservicetest
+    tests/host/keventservicetest.cpp tests/host/netfs_none.cpp tests/host/share_none.cpp kernel/kevent.cpp -o build/host/keventservicetest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/inocachetest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
-    tests/host/inocachetest.cpp kernel/bsd_fs.cpp kernel/path.cpp kernel/darwin.cpp kernel/shm.cpp kernel/counter.cpp \
+    tests/host/inocachetest.cpp tests/host/netfs_none.cpp kernel/bsd_fs.cpp kernel/path.cpp kernel/darwin.cpp kernel/shm.cpp kernel/counter.cpp \
     -o build/host/inocachetest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/procpathtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
-    tests/host/procpathtest.cpp kernel/proc.cpp kernel/path.cpp kernel/darwin.cpp kernel/shm.cpp kernel/counter.cpp kernel/commpage.cpp \
+    tests/host/procpathtest.cpp tests/host/netfs_none.cpp kernel/proc.cpp kernel/path.cpp kernel/darwin.cpp kernel/shm.cpp kernel/counter.cpp kernel/commpage.cpp \
     -o build/host/procpathtest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/fchmodexttest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
-    tests/host/fchmodexttest.cpp kernel/bsd_fs.cpp kernel/path.cpp kernel/darwin.cpp \
+    tests/host/fchmodexttest.cpp tests/host/netfs_none.cpp kernel/bsd_fs.cpp kernel/path.cpp kernel/darwin.cpp \
     kernel/shm.cpp kernel/counter.cpp kernel/proc.cpp kernel/cred.cpp kernel/commpage.cpp \
     -o build/host/fchmodexttest
 fi

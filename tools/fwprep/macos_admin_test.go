@@ -157,6 +157,14 @@ func TestEnsureMacAdminGroup(t *testing.T) {
 
 func TestJobCmdAddsAdminGroupToPreparedRoot(t *testing.T) {
 	root := t.TempDir()
+	// Only a root with the ready-made account is given it as an administrator.
+	users := filepath.Join(root, "private/var/db/dslocal/nodes/Default/users")
+	if err := os.MkdirAll(users, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePlist(filepath.Join(users, "darwin.plist"), map[string]any{"name": []string{"darwin"}}); err != nil {
+		t.Fatal(err)
+	}
 	cs := filepath.Join(root, "System/Library/CoreServices")
 	if err := os.MkdirAll(cs, 0o755); err != nil {
 		t.Fatal(err)

@@ -7,6 +7,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <string>
+#include <vector>
 
 namespace idroid::acm {
 
@@ -69,5 +71,14 @@ inline bool sep_control(const void* request, size_t size, uint32_t& length) {
   }
   return true;
 }
+
+// A Mac's store of authentication contexts (LAContext's), kernel/acm.cpp. Other devices get the
+// fixed answers above.
+// Before the first fork: every guest process sees the same contexts.
+void init();
+
+// The user client's one struct method: a command, and room for `room` bytes of reply.
+// Returns an IOReturn, or one of the client library's own errors (below zero).
+int32_t command(const std::string& in, size_t room, std::vector<uint8_t>* out);
 
 }  // namespace idroid::acm

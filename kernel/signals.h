@@ -108,7 +108,11 @@ inline constexpr int kDumpSignal = 30;  // SIGPWR, which no guest signal maps to
 // in guest code stands still in kSuspendSignal's handler; one in a system call stands with the
 // call's guest registers and stops where the call returns to guest code, so it never stops
 // inside the kernel holding a lock.
-inline constexpr int kSuspendSignal = 63;  // a real-time signal no guest signal maps to
+//
+// Not a real-time signal: those queue. The suspender sends until the thread stands, so a thread
+// that waits long for a processor would find a signal for each time, take them nested, and run
+// off its alternate stack, which Linux then starts again from the top, over the first frames.
+inline constexpr int kSuspendSignal = 16;  // SIGSTKFLT, which no guest signal maps to
 int thread_suspend_port(uint32_t port);
 int thread_resume_port(uint32_t port);
 // ARM_THREAD_STATE64 (flavor 6, 68 words) or ARM_THREAD_STATE (1, unified: 70 words) into

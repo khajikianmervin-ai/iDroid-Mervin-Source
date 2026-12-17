@@ -13,6 +13,7 @@
 #include <cstring>
 #include <string>
 
+#include "netfs.h"
 #include "avc.h"
 #include "battery.h"
 #include "cpu_topo.h"
@@ -38,6 +39,7 @@
 #include "iokit.h"
 #include "iosurface.h"
 #include "memobj.h"
+#include "specs.h"
 #include "vm.h"
 
 using namespace idroid;
@@ -53,7 +55,7 @@ void usage() {
           "usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
           "[--phone-display WxH@SCALE] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--serial SERIAL] [--sileo] [--tweaks] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
           "[--scratch DIR] [--pacga-trap] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] "
-          "[--avc-decoder] [--hevc-decoder] "
+          "[--avc-decoder] [--hevc-decoder] [--cores N] [--memory MIB] [--share HOSTDIR] [--netfs-host PROGRAM] "
           "/guest/program [args...]\n");
   exit(2);
 }
@@ -95,10 +97,13 @@ int main(int argc, char** argv) {
   const char* gpu_record = nullptr;
   const char* gpu_host = nullptr;
   const char* scratch = nullptr;
+  const char* share = nullptr;
+  const char* netfs_host = nullptr;  // the SMB client of network volumes (netfs.h)
   const char* battery_socket = nullptr;
   const char* torch_socket = nullptr;
   const char* wifi_socket = nullptr;
   int first_pid = -1;
+  int cores = 0, memory_mib = 0;  // 0: the host's
   bool sileo_enabled = false;
   const char* envs[64];
   int nenv = 0;
@@ -180,6 +185,10 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--gpu-only") && i + 1 < argc) gpu::allow_only(argv[++i]);
     else if (!strcmp(argv[i], "--gpu-not") && i + 1 < argc) gpu::keep_from(argv[++i]);
     else if (!strcmp(argv[i], "--scratch") && i + 1 < argc) scratch = argv[++i];
+    else if (!strcmp(argv[i], "--cores") && i + 1 < argc) cores = atoi(argv[++i]);
+    else if (!strcmp(argv[i], "--share") && i + 1 < argc) share = argv[++i];
+    else if (!strcmp(argv[i], "--netfs-host") && i + 1 < argc) netfs_host = argv[++i];
+    else if (!strcmp(argv[i], "--memory") && i + 1 < argc) memory_mib = atoi(argv[++i]);
     else if (!strcmp(argv[i], "--sileo")) sileo_enabled = true;
     else if (!strcmp(argv[i], "--tweaks")) proc::g_tweaks_enabled = true;
     else if (!strcmp(argv[i], "--no-qos-nice")) threads::g_qos_nice = false;
@@ -204,9 +213,18 @@ int main(int argc, char** argv) {
     logf("ikernel: open files per process: %llu, was %llu%s",
          static_cast<unsigned long long>(files.rlim_cur), static_cast<unsigned long long>(was.rlim_cur),
          files.rlim_cur <= fileport::kPrivate ? ": too few for fileports" : "");
+  if (memory_mib > 0) specs::limit_memory(static_cast<uint64_t>(memory_mib) << 20);
+  if (cores > 0 && !specs::limit_cores(cores)) logf("ikernel: cannot keep to %d processors: %s", cores, strerror(errno));
+  if (cores > 0 || memory_mib > 0)
+    logf("ikernel: %d of %d processors, %llu of %llu MiB", specs::cpus(), specs::host_cpus(),
+         static_cast<unsigned long long>(specs::memory() >> 20), static_cast<unsigned long long>(specs::host_memory() >> 20));
   threads::qos_nice_init();
   if (scratch) path::set_shm_parent(scratch);
   path::set_root(root);
+  if (share) {
+    if (path::set_share("/Volumes/Android", share)) logf("ikernel: sharing %s", share);
+    else logf("ikernel: cannot share %s: %s", share, strerror(errno));
+  }
   if (display) {
     if (!identity::configure_display(display)) usage();
     // 和 --panel 共用显示时序更新，避免缩放后仍上报固件的原始尺寸。
@@ -274,6 +292,7 @@ int main(int argc, char** argv) {
   }
   cpu_topo::init();
   shm::init();
+  netfs::init(netfs_host);
   trap::init_status_lock();  // serialize file status flag updates across guest processes
   hostlink::init_brightness();  // before fork: guest backlight publishes into shm for the panel
   trap::init_ino_cache();  // before the first fork: shared fsgetpath/openbyid inode cache

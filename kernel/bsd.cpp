@@ -57,6 +57,7 @@
 #include "log.h"
 #include "lock.h"
 #include "memobj.h"
+#include "netfs.h"
 #include "path.h"
 #include "shm.h"
 #include "signals.h"
@@ -110,10 +111,7 @@ bool fd_guest_path(int fd, char* out) {
   ssize_t n = readlink(proc, host, sizeof host - 1);
   if (n <= 0) return false;
   host[n] = 0;
-  size_t rl = strlen(path::root());
-  if (strncmp(host, path::root(), rl) != 0) return false;
-  strcpy(out, host[rl] ? host + rl : "/");
-  return true;
+  return path::to_guest(host, out);
 }
 
 // devfs disk nodes. A disk IOKit publishes has a block node (/dev/disk0s1) and a raw one
@@ -827,6 +825,8 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
   if (!strcmp(host_path, torch::kDevice))
     return host(torch::open_device(lflags & O_ACCMODE, (lflags & O_CLOEXEC) != 0,
                                    (lflags & O_NONBLOCK) != 0));
+  if (netfs::any())
+    if (int e = netfs::opening(host_path, &lflags)) return Sys::fail(e);
   // Darwin sys/fcntl.h: O_SHLOCK and O_EXLOCK acquire a flock before
   // truncating. A failed nonblocking open must leave existing data alone.
   int lock = (dflags & d::O_EXLOCK_) ? LOCK_EX : (dflags & d::O_SHLOCK_) ? LOCK_SH : 0;
@@ -1400,6 +1400,10 @@ Sys do_ioctl_termios(int fd, uint32_t req, uint64_t arg) {
 }
 
 Sys do_getdirentries64(const uint64_t* a) {
+  if (netfs::any() && lseek(static_cast<int>(a[0]), 0, SEEK_CUR) == 0) {
+    char g[path::kMax], host_dir[path::kMax];
+    if (!fd_guest_path(static_cast<int>(a[0]), g) && !path::resolve(g, true, host_dir)) netfs::look_into(host_dir);
+  }
   int64_t base = 0;
   int e = 0;
   int64_t n = bsd_fd::getdirentries64(static_cast<int>(a[0]), gp<uint8_t>(a[1]), a[2],
@@ -2122,6 +2126,39 @@ static Sys transfer(int fd, bool write, Sys result, uint64_t darwin_peer = 0, ui
   return result;
 }
 
+// Before a call on a descriptor that may be of a network volume's file: what it reads is
+// fetched, and what it changes is marked to be sent.
+int net_io(int n, const uint64_t* a) {
+  const int fd = static_cast<int>(a[0]);
+  auto total = [](uint64_t p, uint64_t count) {
+    uint64_t sum = 0;
+    iovec v;
+    for (uint64_t i = 0; i < count && i < 1024 && copy_in(&v, p + i * sizeof v, sizeof v); ++i) sum += v.iov_len;
+    return sum;
+  };
+  switch (n) {
+    case B_read: case B_read_nocancel: return netfs::reading(fd, -1, a[2]);
+    case B_pread: case B_pread_nocancel: return netfs::reading(fd, static_cast<int64_t>(a[3]), a[2]);
+    case B_readv: case B_readv_nocancel: return netfs::reading(fd, -1, total(a[1], a[2]));
+    case B_preadv: case B_preadv_nocancel: return netfs::reading(fd, static_cast<int64_t>(a[3]), total(a[1], a[2]));
+    case B_write: case B_write_nocancel: case B_guarded_write_np: case B_pwrite: case B_pwrite_nocancel:
+    case B_guarded_pwrite_np: case B_writev: case B_writev_nocancel: case B_guarded_writev_np:
+    case B_pwritev: case B_pwritev_nocancel:
+      return netfs::changing(fd);
+    case B_ftruncate: return netfs::changing(fd, false, a[1] == 0);
+    case B_fsync: case B_fsync_nocancel: return netfs::flush(fd);
+    case B_fcntl: case B_fcntl_nocancel: return a[1] == 51 /*F_FULLFSYNC*/ ? netfs::flush(fd) : 0;
+    case B_mmap: {
+      const int flags = static_cast<int>(a[3]), file = static_cast<int>(a[4]);
+      if ((flags & d::MAP_ANON_) || file < 0) return 0;
+      if ((flags & d::MAP_SHARED_) && (a[2] & PROT_WRITE)) return netfs::changing(file, true);
+      return netfs::reading(file, static_cast<int64_t>(a[5]), a[1]);
+    }
+    case B_close: case B_close_nocancel: case B_guarded_close_np: netfs::closing(fd); return 0;
+    default: return 0;
+  }
+}
+
 // Only interpret argument zero as a descriptor on descriptor operations.
 static bool takes_fd(int n) {
   switch (n) {
@@ -2147,6 +2184,8 @@ static bool takes_fd(int n) {
 Sys bsd(Ctx& c, int n, const uint64_t* a) {
   if (static_cast<int>(a[0]) >= fileport::kPrivate && takes_fd(n) && is_open_receiver(a[0]))
     return Sys::fail(d::EBADF_);
+  if (netfs::any())
+    if (int e = net_io(n, a)) return Sys::fail(e);
   switch (n) {
     case B_exit: do_exit(static_cast<int>(a[0]));
     case B_read: case B_read_nocancel: {
@@ -2777,25 +2816,29 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       int r = rlimit_resource(a[0]);
       if (r < 0) return Sys::fail(d::EINVAL_);
       struct rlimit rl;
-      // Keep the host's RLIMIT_NOFILE intact: ikernel places internal descriptors (log,
-      // inert control sockets, fileports) at high numbers (>= 900, 2000+), and lowering
-      // the hard limit in an unprivileged process would permanently break them.
-      static std::atomic<uint64_t> g_nofile_cur{~0ull}, g_nofile_max{~0ull};
+      // Kept here alone, the host's as they were: RLIMIT_NOFILE, as ikernel places internal
+      // descriptors (log, inert control sockets, fileports) at high numbers (>= 900, 2000+),
+      // and lowering the hard limit in an unprivileged process would permanently break them;
+      // RLIMIT_FSIZE, as it is of ikernel's own files too, and sshd's part before a login
+      // sets it to 0 (its next call then ended it with SIGXFSZ).
+      struct Kept { std::atomic<uint64_t> cur{~0ull}, max{~0ull}; };
+      static Kept g_nofile, g_fsize;
+      Kept* kept = r == RLIMIT_NOFILE ? &g_nofile : r == RLIMIT_FSIZE ? &g_fsize : nullptr;
       if (n == B_setrlimit) {
         memcpy(&rl, gp<uint8_t>(a[1]), 16);
-        if (r == RLIMIT_NOFILE) {
-          g_nofile_cur.store(rl.rlim_cur, std::memory_order_relaxed);
-          g_nofile_max.store(rl.rlim_max, std::memory_order_relaxed);
+        if (kept) {
+          kept->cur.store(rl.rlim_cur, std::memory_order_relaxed);
+          kept->max.store(rl.rlim_max, std::memory_order_relaxed);
           return Sys::ok();
         }
         setrlimit(r, &rl);  // best effort
         return Sys::ok();
       }
-      if (r == RLIMIT_NOFILE) {
-        uint64_t cur = g_nofile_cur.load(std::memory_order_relaxed);
+      if (kept) {
+        uint64_t cur = kept->cur.load(std::memory_order_relaxed);
         if (cur != ~0ull) {
           rl.rlim_cur = cur;
-          rl.rlim_max = g_nofile_max.load(std::memory_order_relaxed);
+          rl.rlim_max = kept->max.load(std::memory_order_relaxed);
           memcpy(gp<uint8_t>(a[1]), &rl, 16);
           return Sys::ok();
         }

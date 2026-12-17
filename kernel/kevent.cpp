@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "netfs.h"
 #include "kevent.h"
 
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
@@ -26,6 +28,7 @@
 #include "ipc.h"
 #include "lock.h"
 #include "log.h"
+#include "path.h"
 #include "proc.h"
 #include "shm.h"
 #include "signals.h"
@@ -79,6 +82,7 @@ struct Knote {
   int64_t fired;     // timers: expirations; user: pending
   uint64_t deadline; // timers (mach absolute)
   uint64_t interval; // timers, in absolute ticks (0: one-shot)
+  uint64_t told;     // EVFILT_FS: when to tell of the shared volume again
   bool in_epoll;
   int edge_fd = -1;
   uint64_t edge_token;
@@ -255,6 +259,7 @@ int g_nwaiting;
 uint64_t g_next_socket;
 int16_t g_timer_knotes[kMaxKnotes];
 int g_ntimer_knotes = 0;
+constexpr int64_t kShareNews = 6;  // how often EVFILT_FS tells of the shared volume, 10 s apart
 uint64_t g_timer_next_deadline = UINT64_MAX;
 uint64_t g_timer_wake_mono_ns = UINT64_MAX;
 std::atomic<uint64_t> g_ever_tracked_fd[kSockBits / 64];
@@ -710,12 +715,23 @@ void* timer_main(void*) {
       for (int t = 0; t < g_ntimer_knotes; ++t) {
         int i = g_timer_knotes[t];
         Knote& k = g_knotes[i];
-        if (!k.used || k.kev.filter != EVFILT_TIMER || !k.deadline) continue;
+        if (!k.used || (k.kev.filter != EVFILT_TIMER && k.kev.filter != EVFILT_FS) || !k.deadline) continue;
         // Keep the first expiration pending even while disabled, but don't
         // wake for further periods until EV_ENABLE can deliver them.
-        if (!k.enabled && k.fired) continue;
+        if (k.kev.filter == EVFILT_TIMER && !k.enabled && k.fired) continue;
         if (k.deadline <= now) {
-          if (k.interval) {
+          if (k.kev.filter == EVFILT_FS) {
+            // interval: the volumes last told of; fired: how often of the shared one.
+            const bool news = k.interval != netfs::generation();
+            const bool share = path::share_guest()[0] && k.fired < kShareNews && now >= k.told;
+            k.interval = netfs::generation();
+            if (share) ++k.fired, k.told = now + 10 * sec;
+            k.deadline = netfs::enabled() ? now + sec : k.fired < kShareNews ? now + 10 * sec : 0;
+            if (!news && !share) {
+              if (k.deadline) has_guest_timer = true, next = std::min(next, k.deadline);
+              continue;
+            }
+          } else if (k.interval) {
             advance_periods(k, now);
           } else {
             k.fired += 1;
@@ -886,6 +902,24 @@ void epoll_arm(int i) {
   update_epoll(static_cast<int>(k.kev.ident));
 }
 
+// The timers' thread is to look no later than the knote's deadline.
+void timer_wake(const Knote& k) {
+  if (k.deadline) {
+    const uint64_t now_abs = commpage::absolute_time();
+    const uint64_t now_mono = mono_now_ns();
+    uint64_t want_ns = k.deadline > now_abs ? abs_to_ns(k.deadline - now_abs) : 0;
+    if (want_ns > 1000000000ull) want_ns = 1000000000ull;
+    const uint64_t want_mono = saturating_add(now_mono, want_ns);
+    if (!g_threads_started || k.deadline < g_timer_next_deadline ||
+        g_timer_next_deadline <= now_abs || want_mono < g_timer_wake_mono_ns ||
+        g_timer_wake_mono_ns <= now_mono) {
+      g_timer_next_deadline = k.deadline;
+      g_timer_wake_mono_ns = want_mono;
+      kick_timers();
+    }
+  }
+}
+
 void timer_set(Knote& k) {
   uint32_t f = k.kev.fflags;
   // A nonpositive delay or a date before the epoch is already due.
@@ -916,20 +950,7 @@ void timer_set(Knote& k) {
   }
   k.fired = 0;
   k.active = false;  // Discard an uncollected expiry of the previous timer.
-  if (k.deadline) {
-    const uint64_t now_abs = commpage::absolute_time();
-    const uint64_t now_mono = mono_now_ns();
-    uint64_t want_ns = k.deadline > now_abs ? abs_to_ns(k.deadline - now_abs) : 0;
-    if (want_ns > 1000000000ull) want_ns = 1000000000ull;
-    const uint64_t want_mono = saturating_add(now_mono, want_ns);
-    if (!g_threads_started || k.deadline < g_timer_next_deadline ||
-        g_timer_next_deadline <= now_abs || want_mono < g_timer_wake_mono_ns ||
-        g_timer_wake_mono_ns <= now_mono) {
-      g_timer_next_deadline = k.deadline;
-      g_timer_wake_mono_ns = want_mono;
-      kick_timers();
-    }
-  }
+  timer_wake(k);
 }
 
 int find(int kq, uint64_t ident, int16_t filter, uint64_t udata, bool udata_specific) {
@@ -1067,6 +1088,19 @@ int apply(int kq, const Kev& c) {
       case EVFILT_TIMER:
         timer_list_add(i);
         timer_set(k);
+        break;
+      case EVFILT_FS:
+        // Network volumes come and go (netfs.h): looked for once a second. The directory shared
+        // with the host is there from the start, and diskarbitrationd, so Finder too, learns of a volume that
+        // is no disk's by KernelEventAgent's word of its mounting alone. Nothing says when
+        // the daemon listens, so it is told a few times; of a volume it knows it makes nothing.
+        k.kev.flags |= EV_CLEAR;  // XNU's filt_fsattach
+        if (!path::share_guest()[0] && !netfs::enabled()) break;
+        timer_list_add(i);
+        k.interval = netfs::generation();
+        k.told = commpage::absolute_time() + ns_to_abs(10000000000ull);
+        k.deadline = netfs::enabled() ? commpage::absolute_time() + ns_to_abs(1000000000ull) : k.told;
+        timer_wake(k);
         break;
       case EVFILT_READ:
       case EVFILT_WRITE:
@@ -1247,6 +1281,10 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
   out->flags = static_cast<uint16_t>(k.kev.flags & (EV_EOF | EV_ONESHOT | EV_CLEAR | EV_DISPATCH | EV_UDATA_SPECIFIC));
   out->data = 0;
   switch (k.kev.filter) {
+    case EVFILT_FS:
+      out->fflags = 0x8 | 0x10;  // VQ_MOUNT, VQ_UNMOUNT: either, whoever is told compares
+      k.active = false;
+      break;
     case EVFILT_TIMER:
       out->data = k.fired;
       k.fired = 0;
@@ -1425,6 +1463,41 @@ void try_reclaim_closed_kq(int kq) {
       q.waiters.load(std::memory_order_acquire) == 0) {
     q.used = false;
   }
+}
+
+// Whether descriptor knotes hold is the descriptor's state at the moment of the call in XNU,
+// as kqueue_scan runs each filter again: an event taken and not read is there for the next
+// call too. The epoll thread tells only after it has run, so a caller that does not wait would
+// find nothing (getaddrinfo takes the event, locks, and asks again with no timeout; it started
+// over until the thread won the race, for seconds). Called with g_lock held, before a caller
+// is told there is nothing: looks at the watched descriptors themselves, and does for those
+// that are ready what epoll_main does. Returns whether there were any.
+bool poll_levels(int kq) {
+  constexpr int kMax = 64;
+  pollfd fds[kMax];
+  int knotes[kMax], n = 0;
+  for (uint16_t cur = g_kqs[kq].knote_head; cur && n < kMax; cur = g_knotes[cur - 1].kq_next) {
+    const Knote& k = g_knotes[cur - 1];
+    if (!k.enabled || k.active || k.busy || k.dying || !k.in_epoll || (k.kev.flags & EV_CLEAR)) continue;
+    if (k.kev.filter != EVFILT_READ && k.kev.filter != EVFILT_WRITE) continue;
+    fds[n] = {static_cast<int>(k.kev.ident),
+              static_cast<short>(k.kev.filter == EVFILT_READ ? POLLIN | POLLRDHUP : POLLOUT), 0};
+    knotes[n++] = cur - 1;
+  }
+  if (!n || poll(fds, static_cast<nfds_t>(n), 0) <= 0) return false;
+  bool any = false;
+  for (int j = 0; j < n; ++j) {
+    const short got = fds[j].revents;
+    if (!got || (got & POLLNVAL)) continue;
+    Knote& k = g_knotes[knotes[j]];
+    if (got & (k.kev.filter == EVFILT_READ ? POLLHUP | POLLRDHUP : POLLHUP)) k.kev.flags |= EV_EOF;
+    k.in_epoll = false;
+    update_epoll(fds[j].fd);
+    k.active = true;
+    ++k.activations;
+    any = true;
+  }
+  return any;
 }
 
 int collect(int kq, Kev* out, int max, uint64_t* data_top, uint64_t data_bottom, bool stack_data,
@@ -2337,6 +2410,8 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
         // the wait at once and the queue is looked at again.
         seq = g_kqs[kq].seq.load(std::memory_order_relaxed);
         n = collect(kq, evs, max, data_top ? &data_top : nullptr, data_bottom, flags & KEVENT_FLAG_STACK_DATA);
+        if (n == 0 && g_kqs[kq].fd != -2 && poll_levels(kq))
+          n = collect(kq, evs, max, data_top ? &data_top : nullptr, data_bottom, flags & KEVENT_FLAG_STACK_DATA);
         if (n == 0) {
           if (g_kqs[kq].fd == -2) {
             is_closed = true;

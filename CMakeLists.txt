@@ -39,6 +39,7 @@ add_executable(ikernel
   kernel/bsd_proc.cpp
   kernel/bsd_fs.cpp
   kernel/bsd_net.cpp
+  kernel/netfs.cpp
   kernel/bsd_if.cpp
   kernel/bsd_misc.cpp
   kernel/fileport.cpp
@@ -58,6 +59,7 @@ add_executable(ikernel
   kernel/sensors.cpp
   kernel/torch.cpp
   kernel/wifi.cpp
+  kernel/acm.cpp
   kernel/hostlink.cpp
   kernel/threads.cpp
   kernel/kevent.cpp

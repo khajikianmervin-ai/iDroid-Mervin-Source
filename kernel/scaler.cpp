@@ -15,6 +15,7 @@
 
 #include "log.h"
 #include "signals.h"
+#include "specs.h"
 
 namespace idroid::scaler {
 namespace {
@@ -324,7 +325,7 @@ class Pool {
     if (!making.try_lock()) return nullptr;
     if (pid.load(std::memory_order_acquire) != me) {
       Pool* p = new Pool;
-      const int cpus = int(sysconf(_SC_NPROCESSORS_ONLN));
+      const int cpus = std::min(int(sysconf(_SC_NPROCESSORS_ONLN)), specs::cpus());
       for (int i = 0; i < std::clamp(cpus / 2 - 1, 0, 3); ++i) {
         pthread_t t;
         if (create_host_thread(&t, nullptr, main, p) != 0) break;

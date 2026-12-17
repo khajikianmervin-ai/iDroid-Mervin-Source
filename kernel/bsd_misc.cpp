@@ -433,6 +433,15 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         *out = Sys::ok(0);
         return true;
       }
+      if (cmd == 37 /*A_GETCOND*/) {
+        // Nothing is audited here. shutdown(8) must be told so: else it tries to commit a
+        // record and, failing that, gives up the restart (the Mac stayed on its wallpaper).
+        if (!a[1] || len < 4) { *out = Sys::fail(d::EINVAL_); return true; }
+        const int32_t cond = 2;  // AUC_NOAUDIT
+        memcpy(gp<uint8_t>(a[1]), &cond, 4);
+        *out = Sys::ok(0);
+        return true;
+      }
       if (cmd == 39 /*A_GETSFLAGS*/) {
         if (!a[1] || len < 8) { *out = Sys::fail(d::EINVAL_); return true; }
         auto* t = audit_table();

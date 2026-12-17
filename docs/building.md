@@ -34,6 +34,8 @@ scripts/build.sh            # ikernel                   -> build/android/ikernel
 scripts/build-camera.sh     # Camera2 guest provider  -> build/camera
 scripts/build-audio.sh      # the speaker's driver      -> build/guest-audio
 scripts/build-dns.sh        # DNS for Network.framework -> build/guest-dns
+scripts/build-netfs.sh      # the SMB client of macOS's network volumes -> build/netfs
+scripts/build-guest-netfs.sh # Finder's plug-in for it  -> build/guest-netfs
 scripts/build-installer.sh  # the IPA installer         -> build/guest-installer
 scripts/build-location.sh   # the location daemon       -> build/guest-location
 scripts/build-apk.sh        # the Android app           -> build/apk/idroid.apk

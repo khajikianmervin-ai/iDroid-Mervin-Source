@@ -1324,7 +1324,7 @@ func TestPrepareMacOSDataUmaskAndLaunchAgents(t *testing.T) {
 	oldMask := syscall.Umask(0o077)
 	defer syscall.Umask(oldMask)
 
-	if err := prepareMacOSData(root); err != nil {
+	if err := prepareMacOSData(root, true); err != nil {
 		t.Fatalf("prepareMacOSData: %v", err)
 	}
 
@@ -1458,6 +1458,13 @@ func TestPrepareMacOSDataUmaskAndLaunchAgents(t *testing.T) {
 	}
 	if gp["CAEnableDeepFramebuffer"] != false || gp["CADeviceUseCIF10"] != false || gp["CAUseSWCursor"] != false {
 		t.Errorf("repairMacOSData did not enforce 8-bit FB prefs: %#v", gp)
+	}
+	// Without com.apple.campo, which is pruned, the Dock's Apps needs Spotlight.
+	var ff map[string]map[string]bool
+	if b, err := os.ReadFile(filepath.Join(root, "Library/Preferences/FeatureFlags/Domain/IntelligenceFlow.plist")); err != nil {
+		t.Error(err)
+	} else if _, err := plist.Unmarshal(b, &ff); err != nil || ff["Campo"]["Enabled"] || len(ff["Campo"]) != 1 {
+		t.Errorf("IntelligenceFlow flags = %v (%v), want Campo off", ff, err)
 	}
 
 	// Verify undecodable existing preference files return an error and are not clobbered.

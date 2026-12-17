@@ -46,19 +46,19 @@ enum Device {
             new long[] {40094L, 2415919104L, 8053063680L},
             new long[] {14_487_942_246L, 6_388_701_698L, 10_000_000L, 10_000_000L, 300_000_000L},
             50_000_000_000L, 1488f / 2266f, 1488),
-    /** MacBook Air (M1, J313AP). Universal macOS 27.2.1 (26B131) IPSW with OS and App cryptexes. */
-    MAC("MacBookAir10,1", "MacBook Air", "Mac", "macOS", "27.2.1", "26B131", "mac",
-            "https://updates.cdn-apple.com/2026FallFCS/c202a724-db7e-4d56-917b-110aa0226507/"
-                    + "UniversalMac_27.2.1_26B131_Restore.ipsw",
-            25595954706L,
+    /** MacBook Air (M1, J313AP). Universal macOS 27.3 (26C62) IPSW with OS and App cryptexes. */
+    MAC("MacBookAir10,1", "MacBook Air", "Mac", "macOS", "27.3", "26C62", "mac",
+            "https://updates.cdn-apple.com/2026FallFCS/4686dae0-e307-41d0-91de-505318423d84/"
+                    + "UniversalMac_27.3_26C62_Restore.ipsw",
+            25967679363L,
             new String[] {
                     "Firmware/all_flash/DeviceTree.j313ap.im4p",
-                    "141-12233-179.dmg",
-                    "141-12293-176.dmg.aea",
-                    "141-12228-174.dmg.aea"
+                    "141-78526-089.dmg",
+                    "141-78703-088.dmg.aea",
+                    "141-78788-086.dmg.aea"
             },
-            // The tree inflates to 43208 bytes and the App cryptex (141-12233-179.dmg) to 54525952 bytes.
-            new long[] {43125L, 32865328L, 2415919104L, 11274289152L},
+            // The tree inflates to 43217 bytes and the App cryptex (141-78526-089.dmg) to 54525952 bytes.
+            new long[] {43148L, 33559161L, 2483027968L, 11274289152L},
             new long[] {18_000_000_000L, 6_440_000_000L, 10_000_000L, 10_000_000L, 300_000_000L},
             65_000_000_000L, 16f / 9f, 1920);
 
@@ -184,14 +184,33 @@ enum Device {
 
     /** Landscape display geometry (w, h, ppi) for macOS matching this Android screen's aspect ratio. */
     static int[] macPanelGeometry(Context c) {
-        int[] dm = macTargetDisplayMetrics(c);
         MacDesktop.Config cfg = MacDesktopPrefs.load(c);
         if (cfg.enabled) {
+            int[] dm = macTargetDisplayMetrics(c);
             return MacDesktop.resolveGeometry(cfg, dm[0], dm[1], dm[2]);
         }
+        int[] full = macFullGeometry(c);
+        return macOnPhone(c) ? MacSpecs.scaled(full, MacSpecs.load(c).height) : full;
+    }
+
+    private static boolean macOnPhone(Context c) {
+        android.view.Display on = MacExternalDisplay.pickBootDisplay(c);
+        return on == null || on.getDisplayId() == android.view.Display.DEFAULT_DISPLAY;
+    }
+
+    /** The panel with every pixel of the screen it is on. */
+    static int[] macFullGeometry(Context c) {
+        int[] dm = macTargetDisplayMetrics(c);
         int w = Math.max(dm[0], dm[1]);
         int h = Math.min(dm[0], dm[1]);
         if (w < 1280 || h < 720) { w = 1920; h = 1080; }
+        // On the phone's own screen a Mac's 16:9, in the middle: a phone's is longer, and its
+        // round corners would cover the menu bar's and the Dock's ends.
+        if (macOnPhone(c)) {
+            int[] fit = MacDesktop.fit16by9(w, h);
+            w = fit[0];
+            h = fit[1];
+        }
         // Cap width at 2560 while keeping even dimensions and aspect ratio.
         if (w > 2560) {
             h = Math.round(h * (2560f / w));

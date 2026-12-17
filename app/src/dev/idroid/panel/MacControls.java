@@ -89,7 +89,9 @@ final class MacControls extends FrameLayout {
     private boolean ctrlLatched, altLatched, cmdLatched, swapAltCmd;
     private boolean trackpadMode, showKeyboardButton, showTopHandle, externalDisplayActive;
     private boolean barOpen, keyboardOpen;
-    private int topInset;
+    private int topInset, imeInset;
+    private boolean imeSeen;  // Android's keyboard has come up since it was asked for
+    private java.util.function.IntConsumer onKeyboardCover;
     private final java.util.BitSet pressedKeys = new java.util.BitSet();
     private boolean hideOverlay, hardwareKeyboard;
     private Runnable onExternalToggle;
@@ -233,6 +235,19 @@ final class MacControls extends FrameLayout {
         swapAltCmdBtn = keyChip("⌥↔⌘", v -> toggleSwapAltCmd());
         styleChip(swapAltCmdBtn, swapAltCmd);
         bar.addView(swapAltCmdBtn);
+        ImageButton settingsBtn = new ImageButton(context);
+        settingsBtn.setImageResource(R.drawable.ic_mac_settings);
+        settingsBtn.setScaleType(ImageView.ScaleType.CENTER);
+        settingsBtn.setPadding(dp(9), dp(6), dp(9), dp(6));
+        settingsBtn.setBackground(pill(0xFF232326, dp(10)));
+        settingsBtn.setContentDescription(context.getString(R.string.mac_settings));
+        settingsBtn.setTooltipText(context.getString(R.string.mac_settings));
+        settingsBtn.setLayoutParams(new LinearLayout.LayoutParams(tpLp));
+        settingsBtn.setOnClickListener(v -> {
+            closeBar();
+            SettingsActivity.openMac(context);
+        });
+        bar.addView(settingsBtn, 1);
         bar.addView(keyChip("✕", v -> closeBar()));
         barScroll.addView(bar);
 
@@ -240,6 +255,9 @@ final class MacControls extends FrameLayout {
                 Gravity.TOP | Gravity.CENTER_HORIZONTAL);
         barLp.topMargin = dp(8);
         keyBar = barScroll;
+        keyBar.addOnLayoutChangeListener((v, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
+            if (bottom - top != oldBottom - oldTop) reportCover();
+        });
         keyBar.setVisibility(GONE);
         addView(keyBar, barLp);
 
@@ -305,6 +323,31 @@ final class MacControls extends FrameLayout {
         return keyboardOpen;
     }
 
+    /** Told how much of the bottom the keyboard covers together with the key bar on it. */
+    void setOnKeyboardCover(java.util.function.IntConsumer listener) {
+        onKeyboardCover = listener;
+    }
+
+    /** The key bar: on top of Android's keyboard while that is open, else under the notch tab. */
+    private void placeKeyBar() {
+        LayoutParams lp = (LayoutParams) keyBar.getLayoutParams();
+        int gravity = (keyboardOpen ? Gravity.BOTTOM : Gravity.TOP) | Gravity.CENTER_HORIZONTAL;
+        int top = keyboardOpen ? 0 : topInset + dp(8), bottom = keyboardOpen ? imeInset + dp(2) : 0;
+        if (lp.gravity != gravity || lp.topMargin != top || lp.bottomMargin != bottom) {
+            lp.gravity = gravity;
+            lp.topMargin = top;
+            lp.bottomMargin = bottom;
+            keyBar.setLayoutParams(lp);
+        }
+        reportCover();
+    }
+
+    private void reportCover() {
+        if (onKeyboardCover == null) return;
+        // A floating or physical keyboard covers nothing: the picture stays where it is.
+        onKeyboardCover.accept(keyboardOpen && imeInset > 0 ? imeInset + dp(4) + keyBar.getHeight() : 0);
+    }
+
     void setOnBarChange(Runnable listener) {
         onBarChange = listener;
     }
@@ -341,6 +384,8 @@ final class MacControls extends FrameLayout {
         keyboardOpen = open;
         barOpen = open;
         keyBar.setVisibility(open ? VISIBLE : GONE);
+        imeSeen = open && imeInset > 0;
+        placeKeyBar();
         styleChip(barKeyboardBtn, open);
         updateOverlayVisibility();
         InputMethodManager imm = getContext().getSystemService(InputMethodManager.class);
@@ -402,10 +447,20 @@ final class MacControls extends FrameLayout {
                 handleLp.topMargin = topInset;
                 topHandle.setLayoutParams(handleLp);
             }
-            LayoutParams barLp = (LayoutParams) keyBar.getLayoutParams();
-            if (barLp != null) {
-                barLp.topMargin = topInset + dp(8);
-                keyBar.setLayoutParams(barLp);
+            placeKeyBar();
+        }
+        if (Build.VERSION.SDK_INT >= 30) {
+            boolean shown = insets.isVisible(WindowInsets.Type.ime());
+            int ime = shown ? insets.getInsets(WindowInsets.Type.ime()).bottom : 0;
+            if (ime != imeInset) {
+                imeInset = ime;
+                placeKeyBar();
+            }
+            if (shown) {
+                imeSeen |= keyboardOpen;
+            } else if (keyboardOpen && imeSeen) {
+                imeSeen = false;
+                post(() -> { if (keyboardOpen && imeInset == 0) setKeyboardOpen(false); });  // put away with Android's own key
             }
         }
         return super.onApplyWindowInsets(insets);
@@ -544,6 +599,7 @@ final class MacControls extends FrameLayout {
 
     private void sendHid(int usage, boolean down) {
         PanelLink link = linkSupplier.get();
+        if (down && !MacKeyMap.isModifier(usage)) TypingWatch.key();
         if (link != null && usage != 0) link.hidKey(PanelLink.PAGE_KEYBOARD, usage, down);
     }
 

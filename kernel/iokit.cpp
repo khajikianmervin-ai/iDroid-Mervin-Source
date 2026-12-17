@@ -2,7 +2,9 @@
 
 #include "identity.h"
 #include "iokit.h"
+#include "acm.h"
 
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/random.h>
 #include <sys/resource.h>
@@ -40,6 +42,7 @@
 #include "ipc.h"
 #include "lock.h"
 #include "log.h"
+#include "magic_trackpad.h"
 #include "object_list.h"
 #include "path.h"
 #include "proc.h"
@@ -62,11 +65,25 @@ int g_touch_rotate = 0;
 
 namespace {
 std::atomic<bool>* g_panel_on;
+
+struct HidParameters {
+  struct Entry {
+    char name[56];
+    uint64_t num;
+    uint32_t bits;
+  };
+  shm::Lock lock;
+  uint32_t count;
+  Entry entries[96];
+};
+HidParameters* g_hid_parameters;
 }
 
 void init_panel_power() {
   // As iBoot leaves the display. All IOMobileFramebuffer clients see the same panel.
   g_panel_on = new (shm::alloc(sizeof(*g_panel_on))) std::atomic<bool>(true);
+  g_hid_parameters = new (shm::alloc(sizeof(*g_hid_parameters))) HidParameters{};
+  acm::init();
 }
 
 namespace {
@@ -90,8 +107,11 @@ using mig::Kobj;
 using mig::ReplySpec;
 using mig::Request;
 
+constexpr int32_t kIOReturnNotPrivileged = static_cast<int32_t>(0xe00002c1);
+constexpr int32_t kIOReturnIOError = static_cast<int32_t>(0xe00002ca);
 constexpr int32_t kIOReturnBadArgument = static_cast<int32_t>(0xe00002c2);
 constexpr int32_t kIOReturnUnsupported = static_cast<int32_t>(0xe00002c7);
+constexpr int32_t kIOReturnUnsupportedMode = static_cast<int32_t>(0xe00002e6);
 constexpr int32_t kIOReturnNotFound = static_cast<int32_t>(0xe00002f0);
 constexpr int32_t kIOReturnNoResources = static_cast<int32_t>(0xe00002be);
 constexpr int32_t kIOReturnIPCError = static_cast<int32_t>(0xe00002bf);
@@ -1153,8 +1173,136 @@ void read_battery(Value& props) {
   if (r.cycles >= 0) set(data, "CycleCount", r.cycles);
 }
 
+// ---- NVRAM -----------------------------------------------------------------------------------
+
+// The variables macOS keeps in the NVRAM (IODeviceTree:/options), which it sets itself as it
+// runs: the Language Chooser notes there that the language has been chosen (prev-lang:kbd), and
+// loginwindow opens it again until it has. The registry is each process's own, so they are in a
+// file of the root, read again at each question: there are few.
+constexpr const char kNvramFile[] = "/private/var/db/idroid-nvram";
+constexpr size_t kNvramMost = 256 * 1024;
+
+bool is_nvram(int node) {
+  return g_nodes[node].name == "options" && g_nodes[node].parent == g_dt_root && identity::mac();
+}
+
+bool parse_matching(const std::string& s, Value* m);
+
+// The variables set so far: false where there are none, or none that can be read.
+bool nvram_read(Value* out) {
+  char hp[path::kMax];
+  path::resolve(kNvramFile, true, hp);
+  const int fd = open(hp, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  std::string bytes;
+  char part[4096];
+  ssize_t n;
+  while ((n = read(fd, part, sizeof part)) > 0 && bytes.size() <= kNvramMost) bytes.append(part, static_cast<size_t>(n));
+  close(fd);
+  return n == 0 && parse_matching(bytes, out) && out->t == Value::kDict;
+}
+
+// Sets and deletes the variables `change` names, as IODTNVRAM::setProperties does.
+int32_t nvram_write(const Value& change) {
+  if (change.t != Value::kDict) return kIOReturnBadArgument;
+  if (proc::cred().euid != 0) return kIOReturnNotPrivileged;
+  char hp[path::kMax];
+  path::resolve(kNvramFile, true, hp);
+  const std::string file = hp, fresh = file + ".new", guard = file + ".lock";
+  const int lock = open(guard.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+  if (lock < 0) return kIOReturnIOError;
+  if (flock(lock, LOCK_EX) != 0) {
+    close(lock);
+    return kIOReturnIOError;
+  }
+  Value all;
+  if (!nvram_read(&all)) all = Value{};
+  all.t = Value::kDict;
+  auto drop = [&all](const std::string& key) {
+    for (auto it = all.dict.begin(); it != all.dict.end();)
+      it = it->first == key ? all.dict.erase(it) : it + 1;
+  };
+  for (const auto& e : change.dict) {
+    if (e.first == "IONVRAM-DELETE-PROPERTY" || e.first == "IONVRAM-DELETE-PROPERTY-WRET") {
+      drop(e.second.s);
+      continue;
+    }
+    if (e.first == "IONVRAM-SYNCNOW-PROPERTY" || e.first == "IONVRAM-FORCESYNCNOW-PROPERTY") continue;
+    Value v = e.second;
+    // A variable that the firmware has no type for is bytes, whatever it was given as.
+    if (v.t == Value::kString && e.first != "boot-args") v.t = Value::kData;
+    drop(e.first);
+    all.dict.emplace_back(e.first, std::move(v));
+  }
+  const std::vector<uint8_t> bytes = serialize(all);
+  int32_t result = bytes.size() > kNvramMost ? kIOReturnNoSpace : kIOReturnIOError;
+  if (bytes.size() <= kNvramMost) {
+    const int fd = open(fresh.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd >= 0) {
+      const bool written = write(fd, bytes.data(), bytes.size()) == static_cast<ssize_t>(bytes.size()) && fsync(fd) == 0;
+      close(fd);
+      if (written && rename(fresh.c_str(), file.c_str()) == 0) result = 0;
+      else unlink(fresh.c_str());
+    }
+  }
+  close(lock);
+  return result;
+}
+
+// The input settings programs give IOHIDSystem (tracking speed, key repeat), which it keeps and
+// shows in its HIDParameters. Each guest process has its own copy of the registry, so they are
+// here for all of them.
+void set_hid_parameters(const Value& v) {
+  for (const auto& [name, value] : v.dict) {
+    if (name == "HIDParameters" && value.t == Value::kDict) {
+      set_hid_parameters(value);
+      continue;
+    }
+    if (value.t != Value::kNumber || name.size() >= sizeof(HidParameters::Entry::name)) continue;
+    shm::Hold hold(g_hid_parameters->lock);
+    HidParameters& p = *g_hid_parameters;
+    uint32_t i = 0;
+    while (i < p.count && name != p.entries[i].name) ++i;
+    if (i == std::size(p.entries)) continue;
+    if (i == p.count) {
+      memcpy(p.entries[i].name, name.c_str(), name.size() + 1);
+      ++p.count;
+    }
+    p.entries[i].num = value.num;
+    p.entries[i].bits = value.bits;
+  }
+}
+
+void read_hid_parameters(Value& props) {
+  Value all;
+  if (const Value* was = props.get("HIDParameters")) all = *was;
+  shm::Hold hold(g_hid_parameters->lock);
+  for (uint32_t i = 0; i < g_hid_parameters->count; ++i) {
+    const auto& e = g_hid_parameters->entries[i];
+    set_prop(all, e.name, make_num(e.num, e.bits));
+  }
+  set_prop(props, "HIDParameters", std::move(all));
+}
+
 const Value& node_properties(int node, Value& snapshot) {
   const Value& props = g_nodes[node].props;
+  if (g_nodes[node].cls == "IOHIDSystem") {
+    snapshot = props;
+    read_hid_parameters(snapshot);
+    return snapshot;
+  }
+  if (is_nvram(node)) {
+    Value set;
+    if (!nvram_read(&set)) return props;
+    snapshot = props;
+    snapshot.t = Value::kDict;
+    for (auto& e : set.dict) {
+      auto was = std::find_if(snapshot.dict.begin(), snapshot.dict.end(), [&](const DictEntry& x) { return x.first == e.first; });
+      if (was != snapshot.dict.end()) was->second = std::move(e.second);
+      else snapshot.dict.push_back(std::move(e));
+    }
+    return snapshot;
+  }
   if (g_nodes[node].cls == "IOBlockStorageDriver") {
     auto& io = proc::transfers();
     Value stats;
@@ -2114,6 +2262,19 @@ struct HidService {
 };
 std::mutex g_hid_lock;
 std::vector<HidService> g_hid;   // the services with a client
+
+// A Mac's Magic Trackpad (magic_trackpad.h). MultitouchSupport's user client of it: memory
+// type 0 is the queue its frames come in, method 0 starts and stops them (scalar: on), 1 and
+// 2 get and set a feature report (below).
+constexpr const char* kTrackpadClass = "AppleMultitouchDevice";
+trackpad::Pad g_pad;       // under g_hid_lock
+int g_pad_node = -1;       // the pad's, once a client has started it
+// A feature report as methods 1 and 2 take it.
+struct PadReport {
+  uint8_t id, data[0x1ff];
+  uint32_t status, size;
+};
+static_assert(sizeof(PadReport) == 0x208);
 bool g_ringer_on = true;         // the switch's position: at ring until the host says otherwise
 struct { bool down, from_edge; int source; float x, y; } g_fingers[5];
 struct { bool in_range, touching; int source; float x, y; } g_stylus;
@@ -2674,22 +2835,26 @@ const MotionSensor* motion_sensor_of(int node) {
   return motion_sensor_of(static_cast<uint32_t>(page->num), static_cast<uint32_t>(usage->num));
 }
 
+// The properties a request brings: one OOL descriptor, serialized.
+bool sent_properties(const Request& rq, Value* v) {
+  uint32_t count = 0;
+  if (rq.bits & 0x80000000u /*MACH_MSGH_BITS_COMPLEX*/) memcpy(&count, rq.body, 4);
+  if (!count || rq.size < 24 + 4 + 16 || rq.body[4 + 11] != 1 /*MACH_MSG_OOL_DESCRIPTOR*/) return false;
+  uint64_t addr;
+  uint32_t size;
+  memcpy(&addr, rq.body + 4, 8);
+  memcpy(&size, rq.body + 4 + 12, 4);
+  return vm::range_in_guest(addr, size) && parse_matching(std::string(reinterpret_cast<const char*>(addr), size), v);
+}
+
 // Properties set on a HID or backlight service (io_registry_entry_set_properties or
 // io_connect_set_properties: one OOL descriptor, serialized properties). On a motion sensor
 // its ReportInterval, in microseconds, is how often its clients want samples, together (the
 // most often any of them does), and 0 when none wants any: the host's sensor is turned on
 // and off by it.
 void service_properties(int node, const Request& rq) {
-  uint32_t count = 0;
-  if (rq.bits & 0x80000000u /*MACH_MSGH_BITS_COMPLEX*/) memcpy(&count, rq.body, 4);
-  if (!count || rq.size < 24 + 4 + 16 || rq.body[4 + 11] != 1 /*MACH_MSG_OOL_DESCRIPTOR*/) return;
-  uint64_t addr;
-  uint32_t size;
-  memcpy(&addr, rq.body + 4, 8);
-  memcpy(&size, rq.body + 4 + 12, 4);
   Value v;
-  if (!vm::range_in_guest(addr, size) || !parse_matching(std::string(reinterpret_cast<const char*>(addr), size), &v))
-    return;
+  if (!sent_properties(rq, &v)) return;
   if (g_nodes[node].cls == "AppleARMBacklight") {
     // CoreBrightness writes a 16.16 slider position independently of physical nits.
     const Value* level = v.get("DisplayBrightnessSliderPosition");
@@ -2793,9 +2958,55 @@ void panel_key(uint32_t key, bool down) {
   if (d) enqueue_key(*d, page, usage, down);
 }
 
+// The trackpad's contacts to the pad macOS opened. False: it has none open. Lock held.
+// The pad's click, which is the kernel driver's to post (a pad's report has it as a mouse's,
+// before the fingers): the secondary button with two fingers or more, as a Mac has it. What
+// it was pressed as it stays until it is up, whatever fingers come or go.
+void pad_click(int source, uint64_t time_ns) {
+  static uint32_t posted = 0;
+  const uint32_t mask = !g_pad.button() ? 0 : posted ? posted : g_pad.touching() > 1 ? 2 : 1;
+  if (mask == posted) return;
+  posted = mask;
+  // Not the connection's own number, which its mouse's buttons are under.
+  set_pointer_buttons(-2 - source, mask);
+  if (HidService* p = hid_service_for(kUsagePageGenericDesktop, kUsagePointer)) pointer_from_host(*p, 0.0, 0.0, time_ns);
+}
+
+bool pad_from_host(const hostlink::Input& in) {
+  static int owner = -1;  // the connection with fingers on it
+  if (g_pad_node < 0) return false;
+  HidService* d = hid_service(g_pad_node);
+  if (!d->queue || !d->notify_port) return false;
+  auto out = [d](const uint8_t* p, size_t n) { hid_enqueue(*d, p, static_cast<uint32_t>(n)); };
+  const uint32_t ms = static_cast<uint32_t>((in.time_ns ? in.time_ns : now_ns()) / 1000000);
+  if (in.kind == hostlink::Input::kDisconnected) {
+    if (owner == in.source) {
+      g_pad.clear(ms, out);
+      pad_click(owner, in.time_ns);
+      owner = -1;
+    }
+    return true;
+  }
+  if (owner != in.source) {
+    if (in.b != 0) return true;  // of a touch that began before the pad, or on another panel
+    g_pad.clear(ms, out);
+    pad_click(owner, in.time_ns);
+    owner = in.source;
+  }
+  if (in.b == 4) {
+    g_pad.commit(in.a & 1, ms, out);
+    pad_click(in.source, in.time_ns);
+  } else {
+    g_pad.touch(in.a, in.b, in.x, in.y, ms, out);
+  }
+  return true;
+}
+
 void input_from_host(const hostlink::Input& in) {
   std::lock_guard<std::mutex> hold(g_hid_lock);
+  if (in.kind == hostlink::Input::kTrackpad && (pad_from_host(in) || in.b > 3)) return;
   if (in.kind == hostlink::Input::kDisconnected) {
+    pad_from_host(in);
     for (auto it = g_key_sources.begin(); it != g_key_sources.end();) {
       it->second.erase(in.source);
       if (it->second.empty()) {
@@ -3080,8 +3291,8 @@ int32_t button_method(Connection& cn, uint32_t selector, const std::vector<uint6
 // Accepting clients answer success with zeroed outputs of the sizes asked for.
 bool accepting(const std::string& cls) {
   return cls == "AppleMobileFileIntegrity" || cls == "IOKitDiagnostics" || cls == "AppleSEPManager" ||
-         cls == "AppleKeyStore" || cls == "IOPMrootDomain" || cls == "IOMobileFramebufferShim" ||
-         cls == "IOHIDSystem";
+         cls == "AppleKeyStore" || cls == "AppleCredentialManager" || cls == "IOPMrootDomain" ||
+         cls == "IOMobileFramebufferShim" || cls == "IOHIDSystem";
 }
 
 // The layout properties of an IOSurface creation dictionary.
@@ -3356,7 +3567,12 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (rq.id == 2833 || rq.id == 2806) {
         uint32_t options = rd.u32();
         int start = rq.id == 2806 ? (bit == 2 ? g_dt_root : 0) : node;
-        if (start >= 0) {
+        if (start >= 0 && (options & 2)) {  // kIORegistryIterateParents
+          for (int p = g_nodes[start].parent; p >= 0 && (g_nodes[p].planes & bit); p = g_nodes[p].parent) {
+            items.push_back(p);
+            if (!(options & 1)) break;
+          }
+        } else if (start >= 0) {
           std::vector<int> stack = children_in(start, bit);
           while (!stack.empty()) {
             int c = stack.front();
@@ -3543,7 +3759,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         out.u64(kHidQueueBytes);
         return true;
       }
-      if (!conforms(n, "IOHIDEventService")) {
+      if (!conforms(n, "IOHIDEventService") && n.cls != kTrackpadClass) {
         out.ret = kIOReturnUnsupported;
         return true;
       }
@@ -3567,7 +3783,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (conn) release_fast_path(*conn);
       return true;
     case 2818: case 2867:  // io_connect_set_notification_port(_64)(type, port, reference)
-      if (conn && conforms(g_nodes[conn->node], "IOHIDEventService")) {
+      if (conn && (conforms(g_nodes[conn->node], "IOHIDEventService") || g_nodes[conn->node].cls == kTrackpadClass)) {
         std::lock_guard<std::mutex> hold(g_hid_lock);
         hid_service(conn->node)->notify_port = rq.nports ? rq.ports[0] : 0;
       }
@@ -3588,7 +3804,15 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         const int n = rq.id == 2828 ? node : conn ? conn->node : -1;
         if (n >= 0 && (g_nodes[n].cls == "AppleARMBacklight" || conforms(g_nodes[n], "IOHIDEventService")))
           service_properties(n, rq);
-        out.u32(0);  // result
+        Value set;
+        if (n >= 0 && g_nodes[n].cls == "IOHIDSystem" && sent_properties(rq, &set)) set_hid_parameters(set);
+        int32_t result = 0;
+        if (n >= 0 && is_nvram(n)) {
+          Value change;
+          result = sent_properties(rq, &change) ? nvram_write(change) : kIOReturnBadArgument;
+          for (const auto& e : change.dict) ILOG(kMissing, "NVRAM %s set: %#x", e.first.c_str(), result);
+        }
+        out.u32(static_cast<uint32_t>(result));
       }
       return true;
     case 2831:  // io_service_get_busy_state
@@ -3750,6 +3974,22 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (cls == "IOHIDResource") {
         out.ret = async ? kIOReturnUnsupported : button_method(*conn, selector, scalars, inband);
         if (out.ret) return true;
+      } else if (cls == kTrackpadClass) {
+        std::lock_guard<std::mutex> hold(g_hid_lock);
+        if (selector == 0 && !scalars.empty()) {
+          g_pad_node = scalars[0] ? cn.node : -1;
+        } else if (selector == 1 && inband.size() == sizeof(PadReport) && inband_out >= sizeof(PadReport)) {
+          PadReport r;
+          memcpy(&r, inband.data(), sizeof r);
+          r.size = static_cast<uint32_t>(trackpad::Pad::reg(r.id, r.data));
+          r.status = 0;
+          if (!r.size) { out.ret = kIOReturnUnsupported; return true; }
+          inband_out = sizeof r;
+          memcpy(obytes.data(), &r, sizeof r);
+        } else if (selector != 2) {  // a report set: the pad has nothing to set
+          out.ret = kIOReturnUnsupported;
+          return true;
+        }
       } else if (cls == "AppleAPFSContainer" && selector == 9 && inband.size() >= 4 && inband_out >= 2) {
         // volume role (APFS_VOL_ROLE_*, u16) by 0-based volume index, in the volumes' order
         uint32_t idx;
@@ -3757,6 +3997,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         static const uint16_t kRoles[] = {0x1, 0x40, 0x10, 0x8, 0xC0, 0x100, 0x140};
         if (idx >= 7) { out.ret = kIOReturnNotFound; return true; }
         memcpy(obytes.data(), &kRoles[idx], 2);
+      } else if (cls == "AppleAPFSContainer" && selector == 55 && inband.size() >= 4 && inband_out >= 8) {
+        // APFSVolumeListUUIDsOfUnlockRecords: how many users can unlock the volume (u64, by
+        // volume index). None: no volume is encrypted. opendirectoryd reads the list without a
+        // look at the error whenever it sets a password.
+        memset(obytes.data(), 0, 8);
       } else if (cn.type == kHidFastPathClientType) {
         // 0 opens, 1 closes, 2 copies the latest event into the mapping (u32 size, the
         // event), none when the host's device motion is not on (a quarter of a second old).
@@ -3998,6 +4243,12 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           const uint8_t command = static_cast<uint8_t>(inband[kCommand]);
           obytes[kResult] = command == kGetKeyFromIndex ? kKeyIndexRangeError : kKeyNotFound;
         }
+      } else if (cls == "AppleCredentialManager" && selector == 0 && identity::mac()) {
+        std::vector<uint8_t> reply;
+        out.ret = acm::command(inband, inband_out, &reply);
+        if (out.ret) return true;
+        inband_out = static_cast<uint32_t>(reply.size());
+        obytes = reply;
       } else if (cls == "AppleKeyStore" && selector == 7 && scalar_out >= 1) {
         // aks_get_lock_state(handle) -> keybag state bits: locked 1, no passcode set 2,
         // has been unlocked since boot 4. A phone without a passcode: its keybag is open
@@ -4041,9 +4292,24 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           out.ret = kIOReturnBadArgument;
           return true;
         }
+        // The store of an account (its handle is -uid) does not exist on a Mac here, which is not
+        // the same as an account without a password: LocalAuthentication then has Open Directory
+        // check the password.
+        if (identity::mac() && static_cast<int32_t>(scalars[0]) <= -501) { out.ret = kIOReturnNotFound; return true; }
         if (inband_out < sizeof state) { out.ret = kIOReturnNoSpace; return true; }
         inband_out = sizeof state;
         memcpy(obytes.data(), state, sizeof state);
+      } else if (cls == "AppleKeyStore" && selector == 42 && identity::mac()) {
+        // aks_verify_password(handle, password...): no store here knows a password, so none is right.
+        out.ret = kIOReturnNotFound;
+        return true;
+      } else if (cls == "AppleKeyStore" && selector == 84 && !scalars.empty() && scalars[0] == 0x1a) {
+        // aks_fv_sidp_status() -> whether the SEP's system protection is provisioned and
+        // initialized. There is no SEP, and this is how a Mac without one says so. Setup
+        // Assistant takes any other failure (an empty reply too) for a Mac whose security
+        // has to be repaired, and stops there.
+        out.ret = kIOReturnUnsupportedMode;
+        return true;
       } else if (cls == "AppleKeyStore" && selector == 43) {
         // aks_ref_key_* multiplexer: scalar[0] is the keybag handle, input struct is a DER
         // dictionary with operation "o", output struct (often 32 KiB OOL) is DER-encoded.

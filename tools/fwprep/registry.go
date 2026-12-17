@@ -539,7 +539,7 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 	platform := &regNode{name: board, class: "AppleARMPE",
 		chain: []string{"AppleARMPE", "IOPlatformExpert", "IOService", "IORegistryEntry", "OSObject"}, planes: 1, id: id.take(),
 		props: vDict{{"IOPlatformSerialNumber", vStr("F2LXJ0NN0D27")},
-			{"IOPlatformUUID", vStr("6B0E3C9A-1D27-4F2A-9C11-D27A00000001")},
+			{"IOPlatformUUID", vStr(platformUUID)},
 			{"model", vData(model)}, {"compatible", vData(compatible)},
 			{"IOPolledInterface", vStr("")}},
 		children: services}
@@ -790,8 +790,11 @@ const registryVersion = "8\n"
 // where an older fwprep installed them).
 const watchRegistryVersion = "3.2\n"
 
+// platformUUID is the Mac's or phone's hardware UUID, which names its ByHost settings files.
+const platformUUID = "6B0E3C9A-1D27-4F2A-9C11-D27A00000001"
+
 // The same for macOS roots.
-const macRegistryVersion = "mac-5\n"
+const macRegistryVersion = "mac-8\n"
 
 // And of an iPad's tree.
 const padRegistryVersion = "2\n"
@@ -882,6 +885,9 @@ func writeRegistry(dir string, dt *dtNode, keepTree []byte) error {
 	var reg *regNode
 	if isMacTree(dt) {
 		reg = buildMacRegistry(dt)
+		if err := addMagicTrackpad(reg, strings.TrimSuffix(filepath.Clean(dir), filepath.FromSlash(registryDir))); err != nil {
+			return err
+		}
 	} else {
 		reg = buildRegistry(dt, false)
 	}

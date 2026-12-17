@@ -160,6 +160,11 @@ final class PanelLink {
         sendInput(true, nanos, packet(trackpad ? TRACKPAD : TOUCH).putInt(finger).putInt(phase).putFloat(x).putFloat(y));
     }
 
+    /** The Mac's trackpad: the contacts' moves so far are one frame of it, its button as it is now. */
+    void trackpadFrame(long nanos, boolean button) {
+        sendInput(true, nanos, packet(TRACKPAD).putInt(button ? 1 : 0).putInt(4).putFloat(0).putFloat(0));
+    }
+
     /** An Apple Pencil stylus pose and sample (hostlink.h), taken at `nanos` of the monotonic clock. */
     void stylus(long nanos, int phase, int flags, float x, float y,
                 float pressure, float tiltRad, float azimuthRad) {

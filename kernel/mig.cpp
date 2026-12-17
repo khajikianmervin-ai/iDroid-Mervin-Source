@@ -6,7 +6,6 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
-#include <sys/sysinfo.h>
 #include <sys/uio.h>
 #include <unistd.h>
 #include <time.h>
@@ -27,6 +26,7 @@
 #include "iokit.h"
 #include "isa_compat.h"
 #include "signals.h"
+#include "specs.h"
 #include "trap.h"
 #include "gen/mig_names.inc"
 
@@ -174,13 +174,7 @@ class Reply {
   bool complex_ = false;
 };
 
-int ncpu() {
-  static const int cached = [] {
-    long n = sysconf(_SC_NPROCESSORS_CONF);
-    return n > 0 ? static_cast<int>(n) : 1;
-  }();
-  return cached;
-}
+int ncpu() { return specs::cpus(); }
 
 // mach/processor_info.h and mach/machine.h: four cumulative natural_t
 // counters per processor, in user, system, idle, nice order.
@@ -191,7 +185,11 @@ void processor_load(uint32_t* ticks, int count) {
       int cpu;
       unsigned long long user, nice, system, idle, wait, irq, soft;
       if (sscanf(line, "cpu%d %llu %llu %llu %llu %llu %llu %llu", &cpu, &user, &nice,
-                 &system, &idle, &wait, &irq, &soft) != 8 || cpu < 0 || cpu >= count) continue;
+                 &system, &idle, &wait, &irq, &soft) != 8) continue;
+      int guest = 0;
+      while (guest < count && specs::host_cpu(guest) != cpu) ++guest;
+      if (guest == count) continue;
+      cpu = guest;
       auto* row = ticks + cpu * 4;
       row[0] = user;
       row[1] = system + irq + soft;
@@ -211,7 +209,7 @@ void processor_load(uint32_t* ticks, int count) {
     int state = 0;
     for (;; ++state) {
       char path[128];
-      snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpuidle/state%d/time", cpu, state);
+      snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpuidle/state%d/time", specs::host_cpu(cpu), state);
       FILE* f = fopen(path, "re");
       if (!f) break;
       unsigned long long us;
@@ -226,14 +224,7 @@ void processor_load(uint32_t* ticks, int count) {
     }
   }
 }
-uint64_t memsize() {
-  static const uint64_t cached = [] {
-    struct sysinfo si{};
-    sysinfo(&si);
-    return static_cast<uint64_t>(si.totalram) * si.mem_unit;
-  }();
-  return cached;
-}
+uint64_t memsize() { return specs::memory(); }
 
 uint64_t host_page_size() {
   static const uint64_t cached = [] {

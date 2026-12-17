@@ -366,6 +366,7 @@ and malformed names. A standalone guest does not run the system daemons.
 | `tools/` | `panel.py` (panel and audio link client), `display-relay.c`, `gen_logo.py`, `gen_mig_names.py`, `gen_trap_names.py` |
 | `guest/audio/` | speaker and actuator driver loaded by iOS's audio server (built with the iOS SDK, `arm64e`) |
 | `guest/dns/` | IPv4 DNS bridge (`idroid-dns`) for libc and `Network.framework` (`scripts/build-dns.sh`) |
+| `guest/netfs/`, `netfs/` | macOS's network volumes: Finder's plug-in for `smb://` (`scripts/build-guest-netfs.sh`), and the SMB client on the host (`netfs-host`, on libsmb2; `scripts/build-netfs.sh`) that `kernel/netfs.cpp` asks |
 | `guest/installer/` | IPA installer daemon inside iOS (`scripts/build-installer.sh`) |
 | `guest/camera/` | Camera2 capture provider for the D27 guest (`scripts/build-camera.sh`) |
 | `guest/clipboard/` | on-demand plain-text clipboard helper between Android and iOS |

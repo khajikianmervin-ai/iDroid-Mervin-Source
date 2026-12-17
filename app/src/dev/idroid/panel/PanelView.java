@@ -387,6 +387,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     @Override
     protected void onDetachedFromWindow() {
+        if (typingWatch != null) typingWatch.finish();
+        typingWatch = null;
         if (phoneDisplayPrefs != null) {
             phoneDisplayPrefs.unregisterOnSharedPreferenceChangeListener(phoneDisplayChanged);
         }
@@ -698,6 +700,59 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         keepMoving();
     }
 
+    // The Mac's picture above Android's keyboard (main thread, but for macFocus): how much of the
+    // view the keyboard and the key bar on it cover, and what of the picture is to be seen: the
+    // place the typing goes to (TypingSpot), or where the pointer has been moved to since.
+    private int keyboardCover;
+    private float macTop;
+    private volatile float macFocus = 0.5f;
+    private volatile long pointerMovedAt;
+    private TypingWatch typingWatch;
+    private float typingPlace = -1;  // the watch's thread
+
+    /** The keyboard, with the key bar on it, covers the lowest `px` of this view (0: it is gone). */
+    void setKeyboardCover(int px) {
+        if (!mac || px == keyboardCover) return;
+        keyboardCover = px;
+        if (px > 0 && typingWatch == null) {
+            typingPlace = -1;
+            typingWatch = new TypingWatch(this::typingAt);
+            typingWatch.start();
+        } else if (px == 0 && typingWatch != null) {
+            typingWatch.finish();
+            typingWatch = null;
+        }
+        followFocus();
+    }
+
+    /**
+     * The insertion point is at `place`. The picture goes there when that is news (the keyboard
+     * just opened, another field) or something is typed; a pointer moved away from it since,
+     * to a button perhaps, is not pulled back by each blink.
+     */
+    private void typingAt(float place) {
+        boolean news = typingPlace < 0 || Math.abs(place - typingPlace) > 0.02f;
+        typingPlace = place;
+        if (!news && TypingWatch.lastKey() < pointerMovedAt) return;
+        if (news) android.util.Log.i("iDroid", "typing at " + Math.round(place * 100) + "% of the picture");
+        macFocus = place;
+        post(followFocusNow);
+    }
+
+    /** Shows the part of the picture the typing goes to; not while a finger is on it. */
+    private void followFocus() {
+        final int width = getWidth(), height = getHeight();
+        synchronized (lock) { if (externalHolder != null || width <= 0 || height <= 0) return; }
+        if (keyboardCover > 0 && !relativeTouch)
+            for (int f = 0; f < MAX_FINGERS; f++) if (pointerOfFinger[f] >= 0) return;
+        float was;
+        synchronized (lock) { was = screen.top; }
+        layoutScreen(width, height);
+        synchronized (lock) { if (was == screen.top) return; }
+        DisplayLink.cursorPos(this, cursorX, cursorY, cursorW, cursorH, cursorPanelW, cursorPanelH, cursorVisible);
+        draw();
+    }
+
     private void refreshPixelPerfect(SharedPreferences prefs) {
         boolean enabled = prefs.getBoolean(PhoneDisplay.PIXEL_PERFECT, false);
         if (enabled == pixelPerfect) return;
@@ -914,11 +969,18 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             t = Math.round(top);
             r = Math.round(left + w);
             b = Math.round(top + h);
+            if (mac && keyboardCover > 0 && externalHolder == null) {
+                macTop = MacDesktop.topAboveKeyboard(macTop, h, height, keyboardCover, macFocus, height * 0.12f);
+                t = Math.round(macTop);
+                b = Math.round(macTop + h);
+            } else {
+                macTop = top;
+            }
             if (w <= width) {
                 l = Math.max(0, l);
                 r = Math.min(width, r);
             }
-            if (h <= height) {
+            if (h <= height && !(mac && keyboardCover > 0)) {
                 t = Math.max(0, t);
                 b = Math.min(height, b);
             }
@@ -977,6 +1039,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     /** Cancel contacts in the mode in which they began. Leave an independent mouse drag alone. */
     private void cancelContacts(long now) {
         endFling();
+        removeCallbacks(padPress);
+        if (padButton && link != null) link.trackpadFrame(now, false);
+        padButton = false;
         if (link == null) return;
         for (int f = 0; f < MAX_FINGERS; f++) {
             if (pointerOfFinger[f] < 0) continue;  // free, or the back gesture's own
@@ -1620,8 +1685,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     @Override
     public void onCursorPos(int x, int y, int w, int h, int panelW, int panelH, boolean visible) {
-        boolean cpu;
+        boolean cpu, moved;
         synchronized (lock) {
+            moved = x != cursorX || y != cursorY;
             cursorX = x;
             cursorY = y;
             cursorW = w;
@@ -1632,8 +1698,15 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             cpu = frame != null && canPose();
         }
         DisplayLink.cursorPos(this, x, y, w, h, panelW, panelH, visible);
+        if (mac && panelH > 0 && visible && moved && relativeTouch) {
+            pointerMovedAt = android.os.SystemClock.uptimeMillis();
+            macFocus = clamp01((float) y / panelH);
+            if (keyboardCover > 0) post(followFocusNow);
+        }
         if (cpu) draw();
     }
+
+    private final Runnable followFocusNow = this::followFocus;
 
     private int guestBrightness = -1;  // main thread
     private BootStats guestBrightnessBoot;  // boot that supplied guestBrightness; main thread
@@ -1965,9 +2038,61 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         return true;
     }
 
+    // ---- the Mac's trackpad ----
+    //
+    // This view as a Magic Trackpad's glass, as Henge has it (ios/Henge/Trackpad.swift,
+    // GPL-2.0-or-later): macOS sees the fingers themselves, and what they do, how far and how
+    // fast is up to its own Trackpad settings. Glass has nothing to press: a finger that stays
+    // where it came down presses the pad's button, and moving it then drags.
+
+    /** The pad's sensor, in its own units: only the shape matters here (kernel/magic_trackpad.h). */
+    private static final float PAD_W = 8134f, PAD_H = 5206f;
+    private static final int PAD_HOLD_MS = 400;
+    private static final float PAD_STILL_DP = 8f;
+    private boolean padButton;        // main thread
+    private float padDownX, padDownY;
+    private final Runnable padPress = () -> {
+        if (!relativeTouch || link == null || padButton) return;
+        padButton = true;
+        performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
+        link.trackpadFrame(0, true);
+    };
+
+    /** Where on the pad a finger on this view is. One scale for both axes, or it would go further on one. */
+    private void mapToPad(float px, float py, float[] out) {
+        float w = Math.max(getWidth(), 1), h = Math.max(getHeight(), 1);
+        float scale = Math.min(PAD_W / w, PAD_H / h);
+        out[0] = clamp01(0.5f + (px - w / 2) * scale / PAD_W);
+        out[1] = clamp01(0.5f + (py - h / 2) * scale / PAD_H);
+    }
+
+    /** The pad's button, by what the fingers did: before they are sent as they go up, after as they come down. */
+    private void trackPadButton(MotionEvent e) {
+        switch (e.getActionMasked()) {
+            case MotionEvent.ACTION_DOWN:
+                padDownX = e.getX();
+                padDownY = e.getY();
+                removeCallbacks(padPress);
+                postDelayed(padPress, PAD_HOLD_MS);
+                break;
+            case MotionEvent.ACTION_MOVE:
+                if (!padButton && Math.hypot(e.getX() - padDownX, e.getY() - padDownY)
+                        > PAD_STILL_DP * getResources().getDisplayMetrics().density) removeCallbacks(padPress);
+                break;
+            default:
+                removeCallbacks(padPress);  // another finger, or the last one's end
+                if (padButton) {
+                    padButton = false;
+                    if (link != null) link.trackpadFrame(timeOf(e), false);
+                }
+                break;
+        }
+    }
+
     private void send(long nanos, int finger, int phase, float px, float py) {
         float[] pt = new float[2];
-        if (!mapToPanel(px, py, pt)) return;
+        if (relativeTouch) mapToPad(px, py, pt);
+        else if (!mapToPanel(px, py, pt)) return;
         fingerX[finger] = pt[0];
         fingerY[finger] = pt[1];
         link.touch(nanos, finger, phase, fingerX[finger], fingerY[finger], relativeTouch);
@@ -2403,6 +2528,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         if (zoomButton != null && zoomTouch(e)) return true;
         trackScroll(e);
+        if (relativeTouch) trackPadButton(e);
         switch (action) {
             case MotionEvent.ACTION_DOWN:
             case MotionEvent.ACTION_POINTER_DOWN: {
@@ -2438,6 +2564,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                         if (last) send(at, f, PanelLink.MOVE, e.getX(i), e.getY(i));
                         else send(at, f, PanelLink.MOVE, e.getHistoricalX(i, h), e.getHistoricalY(i, h));
                     }
+                    if (relativeTouch) link.trackpadFrame(at, padButton);
                 }
                 break;
             case MotionEvent.ACTION_UP:
@@ -2457,6 +2584,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                         int phase = canceled ? PanelLink.CANCEL : PanelLink.UP;
                         send(timeOf(e), f, phase, e.getX(i), e.getY(i));
                         pointerOfFinger[f] = -1;
+                        if (mac && !relativeTouch) {
+                            pointerMovedAt = android.os.SystemClock.uptimeMillis();
+                            macFocus = fingerY[f];
+                            if (keyboardCover > 0) post(followFocusNow);
+                        }
                     }
                 }
                 break;

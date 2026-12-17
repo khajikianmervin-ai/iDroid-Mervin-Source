@@ -10,6 +10,7 @@
 #include <cstring>
 #include <unistd.h>
 
+#include "netfs.h"
 #include "path.h"
 
 namespace idroid::darwin {
@@ -120,11 +121,26 @@ void stat_from_linux(const struct ::stat& s, stat64_* o) {
 }
 
 
+namespace {
+// The network volume a file is on, if any.
+const netfs::Volume* net_volume(const char* host_path, int fd) {
+  if (!netfs::any()) return nullptr;
+  if (host_path) return netfs::of_host(host_path);
+  char link[40], p[path::kMax];
+  snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+  ssize_t n = readlink(link, p, sizeof p - 1);
+  if (n <= 0) return nullptr;
+  p[n] = 0;
+  return netfs::of_host(p);
+}
+}
+
 int set_guest_mode(const char* host_path, int fd, uint32_t mode, bool follow) {
   if (host_path ? is_macos_sealed_host_path(host_path) : is_macos_sealed_fd(fd)) return EROFS_;
   struct ::stat st;
   int r = fd >= 0 ? fstat(fd, &st) : (follow ? stat(host_path, &st) : lstat(host_path, &st));
   if (r != 0) return err(errno);
+  if (path::in_share_dev(st.st_dev) || net_volume(host_path, fd)) return 0;  // no modes there (apply_guest_mode)
   if (S_ISLNK(st.st_mode)) return 0;  // symlink modes do not matter on Linux
   uint32_t perms = mode & 07777;
   uint32_t host_perms = (perms & 0777) | (S_ISDIR(st.st_mode) ? 0700 : 0600);
@@ -423,6 +439,19 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
     if (n == sizeof links) st.st_nlink = links;
   }
   if (!need_owner && !need_mode) return;
+  // Android keeps no owners or modes of ours on its storage: all of it is the user's, as on
+  // a Mac's volume that ignores ownership.
+  if (path::in_share_dev(st.st_dev)) {
+    if (need_owner) st.st_uid = 501, st.st_gid = 20;
+    if (need_mode) st.st_mode = (st.st_mode & S_IFMT) | (S_ISDIR(st.st_mode) ? 0777 : 0666);
+    return;
+  }
+  // A server's files are whoever's connected to it.
+  if (const netfs::Volume* v = net_volume(host_path, fd)) {
+    if (need_owner) st.st_uid = v->uid, st.st_gid = v->gid;
+    if (need_mode) st.st_mode = (st.st_mode & S_IFMT) | 0700;
+    return;
+  }
   if (host_path && is_immutable_system_path(host_path)) {
     if (need_owner) {
       st.st_uid = st.st_gid = 0;

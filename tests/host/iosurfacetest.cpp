@@ -1205,6 +1205,36 @@ int main() {
       check(take(id, 0x4000) == 0 && at[100] == 0 && st_word(0x28) > 0,
             "trap 9 clears bulk attachment without clearing KV store");
 
+      // A picture's buffer used again (trap 8): the values CoreVideo named (method 57) and all bulk
+      // attachments go, and what others set stays.
+      auto reuse = [&](uint32_t* seed) {
+        const uint64_t b[6] = {id, reinterpret_cast<uint64_t>(seed)};
+        return static_cast<uint32_t>(iosurface::trap(8, b));
+      };
+      std::string set2 = kv_hdr(id);
+      push_u32(set2, 0x000000d3u);
+      push_u32(set2, 0x80000000u | (2u << 24) | 2u);
+      push_str_tok(set2, 9, false, "Val2");
+      push_str_tok(set2, 8, true, "Bridged2");
+      check(iosurface::method(9, {}, set2, nullptr, out, reply) == 0 && set(4, 0x3fffff) == 0 && at[32] == 4,
+            "a value CoreVideo names, and bulk attachments");
+      uint32_t again = 0;
+      check(reuse(&again) == 0xe00002c2u && at[32] == 4, "trap 8 before any names were given is refused");
+      std::string names(12, '\0');
+      push_u32(names, 0x000000d3u);
+      push_u32(names, 0x80000000u | (2u << 24) | 2u);
+      push_str_tok(names, 8, false, "Bridged1");
+      push_str_tok(names, 8, true, "Bridged2");
+      check(iosurface::method(57, {}, names.substr(0, 20), nullptr, out, reply) != 0, "names cut short are refused");
+      check(iosurface::method(57, {}, names, nullptr, out, reply) == 0, "method 57 takes CoreVideo's names");
+      const uint32_t before = st_word(0x20);
+      check(reuse(&again) == 0 && again == st_word(0x20) && again != before, "trap 8 answers the new seed");
+      check(kv_get(id, "Bridged2", reply) == 0 && reply.empty(), "trap 8 takes a named value away");
+      check(kv_get(id, "Key1", reply) == 0 && !reply.empty(), "trap 8 leaves another one");
+      bool clear = true;
+      for (size_t i = 0; i < iosurface::kBulkAttachments; ++i) clear = clear && (at[i] == 0 || i == 103);
+      check(clear, "trap 8 takes all bulk attachments away");
+
       const uint64_t a[6] = {id};
       iosurface::trap(5, a);  // its last reference, and its files (ios-<id> and ios-<id>-kv)
     }

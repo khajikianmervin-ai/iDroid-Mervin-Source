@@ -62,6 +62,8 @@ if [ -x "$BT/dexdump" ] && "$BT/dexdump" "$O/dex/classes.dex" | grep -qE "Class 
 fi
 (cd "$O/dex" && zip -q -j ../base.apk classes.dex)
 mkdir -p "$O/lib/arm64-v8a"
+# Built here, so that an app never carries a kernel older than its sources.
+scripts/build.sh
 cp build/android/ikernel "$O/lib/arm64-v8a/libikernel.so"
 # The display link's two native pieces: the app's library and the relay a host of another user
 # runs as the app's (tools/display-relay.c), a program named as a library so that it is unpacked.
@@ -193,6 +195,17 @@ if [ -f build/guest-dns/idroid-dns-mac ]; then
   (cd "$O" && zip -q -r base.apk assets/daemons-mac)
 else
   echo "build-apk.sh: no build/guest-dns/idroid-dns-mac"
+fi
+# Network volumes: the SMB client (scripts/build-netfs.sh), a program named as a library, and
+# Finder's plug-in (scripts/build-guest-netfs.sh), which GuestFiles puts into a Mac's root.
+if [ -f build/netfs/netfs-host ] && [ -f build/guest-netfs/smb ]; then
+  "$(dirname "$CC")/llvm-strip" -o "$O/lib/arm64-v8a/libnetfshost.so" build/netfs/netfs-host
+  mkdir -p "$O/assets/netfs"
+  cp build/guest-netfs/smb "$O/assets/netfs/"
+  { echo "== libsmb2 (LGPL-2.1-or-later), https://github.com/sahlberg/libsmb2"; cat build/netfs/LICENSE-libsmb2.txt; echo; } >> "$O/assets/NOTICES.txt"
+  (cd "$O" && zip -q -r base.apk lib/arm64-v8a/libnetfshost.so assets/netfs assets/NOTICES.txt)
+else
+  echo "build-apk.sh: no build/netfs or build/guest-netfs: macOS will not connect to file servers"
 fi
 if [ -d build/guest-installer/share ]; then
   mkdir -p "$O/assets/share"

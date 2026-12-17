@@ -5,7 +5,6 @@
 #include <sys/auxv.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
-#include <sys/sysinfo.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -18,6 +17,7 @@
 #include "log.h"
 #include "signals.h"
 #include "quiescent.h"
+#include "specs.h"
 #include "vm.h"
 
 extern "C" __attribute__((visibility("hidden"))) uint64_t g_fast_time_boot_cnt = 0;
@@ -148,11 +148,9 @@ void install() {
   g_shared->pace.store(cntvct() & ~1ull, std::memory_order_relaxed);
   auto* rw = g_shared->page;
   auto* ro = reinterpret_cast<uint8_t*>(vm::kCommpageRo);
-  int ncpu = static_cast<int>(sysconf(_SC_NPROCESSORS_CONF));
+  int ncpu = specs::cpus();
   uint64_t caps = capabilities(ncpu);
-  struct sysinfo si;
-  sysinfo(&si);
-  uint64_t mem = static_cast<uint64_t>(si.totalram) * si.mem_unit;
+  uint64_t mem = specs::memory();
   const cpu_topo::Info& topo = cpu_topo::info();
 
   for (uint8_t* p : {rw, ro}) {

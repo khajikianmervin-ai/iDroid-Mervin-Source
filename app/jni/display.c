@@ -11,6 +11,7 @@
 // Java (DisplayLink) says what the layer lies on and where; a thread here serves the link.
 #include <android/data_space.h>
 #include <android/hardware_buffer.h>
+#include <android/hardware_buffer_jni.h>
 #include <android/log.h>
 #include <android/native_window_jni.h>
 #include <android/surface_control.h>
@@ -79,6 +80,7 @@ static int g_layer_shown;                     // the layer's buffer has complete
                                               // (since the host last hid it)
 static int g_hidden;                          // the host hid the layer until its next frame
 static uint32_t g_on_screen_seq;
+static uint64_t g_on_screen_id;              // and the id of that buffer
 static uint32_t g_frame_width, g_frame_height;  // of the frame on the screen
 static int g_size_changed;                     // the frames' size is not the one last told
 static struct Buffer g_buffers[kBuffers];
@@ -587,6 +589,27 @@ static void set_shown(ASurfaceTransaction* t) {
 }
 
 // Places the layer and shows or hides it (g_lock held). With a buffer, a frame of it.
+// Places the layer: the whole picture on the panel's rectangle. SurfaceFlinger leaves a layer
+// where it was when its new place begins above or left of the surface (the Mac's picture moved
+// up for the keyboard does), so what is out there is cut from the picture instead.
+static void set_geometry(ASurfaceTransaction* t, uint32_t width, uint32_t height) {  // g_lock held
+  ARect source = {0, 0, (int32_t)width, (int32_t)height};
+  ARect dest = {g_left, g_top, g_left + g_width, g_top + g_height};
+  if (g_transform == ANATIVEWINDOW_TRANSFORM_IDENTITY && (g_left < 0 || g_top < 0)) {
+    // Whole rows and columns of the picture, so that what is left keeps its scale.
+    if (g_left < 0) {
+      source.left = (int32_t)(((int64_t)-g_left * width + g_width - 1) / g_width);
+      dest.left = g_left + (int32_t)((int64_t)source.left * g_width / width);
+    }
+    if (g_top < 0) {
+      source.top = (int32_t)(((int64_t)-g_top * height + g_height - 1) / g_height);
+      dest.top = g_top + (int32_t)((int64_t)source.top * g_height / height);
+    }
+    if (source.left >= source.right || source.top >= source.bottom) return;  // all of it is out
+  }
+  ASurfaceTransaction_setGeometry(t, g_layer->control, &source, &dest, g_transform);
+}
+
 static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int fence, uint32_t seq,
                   uint32_t flags) {
   if (!g_layer) return;
@@ -626,10 +649,7 @@ static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int 
     }
     ASurfaceTransaction_setBufferTransparency(t, g_layer->control, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
     ASurfaceTransaction_setBufferDataSpace(t, g_layer->control, ADATASPACE_SRGB);
-    ARect source = {0, 0, (int32_t)width, (int32_t)height};
-    ARect dest = {g_left, g_top, g_left + g_width, g_top + g_height};
-    if (g_width > 0 && g_height > 0)
-      ASurfaceTransaction_setGeometry(t, g_layer->control, &source, &dest, g_transform);
+    if (g_width > 0 && g_height > 0) set_geometry(t, width, height);
     g_on_screen = 1;
     g_hidden = 0;
     g_on_screen_seq = seq;
@@ -746,6 +766,7 @@ static void serve(int fd) {
       if (had_frame) ++g_frames;
       if (had_frame && !skip) {
         apply(b->buffer, b->width, b->height, fence, p.c, p.d);
+        g_on_screen_id = id;
         resized = g_size_changed;
         g_size_changed = 0;
         pthread_mutex_unlock(&g_lock);
@@ -1082,11 +1103,7 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setPanel(JNIEnv* env, j
   if (!on) pace(0, 0, 0);
   if (g_layer) {
     ASurfaceTransaction* t = ASurfaceTransaction_create();
-    if (g_on_screen && g_width > 0 && g_height > 0) {
-      ARect source = {0, 0, (int32_t)g_frame_width, (int32_t)g_frame_height};
-      ARect dest = {g_left, g_top, g_left + g_width, g_top + g_height};
-      ASurfaceTransaction_setGeometry(t, g_layer->control, &source, &dest, g_transform);
-    }
+    if (g_on_screen && g_width > 0 && g_height > 0) set_geometry(t, g_frame_width, g_frame_height);
     set_shown(t);
     ASurfaceTransaction_apply(t);
     ASurfaceTransaction_delete(t);
@@ -1121,6 +1138,21 @@ JNIEXPORT jlong JNICALL Java_dev_idroid_panel_DisplayLink_frameCount(JNIEnv* env
   int64_t n = g_frames;
   pthread_mutex_unlock(&g_lock);
   return n;
+}
+
+// The buffer on the screen, as a HardwareBuffer of the caller's (null where there is none).
+JNIEXPORT jobject JNICALL Java_dev_idroid_panel_DisplayLink_frontBuffer(JNIEnv* env, jclass cls) {
+  (void)cls;
+  AHardwareBuffer* buffer = NULL;
+  pthread_mutex_lock(&g_lock);
+  for (int i = 0; g_on_screen && !g_hidden && i < kBuffers; ++i)
+    if (g_buffers[i].buffer && g_buffers[i].id == g_on_screen_id) buffer = g_buffers[i].buffer;
+  if (buffer) AHardwareBuffer_acquire(buffer);
+  pthread_mutex_unlock(&g_lock);
+  if (!buffer) return NULL;
+  jobject held = AHardwareBuffer_toHardwareBuffer(env, buffer);
+  AHardwareBuffer_release(buffer);
+  return held;
 }
 
 // The size of the picture the host's frames carry, as the last one said it, in one read: width

@@ -558,7 +558,13 @@ int thread_suspend_port(uint32_t port) {
   }
   if (th == g_tls_th) return 4;  // suspending oneself: nothing would resume it here
   if (__atomic_fetch_add(&th->suspend_count, 1, __ATOMIC_SEQ_CST) > 0) return 0;
-  for (int tries = 0; tries < 500; ++tries) {
+  // XNU waits for the thread however long that takes, and its callers count on it (WebKit's
+  // allocator aborts on an error). A host short of memory keeps a thread in a page fault for
+  // seconds; only one that never stops is given up.
+  constexpr int kPatience = 30;  // seconds
+  struct timespec begun, now;
+  clock_gettime(CLOCK_MONOTONIC, &begun);
+  for (now = begun; now.tv_sec - begun.tv_sec <= kPatience; clock_gettime(CLOCK_MONOTONIC, &now)) {
     if (load(&th->stopped)) return 0;
     int32_t in = 1;
     if (__atomic_compare_exchange_n(&th->call_state, &in, 2, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ||
@@ -568,7 +574,7 @@ int thread_suspend_port(uint32_t port) {
     struct timespec ts = {0, 2 * 1000 * 1000};
     futex(&th->stopped, FUTEX_WAIT_PRIVATE, 0, &ts);
   }
-  logf("ikernel: thread_suspend: thread %d did not stop in a second", th->host_tid);
+  logf("ikernel: thread_suspend: thread %d did not stop in 30 seconds", th->host_tid);
   __atomic_fetch_sub(&th->suspend_count, 1, __ATOMIC_SEQ_CST);
   futex(&th->suspend_count, FUTEX_WAKE_PRIVATE, INT32_MAX);
   return 5;  // KERN_FAILURE
@@ -1700,6 +1706,7 @@ void install_signal_handlers() {
     if (sigaction(s, &sa, nullptr) != 0) fatal("sigaction %d", s);
   sa.sa_flags |= SA_RESTART;
   if (sigaction(kDumpSignal, &sa, nullptr) != 0) fatal("sigaction %d", kDumpSignal);
+  sa.sa_flags &= ~SA_NODEFER;  // one at a time
   if (sigaction(kSuspendSignal, &sa, nullptr) != 0) fatal("sigaction %d", kSuspendSignal);
   dump_signal_mask(SIG_BLOCK);
 }

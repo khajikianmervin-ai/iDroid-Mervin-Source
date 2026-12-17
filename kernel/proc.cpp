@@ -42,6 +42,7 @@
 #include "path.h"
 #include "shm.h"
 #include "signals.h"
+#include "specs.h"
 #include "threads.h"
 #include "vm.h"
 
@@ -1057,6 +1058,40 @@ bool should_shed_tier0(long total_kb, long avail_kb, long swap_total_kb, long sw
 
 namespace {
 
+// The memory the guest's processes hold of their own, resident: what --memory is held against.
+// A page forked processes still share counts for each, so it errs towards the high side. Read
+// every few seconds at most: that is a file for every process.
+uint64_t guest_memory_used() {
+  static uint64_t used = 0;
+  static time_t read_at = 0;
+  timespec now{};
+  clock_gettime(CLOCK_MONOTONIC_COARSE, &now);
+  if (read_at && now.tv_sec - read_at < 5) return used;
+  read_at = now.tv_sec;
+  static int32_t hosts[kMaxProcs];
+  int n = 0;
+  {
+    shm::Hold h(g->lock);
+    for (const auto& p : g->procs)
+      if (p.used && !p.exited && p.host_pid > 0) hosts[n++] = p.host_pid;
+  }
+  uint64_t kb = 0;
+  for (int i = 0; i < n; ++i) {
+    char path[48], line[128];
+    snprintf(path, sizeof path, "/proc/%d/status", hosts[i]);
+    FILE* f = fopen(path, "re");
+    if (!f) continue;
+    unsigned long long own;
+    while (fgets(line, sizeof line, f))
+      if (sscanf(line, "RssAnon: %llu", &own) == 1) {
+        kb += own;
+        break;
+      }
+    fclose(f);
+  }
+  return used = kb * 1024;
+}
+
 void shed_under_pressure() {
   static std::atomic<int64_t> last_ns{0};
   const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -1104,7 +1139,10 @@ void shed_under_pressure() {
     }
   }
   const bool shed_tier0 = should_shed_tier0(total_kb, avail_kb, swap_total_kb, swap_free_kb, early_appex);
-  g->mem_level = static_cast<int32_t>(shed_tier0 && pct >= 20 ? 20 : pct);
+  int level = static_cast<int>(shed_tier0 && pct >= 20 ? 20 : pct);
+  // Past --memory the guest is only told: nothing is killed while the host itself has room.
+  if (specs::g_memory) level = specs::pressure_level(level, guest_memory_used(), specs::g_memory);
+  g->mem_level = level;
   if (!shed_tier0) return;
   const bool severe = pct < levels.severe_pct;
 

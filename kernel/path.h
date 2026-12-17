@@ -21,6 +21,22 @@ inline bool has_nofollow_prefix(const char* guest) {
 void set_root(const char* host_root);
 const char* root();
 size_t root_len();
+// One directory of the host outside the root, as a volume of the guest's (--share): guest
+// paths at and below share_guest() are the host's at and below share_host(). Both are empty
+// without one. False: the directory cannot be listed, and the guest goes without.
+bool set_share(const char* guest, const char* host);
+const char* share_guest();
+const char* share_host();
+// Whether a host path, or a file by its device, is of the shared directory's volume. By
+// device there is no telling when the directory is on the root's own.
+bool in_share(const char* host);
+bool in_share_dev(unsigned long long dev);
+// Which volume of the host's a host path is in: 0 the root's, 1 the shared directory's, others
+// network volumes (netfs.h). Nothing is moved or linked from one to another.
+int host_volume(const char* host);
+// The guest's name of a host path in the root, the shared directory or a network volume.
+// False: in none.
+bool to_guest(const char* host, char* guest_out);
 // The host directory of this boot's shared memory files (POSIX shared memory and
 // semaphores, IOSurfaces, memory entries): .ikernel-shm beside the root, where the guest
 // cannot list or clean it. A boot empties it. set_shm_parent puts it in another directory
@@ -35,6 +51,9 @@ const char* process_cwd();
 // Changes the process's working directory, or with thread the calling thread's own
 // (__pthread_chdir); returns 0 or a Darwin errno.
 int chdir(const char* guest, bool thread = false);
+// The process's root directory, for the paths it names from now on (chroot(2), the superuser's
+// call): 0 or a Darwin errno. The working directory stays, as in XNU.
+int chroot(const char* guest);
 // The calling thread goes back to the process's working directory (__pthread_fchdir(-1)).
 void thread_cwd_clear();
 // In a child just forked: the forking thread's own directory becomes the process's.

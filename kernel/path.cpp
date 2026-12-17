@@ -12,6 +12,7 @@
 #include <sys/syscall.h>
 #include <sys/xattr.h>
 #include <cstdlib>
+#include <dirent.h>
 
 #include <cstring>
 #include <sys/stat.h>
@@ -19,6 +20,7 @@
 
 #include "darwin.h"
 #include "log.h"
+#include "netfs.h"
 
 namespace idroid::path {
 namespace {
@@ -26,7 +28,13 @@ namespace {
 char g_root[kMax];
 char g_shm[kMax + 32];
 size_t g_root_len;
+char g_share_guest[kMax], g_share_host[kMax];
+size_t g_share_guest_len, g_share_host_len;
+dev_t g_share_dev;  // 0: none, or the root's
 char g_cwd[kMax] = "/";
+// chroot's directory, as a resolved guest path, or empty. A child and a new image have it too.
+char g_jail[kMax];
+size_t g_jail_len;
 // A thread's own working directory (__pthread_chdir, __pthread_fchdir), or empty: the
 // process's. Relative paths the thread names are taken from it while it has one.
 thread_local std::string t_cwd;
@@ -47,8 +55,32 @@ void pop(char* p, size_t* len) {
   p[*len] = 0;
 }
 
+// Where an absolute path starts: the process's root directory.
+void start(char* p, size_t* len) {
+  *len = g_jail_len ? g_jail_len : 1;
+  memcpy(p, g_jail_len ? g_jail : "/", *len + 1);
+}
+
 bool to_host(const char* guest, char* host) {
   size_t n = strlen(guest);
+  if (g_share_guest_len && !strncmp(guest, g_share_guest, g_share_guest_len) &&
+      (!guest[g_share_guest_len] || guest[g_share_guest_len] == '/')) {
+    size_t rest = n - g_share_guest_len;
+    if (g_share_host_len + rest + 1 > kMax) return false;
+    memcpy(host, g_share_host, g_share_host_len);
+    memcpy(host + g_share_host_len, guest + g_share_guest_len, rest + 1);
+    return true;
+  }
+  if (netfs::any()) {
+    if (const netfs::Volume* v = netfs::of_guest(guest)) {
+      size_t rest = n - v->on_len;
+      if (v->host_len + rest + 1 > kMax) return false;
+      memcpy(host, v->host, v->host_len);
+      memcpy(host + v->host_len, guest + v->on_len, rest + 1);
+      netfs::look(host);
+      return true;
+    }
+  }
   if (g_root_len + n + 1 > kMax) return false;
   memcpy(host, g_root, g_root_len);
   memcpy(host + g_root_len, guest, n + 1);
@@ -152,6 +184,67 @@ void set_root(const char* r_in) {
 const char* root() { return g_root; }
 size_t root_len() { return g_root_len; }
 
+bool set_share(const char* guest, const char* host) {
+  char abs[kMax], point[kMax];
+  struct stat st, root_st;
+  // Listed, not only found: without Android's permission its storage is there but closed.
+  DIR* d = realpath(host, abs) ? opendir(abs) : nullptr;
+  if (!d) return false;
+  closedir(d);
+  if (stat(abs, &st) != 0 || stat(g_root, &root_st) != 0) return false;
+  // The guest lists the volume's name in its parent: there is a directory under it.
+  // macOS makes /Volumes itself, but not yet.
+  if (!to_host(guest, point)) return false;
+  for (char* c = point + g_root_len + 1; (c = strchr(c, '/')); *c++ = '/') {
+    *c = 0;
+    mkdir(point, 0755);
+  }
+  if (mkdir(point, 0755) != 0 && errno != EEXIST) return false;
+  g_share_guest_len = strlen(guest);
+  memcpy(g_share_guest, guest, g_share_guest_len + 1);
+  g_share_host_len = strlen(abs);
+  memcpy(g_share_host, abs, g_share_host_len + 1);
+  g_share_dev = st.st_dev == root_st.st_dev ? 0 : st.st_dev;
+  return true;
+}
+
+const char* share_guest() { return g_share_guest; }
+const char* share_host() { return g_share_host; }
+
+bool in_share(const char* host) {
+  return g_share_host_len && host && !strncmp(host, g_share_host, g_share_host_len) &&
+         (!host[g_share_host_len] || host[g_share_host_len] == '/');
+}
+
+bool in_share_dev(unsigned long long dev) { return g_share_dev && dev == g_share_dev; }
+
+int host_volume(const char* host) {
+  if (in_share(host)) return 1;
+  const netfs::Volume* v = netfs::of_host(host);
+  return v ? v->fsid : 0;
+}
+
+bool to_guest(const char* host, char* out) {
+  if (const netfs::Volume* v = netfs::of_host(host)) {
+    size_t rest = strlen(host + v->host_len);
+    if (v->on_len + rest + 1 > kMax) return false;
+    memcpy(out, v->on, v->on_len);
+    memcpy(out + v->on_len, host + v->host_len, rest + 1);
+    return true;
+  }
+  if (in_share(host)) {
+    size_t rest = strlen(host + g_share_host_len);
+    if (g_share_guest_len + rest + 1 > kMax) return false;
+    memcpy(out, g_share_guest, g_share_guest_len);
+    memcpy(out + g_share_guest_len, host + g_share_host_len, rest + 1);
+    return true;
+  }
+  const size_t rl = g_root_len > 1 ? g_root_len : 0;
+  if (strncmp(host, g_root, rl) || (host[rl] && host[rl] != '/')) return false;
+  strcpy(out, host[rl] ? host + rl : "/");
+  return true;
+}
+
 void set_shm_parent(const char* dir) {
   char abs[kMax];
   snprintf(g_shm, sizeof g_shm, "%s/.ikernel-shm", realpath(dir, abs) ? abs : dir);
@@ -173,6 +266,18 @@ int chdir(const char* guest, bool thread) {
 }
 
 void thread_cwd_clear() { t_cwd.clear(); }
+
+int chroot(const char* guest) {
+  char host[kMax], resolved[kMax];
+  if (int e = resolve(guest, true, host, resolved)) return e;
+  struct stat st;
+  if (stat(host, &st) != 0) return darwin::err(errno);
+  if (!S_ISDIR(st.st_mode)) return darwin::ENOTDIR_;
+  const size_t n = strlen(resolved);
+  if (n > 1) memcpy(g_jail, resolved, n + 1);
+  g_jail_len = n > 1 ? n : 0;
+  return 0;
+}
 
 void fork_child() {
   // XNU's fdcopy: a child forked by a thread with a directory of its own starts there.
@@ -205,7 +310,7 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
   }
   size_t olen;
   if (guest[0] == '/') {
-    out[0] = '/'; out[1] = 0; olen = 1;
+    start(out, &olen);
   } else {
     const char* b = base ? base : cwd();
     olen = strlen(b);
@@ -229,7 +334,7 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
       struct stat st;
       if (lstat(tmp, &st) != 0) return darwin::err(errno);
       if (!S_ISDIR(st.st_mode)) return darwin::ENOTDIR_;
-      if (n == 2) pop(out, &olen);
+      if (n == 2 && !(g_jail_len && !strcmp(out, g_jail))) pop(out, &olen);  // the root's parent is itself
       pos = end;
       continue;
     }
@@ -284,7 +389,7 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
     memmove(pending + ln, pending + pos, rest + 1);
     memcpy(pending, link, ln);
     pos = 0;
-    if (link[0] == '/') { out[0] = '/'; out[1] = 0; olen = 1; }
+    if (link[0] == '/') start(out, &olen);
     else { olen = saved; out[olen] = 0; if (olen == 0) { out[0] = '/'; out[1] = 0; olen = 1; } }
   }
   if (guest_out) memcpy(guest_out, out, olen + 1);

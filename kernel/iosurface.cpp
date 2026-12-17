@@ -64,6 +64,7 @@ struct Surface {
   uint64_t ram_at, ram_len;
 };
 
+constexpr size_t kMaxBridged = 4096;
 constexpr size_t kKvLockStripes = 64;
 static_assert((kKvLockStripes & (kKvLockStripes - 1)) == 0);
 
@@ -78,6 +79,10 @@ static_assert(sizeof(KvStripe) == 64);
 struct Table {
   shm::Lock lock;
   uint32_t next_id;
+  // The names of the values that go when a picture's buffer is used again (method 57), each
+  // with its NUL. CoreVideo gives them, the same ones in every process.
+  uint32_t bridged_len;
+  char bridged[kMaxBridged];
   Surface s[kMaxSurfaces];
   KvStripe kv_locks[kKvLockStripes];
 };
@@ -325,6 +330,25 @@ bool oss_parse_set_value(const uint8_t* buf, size_t len, std::vector<KvEntry>& u
     return !updates.empty();
   }
   return false;
+}
+
+// The names in an OSSerializeBinary array or set of strings, each with its NUL.
+bool oss_parse_names(const uint8_t* buf, size_t len, std::string& names) {
+  uint32_t magic = 0;
+  if (len < 8) return false;
+  memcpy(&magic, buf, 4);
+  if (magic != 0x000000d3u && magic != 0x000000d4u) return false;
+  size_t off = 4;
+  OssDecode state;
+  OssVal root;
+  bool end = false;
+  if (!oss_decode_one(buf, len, off, 0, state, root, &end) || (root.type != 2 && root.type != 3)) return false;
+  for (const OssVal& v : root.items) {
+    std::string name;
+    if (!oss_as_key(v, name)) return false;
+    names.append(name.c_str(), name.size() + 1);
+  }
+  return true;
 }
 
 // Serialize all surface attachments as an OSSerializeBinary OSDictionary.
@@ -1208,6 +1232,46 @@ static int32_t change_bulk_attachments(uint32_t id, const uint8_t* from, uint64_
   return 0;
 }
 
+// Takes away the values of surface id that gone(name) picks, in every process that has it.
+template <typename F>
+static int32_t remove_values(uint32_t id, F gone, uint32_t* seed) {
+  SurfacePin pin(id);
+  if (!pin.pinned) return kIOReturnNotFound;
+  if (!pin.state_addr) return kIOReturnNoMemory;
+  shm::Hold kh(kv_lock_for(id));
+  std::vector<KvEntry> entries;
+  if (kv_load(id, entries) == KvLoadStatus::kError) return kIOReturnNoMemory;
+  entries.erase(std::remove_if(entries.begin(), entries.end(), [&](const KvEntry& e) { return gone(e.key); }),
+                entries.end());
+  uint32_t dict_size = 0;
+  if (!entries.empty()) {
+    std::vector<uint8_t> dict_blob;
+    oss_build_dict(entries, dict_blob);
+    dict_size = static_cast<uint32_t>(dict_blob.size());
+  }
+  if (!kv_save(id, entries)) return kIOReturnNoMemory;
+  *seed = pin.bump_attach_state(dict_size);
+  return 0;
+}
+
+// What CoreVideo put on a surface goes as its buffer is used for another picture: the values it
+// named and all bulk attachments. Left there, a picture has what an earlier one was given (by its
+// display, say), so it is not of the format of the pictures before it, and WebKit ends a video.
+static int32_t remove_bridged(uint32_t id, uint32_t* seed) {
+  std::string names;
+  {
+    shm::Hold h(g->lock);
+    names.assign(g->bridged, g->bridged_len);
+  }
+  if (names.empty()) return kIOReturnBadArgument;
+  const int32_t ret = remove_values(id, [&](const std::string& k) {
+    for (size_t at = 0; at < names.size(); at += strlen(names.c_str() + at) + 1)
+      if (k == names.c_str() + at) return true;
+    return false;
+  }, seed);
+  return ret != 0 ? ret : change_bulk_attachments(id, nullptr, kBulkAttachments, ~uint64_t{0});
+}
+
 int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::string& struct_in,
                const Props* props, std::vector<uint64_t>& out, std::vector<uint8_t>& struct_out) {
   switch (selector) {
@@ -1409,6 +1473,17 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       memcpy(struct_out.data(), &seed, 4);
       return 0;
     }
+    case 57: {  // set the names of CoreVideo's values (12 bytes, then an OSSerializeBinary array)
+      std::string names;
+      if (struct_in.size() < 12 ||
+          !oss_parse_names(reinterpret_cast<const uint8_t*>(struct_in.data() + 12), struct_in.size() - 12, names) ||
+          names.size() > kMaxBridged)
+        return kIOReturnBadArgument;
+      shm::Hold h(g->lock);
+      memcpy(g->bridged, names.data(), names.size());
+      g->bridged_len = static_cast<uint32_t>(names.size());
+      return 0;
+    }
     case 27: {  // set bulk attachments
       // IOSurface.framework's argument (IOSurfaceClientSetBulkAttachments): the attachments, how
       // many of their bytes the caller has at 0x88, which of them changed at 0x90, the surface at
@@ -1474,8 +1549,12 @@ uint64_t trap(uint32_t index, const uint64_t* p) {
       drop_global(id);
       return 0;
     }
-    case 8:  // remove bridged values
-      return 0;
+    case 8: {  // remove CoreVideo's values (id, seed*)
+      uint32_t seed = 3;
+      const int32_t ret = remove_bridged(id, &seed);
+      if (ret == 0 && p[1]) memcpy(reinterpret_cast<void*>(p[1]), &seed, 4);
+      return static_cast<uint32_t>(ret);
+    }
     case 9:  // remove bulk attachments (id, which: the mask of method 27)
       return static_cast<uint32_t>(change_bulk_attachments(id, nullptr, kBulkAttachments, p[1]));
     default:

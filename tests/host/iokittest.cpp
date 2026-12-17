@@ -97,6 +97,7 @@ Transfers& transfers() {
   static Transfers t{};
   return t;
 }
+Cred& cred() { static Cred c{}; return c; }
 }  // namespace proc
 
 namespace commpage {

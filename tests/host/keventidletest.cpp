@@ -59,6 +59,7 @@ bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, in
   *status = 0;
   return true;
 }
+int take_dead_children(bool*) { return 0; }
 bool poll_children() {
   ++g_child_scans;
   return false;

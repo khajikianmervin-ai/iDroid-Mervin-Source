@@ -31,7 +31,7 @@ func isMacTree(dt *dtNode) bool {
 func macVolumeUUID(bsd string) string {
 	h := fnv.New32a()
 	_, _ = h.Write([]byte("macos-" + bsd))
-	return fmt.Sprintf("DAC0%08X-0000-4000-8000-000000000001", h.Sum32()%0xFFFFFFFF)
+	return fmt.Sprintf("DAC00000-0000-4000-8000-0000%08X", h.Sum32())
 }
 
 // buildMacRegistry builds the IOKit registry for an Apple Silicon Mac firmware.
@@ -205,6 +205,18 @@ func buildMacRegistry(dt *dtNode) *regNode {
 			{"Ejectable", vBool(false)}, {"Encrypted", vBool(false)}, {"Size", vNum(64 << 30)},
 			{"Preferred Block Size", vNum(4096)}, {"Open", vBool(true)}, {"Status", vStr("Online")},
 		}
+		// diskarbitrationd takes no disk without these (and an IOBlockStorageDevice above it).
+		// Only the mounted volumes have them: the others stay unknown to it, so that it does
+		// not try to mount them.
+		if role == "System" || role == "Data" || (role == "Preboot" && name == "Preboot") {
+			props = append(props, vDict{
+				{"BSD Unit", vNum(0)}, {"Content Hint", vStr(apfsContent)},
+				{"IOMediaIcon", vDict{
+					{"CFBundleIdentifier", vStr("com.apple.iokit.IOStorageFamily")},
+					{"IOBundleResourceFile", vStr("Internal.icns")},
+				}},
+			}...)
+		}
 		var kids []*regNode
 		if snapshot != "" {
 			kids = append(kids, &regNode{
@@ -287,7 +299,20 @@ func buildMacRegistry(dt *dtNode) *regNode {
 			},
 		},
 	}
-	services = append(services, physical)
+	services = append(services, &regNode{
+		name: "NS_01", class: "IOBlockStorageDevice",
+		chain:  []string{"IOBlockStorageDevice", "IOService", "IORegistryEntry", "OSObject"},
+		planes: 1, id: id.take(),
+		props: vDict{
+			{"Protocol Characteristics", vDict{
+				{"Physical Interconnect", vStr("Apple Fabric")}, {"Physical Interconnect Location", vStr("Internal")},
+			}},
+			{"Device Characteristics", vDict{
+				{"Product Name", vStr("APPLE SSD")}, {"Medium Type", vStr("Solid State")},
+			}},
+		},
+		children: []*regNode{physical},
+	})
 
 	// HID services: desktop keyboard (0x01/0x06), trackpad pointer (0x01/0x02), consumer buttons (0x0C/0x01).
 	services = append(services,
@@ -540,6 +565,7 @@ var macCoreDaemons = map[string]bool{
 	"com.apple.syslogd":                        true,
 	"com.apple.configd":                        true,
 	"com.apple.diskarbitrationd":               true,
+	"com.apple.KernelEventAgent":               true, // tells diskarbitrationd, and so Finder, of --share
 	"com.apple.securityd":                      true,
 	"com.apple.trustd":                         true,
 	"com.apple.runningboardd":                  true,
@@ -682,6 +708,8 @@ var macCoreAgents = map[string]bool{
 	"com.apple.CoreAuthentication.agent":                   true,
 	"com.apple.wallpaper":                                  true,
 	"com.apple.wallpaper.agent":                            true,
+	// Works out which of the Trackpad, Mouse and disc panes System Settings lists.
+	"com.apple.systemsettingsagent": true,
 	// WidgetKit's timeline daemon. Without it, desktop widgets have no entry to draw and
 	// stay blank white cards. Keep its original event triggers as well.
 	"com.apple.chronod": true,
@@ -1968,8 +1996,8 @@ func preferMacLoginJPEG(root string) error {
 }
 
 // prepareMacOSData initializes a macOS root extracted from an IPSW so it boots directly to the
-// macOS LoginWindow and Aqua desktop for user "darwin" (password "darwin").
-func prepareMacOSData(root string) error {
+// first-run Setup Assistant, or with seedUser to LoginWindow for user "darwin" (password "darwin").
+func prepareMacOSData(root string, seedUser bool) error {
 	// Android app processes inherit umask 0077 from Zygote; clear it while creating guest
 	// directories and files so non-root macOS daemons and user "darwin" can traverse them.
 	oldMask := syscall.Umask(0)
@@ -2006,11 +2034,6 @@ func prepareMacOSData(root string) error {
 		"private/var/root/Library/Preferences",
 		"private/var/root/Library/Caches",
 		"private/var/empty/Library/Preferences",
-		"Users/darwin/Desktop",
-		"Users/darwin/Documents",
-		"Users/darwin/Downloads",
-		"Users/darwin/Library/Preferences",
-		"Users/darwin/Library/Caches",
 		"Users/Shared",
 		"Library/Keychains",
 		"Library/LaunchAgents",
@@ -2043,11 +2066,6 @@ func prepareMacOSData(root string) error {
 	if err := os.Symlink("..", resolve33); err != nil {
 		return err
 	}
-	setupDone := filepath.Join(root, "private/var/db/.AppleSetupDone")
-	if err := os.WriteFile(setupDone, nil, 0o644); err != nil {
-		return err
-	}
-	_ = os.Chmod(setupDone, 0o644)
 	tzDir := filepath.Join(root, "private/var/db/timezone")
 	_ = os.Remove(filepath.Join(tzDir, "zoneinfo"))
 	_ = os.Symlink("/usr/share/zoneinfo.default", filepath.Join(tzDir, "zoneinfo"))
@@ -2064,6 +2082,103 @@ func prepareMacOSData(root string) error {
 		}
 	}
 
+	sysKeychain := filepath.Join(root, "Library/Keychains/System.keychain")
+	if _, err := os.Stat(sysKeychain); os.IsNotExist(err) {
+		rootCerts := filepath.Join(root, "System/Library/Keychains/SystemRootCertificates.keychain")
+		if _, err := os.Stat(rootCerts); err == nil {
+			_ = copyFile(rootCerts, sysKeychain)
+			_ = os.Chmod(sysKeychain, 0o644)
+		}
+	}
+
+	// 3-4. The account. Without a seeded one there is no user and no .AppleSetupDone, so
+	// loginwindow runs Setup Assistant, which creates the first administrator as on a new Mac.
+	if seedUser {
+		if err := seedMacUser(root); err != nil {
+			return err
+		}
+	} else {
+		if err := seedMacUserTemplate(root); err != nil {
+			return err
+		}
+		if err := prepareSetup(root); err != nil {
+			return err
+		}
+	}
+
+	ffDir := filepath.Join(root, "Library/Preferences/FeatureFlags/Domain")
+	// macOS 27.3 has no menu bar but MenuBarAgent's: earlier versions of this tool turned it
+	// off for the old one, which is gone, and a root they made still says so.
+	if err := os.Remove(filepath.Join(ffDir, "MenuBar.plist")); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if err := writeXMLPlist(filepath.Join(ffDir, "IconServices.plist"), map[string]any{
+		"EnhancedGlass":           map[string]any{"Enabled": false},
+		"debug_placeholder_icons": map[string]any{"Enabled": false},
+		"interior_debug_content":  map[string]any{"Enabled": false},
+	}); err != nil {
+		return err
+	}
+	if err := writeXMLPlist(filepath.Join(ffDir, "NeptuneWallpaper.plist"), map[string]any{
+		"one": map[string]any{"Enabled": false},
+	}); err != nil {
+		return err
+	}
+	if err := ensureMacSpotlight(root); err != nil {
+		return err
+	}
+
+	// Software cursor + 8-bit BGRA framebuffer: without CAEnableDeepFramebuffer=false and
+	// CADeviceUseCIF10=false, macOS WindowServer composites into 2-plane 10-bit 'b3a8',
+	// which ikernel's single-plane framebuffer presenter rejects.
+	if err := ensureMacFramebufferPrefs(root); err != nil {
+		return err
+	}
+	if err := ensureMacDisplayOverride(root); err != nil {
+		return err
+	}
+	if err := applyMacDefaultWallpaper(root); err != nil {
+		return err
+	}
+
+	if err := preferMacLoginJPEG(root); err != nil {
+		return err
+	}
+
+	// 5. Desktop volume icon.
+	icnsSrc := filepath.Join(root, "System/Library/Extensions/IOStorageFamily.kext/Contents/Resources/Internal.icns")
+	if _, err := os.Stat(icnsSrc); err == nil {
+		for _, dst := range []string{"System/Volumes/Data/.VolumeIcon.icns", ".VolumeIcon.icns"} {
+			_ = copyFile(icnsSrc, filepath.Join(root, dst))
+			_ = os.Chmod(filepath.Join(root, dst), 0o644)
+		}
+	}
+
+	// Remove postfixsetup shell script job from the Data volume template (not needed in guest).
+	_ = os.Remove(filepath.Join(root, "Library/LaunchDaemons/com.apple.postfixsetup.plist"))
+
+	// 6. Prune unavailable hardware/cloud Apple daemons and user LaunchAgents offline,
+	// and seal System backing files.
+	if err := applyMacLaunchdPruning(root); err != nil {
+		return err
+	}
+	return sealMacSystemFiles(root)
+}
+
+// seedMacUser provisions the ready-made account "darwin" (password "darwin") with its
+// first-login preferences, and marks Setup Assistant finished.
+func seedMacUser(root string) error {
+	setupDone := filepath.Join(root, "private/var/db/.AppleSetupDone")
+	if err := os.WriteFile(setupDone, nil, 0o644); err != nil {
+		return err
+	}
+	_ = os.Chmod(setupDone, 0o644)
+	for _, d := range []string{"Desktop", "Documents", "Downloads", "Library/Preferences", "Library/Caches"} {
+		if err := os.MkdirAll(filepath.Join(root, "Users", macDefaultUser, d), 0o755); err != nil {
+			return err
+		}
+	}
+
 	// 3. Provision local user "darwin" (UID 501, GID 20, password "darwin").
 	passwdPath := filepath.Join(root, "private/etc/passwd")
 	passwdBytes, _ := os.ReadFile(passwdPath)
@@ -2074,15 +2189,6 @@ func prepareMacOSData(root string) error {
 		passwdBytes = append(passwdBytes, []byte("darwin:*:501:20:Darwin:/Users/darwin:/bin/zsh\n")...)
 		if err := os.WriteFile(passwdPath, passwdBytes, 0o644); err != nil {
 			return err
-		}
-	}
-
-	sysKeychain := filepath.Join(root, "Library/Keychains/System.keychain")
-	if _, err := os.Stat(sysKeychain); os.IsNotExist(err) {
-		rootCerts := filepath.Join(root, "System/Library/Keychains/SystemRootCertificates.keychain")
-		if _, err := os.Stat(rootCerts); err == nil {
-			_ = copyFile(rootCerts, sysKeychain)
-			_ = os.Chmod(sysKeychain, 0o644)
 		}
 	}
 
@@ -2219,61 +2325,85 @@ func prepareMacOSData(root string) error {
 		}
 		_ = os.Chmod(p, 0o600)
 	}
+	return nil
+}
 
-	ffDir := filepath.Join(root, "Library/Preferences/FeatureFlags/Domain")
-	if err := writeXMLPlist(filepath.Join(ffDir, "MenuBar.plist"), map[string]any{
-		"MenuBarQFA": map[string]any{"Enabled": false},
-	}); err != nil {
-		return err
-	}
-	if err := writeXMLPlist(filepath.Join(ffDir, "IconServices.plist"), map[string]any{
-		"EnhancedGlass":           map[string]any{"Enabled": false},
-		"debug_placeholder_icons": map[string]any{"Enabled": false},
-		"interior_debug_content":  map[string]any{"Enabled": false},
-	}); err != nil {
-		return err
-	}
-	if err := writeXMLPlist(filepath.Join(ffDir, "NeptuneWallpaper.plist"), map[string]any{
-		"one": map[string]any{"Enabled": false},
-	}); err != nil {
-		return err
-	}
+// macUserSeeded reports whether the root has the ready-made account, rather than the one
+// its owner makes in Setup Assistant.
+func macUserSeeded(root string) bool {
+	_, err := os.Stat(filepath.Join(root, "private/var/db/dslocal/nodes/Default/users", macDefaultUser+".plist"))
+	return err == nil
+}
 
-	// Software cursor + 8-bit BGRA framebuffer: without CAEnableDeepFramebuffer=false and
-	// CADeviceUseCIF10=false, macOS WindowServer composites into 2-plane 10-bit 'b3a8',
-	// which ikernel's single-plane framebuffer presenter rejects.
-	if err := ensureMacFramebufferPrefs(root); err != nil {
-		return err
-	}
-	if err := ensureMacDisplayOverride(root); err != nil {
-		return err
-	}
-	if err := applyMacDefaultWallpaper(root); err != nil {
-		return err
-	}
+// macReduceTransparency is Reduce Transparency as Accessibility > Display writes it: the
+// blurs it removes cost WindowServer most of a frame here (seedMacUser says how much).
+var macReduceTransparency = map[string]map[string]any{
+	"com.apple.universalaccess.plist": {"reduceTransparency": true},
+	"com.apple.Accessibility.plist":   {"EnhancedBackgroundContrastEnabled": 1},
+}
 
-	if err := preferMacLoginJPEG(root); err != nil {
+// macTapToClick is Tap to click as System Settings > Trackpad writes it. macOS has it off
+// until it is turned on, which on a phone's glass, with nothing to press, leaves a new Mac's
+// owner without a click to turn it on with.
+var macTapToClick = map[string]map[string]any{
+	"com.apple.AppleMultitouchTrackpad.plist":                  {"Clicking": true},
+	"com.apple.driver.AppleBluetoothMultitouch.trackpad.plist": {"Clicking": true},
+	// What the switch itself shows.
+	"ByHost/.GlobalPreferences." + platformUUID + ".plist": {"com.apple.mouse.tapBehavior": 1},
+}
+
+// seedMacUserTemplate puts the defaults a user needs for a smooth desktop into the template
+// every new home is copied from, so the account made in Setup Assistant starts with them, and
+// tap to click into root's own, which Setup Assistant runs by.
+func seedMacUserTemplate(root string) error {
+	lib := filepath.Join(root, "Library/User Template/Non_localized/Library")
+	if _, err := os.Stat(filepath.Join(root, "System/Library/User Template/Non_localized")); err == nil {
+		lib = filepath.Join(root, "System/Library/User Template/Non_localized/Library")
+	}
+	prefs := filepath.Join(lib, "Preferences")
+	if err := os.MkdirAll(prefs, 0o755); err != nil {
 		return err
 	}
-
-	// 5. Desktop volume icon.
-	icnsSrc := filepath.Join(root, "System/Library/Extensions/IOStorageFamily.kext/Contents/Resources/Internal.icns")
-	if _, err := os.Stat(icnsSrc); err == nil {
-		for _, dst := range []string{"System/Volumes/Data/.VolumeIcon.icns", ".VolumeIcon.icns"} {
-			_ = copyFile(icnsSrc, filepath.Join(root, dst))
-			_ = os.Chmod(filepath.Join(root, dst), 0o644)
+	for name, v := range macReduceTransparency {
+		if err := writePlistIfMissing(filepath.Join(prefs, name), v); err != nil {
+			return err
 		}
 	}
-
-	// Remove postfixsetup shell script job from the Data volume template (not needed in guest).
-	_ = os.Remove(filepath.Join(root, "Library/LaunchDaemons/com.apple.postfixsetup.plist"))
-
-	// 6. Prune unavailable hardware/cloud Apple daemons and user LaunchAgents offline,
-	// and seal System backing files.
-	if err := applyMacLaunchdPruning(root); err != nil {
+	rootPrefs := filepath.Join(root, "private/var/root/Library/Preferences")
+	if err := os.MkdirAll(rootPrefs, 0o700); err != nil {
 		return err
 	}
-	return sealMacSystemFiles(root)
+	for name, v := range macTapToClick {
+		for _, dir := range []string{prefs, rootPrefs} {
+			if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, name)), 0o755); err != nil {
+				return err
+			}
+			if err := writePlistIfMissing(filepath.Join(dir, name), v); err != nil {
+				return err
+			}
+		}
+	}
+	if _, err := os.Stat(filepath.Join(root, macDefaultWallpaperRelPath)); err != nil {
+		return nil
+	}
+	store := filepath.Join(lib, "Application Support/com.apple.wallpaper/Store")
+	if err := os.MkdirAll(store, 0o755); err != nil {
+		return err
+	}
+	b, err := marshalMacStaticWallpaperIndex()
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(store, "Index.plist"), b, 0o644)
+}
+
+// ensureMacSpotlight turns the feature flag IntelligenceFlow/Campo off. Where it is on, launchd
+// leaves Spotlight out for com.apple.campo, which is in macDisabledAgents: the Dock's Apps, and
+// Command-Space, then had nobody to ask.
+func ensureMacSpotlight(root string) error {
+	return writeXMLPlist(filepath.Join(root, "Library/Preferences/FeatureFlags/Domain/IntelligenceFlow.plist"), map[string]any{
+		"Campo": map[string]any{"Enabled": false},
+	})
 }
 
 // repairMacOSData upgrades an existing macOS root prepared by an older fwprep in place
@@ -2314,9 +2444,7 @@ func repairMacOSData(root string) error {
 		"Library", "Library/Keychains", "Library/LaunchAgents", "Library/LaunchDaemons",
 		"Library/Preferences", "Library/Preferences/FeatureFlags", "Library/Preferences/FeatureFlags/Domain",
 		"Library/Application Support",
-		"Users", "Users/Shared", "Users/darwin", "Users/darwin/Desktop", "Users/darwin/Documents",
-		"Users/darwin/Downloads", "Users/darwin/Library", "Users/darwin/Library/Preferences",
-		"Users/darwin/Library/Caches",
+		"Users", "Users/Shared",
 	} {
 		p := filepath.Join(root, d)
 		if err := os.MkdirAll(p, 0o755); err == nil {
@@ -2335,13 +2463,26 @@ func repairMacOSData(root string) error {
 	if _, err := os.Lstat(tzZoneinfo); os.IsNotExist(err) {
 		_ = os.Symlink("/usr/share/zoneinfo.default", tzZoneinfo)
 	}
-	setupDone := filepath.Join(root, "private/var/db/.AppleSetupDone")
-	if _, err := os.Stat(setupDone); os.IsNotExist(err) {
-		_ = os.WriteFile(setupDone, nil, 0o644)
+	// Only a root with the ready-made account is past Setup Assistant by itself; any other
+	// keeps the mark Setup Assistant left, or its absence.
+	if macUserSeeded(root) {
+		for _, d := range []string{"", "Desktop", "Documents", "Downloads", "Library", "Library/Preferences", "Library/Caches"} {
+			p := filepath.Join(root, "Users", macDefaultUser, d)
+			if err := os.MkdirAll(p, 0o755); err == nil {
+				_ = os.Chmod(p, 0o755)
+			}
+		}
+		setupDone := filepath.Join(root, "private/var/db/.AppleSetupDone")
+		if _, err := os.Stat(setupDone); os.IsNotExist(err) {
+			_ = os.WriteFile(setupDone, nil, 0o644)
+		}
+		_ = os.Chmod(setupDone, 0o644)
 	}
-	_ = os.Chmod(setupDone, 0o644)
 
 	if err := ensureMacFramebufferPrefs(root); err != nil {
+		return err
+	}
+	if err := ensureMacSpotlight(root); err != nil {
 		return err
 	}
 	if err := ensureMacDisplayOverride(root); err != nil {
@@ -2351,8 +2492,8 @@ func repairMacOSData(root string) error {
 		return err
 	}
 	for _, p := range []string{
-		"Library/Preferences/FeatureFlags/Domain/MenuBar.plist",
 		"Library/Preferences/FeatureFlags/Domain/IconServices.plist",
+		"Library/Preferences/FeatureFlags/Domain/IntelligenceFlow.plist",
 		"Library/Preferences/FeatureFlags/Domain/NeptuneWallpaper.plist",
 		"Users/darwin/Library/Preferences/loginwindow.plist",
 		"Users/darwin/Library/Preferences/com.apple.loginwindow.plist",
@@ -2361,8 +2502,10 @@ func repairMacOSData(root string) error {
 		_ = os.Chmod(filepath.Join(root, p), 0o644)
 	}
 	_ = os.Chmod(filepath.Join(root, "private/var/db/dslocal/nodes/Default/users/darwin.plist"), 0o600)
-	if err := ensureMacAdminGroup(root); err != nil {
-		return err
+	if macUserSeeded(root) {
+		if err := ensureMacAdminGroup(root); err != nil {
+			return err
+		}
 	}
 	_ = os.Chmod(filepath.Join(root, "Users/darwin/Library/Preferences/com.apple.dock.plist"), 0o600)
 

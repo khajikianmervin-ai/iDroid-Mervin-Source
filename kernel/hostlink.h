@@ -27,7 +27,9 @@
 // Client to server, 20 bytes each but 'IDDM':
 //   a touch change: u32 'IDTC', u32 finger, u32 phase (0 down, 1 move, 2 up, 3 cancel), f32 x,
 //     f32 y (0..1 across the panel, origin top left);
-//   a relative trackpad contact: 'IDTP', same fields as 'IDTC', normalized across the trackpad;
+//   a trackpad's contact: 'IDTP', same fields as 'IDTC', of up to 10 fingers, normalized across
+//     the trackpad; and phase 4, after those that happened at once: they are a frame, with
+//     the trackpad's button as the finger says (0 up, 1 down);
 //   when the touch changes and sensor samples that follow happened: u32 'IDTM', u64
 //     nanoseconds of the host's monotonic clock (CLOCK_MONOTONIC, which Android's input
 //     events are stamped with), u64 0. A screen gives a frame's samples all at once:

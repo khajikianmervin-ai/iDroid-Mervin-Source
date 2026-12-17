@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// A tracking speed one process sets is what another reads back, as the Trackpad settings do.
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOKitLib.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static io_service_t hid_system(void) {
+    return IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOHIDSystem"));
+}
+
+static int speed(void) {
+    io_service_t s = hid_system();
+    CFDictionaryRef all = IORegistryEntryCreateCFProperty(s, CFSTR("HIDParameters"), NULL, 0);
+    int v = -1;
+    CFNumberRef n = all ? CFDictionaryGetValue(all, CFSTR("HIDTrackpadAcceleration")) : NULL;
+    if (n) CFNumberGetValue(n, kCFNumberIntType, &v);
+    if (all) CFRelease(all);
+    IOObjectRelease(s);
+    return v;
+}
+
+static int set_speed(int v) {
+    io_service_t s = hid_system();
+    CFNumberRef n = CFNumberCreate(NULL, kCFNumberIntType, &v);
+    kern_return_t r = IORegistryEntrySetCFProperty(s, CFSTR("HIDTrackpadAcceleration"), n);
+    CFRelease(n);
+    IOObjectRelease(s);
+    return r;
+}
+
+int main(int argc, char **argv) {
+    if (argc > 1) return set_speed(atoi(argv[1]));
+    const int was = speed();
+    const int want[] = {0, 0x18000, was};
+    for (int i = 0; i < 3; i++) {
+        pid_t p = fork();
+        if (p == 0) {
+            char v[16];
+            snprintf(v, sizeof v, "%d", want[i]);
+            execl(argv[0], argv[0], v, NULL);
+            _exit(127);
+        }
+        int st;
+        waitpid(p, &st, 0);
+        const int now = speed();
+        if (st != 0 || now != want[i]) {
+            printf("FAILED: set %d (status %#x), read %d\n", want[i], st, now);
+            return 1;
+        }
+    }
+    printf("done\n");
+    return 0;
+}

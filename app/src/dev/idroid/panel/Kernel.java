@@ -29,6 +29,13 @@ final class Kernel {
     static final int MAX_SERIAL_LENGTH = 32;
     private static final String SERIAL_FIRST = "CDFGHJKMNP";
     private static final String SERIAL_CHARS = "0123456789ACDEFGHJKLMNPQRTUVWXYZ";
+
+    /** The SMB client of a Mac's network volumes (netfs/netfs-host.cpp), or null where this build has none. */
+    static File netfsHost(Context c) {
+        File f = new File(c.getApplicationInfo().nativeLibraryDir, "libnetfshost.so");
+        return f.isFile() ? f : null;
+    }
+
     static volatile BootStats stats;
     private static volatile String activeMacPanelSpec;
     private static volatile File lastMacPanelFile;
@@ -197,6 +204,13 @@ final class Kernel {
             cmd.add(macPanelSpec);
             cmd.add("--touch-rotate");
             cmd.add("0");
+            cmd.addAll(MacSpecs.load(c).options());
+            File smb = netfsHost(c);
+            if (smb != null) {
+                cmd.add("--netfs-host");
+                cmd.add(smb.getPath());
+            }
+            MacSpecs.booted(c, MacSpecs.line(c));
         }
         java.util.List<String> gpu = safe ? java.util.Collections.emptyList() : Gpu.start(c, home, display, camera);
         boolean cpuDisplay = gpu.isEmpty() || gpu.contains("--gpu-only");

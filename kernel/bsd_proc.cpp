@@ -161,11 +161,9 @@ uint32_t fd_type_of(const struct stat& st) {
 }
 
 bool host_to_guest_path(const char* hpath, char* out, size_t cap) {
-  const char* root = path::root();
-  size_t rlen = path::root_len();
-  if (rlen && strncmp(hpath, root, rlen) == 0 && (hpath[rlen] == 0 || hpath[rlen] == '/')) {
-    const char* tail = hpath + rlen;
-    snprintf(out, cap, "%s", *tail ? tail : "/");
+  char guest[path::kMax];
+  if (path::to_guest(hpath, guest)) {
+    snprintf(out, cap, "%s", guest);
     return true;
   }
   snprintf(out, cap, "/");

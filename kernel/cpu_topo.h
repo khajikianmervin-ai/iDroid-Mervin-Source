@@ -16,6 +16,7 @@
 #include <cstring>
 
 #include "log.h"
+#include "specs.h"
 
 namespace idroid::cpu_topo {
 
@@ -285,6 +286,18 @@ inline void init() {
   Policy policies[16]{};
   const int npol = resolve_policy_freqs(ncpu, raw, nraw, policies, 16);
 
+  if (specs::g_cpus) {  // of the guest's processors only, by the guest's numbers
+    for (int k = 0; k < npol; ++k) {
+      cpu_set_t of;
+      CPU_ZERO(&of);
+      for (int i = 0; i < specs::g_cpus; ++i)
+        if (CPU_ISSET(specs::host_cpu(i), &policies[k].mask)) CPU_SET(i, &of);
+      policies[k].mask = of;
+      policies[k].count = CPU_COUNT(&of);
+    }
+    ncpu = specs::g_cpus;
+    online_count = 0;  // the guest has all of its own
+  }
   g_info = classify(ncpu, policies, npol, online_count > 0 ? &online_mask : nullptr);
   if (g_info.heterogeneous) {
     logf("ikernel: cpu_topo: %d CPUs (%d P, %d E)", g_info.total, g_info.p_cpus, g_info.e_cpus);

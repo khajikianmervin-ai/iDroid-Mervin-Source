@@ -702,11 +702,23 @@ var macCodePatches = []codePatch{
 	{addr: 0x181E8C00C, expect: []uint32{0x39556108}, words: []uint32{0x52800008}},
 }
 
+// The same check in macOS 27.3 (26C62), where the flag is at another offset of its structure.
+var macCodePatches273 = []codePatch{
+	{addr: 0x181EABF74, expect: []uint32{0x395AA108}, words: []uint32{0x52800008}},
+	// IOBluetooth: -[IOBluetoothCoreBluetoothCoordinator init] on the main thread waits without
+	// end for bluetoothd to tell its state, and there is none (macDisabledDaemons). The Language
+	// Chooser asks for the controller as it starts, to offer a wireless keyboard, so a new Mac's
+	// setup stayed on a black screen. The coordinator goes on at once, as it does on any other
+	// thread: cbz w20 becomes b.
+	{addr: 0x1C4A0A98C, expect: []uint32{0x34000174}, words: []uint32{0x1400000B}},
+}
+
 // The patches of the caches that have their own, by the UUID in the main file's header;
 // every other cache gets codePatches, which fail on a cache they were not made for.
 var patchesByCache = map[string][]codePatch{
 	"5d2c3c24243038ad87c8de1e45cab89c": watchCodePatches,
 	"c208f2eb29b03d9eba5645fd90e37b16": macCodePatches,
+	"e5c038ad820a3cd0b4ac962803b1edb0": macCodePatches273,
 }
 
 // Caches whose own patches are CPU-only GPU disables that ikernel restores when a GPU is
@@ -1388,7 +1400,7 @@ func imageAddresses(main string, names []string) ([]uint64, error) {
 	return at, err
 }
 
-const macCachePatchVersion = "mac-4\n" // mac-1: libmalloc fallback; mac-2: .resolve/33, umask perms, 8-bit FB, LaunchAgents prune; mac-3: HW cursor (CAUseSWCursor=false); mac-4: admin group darwin
+const macCachePatchVersion = "mac-5\n" // mac-1: libmalloc fallback; mac-2: .resolve/33, umask perms, 8-bit FB, LaunchAgents prune; mac-3: HW cursor (CAUseSWCursor=false); mac-4: admin group darwin; mac-5: Spotlight
 
 func refreshMacCachePatches(root string) error {
 	if !isMac(root) {

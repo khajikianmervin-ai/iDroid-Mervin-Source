@@ -122,16 +122,20 @@ func syncMacEthernet(root string) error {
 }
 
 func syncMacEthernetWithSource(root string, ipv4Source func() net.IP) error {
-	path := filepath.Join(root, macSCPrefsRelPath)
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return err
-	}
 	v, err := readMacIPv4(filepath.Dir(root), ipv4Source)
 	if err != nil || v == nil {
+		return err
+	}
+	path := filepath.Join(root, macSCPrefsRelPath)
+	raw, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		// The first boot, the one that runs Setup Assistant: macOS has not made its services.
+		if err := seedMacEthernet(path); err != nil {
+			return err
+		}
+		raw, err = os.ReadFile(path)
+	}
+	if err != nil {
 		return err
 	}
 	doc := map[string]any{}
@@ -182,6 +186,43 @@ func syncMacEthernetWithSource(root string, ipv4Source func() net.IP) error {
 		return err
 	}
 	return writeFileAtomicMode(path, out, st.Mode().Perm())
+}
+
+// seedMacEthernet writes the preferences as macOS itself makes them for a Mac with one
+// Ethernet interface: an Automatic location with a service on DHCP.
+func seedMacEthernet(path string) error {
+	set, err := randomUUID()
+	if err != nil {
+		return err
+	}
+	service, err := randomUUID()
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	type dict = map[string]any
+	return writePlist(path, dict{
+		"CurrentSet": "/Sets/" + set,
+		"NetworkServices": dict{service: dict{
+			"DNS":             dict{},
+			"IPv4":            dict{"ConfigMethod": "DHCP"},
+			"IPv6":            dict{"ConfigMethod": "Automatic"},
+			"Interface":       dict{"DeviceName": "en0", "Hardware": "Ethernet", "Type": "Ethernet", "UserDefinedName": "Ethernet"},
+			"Proxies":         dict{"ExceptionsList": []any{"*.local", "169.254/16"}, "FTPPassive": 1},
+			"SMB":             dict{},
+			"UserDefinedName": "Ethernet",
+		}},
+		"Sets": dict{set: dict{
+			"Network": dict{
+				"Global":  dict{"IPv4": dict{"ServiceOrder": []any{service}}},
+				"Service": dict{service: dict{"__LINK__": "/NetworkServices/" + service}},
+			},
+			"UserDefinedName": "Automatic",
+		}},
+		"__VERSION__": 20191120,
+	})
 }
 
 // syncMacDNS updates svc's DNS ServerAddresses only when the list is unconfigured or still

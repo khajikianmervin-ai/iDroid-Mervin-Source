@@ -44,7 +44,7 @@ import java.io.InputStream;
  * own (AndroidManifest.xml), so that opening it leaves iOS's where it is.
  */
 public final class SettingsActivity extends Activity {
-    private enum Page { MAIN, DEVICE, DISPLAY, CONTROLS, APPS, HARDWARE, LANGUAGE, SUPPORT, ABOUT, LICENSES, TEXT, MAC_DESKTOP }
+    private enum Page { MAIN, DEVICE, DISPLAY, CONTROLS, APPS, HARDWARE, LANGUAGE, SUPPORT, ABOUT, LICENSES, TEXT, MAC_DESKTOP, MAC }
 
     private Ui ui;
     private int WHITE, GREY, GREEN, RED;  // the palette (Ui), under the names the code reads
@@ -60,6 +60,8 @@ public final class SettingsActivity extends Activity {
     private boolean restartingMac;
     private Boolean padZoomShown;  // the routing the iPad switch shows, so a resume can re-read it
     private String lastMacDisplayDesc = "";
+    private static final String OPEN_MAC = "mac";  // opened from the Mac's key bar
+    private Page home = Page.MAIN;  // the page going back leaves Settings from
     private TextView back, title;
     private LinearLayout body;
     private ScrollView scroll;
@@ -98,7 +100,7 @@ public final class SettingsActivity extends Activity {
 
     private void refreshMacTouchIfVisible() {
         if (isFinishing() || isDestroyed() || Device.current(this) != Device.MAC) return;
-        if (page == Page.CONTROLS && macTouchDetail != null) {
+        if (page == Page.MAC && macTouchDetail != null) {
             boolean trackpad = getSharedPreferences("panel", MODE_PRIVATE).getBoolean(PanelView.MAC_TRACKPAD, false);
             macTouchDetail.setText(trackpad ? R.string.settings_mac_trackpad : R.string.settings_mac_touchscreen);
         }
@@ -134,6 +136,7 @@ public final class SettingsActivity extends Activity {
                 && micEnabled != MicLink.enabled(this)) render();
         // The preference listener is unregistered on stop: a routing changed from the panel
         // while this task was away is not replayed, so re-read it here.
+        if (resumedOnce && page == Page.MAC) render();  // Android's permission for files may be new
         if (resumedOnce && page == Page.CONTROLS && Device.current(this) == Device.PAD
                 && padZoomShown != null
                 && padZoomShown != getSharedPreferences("panel", MODE_PRIVATE).getBoolean(PanelView.PAD_ZOOM, true))
@@ -142,7 +145,7 @@ public final class SettingsActivity extends Activity {
             if (page == Page.MAIN || page == Page.CONTROLS) {
                 if (desktopDetail != null) desktopDetail.setText(desktopSummary());
                 refreshMacTouchIfVisible();
-            } else if (page == Page.MAC_DESKTOP && !isFinishing() && !isDestroyed()) render();
+            } else if ((page == Page.MAC_DESKTOP || page == Page.MAC) && !isFinishing() && !isDestroyed()) render();
         }
         if (lanDetail != null) lanDetail.setText(lanSummary());
         if (locationDetail != null) locationDetail.setText(locationSummary());
@@ -164,6 +167,7 @@ public final class SettingsActivity extends Activity {
         super.onActivityResult(request, result, data);
         InstallActivity.picked(this, request, result, data);
         AndroidFolder.picked(this, request, result, data);
+        if (MacShare.picked(this, request, result, data)) render();
     }
 
     @Override
@@ -214,7 +218,9 @@ public final class SettingsActivity extends Activity {
         root.addView(scroll, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
         setContentView(root);
 
+        if (opensMac(getIntent())) page = home = Page.MAC;
         if (saved != null) {
+            home = Page.valueOf(saved.getString("home", Page.MAIN.name()));
             page = Page.valueOf(saved.getString("page", Page.MAIN.name()));
             if (!available(page)) page = Page.MAIN;  // the device may be another by now
             textAsset = saved.getString("text");
@@ -228,6 +234,7 @@ public final class SettingsActivity extends Activity {
     protected void onSaveInstanceState(Bundle out) {
         super.onSaveInstanceState(out);
         out.putString("page", page.name());
+        out.putString("home", home.name());
         out.putString("text", textAsset);
         out.putBoolean("desktop_setup", showDesktopSetup);
     }
@@ -243,9 +250,23 @@ public final class SettingsActivity extends Activity {
         goBack();
     }
 
+    private boolean opensMac(Intent intent) {
+        return intent != null && intent.getBooleanExtra(OPEN_MAC, false) && Device.current(this) == Device.MAC;
+    }
+
+    /** The Mac's own page, from its key bar. */
+    static void openMac(android.content.Context c) {
+        c.startActivity(new Intent(c, SettingsActivity.class).putExtra(OPEN_MAC, true)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK));
+    }
+
     private void goBack() {
+        if (page == home) {
+            finish();
+            return;
+        }
         switch (page) {
-            case MAIN: finish(); return;
+            case MAIN: go(home == Page.MAC ? Page.MAC : Page.MAIN); return;
             case TEXT: go(Page.LICENSES); return;
             case LICENSES: go(Page.ABOUT); return;
             default: go(Page.MAIN);
@@ -278,6 +299,7 @@ public final class SettingsActivity extends Activity {
             case LICENSES: licenses(); break;
             case TEXT: text(); break;
             case MAC_DESKTOP: macDesktop(); break;
+            case MAC: mac(); break;
         }
     }
 
@@ -317,7 +339,7 @@ public final class SettingsActivity extends Activity {
             case CONTROLS: return current != Device.WATCH;
             case APPS: return current.ios();
             case HARDWARE: return current.ios() || Build.VERSION.SDK_INT >= 37;
-            case MAC_DESKTOP: return current == Device.MAC;
+            case MAC_DESKTOP: case MAC: return current == Device.MAC;
             default: return true;
         }
     }
@@ -330,6 +352,7 @@ public final class SettingsActivity extends Activity {
         row(g, getString(R.string.settings_device), current.name + " · " + current.system + " " + current.version,
                 v -> go(Page.DEVICE));
         if (current == Device.MAC)
+            row(g, getString(R.string.mac_settings), macSummary(), v -> go(Page.MAC));
             desktopDetail = row(g, getString(R.string.mac_desktop_title), desktopSummary(), v -> go(Page.MAC_DESKTOP));
         row(g, getString(R.string.settings_cat_display), null, v -> go(Page.DISPLAY));
         if (available(Page.CONTROLS))
@@ -630,31 +653,6 @@ public final class SettingsActivity extends Activity {
                         prefs.edit().putBoolean(PanelView.PAD_ZOOM, checked).apply();
                         button.post(this::render);  // refresh the explanation (not inside the switch's own callback)
                     });
-        }
-        if (current == Device.MAC) {
-            android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
-            String label = getString(R.string.settings_mac_touch);
-            String[] modes = {getString(R.string.settings_mac_touchscreen), getString(R.string.settings_mac_trackpad)};
-            LinearLayout input = group(null);
-            macTouchDetail = row(input, label,
-                    modes[prefs.getBoolean(PanelView.MAC_TRACKPAD, false) ? 1 : 0], v -> {
-                        int currentSelected = prefs.getBoolean(PanelView.MAC_TRACKPAD, false) ? 1 : 0;
-                        ui.choose(label, modes, currentSelected, which -> {
-                            boolean wantTrackpad = which == 1;
-                            if (wantTrackpad == prefs.getBoolean(PanelView.MAC_TRACKPAD, false)) return;
-                            prefs.edit().putBoolean(PanelView.MAC_TRACKPAD, wantTrackpad).apply();
-                            render();
-                        });
-                    });
-            boolean kbButton = prefs.getBoolean(MacControls.PREF_KEYBOARD_BUTTON, true);
-            ui.switchRow(input, getString(R.string.settings_mac_keyboard_button),
-                    getString(R.string.settings_mac_keyboard_button_detail), kbButton,
-                    (button, checked) -> prefs.edit().putBoolean(MacControls.PREF_KEYBOARD_BUTTON, checked).apply());
-            boolean topHandle = prefs.getBoolean(MacControls.PREF_TOP_HANDLE, true);
-            ui.switchRow(input, getString(R.string.settings_mac_top_handle),
-                    getString(R.string.settings_mac_top_handle_detail), topHandle,
-                    (button, checked) -> prefs.edit().putBoolean(MacControls.PREF_TOP_HANDLE, checked).apply());
-            ui.footer(input, getString(R.string.settings_mac_touch_external));
         }
     }
 
@@ -1163,6 +1161,169 @@ public final class SettingsActivity extends Activity {
         return getString(R.string.mac_desktop_summary_on, MacDesktop.resolutionSummary(cfg, dm[0], dm[1], dm[2]));
     }
 
+    private String macSummary() {
+        MacSpecs s = MacSpecs.load(this);
+        return coresLabel(s.cores) + " · " + memoryLabel(s.memoryGb);
+    }
+
+    private String coresLabel(int n) {
+        int all = MacSpecs.phoneCores();
+        return n <= 0 || n >= all ? getString(R.string.mac_cores_all, all)
+                : getResources().getQuantityString(R.plurals.mac_cores, n, n);
+    }
+
+    private String memoryLabel(int gb) {
+        return gb <= 0 ? getString(R.string.mac_memory_all, MacSpecs.phoneMemoryGb(this)) : getString(R.string.mac_memory_gb, gb);
+    }
+
+    private static int indexOf(int[] values, int v) {
+        for (int i = 0; i < values.length; ++i) if (values[i] == v) return i;
+        return 0;
+    }
+
+    /** The Mac: what it has of this phone, its screen, and how it is worked. */
+    private void mac() {
+        title.setText(R.string.mac_settings);
+        MacSpecs s = MacSpecs.load(this);
+
+        LinearLayout specs = group(getString(R.string.mac_specs));
+        String cores = getString(R.string.mac_cores_title), memory = getString(R.string.mac_memory_title);
+        row(specs, cores, coresLabel(s.cores), v -> {
+            int all = MacSpecs.phoneCores();
+            int[] values = new int[all];  // all of them, then fewer, down to one
+            String[] labels = new String[all];
+            for (int i = 0; i < all; ++i) {
+                values[i] = i == 0 ? 0 : all - i;
+                labels[i] = coresLabel(values[i]);
+            }
+            ui.choose(cores, labels, indexOf(values, s.cores), which -> {
+                MacSpecs.setCores(this, values[which]);
+                render();
+            });
+        });
+        row(specs, memory, memoryLabel(s.memoryGb), v -> {
+            int[] values = MacSpecs.memoryChoices(MacSpecs.phoneMemoryGb(this));
+            String[] labels = new String[values.length];
+            for (int i = 0; i < values.length; ++i) labels[i] = memoryLabel(values[i]);
+            ui.choose(memory, labels, indexOf(values, s.memoryGb), which -> {
+                MacSpecs.setMemory(this, values[which]);
+                render();
+            });
+        });
+        ui.footer(specs, getString(R.string.mac_specs_note));
+
+        LinearLayout screen = group(getString(R.string.mac_screen));
+        String size = getString(R.string.mac_screen_size);
+        if (MacDesktopPrefs.load(this).enabled) {  // its size is chosen there
+            row(screen, size, desktopSummary(), v -> go(Page.MAC_DESKTOP));
+        } else {
+            int[] full = Device.macFullGeometry(this);
+            int[] now = Device.macPanelGeometry(this);
+            row(screen, size, now[0] + " × " + now[1], v -> {
+                int[] values = MacSpecs.heightChoices(full[1]);
+                String[] labels = new String[values.length];
+                for (int i = 0; i < values.length; ++i) {
+                    int[] g = MacSpecs.scaled(full, values[i]);
+                    labels[i] = g[0] + " × " + g[1];
+                }
+                ui.choose(size, labels, indexOf(values, s.height), which -> {
+                    MacSpecs.setHeight(this, values[which]);
+                    render();
+                });
+            });
+        }
+        Gpu.RefreshMode refresh = Gpu.RefreshMode.current(this);
+        row(screen, getString(R.string.settings_refresh), getString(refresh.detail), v -> chooseRefreshMode(refresh));
+        ui.footer(screen, getString(R.string.mac_screen_note));
+
+        if (MacShare.supported()) {
+            LinearLayout files = group(getString(R.string.mac_share));
+            String folder = getString(R.string.mac_share_folder);
+            boolean closed = s.share != null && !MacShare.allowed();
+            row(files, folder, closed ? getString(R.string.mac_share_denied) : MacShare.label(this, s.share), v -> {
+                if (!MacShare.allowed()) {
+                    MacShare.askPermission(this);
+                    return;
+                }
+                String[] paths = {null, MacShare.downloads().getPath(), MacShare.storage().getPath()};
+                String[] labels = {MacShare.label(this, null), MacShare.label(this, paths[1]),
+                        MacShare.label(this, paths[2]), getString(R.string.mac_share_other)};
+                int at = java.util.Arrays.asList(paths).indexOf(s.share);
+                ui.choose(folder, labels, at < 0 ? 3 : at, which -> {
+                    if (which == 3) {
+                        MacShare.pick(this);
+                        return;
+                    }
+                    MacSpecs.setShare(this, paths[which]);
+                    render();
+                });
+            });
+            ui.footer(files, getString(R.string.mac_share_note));
+        }
+
+        boolean due = MacSpecs.restartDue(this);
+        LinearLayout again = group(null);
+        row(again, getString(restartingMac ? R.string.mac_desktop_restarting : R.string.mac_restart),
+                getString(due ? R.string.mac_restart_due : R.string.mac_restart_detail), v -> confirmRestartMac());
+
+        android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
+        String label = getString(R.string.settings_mac_touch);
+        String[] modes = {getString(R.string.settings_mac_touchscreen), getString(R.string.settings_mac_trackpad)};
+        LinearLayout input = group(getString(R.string.mac_input));
+        macTouchDetail = row(input, label,
+                modes[prefs.getBoolean(PanelView.MAC_TRACKPAD, false) ? 1 : 0], v -> {
+                    int currentSelected = prefs.getBoolean(PanelView.MAC_TRACKPAD, false) ? 1 : 0;
+                    ui.choose(label, modes, currentSelected, which -> {
+                        boolean wantTrackpad = which == 1;
+                        if (wantTrackpad == prefs.getBoolean(PanelView.MAC_TRACKPAD, false)) return;
+                        prefs.edit().putBoolean(PanelView.MAC_TRACKPAD, wantTrackpad).apply();
+                        render();
+                    });
+                });
+        boolean kbButton = prefs.getBoolean(MacControls.PREF_KEYBOARD_BUTTON, true);
+        ui.switchRow(input, getString(R.string.settings_mac_keyboard_button),
+                getString(R.string.settings_mac_keyboard_button_detail), kbButton,
+                (button, checked) -> prefs.edit().putBoolean(MacControls.PREF_KEYBOARD_BUTTON, checked).apply());
+        boolean topHandle = prefs.getBoolean(MacControls.PREF_TOP_HANDLE, true);
+        ui.switchRow(input, getString(R.string.settings_mac_top_handle),
+                getString(R.string.settings_mac_top_handle_detail), topHandle,
+                (button, checked) -> prefs.edit().putBoolean(MacControls.PREF_TOP_HANDLE, checked).apply());
+        ui.footer(input, getString(R.string.settings_mac_touch_external));
+
+        LinearLayout more = group(null);
+        ui.switchRow(more, getString(R.string.settings_performance),
+                getString(R.string.settings_performance_detail), PerformanceOverlay.enabled(this),
+                (button, checked) -> PerformanceOverlay.setEnabled(this, checked));
+        if (home == Page.MAC)
+            row(more, getString(R.string.mac_all_settings), getString(R.string.mac_all_settings_detail), v -> go(Page.MAIN));
+        ui.footer(more, getString(R.string.mac_storage_free, android.text.format.Formatter.formatFileSize(this,
+                new android.os.StatFs(Kernel.home(this).getPath()).getAvailableBytes())));
+    }
+
+    private void confirmRestartMac() {
+        if (restartingMac || deleting) return;
+        Dialogs.danger(Dialogs.builder(this)
+                .setTitle(R.string.mac_restart_title)
+                .setMessage(R.string.mac_restart_body)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(R.string.mac_desktop_restart_now, (d, w) -> restartMac())
+                .show());
+    }
+
+    private void restartMac() {
+        if (restartingMac) return;
+        restartingMac = true;
+        render();
+        final android.content.Context app = getApplicationContext();
+        new Thread(() -> {
+            Kernel.restartMac(app);
+            runOnUiThread(() -> {
+                restartingMac = false;
+                if (!isFinishing() && !isDestroyed()) reopenMainActivityAfterRestart();
+            });
+        }, "restart-mac").start();
+    }
+
     private void macDesktop() {
         title.setText(R.string.mac_desktop_title);
         MacDesktop.Config cfg = MacDesktopPrefs.load(this);
@@ -1616,16 +1777,7 @@ public final class SettingsActivity extends Activity {
                         .setMessage(body)
                         .setNegativeButton(R.string.mac_desktop_open_without_restart, (d, w) -> openMainActivity())
                         .setPositiveButton(R.string.mac_desktop_restart_now, (d, w) -> {
-                            if (restartingMac) return;
-                            restartingMac = true;
-                            render();
-                            new Thread(() -> {
-                                Kernel.restartMac(app);
-                                runOnUiThread(() -> {
-                                    restartingMac = false;
-                                    if (!isFinishing() && !isDestroyed()) reopenMainActivityAfterRestart();
-                                });
-                            }, "restart-mac").start();
+                            restartMac();
                         })
                         .show());
             });

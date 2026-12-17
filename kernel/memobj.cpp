@@ -611,6 +611,7 @@ struct MapInfo {
 
 thread_local char g_maps_chunk[64 << 10];
 thread_local char g_maps_line[1024];
+thread_local unsigned long long g_maps_ino;  // the inode of the mapping being visited
 
 // Streams host mappings from the first one intersecting or following addr.
 template <typename Visit>
@@ -626,7 +627,8 @@ void visit_maps(uint64_t addr, Visit visit) {
     unsigned long long lo = 0, hi = 0, off = 0;
     char perms[8] = {};
     int pos = 0;
-    if (sscanf(g_maps_line, "%llx-%llx %7s %llx %*s %*s%n", &lo, &hi, perms, &off, &pos) < 4)
+    if (sscanf(g_maps_line, "%llx-%llx %7s %llx %*s %llu%n", &lo, &hi, perms, &off, &g_maps_ino,
+               &pos) < 5)
       return;
     if (hi <= addr) return;
     int prot = (perms[0] == 'r' ? PROT_READ : 0) | (perms[1] == 'w' ? PROT_WRITE : 0) |
@@ -1044,6 +1046,55 @@ int new_view(int backing_id, uint64_t base_off, uint64_t len, int imm_filter) {
     return -1;
   }
   return idx;
+}
+
+// A mapping of this process on memory mapped twice (vm::make_shareable), outside the range
+// [addr, addr + len) whose pages it shares: `off` is where its first byte is in that range.
+struct Twin {
+  uint64_t lo;
+  uint64_t hi;
+  uint64_t off;
+  int prot;
+};
+
+// The other mappings of the pages in [addr, addr + len). A memory entry made from the range
+// moves it onto a file of its own, and they have to go with it: launchservicesd writes the list
+// of running apps at one address and hands out the pages by their second one, and with only the
+// second one moved every reader had the list as it was then, empty (macOS 27's menu bar showed
+// no menus).
+std::vector<Twin> twins_of(uint64_t addr, uint64_t len) {
+  struct Piece {
+    uint64_t lo, hi, off;
+    unsigned long long ino;
+  };
+  std::vector<Piece> all;
+  bool any = false;
+  visit_maps(0, [&](uint64_t lo, uint64_t hi, uint64_t off, int prot, bool shared, const char* p) {
+    if (shared && strstr(p, "memfd:ikernel-twice")) {
+      all.push_back({lo, hi, off, g_maps_ino});
+      any |= lo < addr + len && addr < hi;
+    }
+    (void)prot;
+    return true;
+  });
+  std::vector<Twin> out;
+  if (!any) return out;
+  for (const Piece& s : all) {
+    const uint64_t slo = std::max(s.lo, addr), shi = std::min(s.hi, addr + len);
+    if (slo >= shi) continue;
+    const uint64_t f0 = s.off + (slo - s.lo), f1 = f0 + (shi - slo);  // the file's bytes in it
+    for (const Piece& t : all) {
+      if (t.ino != s.ino) continue;
+      const uint64_t g0 = std::max(f0, t.off), g1 = std::min(f1, t.off + (t.hi - t.lo));
+      if (g0 >= g1) continue;
+      const uint64_t lo = t.lo + (g0 - t.off), hi = lo + (g1 - g0);
+      if (lo < addr + len && addr < hi) continue;  // the range itself
+      MapInfo mi;
+      if (!map_info(lo, &mi)) continue;
+      out.push_back({lo, hi, (slo - addr) + (g0 - f0), mi.prot});
+    }
+  }
+  return out;
 }
 
 // Fallback /proc/self/maps check for a shared mem-* mapping (e.g. after mach_vm_remap /
@@ -1727,6 +1778,8 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
       guarded = begin_cow_guard(addr, len, orig_prot);
     }
 
+    const std::vector<Twin> twins = want_copy ? std::vector<Twin>() : twins_of(addr, len);
+
     void* tmp = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (tmp == MAP_FAILED) {
       if (guarded) abort_cow_guard(addr, len);
@@ -1757,10 +1810,25 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
         }
       }
       vm::note_ro_cache_write(addr, len);
+      std::vector<Twin> moved;
+      for (const Twin& t : twins) {
+        if (mmap(reinterpret_cast<void*>(t.lo), t.hi - t.lo, t.prot, MAP_SHARED | MAP_FIXED, fd,
+                 static_cast<off_t>(t.off)) == MAP_FAILED) {
+          ILOG(kMissing, "memory entry from %#llx: the same pages at %#llx stay behind: %s",
+               (unsigned long long)addr, (unsigned long long)t.lo, strerror(errno));
+          continue;
+        }
+        vm::note_ro_cache_write(t.lo, t.hi - t.lo);
+        moved.push_back(t);
+      }
       LocalGuard lg;
       remove_overlap_locked(addr, addr + len);
       for (const auto& s : slices) {
         insert_slot_locked({s.lo, s.hi, idx, s.lo - addr, s.prot, false, true, false});
+      }
+      for (const Twin& t : moved) {
+        remove_overlap_locked(t.lo, t.hi);
+        insert_slot_locked({t.lo, t.hi, idx, t.off, t.prot, false, true, false});
       }
       bump_maps_gen();
     }

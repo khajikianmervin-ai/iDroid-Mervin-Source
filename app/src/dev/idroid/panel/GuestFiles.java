@@ -34,6 +34,11 @@ final class GuestFiles {
         if (device == Device.MAC) {
             copyCached(c, "assets/audio-mac/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
             copyCached(c, "assets/daemons-mac/", new File(root, "usr/libexec"));
+            // Connect to Server's plug-in for smb:// (guest/netfs), in the place of macOS's own,
+            // whose kernel extension ikernel has not.
+            if (Kernel.netfsHost(c) != null)
+                copyCached(c, "assets/netfs/", new File(root,
+                        "System/Library/Filesystems/NetFSPlugins/smb.bundle/Contents/MacOS"));
             daemonJobs(c, root, false);
             timeZone(root, device);
             registry(c, root);

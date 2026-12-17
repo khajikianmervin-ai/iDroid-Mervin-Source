@@ -244,4 +244,25 @@ final class MacDesktop {
         if (!cfg.forwardAudio && Mode.supportsAudioForward(sdkInt)) sb.append(" --no-audio");
         return sb.toString();
     }
+
+    /** The largest 16:9 that fits in a landscape screen of w by h pixels. */
+    static int[] fit16by9(int w, int h) {
+        return (long) w * 9 >= (long) h * 16 ? new int[] {h * 16 / 9, h} : new int[] {w, w * 9 / 16};
+    }
+
+    /**
+     * Where the top of a picture `h` high goes in a view `height` high whose lowest `cover`
+     * pixels are under the keyboard: `focus` (0..1 down the picture) stays `margin` clear of
+     * both ends of what can still be seen, moving from `top` no more than that takes, and no
+     * side is left empty that the picture could fill.
+     */
+    static float topAboveKeyboard(float top, float h, int height, int cover, float focus, float margin) {
+        float seen = height - cover;
+        if (h <= seen) return (seen - h) / 2;
+        margin = Math.min(margin, seen / 2);
+        float at = top + focus * h;
+        if (at < margin) top += margin - at;
+        else if (at > seen - margin) top -= at - (seen - margin);
+        return Math.max(seen - h, Math.min(0, top));
+    }
 }
