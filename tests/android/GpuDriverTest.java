@@ -94,6 +94,42 @@ public class GpuDriverTest {
         checkAttempt(recovered.get(0), Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES);
     }
 
+    private static List<String> turnipArgs(Gpu.TurnipMode mode) {
+        switch (mode) {
+            case SAFE: return Arrays.asList("--env", "TU_DEBUG=noubwc");
+            case UBWC_HINT: return Arrays.asList("--env", "TU_DEBUG=",
+                    "--env", "FD_DEV_FEATURES=enable_tp_ubwc_flag_hint=1");
+            case UBWC: return Arrays.asList("--env", "TU_DEBUG=");
+            case SYSMEM: return Arrays.asList("--env", "TU_DEBUG=sysmem,noubwc");
+            default: throw new AssertionError("unrecognized Turnip policy: " + mode);
+        }
+    }
+
+    private static void checkDriverPolicy() {
+        File host = new File("libs", Gpu.HOST);
+        for (Gpu.TurnipMode mode : Gpu.TurnipMode.values()) {
+            Gpu.DriverPolicy policy = new Gpu.DriverPolicy(Device.WATCH, Gpu.DriverMode.AUTO, mode, false);
+            Gpu.DriverPolicy next = new Gpu.DriverPolicy(Device.PHONE, Gpu.DriverMode.SYSTEM,
+                    Gpu.TurnipMode.values()[(mode.ordinal() + 1) % Gpu.TurnipMode.values().length], true);
+            List<Gpu.Attempt> order = Gpu.attempts(policy.device,
+                    Arrays.asList(Gpu.Driver.TURNIP, Gpu.Driver.SYSTEM, Gpu.Driver.PANVK), true, policy.appsOnly);
+            boolean sawTurnip = false;
+            for (Gpu.Attempt attempt : order) {
+                if (attempt.driver != Gpu.Driver.TURNIP) continue;
+                sawTurnip = true;
+                List<String> cmd = attempt.command("libs", host, policy.turnip);
+                int first = cmd.indexOf("--env");
+                int end = cmd.indexOf("--driver");
+                if (first < 0 || end < first + 2 || !cmd.subList(first + 2, end).equals(turnipArgs(mode)))
+                    throw new AssertionError("unexpected Turnip policy for " + mode + ": " + cmd);
+            }
+            if (!sawTurnip) throw new AssertionError("missing Turnip attempt");
+            if (policy.device != Device.WATCH || policy.driver != Gpu.DriverMode.AUTO || policy.appsOnly
+                    || policy.turnip != mode || next.device != Device.PHONE)
+                throw new AssertionError("a later policy altered the current operation");
+        }
+    }
+
     private static void checkDriverOrder() {
         List<Gpu.Driver> bundled = Arrays.asList(
                 Gpu.Driver.SYSTEM, Gpu.Driver.TURNIP, Gpu.Driver.PANVK);
@@ -155,6 +191,7 @@ public class GpuDriverTest {
     }
 
     public static void main(String[] args) throws Exception {
+        checkDriverPolicy();
         checkAttempts();
         checkDriverOrder();
         // At 8 GB there is no memory warning. The CPU result alone keeps the notice.
