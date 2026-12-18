@@ -205,6 +205,15 @@ std::vector<int> g_plain_all;  // includes sockets being connected or waiting fo
 std::mutex g_ram_lock;
 int g_ram_fd = -1;
 uint64_t g_ram_size = 0;
+dev_t g_ram_dev;
+ino_t g_ram_ino;
+
+// When RLIMIT_NOFILE leaves no private slots, SETEXEC file actions can
+// close and reuse the cached number without going through fork reset.
+bool owns_low_ram_fd() {
+  struct stat st;
+  return g_ram_fd >= 0 && !fstat(g_ram_fd, &st) && st.st_dev == g_ram_dev && st.st_ino == g_ram_ino;
+}
 
 // This process's client at the host (g_lock).
 uint64_t g_client = 0, g_key = 0;
@@ -433,6 +442,16 @@ void give_plain(int fd, bool good) {
   ::close(fd);
 }
 
+// spawn's CLOEXEC_DEFAULT closes the low descriptors, and a shell can reuse
+// their numbers for unrelated files before its first GPU call.
+int prefer_private(int fd) {
+  if (fd >= fileport::kPrivate) return fd;
+  const int high = fcntl(fd, F_DUPFD_CLOEXEC, fileport::kPrivate);
+  if (high < 0) return fd;
+  ::close(fd);
+  return high;
+}
+
 int take_plain() {
   int fd;
   {
@@ -446,13 +465,7 @@ int take_plain() {
     fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
     if (fd < 0) return -1;
     // A low fd can serve this call but cannot be cached across spawn's CLOEXEC_DEFAULT.
-    if (fd < fileport::kPrivate) {
-      const int high = fcntl(fd, F_DUPFD_CLOEXEC, fileport::kPrivate);
-      if (high >= 0) {
-        ::close(fd);
-        fd = high;
-      }
-    }
+    fd = prefer_private(fd);
     g_plain_all.push_back(fd);
   }
   if (connect_host(fd)) return fd;
@@ -735,9 +748,14 @@ void reset() {
   give_back();
 }
 
-void before_fork() { g_plain_lock.lock(); }
+void before_fork() {
+  g_plain_lock.lock();
+  // Keep recvmsg, relocation and cache publication on one side of fork.
+  g_ram_lock.lock();
+}
 
 void after_fork(bool child) {
+  g_ram_lock.unlock();
   if (child) close_plain();
   g_plain_lock.unlock();
 }
@@ -749,6 +767,13 @@ void reset_after_fork() {
   new (&g_plain_lock) std::mutex();
   close_plain();  // also called on execve without a fork
   new (&g_ram_lock) std::mutex();
+  // Exec can also reach here without before_fork. Drop low slots before
+  // file actions, closing only a descriptor that still names our backing.
+  if (g_ram_fd < fileport::kPrivate) {
+    if (owns_low_ram_fd()) ::close(g_ram_fd);
+    g_ram_fd = -1;
+    g_ram_size = 0;
+  }
   new (&g_calls_lock) std::mutex();
   g_calls = {};
   if (g_host.empty()) {
@@ -961,6 +986,10 @@ bool present_surface(uint32_t surface, bool* copied, uint64_t since_ns, uint64_t
 bool surface_ram(int* fd, uint64_t* size) {
   if (g_host.empty()) return false;
   std::lock_guard<std::mutex> hold(g_ram_lock);
+  if (g_ram_fd >= 0 && g_ram_fd < fileport::kPrivate && !owns_low_ram_fd()) {
+    g_ram_fd = -1;
+    g_ram_size = 0;
+  }
   if (g_ram_fd == -1) {
     g_ram_fd = -2;
     const int link = dial();
@@ -972,8 +1001,20 @@ bool surface_ram(int* fd, uint64_t* size) {
       std::vector<uint8_t> bytes;
       int file = -1;
       if (exchange(link, rq, nullptr, rp, bytes, &file) && rp.result == 0 && file >= 0 && rp.out[0] != 0) {
-        g_ram_fd = file;
+        int backing = prefer_private(file);
+        if (backing < fileport::kPrivate) {
+          struct stat st;
+          if (fstat(backing, &st) < 0) {
+            ::close(backing);
+            ::close(link);
+            g_ram_fd = -1;
+            return false;
+          }
+          g_ram_dev = st.st_dev;
+          g_ram_ino = st.st_ino;
+        }
         g_ram_size = rp.out[0];
+        g_ram_fd = backing;
       } else if (file >= 0) {
         ::close(file);
       }

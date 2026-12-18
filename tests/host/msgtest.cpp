@@ -310,6 +310,197 @@ static void* xtask_self(void* arg) {
   return nullptr;
 }
 
+// A hand-built message to `port` (MAKE_SEND): bytes 0..size of `msg` are sent as they are.
+static uint64_t send_raw(uint8_t* msg, uint32_t size, uint32_t port, bool complex) {
+  uint32_t bits = (complex ? 0x80000000u : 0) | 20, id = 0x6161;
+  memcpy(msg, &bits, 4);
+  memcpy(msg + 4, &size, 4);
+  memcpy(msg + 8, &port, 4);
+  memcpy(msg + 20, &id, 4);
+  trap::Ctx ctx{};
+  ipc::MsgArgs a{};
+  a.options = 1;
+  a.bits = bits;
+  a.send_size = size;
+  a.remote = port;
+  a.id = id;
+  a.buf = reinterpret_cast<uint64_t>(msg);
+  return ipc::mach_msg(ctx, a);
+}
+
+// One descriptor of a complex message at `at`: 12 bytes for a port, 16 for the others.
+static void put_desc(uint8_t* at, uint8_t type, uint32_t name_or_count, uint8_t disposition_or_copy,
+                     uint64_t address = 0) {
+  memset(at, 0, 16);
+  if (type == 0) {
+    memcpy(at, &name_or_count, 4);
+    at[10] = disposition_or_copy;
+  } else if (type == 2 || type == 1) {
+    memcpy(at, &address, 8);
+    at[9] = type == 1 ? disposition_or_copy : 0;
+    at[10] = type == 2 ? disposition_or_copy : 0;
+    memcpy(at + 12, &name_or_count, 4);
+  } else if (type == 4) {
+    at[10] = disposition_or_copy;
+    memcpy(at + 12, &name_or_count, 4);
+  }
+  at[11] = type;
+}
+
+static void drain(uint32_t port) {
+  uint8_t rcv[512 + 68] = {};
+  trap::Ctx ctx{};
+  ipc::MsgArgs b{};
+  b.options = 2 | 0x100;  // receive, with a zero timeout
+  b.buf = reinterpret_cast<uint64_t>(rcv);
+  b.rcv_size = sizeof rcv;
+  b.rcv_name = port;
+  if (ipc::mach_msg(ctx, b)) {
+    check(false, "receive validation message");
+    return;
+  }
+  if (rcv[28 + 11] == 2) {
+    uint64_t addr;
+    uint32_t count;
+    memcpy(&addr, rcv + 28, 8);
+    memcpy(&count, rcv + 40, 4);
+    auto* names = reinterpret_cast<const uint32_t*>(addr);
+    for (uint32_t i = 0; i < count; ++i)
+      if (names[i]) check(!ipc::port_deallocate(names[i]), "release received array right");
+    if (count) vm::deallocate(addr, count * 4ull);
+  }
+}
+
+// What a send with malformed descriptors answers (the first failing check decides), and that a
+// failed send leaves what it should in the sender's port space.
+static void descriptor_validation(uint32_t port) {
+  const uint64_t kSmall = ipc::MACH_SEND_MSG_TOO_SMALL, kLarge = ipc::MACH_SEND_TOO_LARGE,
+                 kType = ipc::MACH_SEND_INVALID_TYPE, kRight = ipc::MACH_SEND_INVALID_RIGHT;
+  uint8_t m[256];
+  auto fresh = [&](uint32_t ndesc) { memset(m, 0, sizeof m); memcpy(m + 24, &ndesc, 4); };
+
+  fresh(1);
+  check(send_raw(m, 48u * 1024 * 1024 - 64, port, true) == kLarge,
+        "an oversized message is refused before descriptor allocation");
+  fresh(0);
+  check(send_raw(m, 24, port, true) == kSmall, "complex message shorter than its count word: too small");
+  fresh(2);
+  put_desc(m + 28, 0, 0, 20);
+  check(send_raw(m, 28 + 12, port, true) == kSmall, "two descriptors announced, room for one: too small");
+  fresh(0x7fffffff);
+  check(send_raw(m, 28 + 12, port, true) == kSmall, "a huge descriptor count: too small");
+  fresh(1);
+  put_desc(m + 28, 0, 0, 20);
+  check(send_raw(m, 28 + 12, port, true) == 0, "one port descriptor with a null name: sent");
+  drain(port);
+  fresh(6);
+  for (int i = 0; i < 6; ++i) put_desc(m + 28 + 12 * i, 0, 0, 20);
+  check(send_raw(m, 28 + 72, port, true) == 0, "port descriptors beyond the inline snapshot: sent");
+  drain(port);
+  fresh(1);
+  put_desc(m + 28, 2, 1, 20);  // an out-of-line ports descriptor needs its 16 bytes
+  check(send_raw(m, 28 + 12, port, true) == kSmall, "a descriptor cut short: too small");
+  fresh(1);
+  put_desc(m + 28, 7, 0, 0);
+  check(send_raw(m, 28 + 16, port, true) == kType, "unknown descriptor type: invalid type");
+  fresh(1);
+  put_desc(m + 28, 2, 16384, 19, 0x1000);
+  check(send_raw(m, 28 + 16, port, true) == kLarge, "16384 out-of-line ports: too large");
+  fresh(1);
+  put_desc(m + 28, 2, 0x80000000u, 19, 0x1000);
+  check(send_raw(m, 28 + 16, port, true) == kLarge, "2^31 out-of-line ports: too large, nothing allocated");
+  fresh(2);
+  put_desc(m + 28, 2, 16000, 19, 0x1000);
+  put_desc(m + 44, 2, 500, 19, 0x1000);
+  check(send_raw(m, 28 + 32, port, true) == kLarge, "the port total counts every descriptor: too large");
+  fresh(1);
+  put_desc(m + 28, 1, 8, 2, 0x1000);
+  check(send_raw(m, 28 + 16, port, true) == kType, "an out-of-line copy option of 2: invalid type");
+
+  // A bogus name in an out-of-line port array: refused, rather than sent as if it held.
+  uint32_t names[2] = {port, 0x7777};
+  fresh(1);
+  put_desc(m + 28, 2, 2, 20, reinterpret_cast<uint64_t>(names));
+  check(send_raw(m, 28 + 16, port, true) == kRight, "a bogus name in an out-of-line port array: invalid right");
+  uint32_t good[2] = {port, 0};
+  fresh(1);
+  put_desc(m + 28, 2, 2, 20, reinterpret_cast<uint64_t>(good));
+  m[28 + 9] = 2;
+  check(send_raw(m, 28 + 16, port, true) == kType, "invalid copy option on a valid port array");
+  m[28 + 9] = 1;
+  check(send_raw(m, 28 + 16, port, true) == 0, "a good name and a null name in the array: sent");
+  drain(port);
+  // A guarded port descriptor whose name is no right.
+  fresh(1);
+  put_desc(m + 28, 4, 0x7777, 16);
+  check(send_raw(m, 28 + 16, port, true) == kRight, "a guarded port descriptor with a bogus name: invalid right");
+
+  // A send that fails after some of its rights were taken: the message is destroyed with them, so
+  // nothing stays held by it (no send right on the destination or on a port a descriptor made a
+  // right for, no message queued), and a right the sender moved is gone, not given back.
+  auto status = [](uint32_t p, int32_t st[10]) {
+    uint32_t cnt = 10;
+    memset(st, 0, 10 * sizeof(int32_t));
+    return ipc::port_get_attributes(p, 2 /*MACH_PORT_RECEIVE_STATUS*/, reinterpret_cast<uint64_t>(st),
+                                    reinterpret_cast<uint64_t>(&cnt)) == 0 && cnt == 10;
+  };
+  uint32_t tsz = 0, inuse0 = 0, inuse1 = 0;
+  const int self = ipc::current_task();
+  int32_t dest0[10], dest1[10], q0[10], q1[10];
+
+  // (a) A send right made for a port descriptor, then a guarded-port descriptor with a bogus name.
+  check(ipc::port_space_basic_info(self, tsz, inuse0) && status(port, dest0) && dest0[6] == 0,
+        "destination starts without send rights");
+  uint32_t q = ipc::port_allocate(1);
+  check(q && status(q, q0) && q0[6] == 0, "a port with no send right made yet");
+  fresh(2);
+  put_desc(m + 28, 0, q, 20);  // MAKE_SEND on q
+  put_desc(m + 40, 4, 0x7777, 16);
+  check(send_raw(m, 28 + 28, port, true) == kRight, "a send right, then a guarded port with a bogus name: invalid right");
+  check(status(q, q1) && q1[6] == 0, "the send right made for the first descriptor was released");
+  check(q1[2] == q0[2] + 1, "...and it had been made (the make-send count went up by one)");
+  check(status(port, dest1) && dest1[6] == 0 && dest1[4] == 0,
+        "the destination: no send right kept, no message queued");
+
+  // (b) The same with an out-of-line port array: MAKE_SEND for q, then a bogus name.
+  uint32_t arr[2] = {q, 0x7777};
+  fresh(1);
+  put_desc(m + 28, 2, 2, 20, reinterpret_cast<uint64_t>(arr));
+  check(send_raw(m, 28 + 16, port, true) == kRight, "an array of a good name then a bogus one: invalid right");
+  check(status(q, q1) && q1[6] == 0 && q1[2] == q0[2] + 2,
+        "the send right made for the array's first name was released (made once more, none held)");
+  check(status(port, dest1) && dest1[6] == 0 && dest1[4] == 0, "the destination: nothing kept, nothing queued");
+
+  // (c) Rights that are the sender's own, moved by an earlier descriptor: MOVE_RECEIVE of a port
+  // that also holds a send right. The failed send destroys the message and the port with it, so
+  // the sender's name is a dead name afterwards.
+  uint32_t p2 = ipc::port_allocate(1), type = 0;
+  check(p2 && ipc::port_insert_right(p2, p2, 20) == 0, "a second port: receive right and one send right held");
+  fresh(2);
+  put_desc(m + 28, 0, p2, 16);      // MOVE_RECEIVE
+  put_desc(m + 40, 0, 0x7778, 19);  // a name that is no right
+  check(send_raw(m, 28 + 24, port, true) == kRight, "a bad second port descriptor: invalid right");
+  uint32_t refs = 99;
+  check(ipc::port_type(p2, &type) == 0 && (type & ipc::TYPE_RECEIVE) == 0 && (type & ipc::TYPE_DEAD_NAME) != 0 &&
+            (type & ipc::TYPE_SEND) == 0,
+        "the receive right moved by the first descriptor is gone and the name is a dead name");
+  check(ipc::port_get_refs(self, p2, 1, &refs) != 0 || refs == 0, "no receive right is held on that name");
+  check(ipc::port_deallocate(p2) == 0, "the dead name is released");
+
+  // (d) A port that only held the receive right, moved the same way: its name is gone entirely.
+  uint32_t p3 = ipc::port_allocate(1);
+  fresh(2);
+  put_desc(m + 28, 0, p3, 16);
+  put_desc(m + 40, 0, 0x7778, 19);
+  check(send_raw(m, 28 + 24, port, true) == kRight, "the same with a receive-only port: invalid right");
+  check(ipc::port_type(p3, &type) == 15 /*KERN_INVALID_NAME*/, "its name is gone from the sender's space");
+
+  // Nothing was leaked in the sender's port space once the test's own ports are given back.
+  check(ipc::port_destroy(self, q) == 0, "the test port is destroyed");
+  check(ipc::port_space_basic_info(self, tsz, inuse1) && inuse1 == inuse0,
+        "the sender's port space holds what it did before the failing sends");
+}
+
 // Sends an empty message to `port` (a receive right here: MAKE_SEND).
 static bool send_empty(uint32_t port, uint32_t id) {
   uint8_t msg[24] = {};
@@ -517,6 +708,71 @@ static void blocked_receiver_round_trip() {
   cleanup(pid);
 }
 
+// Keep the old bootstrap slot occupied across every lifecycle operation.
+static void bootstrap_slot_lifecycle() {
+  // A dead inherited bootstrap must never resolve to a recycled receiver.
+  {
+    constexpr int bootstrap = 4;
+    const int parent = ipc::current_task();
+    uint32_t old = ipc::port_allocate(1);
+    check(old && !ipc::special_port_set(parent, bootstrap, old), "install bootstrap");
+    int child = ipc::task_create_for_spawn(206, parent);
+    if (child < 0) fatal("msgtest: no bootstrap client");
+    // Place a recognisable free slot immediately before the old receiver
+    // in the FIFO. The allocation after that sentinel is the exact old slot.
+    uint32_t sentinel = ipc::semaphore_create(0);
+    uint64_t sentinel_key = ipc::kobject_key(sentinel, mig::Kobj::kSemaphore);
+    if (!sentinel_key || ipc::semaphore_destroy(sentinel)) fatal("msgtest: no recycle sentinel");
+    check(!ipc::port_destruct(old, 0, 0), "bootstrap receiver exits");
+    uint32_t name = 0;
+    check(!ipc::special_port_get(child, bootstrap, &name) && name == UINT32_MAX,
+          "inherited bootstrap is dead");
+
+    // Cycle semaphores until the sentinel reappears. Destroying it puts it
+    // behind the old receiver; keep the next normal receiver live throughout
+    // all lookup, spawn, replacement and teardown assertions below.
+    bool stayed_dead = true;
+    uint32_t fresh = 0;
+    for (int i = 0; i < 65536; ++i) {
+      uint32_t probe = ipc::semaphore_create(0);
+      uint64_t key = ipc::kobject_key(probe, mig::Kobj::kSemaphore);
+      if (!key) fatal("msgtest: no temporary semaphore key");
+      int err = ipc::special_port_get(child, bootstrap, &name);
+      stayed_dead &= !err && name == UINT32_MAX;
+      if (name && name != UINT32_MAX) ipc::port_deallocate(name);
+      const bool found = static_cast<uint32_t>(key) == static_cast<uint32_t>(sentinel_key);
+      if (ipc::semaphore_destroy(probe)) fatal("msgtest: release temporary semaphore");
+      if (found) {
+        fresh = ipc::port_allocate(1);
+        break;
+      }
+    }
+    if (!fresh) fatal("msgtest: bootstrap slot collision was not retained");
+    check(!ipc::special_port_get(child, bootstrap, &name) && name == UINT32_MAX,
+          "retained recycled receiver cannot reconnect the orphaned bootstrap");
+    check(stayed_dead, "slot reuse never reconnects an orphaned bootstrap client");
+    int late = ipc::task_create_for_spawn(207, parent);
+    if (late < 0) fatal("msgtest: no later bootstrap client");
+    check(!ipc::special_port_get(late, bootstrap, &name) && !name,
+          "spawn skips an expired bootstrap");
+    if (name && name != UINT32_MAX) ipc::port_deallocate(name);
+    ipc::task_destroy(late, 207);
+    auto has_send = [](uint32_t port) {
+      int32_t st[10]{};
+      uint32_t count = 10;
+      return !ipc::port_get_attributes(port, 2, reinterpret_cast<uint64_t>(st),
+                                       reinterpret_cast<uint64_t>(&count)) && st[6];
+    };
+    check(!ipc::special_port_set(parent, bootstrap, fresh) && has_send(fresh),
+          "explicit bootstrap replacement holds a send right");
+    ipc::task_destroy(child, 206);
+    check(has_send(fresh), "old client exit leaves the replacement intact");
+    check(!ipc::special_port_set(parent, bootstrap, 0) && !has_send(fresh),
+          "only the current holder releases the replacement");
+    ipc::port_destruct(fresh, 0, 0);
+  }
+}
+
 // Synthetic messages only. The first case is exactly the HID wake header.
 static void sender_test(uint32_t port) {
   const auto saved = proc::g_cred;
@@ -604,6 +860,12 @@ static bool stale_notification_ticket() {
 }
 
 int main(int argc, char** argv) {
+  if (argc == 2 && !strcmp(argv[1], "--bootstrap-lifecycle-only")) {
+    shm::init();
+    ipc::init(static_cast<int32_t>(getpid()));
+    bootstrap_slot_lifecycle();
+    return failures ? 1 : 0;
+  }
   if (argc == 2 && !strcmp(argv[1], "--stale-ticket-only")) {
     check(stale_notification_ticket(), "a retired ring ticket cannot notify the replacement hook");
     return failures ? 1 : 0;
@@ -614,6 +876,7 @@ int main(int argc, char** argv) {
   blocked_receiver_wakes();
   blocked_receiver_round_trip();
   uint32_t port = ipc::port_allocate(1);  // MACH_PORT_RIGHT_RECEIVE
+  descriptor_validation(port);
 
   sender_test(port);
   Received virt = roundtrip(port, 1, 64);  // MACH_MSG_VIRTUAL_COPY
@@ -2127,9 +2390,9 @@ int main(int argc, char** argv) {
 
       check(ipc::port_request_notification(p, 70, 3, np, 21, &prev) == 0,
             "arm NO_SENDERS for failing kernel_send");
-      uint32_t bad_kmsg[7] = {0x80000000u | 20, 28, p, 0, 0, 0x405, 2000 /*count > 1024*/};
+      uint32_t bad_kmsg[7] = {0x80000000u | 20, 28, p, 0, 0, 0x405, 2000 /*more than the message holds*/};
       check(ipc::kernel_send(p, 20, reinterpret_cast<const uint8_t*>(bad_kmsg), sizeof bad_kmsg) ==
-                ipc::MACH_SEND_INVALID_DATA,
+                ipc::MACH_SEND_MSG_TOO_SMALL,
             "kernel_send with excessive descriptor count fails");
       check(recv_status(p, st) && st[6] == 0, "failed kernel_send releases destination send right");
       check(recv_nonblock(np, 128, &got_id, &got_val) == 0 && got_id == 70 && got_val == 3,
@@ -2678,6 +2941,8 @@ int main(int argc, char** argv) {
     ipc::become_task(me);
     ipc::task_destroy(broker, bpid);
   }
+
+  bootstrap_slot_lifecycle();
 
   // The reply buffer belongs to the kobject handler. Delivery must still
   // reach the receive phase after that handler returns.

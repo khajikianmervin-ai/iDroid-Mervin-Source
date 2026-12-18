@@ -36,8 +36,8 @@ Signed-off-by: Lancy <i@lancy.me>
  crates/metal2vulkan/src/lower/texture/slot.rs |  10 +-
  crates/metal2vulkan/src/metal/format/mod.rs   |  16 ++
  .../src/tests/engine_extended_range/levels.rs |  18 +-
- crates/metal2vulkan/tests/api_signatures.tsv  |   4 +
- 19 files changed, 486 insertions(+), 47 deletions(-)
+ crates/metal2vulkan/tests/api_signatures.tsv  |   2 +
+ 19 files changed, 484 insertions(+), 47 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
 index 167cafb99a4f90ca7b0c54d9e3c1d11bc16da8d0..36547c5a7ca61128ab5e771b78d011ffcd5f2a8b 100644
@@ -847,19 +847,19 @@ index c0cb9bc927ede464a6868241c81f30c443a6995e..37492144a80b627861ae570c3365344b
      /// the view's format alone (`View`'s `extended`), which
      /// [`Metrics::extended_view_dispatches`](crate::Metrics::extended_view_dispatches) counts.
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index 73cf70ef3a428867ededef46e33c7296b8029baa..d818f95ead794d71485e2ed98baec00c97ef18ec 100644
+index 2779185f71a391c918967093af505d4779ac20e7..c96874117a023f596d555337036e60dcc727572d 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
 @@ -60,7 +60,7 @@ mod tests;
  /// unchanged version, and its bless records the version. Independent of the crate's version and of
  /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
  /// history.
--pub const SEMANTICS_VERSION: u32 = 2481;
-+pub const SEMANTICS_VERSION: u32 = 2482;
+-pub const SEMANTICS_VERSION: u32 = 2482;
++pub const SEMANTICS_VERSION: u32 = 2483;
  
  /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
  /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
-@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 633;
+@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 634;
  /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
  /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
  /// keeps no history.
@@ -1035,7 +1035,7 @@ index 50ea43c7611b4147c93cf80103045b1c1c33290d..17a5e6216e84aba88bce5e15e2eac96d
  
  /// [`sample_kernel`]'s nearest or linear sample through `through`, of `texture3d<float, sample>`
 diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
-index 0d92116a6da2d342401641a9c0847c7f4dfd6e43..84f097c03e7eb2a7c45b8bf11234857c6a2d0368 100644
+index 8951acb7a2db638c217ff8c2ccb9c0185548e82e..03024e987849f98b9c871995c070ee435c966a22 100644
 --- a/crates/metal2vulkan/tests/api_signatures.tsv
 +++ b/crates/metal2vulkan/tests/api_signatures.tsv
 @@ -6874,9 +6874,11 @@ method	metal2vulkan::metal::format::ExtendedRange::bfloat	pub fn bfloat(self) ->
@@ -1050,12 +1050,3 @@ index 0d92116a6da2d342401641a9c0847c7f4dfd6e43..84f097c03e7eb2a7c45b8bf11234857c
  method	metal2vulkan::metal::format::ExtendedRange::padded_srgb	pub fn padded_srgb(self) -> bool
  method	metal2vulkan::metal::format::ExtendedRange::raw_components	pub fn raw_components(self) -> u32
  method	metal2vulkan::metal::format::ExtendedRange::raw_format	pub fn raw_format(self) -> vk::Format
-@@ -9329,6 +9331,8 @@ variant	metal2vulkan-runtime::YCbCrPlanesGap::Swizzle	Swizzle
- variant	metal2vulkan-runtime::YCbCrPlanesGap::View	View
- variant	metal2vulkan-runtime::YCbCrRange::Full	Full
- variant	metal2vulkan-runtime::YCbCrRange::Video	Video
-+variant	metal2vulkan-runtime::floor::DriverBug::DeclaredSharedHeapCoherence	DeclaredSharedHeapCoherence
-+variant	metal2vulkan-runtime::floor::DriverBug::OptimalColorAfbc	OptimalColorAfbc
- variant	metal2vulkan-runtime::floor::DriverBug::PipelineLibraries	PipelineLibraries
- variant	metal2vulkan-runtime::floor::Missing::Extension	Extension(&'static CStr)
- variant	metal2vulkan-runtime::floor::Missing::Feature	Feature { structure: &'static str, member: String }

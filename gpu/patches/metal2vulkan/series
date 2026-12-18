@@ -71,4 +71,5 @@ Runtime-reject-GPU-calibration-that-predates-command.patch
 BGR10_XR-blends-needing-dual-source-fall-back-to-sha.patch
 Runtime-narrow-shared_range-of-buffer-backed-texture.patch
 Runtime-lay-textures-over-host-memory-in-place-via-D.patch
+Fall-back-to-shader-blend-for-32-bit-float-targets-w.patch
 Support-linear-padded-ten-bit-photo-planes-at-textur.patch
