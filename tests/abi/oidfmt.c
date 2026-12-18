@@ -5,6 +5,7 @@
 // ({0, 1, oid...}), the name it prints.
 #include "abi.h"
 #include <errno.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/sysctl.h>
 
@@ -34,6 +35,33 @@ static void fmt(const char* name) {
       nr ? "error" : !strcmp(back, name) && blen == strlen(name) + 1 ? "the same" : back);
 }
 
+// A buffer too small, no buffer (the size asked), and a buffer with no length, for the
+// name and the format of hw.ncpu: what sysctl answers and the length it leaves.
+static void edges(int which, const char* what) {
+  int mib[CTL_MAXNAME + 2] = {0, which};
+  size_t n = CTL_MAXNAME;
+  if (sysctlnametomib("hw.ncpu", mib + 2, &n) != 0) return;
+  char key[64], small[2] = {0};
+  size_t len = sizeof small;
+  errno = 0;
+  int r = sysctl(mib, (u_int)(n + 2), small, &len, 0, 0);
+  int e = errno;
+  snprintf(key, sizeof key, "%s, buffer of 2", what);
+  REC(key, "%d errno %d length %zu", r, r ? e : 0, len);
+  len = 0;
+  errno = 0;
+  r = sysctl(mib, (u_int)(n + 2), 0, &len, 0, 0);
+  e = errno;
+  snprintf(key, sizeof key, "%s, size asked", what);
+  REC(key, "%d errno %d length %zu", r, r ? e : 0, len);
+  char buf[64];
+  errno = 0;
+  r = sysctl(mib, (u_int)(n + 2), buf, 0, 0, 0);
+  e = errno;
+  snprintf(key, sizeof key, "%s, buffer without a length", what);
+  REC(key, "%d errno %d", r, r ? e : 0);
+}
+
 int main(void) {
   fmt("hw.ncpu");
   fmt("hw.memsize");
@@ -41,6 +69,8 @@ int main(void) {
   fmt("kern.ostype");
   fmt("kern.osrelease");
   fmt("kern.boottime");
+  edges(1, "name");
+  edges(4, "format");
   ABI_END();
   return 0;
 }
