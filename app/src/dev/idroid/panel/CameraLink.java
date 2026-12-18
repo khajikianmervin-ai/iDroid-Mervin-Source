@@ -7,12 +7,16 @@ import android.app.Activity;
 import android.app.ActivityManager;
 import android.content.pm.PackageManager;
 import android.graphics.ImageFormat;
+import android.graphics.SurfaceTexture;
 import android.hardware.camera2.*;
+import android.hardware.camera2.params.OutputConfiguration;
+import android.hardware.camera2.params.SessionConfiguration;
 import android.hardware.camera2.params.StreamConfigurationMap;
 import android.hardware.display.DisplayManager;
 import android.content.Context;
 import android.view.Display;
 import android.util.DisplayMetrics;
+import android.util.Range;
 import android.util.Size;
 import android.util.SizeF;
 import android.media.Image;
@@ -32,7 +36,9 @@ import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import org.json.JSONObject;
@@ -49,6 +55,13 @@ final class CameraLink implements Closeable {
     private final Handler handler;
     private final HandlerThread socketThread = new HandlerThread("camera-socket");
     private final Handler sender;
+    private enum Backend {
+        UNDECIDED,
+        GL_PAIRED,
+        GL_SINGLE,
+        YUV
+    }
+
     private static final class Client {
         final LocalSocket socket;
         final boolean front;
@@ -57,8 +70,11 @@ final class CameraLink implements Closeable {
         // Camera handler only. Each shutter byte needs its own frame on a preview-only stream.
         int pendingPreviewShots;
         boolean asked; // UI thread only, once per guest connection
-        // The guest reads the frame sizes once, at the start of its connection: what it was
-        // told, as the streams deliver them (before rotation), for every camera opened after.
+        // Remembered per connection so pause/resume preserves the active backend and wire sizes.
+        Backend backend = Backend.UNDECIDED;
+        // Wire dimensions (post-rotation) sent once at the start of the guest connection.
+        Size wirePreview, wireStill;
+        // Pre-rotation YUV ImageReader dimensions matching the negotiated wire sizes.
         Size sentPreview, sentStill;
         Client(LocalSocket socket, boolean front, boolean wide) {
             this.socket = socket;
@@ -99,6 +115,19 @@ final class CameraLink implements Closeable {
     /** The name the guest's ultrawide lens has in the capabilities and the D27 profile. */
     static final String ULTRA_WIDE = "Back Ultra Wide Camera";
     private int copyRotation;
+    private GlNv12Renderer glRenderer;
+    private int oesTexId;
+    private SurfaceTexture glSurfaceTexture;
+    private Surface glSurface;
+    private int glSrcW;
+    private int glSrcH;
+    private int glSensorOrientation;
+    private boolean glSending;
+    private boolean glStillSending;
+    private boolean glLoggedFirstFrame;
+    private byte[] glPreviewBuf;
+    private byte[] glStillBuf;
+    private final float[] glStMatrix = new float[16];
 
     CameraLink(Activity activity) throws IOException {
         this.activity = activity;
@@ -223,6 +252,8 @@ final class CameraLink implements Closeable {
                 if (!Integer.valueOf(facing).equals(info.get(CameraCharacteristics.LENS_FACING))) continue;
                 Size[] sizes = yuvSizes(info);
                 if (sizes == null || stillSize(activity, info, sizes) == null) continue;
+                StreamConfigurationMap map = info.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+                Size[] stSizes = map == null ? null : map.getOutputSizes(SurfaceTexture.class);
                 // Some guests offer only 1x and 2x even when the profile has both lenses.
                 // Use the same logical camera for preview and stills. A stale preference
                 // must never prevent the ordinary back stream from opening.
@@ -231,7 +262,8 @@ final class CameraLink implements Closeable {
                 Float zoom = client.wide || preferWide ? widestZoom(info) : null;
                 if (client.wide && zoom == null) continue;
                 Integer mount = info.get(CameraCharacteristics.SENSOR_ORIENTATION);
-                int degrees = mount == null ? 0 : (mount + 270) % 360;
+                int sensorDeg = mount == null ? (client.front ? 270 : 90) : mount;
+                int degrees = (sensorDeg + 270) % 360;
                 Integer rotation = scalerRotation(info, degrees);
                 int softwareRotation = rotation != null && rotation != CaptureRequest.SCALER_ROTATE_AND_CROP_NONE
                         ? 0 : degrees;
@@ -245,7 +277,15 @@ final class CameraLink implements Closeable {
                         cameraRotation = rotation;
                         zoomRatio = zoom;
                         copyRotation = softwareRotation;
-                        startPreview(client, sizes, info);
+                        boolean hasSt = stSizes != null && stSizes.length > 0;
+                        if (client.backend == Backend.YUV || !hasSt) {
+                            client.backend = Backend.YUV;
+                            startPreview(client, sizes, info);
+                        } else {
+                            boolean tryPairedStill = client.backend != Backend.GL_SINGLE;
+                            startGlPreview(client, opened, sizes, info, stSizes, sensorDeg,
+                                    rotation, softwareRotation, degrees, tryPairedStill);
+                        }
                     }
                     @Override public void onDisconnected(CameraDevice device) {
                         if (opened != generation) { device.close(); return; }
@@ -486,6 +526,361 @@ final class CameraLink implements Closeable {
         return builder.build();
     }
 
+    private static Size findCompatibleYuvSize(Size[] yuvSizes, Size wireTarget, int yuvCopyRotation) {
+        if (yuvSizes == null || wireTarget == null) return null;
+        boolean swap = yuvCopyRotation == 90 || yuvCopyRotation == 270;
+        for (Size s : yuvSizes) {
+            int w = swap ? s.getHeight() : s.getWidth();
+            int h = swap ? s.getWidth() : s.getHeight();
+            if (w == wireTarget.getWidth() && h == wireTarget.getHeight()) return s;
+        }
+        return null;
+    }
+
+    private void closeStillReader() {
+        if (stillReader != null) {
+            stillReader.close();
+            stillReader = null;
+        }
+    }
+
+    private void fallbackGlToYuv(
+            Client client, Size[] yuvSizes, CameraCharacteristics info,
+            Integer yuvCameraRotation, int yuvSoftwareRot, int rawDegrees) {
+        closeStillReader();
+        releaseGl();
+        cameraRotation = yuvCameraRotation;
+        copyRotation = yuvSoftwareRot;
+        if (client.wirePreview == null) {
+            client.backend = Backend.YUV;
+            startPreview(client, yuvSizes, info);
+            return;
+        }
+        Size compatPreview = findCompatibleYuvSize(yuvSizes, client.wirePreview, yuvSoftwareRot);
+        Size compatStill;
+        if (client.wireStill != null && client.wireStill.equals(client.wirePreview)) {
+            compatStill = compatPreview;
+        } else if (client.sentStill != null) {
+            boolean pairedSwap = rawDegrees == 90 || rawDegrees == 270;
+            int expectedW = pairedSwap ? client.sentStill.getHeight() : client.sentStill.getWidth();
+            int expectedH = pairedSwap ? client.sentStill.getWidth() : client.sentStill.getHeight();
+            if (client.wireStill != null && client.wireStill.getWidth() == expectedW
+                    && client.wireStill.getHeight() == expectedH) {
+                compatStill = findCompatibleYuvSize(yuvSizes, client.wireStill, yuvSoftwareRot);
+            } else {
+                compatStill = null;
+            }
+        } else {
+            compatStill = null;
+        }
+        if (compatPreview != null && compatStill != null) {
+            Log.w("iDroidCamera", "GL resume failed; switching to compatible YUV stream "
+                    + compatPreview + " / still " + compatStill);
+            client.backend = Backend.YUV;
+            client.sentPreview = compatPreview;
+            client.sentStill = compatStill;
+            startPreview(client, yuvSizes, info);
+            return;
+        }
+        Log.w("iDroidCamera", "GL resume failed without matching YUV sizes; scheduling recovery");
+        lose();
+    }
+
+    private void startGlPreview(
+            Client client,
+            int opened,
+            Size[] yuvSizes,
+            CameraCharacteristics info,
+            Size[] stSizes,
+            int sensorDeg,
+            Integer yuvCameraRotation,
+            int yuvSoftwareRot,
+            int rawDegrees,
+            boolean tryPairedStill) {
+        Size chosen = selectSize(stSizes, 1920, 1440);
+        if (chosen == null) chosen = selectSize(stSizes, 1920, 1080);
+        if (chosen == null) chosen = stSizes[0];
+        glSrcW = chosen.getWidth();
+        glSrcH = chosen.getHeight();
+        glSensorOrientation = sensorDeg;
+        glLoggedFirstFrame = false;
+
+        try {
+            glRenderer = new GlNv12Renderer(CameraGlTransform.UNIFIED_WIDTH, CameraGlTransform.UNIFIED_HEIGHT);
+            oesTexId = glRenderer.createOesTexture();
+            glSurfaceTexture = new SurfaceTexture(oesTexId);
+            glSurfaceTexture.setDefaultBufferSize(glSrcW, glSrcH);
+            glSurfaceTexture.setOnFrameAvailableListener(st -> onGlFrameAvailable(client, opened), handler);
+            glSurface = new Surface(glSurfaceTexture);
+
+            Size still = tryPairedStill
+                    ? (client.sentStill != null ? client.sentStill : stillSize(activity, info, yuvSizes))
+                    : null;
+            if (still != null) {
+                cameraRotation = null;
+                copyRotation = rawDegrees;
+                try {
+                    stillReader = makeReader(client, client.socket.getOutputStream(), still, 1);
+                } catch (IOException e) {
+                    closeStillReader();
+                    releaseGl();
+                    lose();
+                    return;
+                }
+            }
+
+            CaptureRequest.Builder builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
+            builder.addTarget(glSurface);
+            applyGlCaptureDefaults(builder, info);
+            CaptureRequest preview = builder.build();
+
+            CameraCaptureSession.StateCallback sessionCallback = new CameraCaptureSession.StateCallback() {
+                @Override public void onConfigured(CameraCaptureSession configured) {
+                    if (opened != generation || current != client || closed || paused) {
+                        configured.close();
+                        return;
+                    }
+                    session = configured;
+                    try {
+                        ImageReader pairedStill = stillReader;
+                        boolean swap = copyRotation == 90 || copyRotation == 270;
+                        int stillW = pairedStill != null
+                                ? (swap ? pairedStill.getHeight() : pairedStill.getWidth())
+                                : CameraGlTransform.UNIFIED_WIDTH;
+                        int stillH = pairedStill != null
+                                ? (swap ? pairedStill.getWidth() : pairedStill.getHeight())
+                                : CameraGlTransform.UNIFIED_HEIGHT;
+                        client.backend = pairedStill != null ? Backend.GL_PAIRED : Backend.GL_SINGLE;
+                        if (client.wirePreview == null) {
+                            ByteBuffer dimensions = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN);
+                            dimensions.putInt(CameraGlTransform.UNIFIED_WIDTH)
+                                    .putInt(CameraGlTransform.UNIFIED_HEIGHT)
+                                    .putInt(stillW)
+                                    .putInt(stillH);
+                            client.socket.getOutputStream().write(dimensions.array());
+                            client.wirePreview = new Size(
+                                    CameraGlTransform.UNIFIED_WIDTH, CameraGlTransform.UNIFIED_HEIGHT);
+                            client.wireStill = new Size(stillW, stillH);
+                            client.sentPreview = client.wirePreview;
+                            if (pairedStill != null) {
+                                client.sentStill = new Size(pairedStill.getWidth(), pairedStill.getHeight());
+                            } else {
+                                client.sentStill = client.wireStill;
+                            }
+                        }
+                        Log.i("iDroidCamera", "SurfaceTexture Camera2 " + camera.getId()
+                                + " src " + glSrcW + "x" + glSrcH
+                                + " -> " + CameraGlTransform.UNIFIED_WIDTH + "x"
+                                + CameraGlTransform.UNIFIED_HEIGHT
+                                + (pairedStill != null ? " still " + pairedStill.getWidth() + "x"
+                                        + pairedStill.getHeight() + " rot " + copyRotation : " still=preview")
+                                + " sensorOrientation=" + glSensorOrientation
+                                + (zoomRatio == null ? "" : " zoom " + zoomRatio));
+                        configured.setRepeatingRequest(preview, null, handler);
+                    } catch (CameraAccessException | IllegalStateException e) {
+                        lose();
+                    } catch (IOException e) {
+                        disconnect(client.socket);
+                    }
+                }
+
+                @Override public void onConfigureFailed(CameraCaptureSession failed) {
+                    if (opened != generation || current != client || closed || paused) return;
+                    if (stillReader != null && client.wirePreview == null) {
+                        Log.w("iDroidCamera", "Paired SurfaceTexture+still configure failed; retrying preview-only GL");
+                        closeStillReader();
+                        releaseGl();
+                        startGlPreview(client, opened, yuvSizes, info, stSizes, sensorDeg,
+                                yuvCameraRotation, yuvSoftwareRot, rawDegrees, false);
+                    } else {
+                        Log.w("iDroidCamera", "SurfaceTexture session configure failed; falling back to YUV");
+                        fallbackGlToYuv(client, yuvSizes, info, yuvCameraRotation, yuvSoftwareRot, rawDegrees);
+                    }
+                }
+            };
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                List<OutputConfiguration> configs = new ArrayList<>();
+                OutputConfiguration glConfig = new OutputConfiguration(glSurface);
+                glConfig.setMirrorMode(OutputConfiguration.MIRROR_MODE_NONE);
+                configs.add(glConfig);
+                if (stillReader != null) {
+                    configs.add(new OutputConfiguration(stillReader.getSurface()));
+                }
+                camera.createCaptureSession(new SessionConfiguration(
+                        SessionConfiguration.SESSION_REGULAR, configs, handler::post, sessionCallback));
+            } else {
+                List<Surface> targets = new ArrayList<>();
+                targets.add(glSurface);
+                if (stillReader != null) targets.add(stillReader.getSurface());
+                camera.createCaptureSession(targets, sessionCallback, handler);
+            }
+        } catch (CameraAccessException | IllegalStateException e) {
+            closeStillReader();
+            releaseGl();
+            if (e instanceof IllegalStateException) {
+                fallbackGlToYuv(client, yuvSizes, info, yuvCameraRotation, yuvSoftwareRot, rawDegrees);
+            } else {
+                lose();
+            }
+        } catch (RuntimeException e) {
+            if (stillReader != null && client.wirePreview == null) {
+                Log.w("iDroidCamera", "Paired GL preview setup failed; retrying preview-only GL", e);
+                closeStillReader();
+                releaseGl();
+                startGlPreview(client, opened, yuvSizes, info, stSizes, sensorDeg,
+                        yuvCameraRotation, yuvSoftwareRot, rawDegrees, false);
+            } else {
+                Log.w("iDroidCamera", "SurfaceTexture GL preview failed; falling back to YUV", e);
+                fallbackGlToYuv(client, yuvSizes, info, yuvCameraRotation, yuvSoftwareRot, rawDegrees);
+            }
+        }
+    }
+
+    private void applyGlCaptureDefaults(CaptureRequest.Builder builder, CameraCharacteristics info) {
+        builder.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO);
+        builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON);
+        builder.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO);
+
+        int[] afModes = info.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES);
+        if (afModes != null) {
+            int chosenAf = -1;
+            for (int m : afModes) {
+                if (m == CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE) {
+                    chosenAf = m;
+                    break;
+                }
+                if (m == CaptureRequest.CONTROL_AF_MODE_AUTO && chosenAf < 0) {
+                    chosenAf = m;
+                }
+            }
+            if (chosenAf >= 0) {
+                builder.set(CaptureRequest.CONTROL_AF_MODE, chosenAf);
+            }
+        }
+
+        Range<Integer>[] fpsRanges = info.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
+        if (fpsRanges != null && fpsRanges.length > 0) {
+            Range<Integer> best = null;
+            for (Range<Integer> r : fpsRanges) {
+                int lo = r.getLower();
+                int hi = r.getUpper();
+                if (hi > 30) continue;
+                if (best == null || hi > best.getUpper() || (hi == best.getUpper() && lo > best.getLower())) {
+                    best = r;
+                }
+            }
+            if (best != null) {
+                builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, best);
+            }
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && zoomRatio != null) {
+            builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoomRatio);
+        }
+    }
+
+    private void onGlFrameAvailable(Client client, int opened) {
+        SurfaceTexture st = glSurfaceTexture;
+        if (st == null) return;
+        try {
+            st.updateTexImage();
+        } catch (RuntimeException e) {
+            return;
+        }
+        if (opened != generation || current != client || closed || paused || glRenderer == null) return;
+
+        boolean isStill = stillReader == null && client.pendingPreviewShots > 0 && !glStillSending;
+        if (!isStill && glSending) return;
+
+        int outW = CameraGlTransform.UNIFIED_WIDTH;
+        int outH = CameraGlTransform.UNIFIED_HEIGHT;
+        int headerBytes = 1 + Long.BYTES;
+        int totalBytes = headerBytes + outW * outH * 3 / 2;
+
+        final byte[] packet;
+        if (isStill) {
+            if (glStillBuf == null || glStillBuf.length != totalBytes) glStillBuf = new byte[totalBytes];
+            packet = glStillBuf;
+        } else {
+            if (glPreviewBuf == null || glPreviewBuf.length != totalBytes) glPreviewBuf = new byte[totalBytes];
+            packet = glPreviewBuf;
+        }
+
+        st.getTransformMatrix(glStMatrix);
+        int desiredRot = (glSensorOrientation + 270) % 360;
+        if (!glLoggedFirstFrame) {
+            glLoggedFirstFrame = true;
+            int stRotCw = CameraGlTransform.detectStMatrixRotationCw(glStMatrix);
+            int shaderRot = CameraGlTransform.computeShaderRotation(desiredRot, glStMatrix);
+            boolean mirrored = CameraGlTransform.detectStMatrixMirrored(glStMatrix);
+            Log.i("iDroidCamera", String.format(Locale.US,
+                    "SurfaceTexture first frame src=%dx%d m=[%.2f,%.2f; %.2f,%.2f] stRot=%d desired=%d shaderRot=%d mirrored=%b",
+                    glSrcW, glSrcH, glStMatrix[0], glStMatrix[1], glStMatrix[4], glStMatrix[5],
+                    stRotCw, desiredRot, shaderRot, mirrored));
+        }
+
+        long frameTs = st.getTimestamp();
+        if (frameTs <= 0) frameTs = System.nanoTime();
+        if (!glRenderer.renderOesToNv12(
+                oesTexId, glStMatrix, glSrcW, glSrcH, desiredRot, frameTs, packet, headerBytes, isStill)) {
+            return;
+        }
+
+        packet[0] = (byte) (isStill ? 1 : 0);
+        if (isStill) client.pendingPreviewShots--;
+        long outTs = glRenderer.lastFrameTimestampNs();
+        if (outTs <= 0) outTs = frameTs;
+        ByteBuffer.wrap(packet, 1, Long.BYTES).order(ByteOrder.LITTLE_ENDIAN).putLong(outTs);
+
+        retries = errors = 0;
+        if (isStill) {
+            if (packet == glStillBuf) glStillSending = true;
+        } else {
+            glSending = true;
+        }
+        sender.post(() -> {
+            try {
+                client.socket.getOutputStream().write(packet, 0, totalBytes);
+            } catch (IOException e) {
+                disconnect(client.socket);
+            } finally {
+                handler.post(() -> {
+                    if (isStill) {
+                        if (packet == glStillBuf) glStillSending = false;
+                    } else {
+                        if (packet == glPreviewBuf) glSending = false;
+                    }
+                });
+            }
+        });
+    }
+
+    private void releaseGl() {
+        glLoggedFirstFrame = false;
+        glSending = false;
+        glStillSending = false;
+        glPreviewBuf = null;
+        glStillBuf = null;
+        if (glSurface != null) {
+            glSurface.release();
+            glSurface = null;
+        }
+        if (glSurfaceTexture != null) {
+            glSurfaceTexture.setOnFrameAvailableListener(null);
+            glSurfaceTexture.release();
+            glSurfaceTexture = null;
+        }
+        if (glRenderer != null) {
+            if (oesTexId != 0) {
+                glRenderer.deleteTexture(oesTexId);
+                oesTexId = 0;
+            }
+            glRenderer.release();
+            glRenderer = null;
+        }
+    }
+
     private void startPreview(Client client, Size[] sizes, CameraCharacteristics info) {
         try {
             OutputStream out = client.socket.getOutputStream();
@@ -525,11 +920,18 @@ final class CameraLink implements Closeable {
                     ByteBuffer dimensions = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN);
                     for (ImageReader src : new ImageReader[]{reader, still})
                         dimensions.putInt(swap ? src.getHeight() : src.getWidth()).putInt(swap ? src.getWidth() : src.getHeight());
-                    if (client.sentPreview == null) {
+                    if (client.wirePreview == null) {
                         client.socket.getOutputStream().write(dimensions.array());
+                        client.wirePreview = new Size(
+                                swap ? reader.getHeight() : reader.getWidth(),
+                                swap ? reader.getWidth() : reader.getHeight());
+                        client.wireStill = new Size(
+                                swap ? still.getHeight() : still.getWidth(),
+                                swap ? still.getWidth() : still.getHeight());
                         client.sentPreview = new Size(reader.getWidth(), reader.getHeight());
                         client.sentStill = new Size(still.getWidth(), still.getHeight());
                     }
+                    client.backend = Backend.YUV;
                     Log.i("iDroidCamera", "Camera2 " + camera.getId() + " preview " + reader.getWidth() + "x" +
                           reader.getHeight() + " still " + still.getWidth() + "x" + still.getHeight() + " copy rotation " + copyRotation
                           + (zoomRatio == null ? "" : " zoom " + zoomRatio));
@@ -664,6 +1066,7 @@ final class CameraLink implements Closeable {
         if (camera != null) { camera.close(); camera = null; }
         if (reader != null) { reader.close(); reader = null; }
         if (stillReader != null) { stillReader.close(); stillReader = null; }
+        releaseGl();
     }
 
     private static void disconnect(LocalSocket peer) {
