@@ -134,6 +134,11 @@ final class BootStats {
         return spec[0] + "x" + spec[1] + "@" + spec[2];
     }
 
+    /** Whether macOS is running with a known panel spec different from the next boot's. */
+    static boolean macDesktopRestartNeeded(String runningSpec, String effectiveSpec) {
+        return runningSpec != null && !runningSpec.equals(effectiveSpec);
+    }
+
     // ikernel takes option/value pairs up to the guest executable (kernel/main.cpp),
     // except the value-less flags listed in optionWidth.
     static boolean requestsGpu(java.util.List<String> command) {

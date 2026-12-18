@@ -147,6 +147,20 @@ public class BootStatsTest {
                 "--only", "--panel", "1920x1080@160"), base);
         checkPanelSpec(base, java.util.Arrays.asList(
                 "/bin/example", "--panel", "1920x1080@160"), base);
+
+        // Restart comparison: an unchanged persistent override must not prompt a restart.
+        java.util.List<String> persistentOverride =
+                java.util.Arrays.asList("--panel", "1920x1080@160");
+        String runningOverride = BootStats.resolvePanelSpec(base, persistentOverride);
+        String nextOverride = BootStats.resolvePanelSpec(base, persistentOverride);
+        if (BootStats.macDesktopRestartNeeded(runningOverride, nextOverride))
+            throw new AssertionError("unchanged persistent --panel override prompted a restart");
+        if (!BootStats.macDesktopRestartNeeded(runningOverride, base))
+            throw new AssertionError("changing the desktop preset must prompt a restart");
+        if (BootStats.macDesktopRestartNeeded(null, base))
+            throw new AssertionError("not running: open without a restart prompt");
+        if (!BootStats.macDesktopRestartNeeded("", base))
+            throw new AssertionError("unknown running spec: offer the restart prompt");
         System.out.println("BootStats OK");
     }
 }
