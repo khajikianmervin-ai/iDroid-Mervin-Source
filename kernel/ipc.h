@@ -62,6 +62,24 @@ int host_special_set(int which, uint32_t name);
 int registered_get(int task, int which, uint32_t* name);
 int registered_set(int task, int which, uint32_t name);
 
+// Exception ports (host/task/thread get, set, swap).
+inline constexpr uint32_t kMaxExceptionPorts = 32;
+struct ExceptionPorts {
+  uint32_t count;
+  uint32_t masks[kMaxExceptionPorts];
+  uint32_t ports[kMaxExceptionPorts];  // send-right names in caller's space (0 for unused)
+  int32_t behaviors[kMaxExceptionPorts];
+  int32_t flavors[kMaxExceptionPorts];
+};
+enum class ExcTarget : uint8_t { kHost, kTask, kThread };
+int exception_ports_get(ExcTarget target, uint64_t target_id, int32_t expected_pid, uint32_t mask,
+                        ExceptionPorts* out);
+int exception_ports_set(ExcTarget target, uint64_t target_id, int32_t expected_pid, uint32_t mask,
+                        uint32_t new_port_name, int32_t behavior, int32_t flavor);
+int exception_ports_swap(ExcTarget target, uint64_t target_id, int32_t expected_pid, uint32_t mask,
+                         uint32_t new_port_name, int32_t behavior, int32_t flavor,
+                         ExceptionPorts* out);
+
 uint32_t semaphore_create(int32_t value);
 uint64_t semaphore_destroy(uint32_t name);
 uint64_t semaphore_signal(uint32_t name, bool all);

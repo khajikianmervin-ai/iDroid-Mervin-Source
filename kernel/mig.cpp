@@ -1013,24 +1013,85 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
     }
     case gen::MIG_host_get_exception_ports:
     case gen::MIG_task_get_exception_ports_from_user:
-    case gen::MIG_thread_get_exception_ports_from_user: {
-      // No handlers: 32 null port descriptors, then NDR, masksCnt 0 (the other arrays
-      // share that count and take no space).
-      uint32_t names[32] = {}, disp[32];
+    case gen::MIG_thread_get_exception_ports_from_user:
+    case gen::MIG_host_set_exception_ports:
+    case gen::MIG_task_set_exception_ports:
+    case gen::MIG_thread_set_exception_ports:
+    case gen::MIG_host_swap_exception_ports:
+    case gen::MIG_task_swap_exception_ports:
+    case gen::MIG_thread_swap_exception_ports: {
+      const bool is_get = rq.id == gen::MIG_host_get_exception_ports ||
+                          rq.id == gen::MIG_task_get_exception_ports_from_user ||
+                          rq.id == gen::MIG_thread_get_exception_ports_from_user;
+      const bool is_swap = rq.id == gen::MIG_host_swap_exception_ports ||
+                           rq.id == gen::MIG_task_swap_exception_ports ||
+                           rq.id == gen::MIG_thread_swap_exception_ports;
+      const bool is_host = rq.id == gen::MIG_host_get_exception_ports ||
+                           rq.id == gen::MIG_host_set_exception_ports ||
+                           rq.id == gen::MIG_host_swap_exception_ports;
+      const bool is_task = rq.id == gen::MIG_task_get_exception_ports_from_user ||
+                           rq.id == gen::MIG_task_set_exception_ports ||
+                           rq.id == gen::MIG_task_swap_exception_ports;
+      if (is_get) {
+        if ((rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.size != 36 || rq.data_size != 4) {
+          n = r.simple(-304 /*MIG_BAD_ARGUMENTS*/);
+          return 0;
+        }
+      } else {
+        uint32_t dcnt = 0;
+        if (rq.size >= 28) memcpy(&dcnt, rq.body, 4);
+        if (!(rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.size != 60 || dcnt != 1 || rq.nports != 1 ||
+            rq.data_size != 12) {
+          n = r.simple(-304 /*MIG_BAD_ARGUMENTS*/);
+          return 0;
+        }
+      }
+      if (is_host) {
+        if ((kind != Kobj::kHost && kind != Kobj::kHostPriv) || proc::cred().euid != 0) {
+          n = r.simple(KERN_INVALID_ARGUMENT);
+          return 0;
+        }
+      } else if (is_task) {
+        if (kind != Kobj::kTask) {
+          n = r.simple(16 /*KERN_INVALID_TASK*/);
+          return 0;
+        }
+      } else if (kind != Kobj::kThread) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      const ipc::ExcTarget target =
+          is_host ? ipc::ExcTarget::kHost : (is_task ? ipc::ExcTarget::kTask : ipc::ExcTarget::kThread);
+      const uint64_t tid = is_host ? 0 : (is_task ? rq.kobj_data : rq.remote);
+      const uint32_t mask = arg<uint32_t>(rq, 0);
+      if (!is_get && !is_swap) {
+        n = r.simple(ipc::exception_ports_set(target, tid, rq.kobj_pid, mask, rq.ports[0],
+                                              arg<int32_t>(rq, 4), arg<int32_t>(rq, 8)));
+        return 0;
+      }
+      ipc::ExceptionPorts ep{};
+      int kr = is_get ? ipc::exception_ports_get(target, tid, rq.kobj_pid, mask, &ep)
+                      : ipc::exception_ports_swap(target, tid, rq.kobj_pid, mask, rq.ports[0],
+                                                  arg<int32_t>(rq, 4), arg<int32_t>(rq, 8), &ep);
+      if (kr) {
+        n = r.simple(kr);
+        return 0;
+      }
+      uint32_t disp[ipc::kMaxExceptionPorts];
       for (auto& x : disp) x = MACH_MSG_TYPE_MOVE_SEND;
-      uint32_t zero = 0;
-      n = r.ports(names, disp, 32, &zero, 4);
+      uint32_t payload[1 + 3 * ipc::kMaxExceptionPorts] = {};
+      payload[0] = ep.count;
+      if (ep.count) {
+        memcpy(payload + 1, ep.masks, 4 * ep.count);
+        memcpy(payload + 1 + ep.count, ep.behaviors, 4 * ep.count);
+        memcpy(payload + 1 + 2 * ep.count, ep.flavors, 4 * ep.count);
+      }
+      n = r.ports(ep.ports, disp, ipc::kMaxExceptionPorts, payload, 4 * (1 + 3 * ep.count));
       return 0;
     }
     case gen::MIG_host_set_special_port_from_user:
       // (which, port descriptor)
       n = r.simple(ipc::host_special_set(arg<int32_t>(rq, 0), rq.nports ? rq.ports[0] : 0));
-      return 0;
-    case gen::MIG_host_set_exception_ports:
-    case gen::MIG_task_set_exception_ports:
-    case gen::MIG_thread_set_exception_ports:
-      // Exceptions become signals here (no exception messages are sent): accepted.
-      n = r.simple(KERN_SUCCESS);
       return 0;
     case gen::MIG_mach_ports_register:  // _kernelrpc_mach_ports_register3: three ports
       for (uint32_t k = 0; k < 3 && k < rq.nports; ++k)
