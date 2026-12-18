@@ -126,10 +126,11 @@ constexpr const char* kOwnerAttr = "user.idroid.owner";
 constexpr const char* kFlagsAttr = "user.idroid.flags";
 constexpr const char* kCrtimeAttr = "user.idroid.crtime";
 
-// Per-thread xattr metadata cache keyed by (st_dev, st_ino, st_ctim, t_xattr_gen).
-// Linux updates st_ctim on every setxattr/removexattr/chmod/chown across processes, so a hit
-// proves the cached (owner, mode, flags, crtime) xattrs are fresh without issuing up to four
-// getxattr syscalls per stat/getattrlist.
+// Per-thread xattr metadata cache keyed by (st_dev, st_ino, st_ctim, shared_xattr_gen).
+// Linux updates st_ctim at coarse clock-tick granularity, so successive metadata writes
+// within the same tick can leave st_ctim unchanged; the shared generation counter ensures
+// concurrent mutations from other threads, forked processes, or separate runs sharing the
+// root immediately invalidate stale entries.
 struct XattrMetaEntry {
   uint64_t dev;
   uint64_t ino;
@@ -147,7 +148,12 @@ struct XattrMetaEntry {
 };
 constexpr size_t kXattrCacheSize = 128;
 thread_local XattrMetaEntry t_xattr_cache[kXattrCacheSize]{};
-thread_local uint64_t t_xattr_gen = 1;
+std::atomic<uint64_t> g_local_xattr_gen{1};
+std::atomic<uint64_t>* g_xattr_gen = &g_local_xattr_gen;
+
+inline uint64_t xattr_gen_load() {
+  return g_xattr_gen->load(std::memory_order_acquire);
+}
 
 inline size_t xattr_slot(uint64_t dev, uint64_t ino) {
   uint64_t h = (dev * 0x9e3779b97f4a7c15ull) ^ (ino * 0xbf58476d1ce4e5b9ull);
@@ -156,7 +162,14 @@ inline size_t xattr_slot(uint64_t dev, uint64_t ino) {
 }
 }  // namespace
 
-void invalidate_xattr_cache() { ++t_xattr_gen; }
+void init_xattr_cache(std::atomic<uint64_t>* shared_gen) {
+  g_xattr_gen = shared_gen ? shared_gen : &g_local_xattr_gen;
+}
+
+void invalidate_xattr_cache() {
+  uint64_t n = g_xattr_gen->fetch_add(1, std::memory_order_acq_rel) + 1;
+  if (n == 0) g_xattr_gen->fetch_add(1, std::memory_order_acq_rel);
+}
 
 int set_guest_mode(const char* host_path, int fd, uint32_t mode, bool follow) {
   if (host_path ? is_macos_sealed_host_path(host_path) : is_macos_sealed_fd(fd)) return EROFS_;
@@ -176,7 +189,7 @@ int set_guest_mode(const char* host_path, int fd, uint32_t mode, bool follow) {
     if (fd >= 0) fremovexattr(fd, kModeAttr);
     else removexattr(host_path, kModeAttr);
   }
-  ++t_xattr_gen;
+  invalidate_xattr_cache();
   return 0;
 }
 
@@ -273,7 +286,9 @@ int stage_guest_flags(const char* proc, uint32_t flags, uint32_t id, uint32_t ne
   record.before = {flags, id};
   record.after = {next ? flags | UF_TRACKED_ : flags & ~UF_TRACKED_, next};
   if (int e = save_name(proc, record)) return e;
-  return setxattr(proc, kFlagsAttr, &record, sizeof record, 0) ? err(errno) : 0;
+  if (setxattr(proc, kFlagsAttr, &record, sizeof record, 0)) return err(errno);
+  invalidate_xattr_cache();
+  return 0;
 }
 
 static int write_flags(const char* host_path, int fd, bool follow, FileFlags value) {
@@ -282,6 +297,7 @@ static int write_flags(const char* host_path, int fd, bool follow, FileFlags val
                   : follow ? setxattr(host_path, kFlagsAttr, &value, size, 0)
                            : lsetxattr(host_path, kFlagsAttr, &value, size, 0);
   if (r != 0 && (g_macos_ssv || (errno != ENOTSUP && errno != EOPNOTSUPP))) return err(errno);
+  invalidate_xattr_cache();
   return 0;
 }
 
@@ -312,12 +328,10 @@ int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow) 
     if (fd >= 0) fremovexattr(fd, kFlagsAttr);
     else if (follow) removexattr(host_path, kFlagsAttr);
     else lremovexattr(host_path, kFlagsAttr);
-    ++t_xattr_gen;
+    invalidate_xattr_cache();
     return 0;
   }
-  int e = write_flags(host_path, fd, follow, {flags, document});
-  if (e == 0) ++t_xattr_gen;
-  return e;
+  return write_flags(host_path, fd, follow, {flags, document});
 }
 
 // Where no creation time is kept: on a macOS guest the sealed System volume only (its
@@ -359,7 +373,7 @@ int set_guest_crtime(const char* host_path, int fd, int64_t sec, int64_t nsec, b
               : (follow ? setxattr(host_path, kCrtimeAttr, v, sizeof v, 0)
                         : lsetxattr(host_path, kCrtimeAttr, v, sizeof v, 0));
   if (r != 0 && errno != ENOTSUP && errno != EOPNOTSUPP) return err(errno);
-  ++t_xattr_gen;
+  invalidate_xattr_cache();
   return 0;
 }
 
@@ -622,7 +636,7 @@ int set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool fo
   }
   // A file system without extended attributes keeps no owner, as it keeps no flags.
   if (r != 0 && errno != ENOTSUP && errno != EOPNOTSUPP) return err(errno);
-  ++t_xattr_gen;
+  invalidate_xattr_cache();
   return 0;
 }
 
@@ -668,26 +682,21 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
     if (flags_out) *flags_out = 0;
     return;
   }
-  // Use the per-thread (dev, ino, ctime) cache when we know sealed-volume policy cannot apply
-  // (all iOS guests, or macOS guests with host_path already checked above).
+  // Use the per-thread (dev, ino, ctime, shared_gen) cache when we know sealed-volume policy
+  // cannot apply (all iOS guests, or macOS guests with host_path already checked above).
   if (!g_macos_ssv || host_path != nullptr) {
+    const uint64_t gen = xattr_gen_load();
     XattrMetaEntry& ent = t_xattr_cache[xattr_slot(st.st_dev, st.st_ino)];
-    const bool hit = ent.valid && ent.gen == t_xattr_gen && ent.dev == st.st_dev && ent.ino == st.st_ino &&
+    const bool hit = ent.valid && ent.gen == gen && ent.dev == st.st_dev && ent.ino == st.st_ino &&
                      ent.ctim_sec == st.st_ctim.tv_sec && ent.ctim_nsec == st.st_ctim.tv_nsec;
-    if (!hit) {
-      ent.valid = 1;
-      ent.gen = t_xattr_gen;
-      ent.dev = st.st_dev;
-      ent.ino = st.st_ino;
-      ent.ctim_sec = st.st_ctim.tv_sec;
-      ent.ctim_nsec = st.st_ctim.tv_nsec;
-      ent.uid = 0;
-      ent.gid = 0;
-      ent.flags = 0;
-      ent.crtime_sec = 0;
-      ent.crtime_nsec = 0;
-      ent.mode = 0;
-      ent.bitflags = 0;
+    XattrMetaEntry cur{};
+    if (hit) {
+      cur = ent;
+    } else {
+      cur.dev = st.st_dev;
+      cur.ino = st.st_ino;
+      cur.ctim_sec = st.st_ctim.tv_sec;
+      cur.ctim_nsec = st.st_ctim.tv_nsec;
 
       // Single listxattr probe: when a file carries no user.idroid.* xattrs (>95% of files),
       // this avoids all four getxattr syscalls (owner, mode, flags, crtime) on a cache miss.
@@ -734,46 +743,52 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
       if (check_owner) {
         uint32_t own[2];
         if (read_attr(kOwnerAttr, own, sizeof own) == sizeof own) {
-          ent.uid = own[0];
-          ent.gid = own[1];
-          ent.bitflags |= 1u;
+          cur.uid = own[0];
+          cur.gid = own[1];
+          cur.bitflags |= 1u;
         }
       }
       if (check_mode) {
         uint16_t v = 0;
         if (read_attr(kModeAttr, &v, sizeof v) == sizeof v) {
-          ent.mode = v;
-          ent.bitflags |= 2u;
+          cur.mode = v;
+          cur.bitflags |= 2u;
         }
       }
       if (check_flags) {
-        ent.flags = get_guest_flags(use_proc ? proc : host_path, use_proc ? -1 : fd, follow);
+        cur.flags = get_guest_flags(use_proc ? proc : host_path, use_proc ? -1 : fd, follow);
       }
       if (check_crtime) {
         int64_t crt[2];
         if (read_attr(kCrtimeAttr, crt, sizeof crt) == sizeof crt) {
-          ent.crtime_sec = crt[0];
-          ent.crtime_nsec = crt[1];
-          ent.bitflags |= 8u;
+          cur.crtime_sec = crt[0];
+          cur.crtime_nsec = crt[1];
+          cur.bitflags |= 8u;
         }
+      }
+      // Only commit to the cache if no concurrent metadata write happened during probing.
+      if (xattr_gen_load() == gen) {
+        cur.valid = 1;
+        cur.gen = gen;
+        ent = cur;
       }
     }
 
     if (need_owner) {
-      if (ent.bitflags & 1u) {
-        st.st_uid = ent.uid;
-        st.st_gid = ent.gid;
+      if (cur.bitflags & 1u) {
+        st.st_uid = cur.uid;
+        st.st_gid = cur.gid;
       } else {
         st.st_uid = st.st_gid = default_owner(host_path, fd);
       }
     }
-    if (need_mode && (ent.bitflags & 2u)) {
-      st.st_mode = (st.st_mode & S_IFMT) | (ent.mode & 07777);
+    if (need_mode && (cur.bitflags & 2u)) {
+      st.st_mode = (st.st_mode & S_IFMT) | (cur.mode & 07777);
     }
-    if (flags_out) *flags_out = ent.flags;
-    if (has_crtime_out && (ent.bitflags & 8u)) {
+    if (flags_out) *flags_out = cur.flags;
+    if (has_crtime_out && (cur.bitflags & 8u)) {
       *has_crtime_out = true;
-      if (crtime_out) *crtime_out = {ent.crtime_sec, ent.crtime_nsec};
+      if (crtime_out) *crtime_out = {cur.crtime_sec, cur.crtime_nsec};
     }
     return;
   }

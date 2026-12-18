@@ -22,12 +22,19 @@ uint32_t g_log_mask = 0;
 char g_log_only[256];
 namespace {
 uint32_t g_full = 0;
+bool g_probes_active = false;
 }
 uint32_t g_log_full_mask() { return g_full; }
 
 void log_sync_fast() {
-  constexpr uint32_t kTrapMask = static_cast<uint32_t>(Log::kTrap) | static_cast<uint32_t>(Log::kEnter);
-  g_fast_log_trap = (g_log_mask & kTrapMask) ? 1 : 0;
+  constexpr uint32_t kTrapMask = static_cast<uint32_t>(Log::kTrap) | static_cast<uint32_t>(Log::kEnter) |
+                                 static_cast<uint32_t>(Log::kCaller);
+  g_fast_log_trap = ((g_log_mask & kTrapMask) || g_probes_active) ? 1 : 0;
+}
+
+void log_set_probes_active(bool active) {
+  g_probes_active = active;
+  log_sync_fast();
 }
 
 void log_program(const char* base) {

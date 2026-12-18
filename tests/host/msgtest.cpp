@@ -3039,6 +3039,89 @@ int main(int argc, char** argv) {
     ipc::task_destroy(child, cpid);
   }
 
+  // Single-receiver wakeups must not strand queued messages when multiple timers expire in one
+  // scan or when a MACH_RCV_LARGE receiver declines an oversized message while another waits.
+  {
+    uint32_t pset = ipc::port_allocate(3 /*PORT_SET*/);
+    uint32_t t1 = ipc::mk_timer_create();
+    uint32_t t2 = ipc::mk_timer_create();
+    check(pset && t1 && t2, "multi-wake: allocate port set and two mk_timers");
+    check(ipc::port_insert_member(t1, pset) == 0 && ipc::port_insert_member(t2, pset) == 0,
+          "multi-wake: insert both timers into port set");
+
+    struct RcvArg {
+      uint32_t name;
+      uint32_t options;
+      uint32_t cap;
+      uint64_t kr = UINT64_MAX;
+    };
+    auto rcv_fn = [](void* p) -> void* {
+      auto* a = static_cast<RcvArg*>(p);
+      uint8_t buf[256] = {};
+      trap::Ctx ctx{};
+      ipc::MsgArgs ma{};
+      ma.options = a->options;
+      ma.buf = reinterpret_cast<uint64_t>(buf);
+      ma.rcv_size = a->cap;
+      ma.rcv_name = a->name;
+      ma.timeout_ms = 2000;
+      a->kr = ipc::mach_msg(ctx, ma);
+      return nullptr;
+    };
+
+    // Two receivers sleeping on the same port set; arm both timers for the exact same deadline
+    // so timer_main enqueues both inside one IpcHold. Both receivers must wake and receive.
+    RcvArg r1{pset, 2 | 0x100, 256}, r2{pset, 2 | 0x100, 256};
+    pthread_t th1{}, th2{};
+    check(pthread_create(&th1, nullptr, rcv_fn, &r1) == 0 && pthread_create(&th2, nullptr, rcv_fn, &r2) == 0,
+          "multi-wake: start two sleeping port-set receivers");
+    poll(nullptr, 0, 30);
+    const uint64_t base = g_test_abs_time.load(std::memory_order_acquire) + 1'000'000;
+    const uint64_t expire = base + 500'000;  // ~20 ms in ticks at 24 MHz
+    g_test_abs_time.store(base, std::memory_order_release);
+    check(ipc::mk_timer_arm(t1, expire) == 0 && ipc::mk_timer_arm(t2, expire) == 0,
+          "multi-wake: arm both timers at the same deadline");
+    poll(nullptr, 0, 20);
+    g_test_abs_time.store(expire + 1, std::memory_order_release);
+    // Re-arm a harmless nudge if timer_main is still sleeping on the earlier wait, or wait for
+    // the 20 ms wait to expire naturally.
+    pthread_join(th1, nullptr);
+    pthread_join(th2, nullptr);
+    check(r1.kr == 0 && r2.kr == 0, "multi-wake: both receivers wake on simultaneous timer expirations");
+    ipc::port_destroy(ipc::current_task(), t1);
+    ipc::port_destroy(ipc::current_task(), t2);
+    ipc::port_destroy(ipc::current_task(), pset);
+
+    // MACH_RCV_LARGE leaves the message queued and must wake another waiting receiver.
+    uint32_t lp = ipc::port_allocate(1);
+    check(lp != 0, "multi-wake: allocate port for MACH_RCV_LARGE handoff");
+    RcvArg small_r{lp, 2 | 0x4 | 0x100, 24};   // MACH_RCV_LARGE, too small for 64-byte payload
+    RcvArg big_r{lp, 2 | 0x100, 256};
+    pthread_t sth{}, bth{};
+    check(pthread_create(&sth, nullptr, rcv_fn, &small_r) == 0 &&
+              pthread_create(&bth, nullptr, rcv_fn, &big_r) == 0,
+          "multi-wake: start small (MACH_RCV_LARGE) and large receivers");
+    poll(nullptr, 0, 30);
+    uint8_t payload[64] = {};
+    uint32_t hdr[6] = {20 /*MAKE_SEND*/, sizeof payload, lp, 0, 0, 0x4242};
+    memcpy(payload, hdr, 24);
+    trap::Ctx ctx{};
+    ipc::MsgArgs sa{};
+    sa.options = 1;
+    sa.buf = reinterpret_cast<uint64_t>(payload);
+    sa.send_size = sizeof payload;
+    sa.bits = hdr[0];
+    sa.remote = lp;
+    sa.id = 0x4242;
+    check(ipc::mach_msg(ctx, sa) == 0, "multi-wake: send 64-byte message");
+    pthread_join(sth, nullptr);
+    pthread_join(bth, nullptr);
+    check(big_r.kr == 0 && (small_r.kr == 0x10004004u /*MACH_RCV_TOO_LARGE*/ ||
+                            small_r.kr == 0x10004003u /*MACH_RCV_TIMED_OUT*/),
+          "multi-wake: MACH_RCV_LARGE does not strand message from eligible receiver");
+    ipc::port_destroy(ipc::current_task(), lp);
+  }
+
   if (failures) {
     fprintf(stderr, "msgtest: %d failed\n", failures);
     return 1;

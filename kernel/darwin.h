@@ -3,6 +3,7 @@
 // Darwin ABI values the kernel speaks to the guest, and conversions from Linux's.
 #pragma once
 #include <cerrno>
+#include <atomic>
 #include <cstdint>
 #include <time.h>
 
@@ -95,7 +96,10 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
                       bool need_owner = true, bool need_mode = true,
                       uint32_t* flags_out = nullptr, timespec_* crtime_out = nullptr,
                       bool* has_crtime_out = nullptr);
-// Invalidates the calling thread's xattr metadata cache.
+// Installs the shared xattr metadata invalidation generation counter (cross-thread,
+// cross-process, and cross-run when backed by path::init_root_cache()).
+void init_xattr_cache(std::atomic<uint64_t>* shared_gen);
+// Invalidates cached xattr metadata across all threads and processes sharing the counter.
 void invalidate_xattr_cache();
 // Guest file owner (kept in an xattr; the host's is the App's). A new file is its creator's.
 // Returns 0 or a Darwin errno when the owner could not be recorded (a symbolic link's

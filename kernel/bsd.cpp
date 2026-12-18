@@ -781,9 +781,12 @@ int locked_open(ThreadHost* th, const char* name, int flags, mode_t mode, int op
       // record the guest restriction, restoring the host mode on failure.
       shm::Hold mode_guard(*g_open_mode_lock);
       uint16_t masked = st.st_mode & 07777;
-      if (!fchmod(fd, (masked & 0777) | 0200) &&
-          fsetxattr(fd, d::kModeAttr, &masked, sizeof masked, XATTR_CREATE))
-        fchmod(fd, masked & 0777);
+      if (!fchmod(fd, (masked & 0777) | 0200)) {
+        if (fsetxattr(fd, d::kModeAttr, &masked, sizeof masked, XATTR_CREATE))
+          fchmod(fd, masked & 0777);
+        else
+          d::invalidate_xattr_cache();
+      }
     }
   }
   if (error) errno = error;
@@ -804,6 +807,13 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
       !path::has_nofollow_prefix(gpth) && path::fast_open_candidate(gpth, host_path)) {
     if (sandbox::host_path_denied(host_path, false)) return Sys::fail(d::EPERM_);
     const int lflags = d::open_flags_to_linux(dflags, host_path);
+    bool may_block_fifo = false;
+    if (__builtin_expect(threads::t_constrained_worker, 0) &&
+        !(lflags & (O_NONBLOCK | O_PATH | O_DIRECTORY))) {
+      struct stat st;
+      may_block_fifo = lstat(host_path, &st) == 0 && S_ISFIFO(st.st_mode);
+    }
+    threads::BlockingGuard bg(may_block_fifo);
     int fd = open(host_path, lflags | O_NOFOLLOW);
     if (fd >= 0) {
       ILOG(kPath, "open %s -> %d (fast)", host_path, fd);
@@ -2695,7 +2705,8 @@ static bool takes_fd(int n) {
 }
 
 Sys bsd(Ctx& c, int n, const uint64_t* a) {
-  if (static_cast<int>(a[0]) >= fileport::kPrivate && takes_fd(n) && is_open_receiver(a[0]))
+  if (static_cast<int>(a[0]) >= fileport::kPrivate && takes_fd(n) &&
+      (is_open_receiver(a[0]) || memobj::is_internal_fd(static_cast<int>(a[0]))))
     return Sys::fail(d::EBADF_);
   switch (n) {
     case B_exit: do_exit(static_cast<int>(a[0]));
@@ -2823,7 +2834,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_guarded_close_np:
     case B_close: case B_close_nocancel: {
       int fd = static_cast<int>(a[0]);
-      if (fd == kLogFd || fileport::is_endpoint(fd) || proc::is_image_fd(fd)) return Sys::fail(d::EBADF_);
+      if (fd == kLogFd || fileport::is_endpoint(fd) || proc::is_image_fd(fd) ||
+          memobj::is_internal_fd(fd))
+        return Sys::fail(d::EBADF_);
       if (fd >= 0) {
         if (int err = kevent::fd_closed(fd)) return Sys::fail(err);
         net_fd_closed(fd);
@@ -2929,7 +2942,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_dup: return duplicated(static_cast<int>(a[0]), dup(static_cast<int>(a[0])));
     case B_dup2: {
       int from = static_cast<int>(a[0]), to = static_cast<int>(a[1]), lo = -1;
-      if (to == kLogFd || fileport::is_endpoint(to) || proc::is_image_fd(to)) return Sys::fail(d::EBADF_);
+      if (to == kLogFd || fileport::is_endpoint(to) || proc::is_image_fd(to) ||
+          memobj::is_internal_fd(to))
+        return Sys::fail(d::EBADF_);
       bool replacing = from != to && to >= 0 && fcntl(from, F_GETFD) >= 0;
       kevent::FdReplacement reserve(replacing ? to : -1);
       if (replacing) {
@@ -2945,7 +2960,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       int from = static_cast<int>(a[0]), to = static_cast<int>(a[1]), flags = static_cast<int>(a[2]), lo = -1;
       if (flags & ~(d::O_CLOEXEC_ | d::O_CLOFORK_)) return Sys::fail(d::EINVAL_);
       if (from == to) return Sys::fail(d::EINVAL_);
-      if (to == kLogFd || fileport::is_endpoint(to) || proc::is_image_fd(to)) return Sys::fail(d::EBADF_);
+      if (to == kLogFd || fileport::is_endpoint(to) || proc::is_image_fd(to) ||
+          memobj::is_internal_fd(to))
+        return Sys::fail(d::EBADF_);
       bool replacing = to >= 0 && fcntl(from, F_GETFD) >= 0;
       kevent::FdReplacement reserve(replacing ? to : -1);
       if (replacing) {

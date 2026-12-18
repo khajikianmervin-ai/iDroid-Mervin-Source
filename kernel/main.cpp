@@ -290,7 +290,11 @@ int main(int argc, char** argv) {
   cpu_topo::init();
   shm::init();
   sandbox::init();
-  path::init_cache(shm::make<std::atomic<uint64_t>>());  // before fork: shared parent-dir cache gen
+  {
+    std::atomic<uint64_t>* xattr_gen = nullptr;
+    path::init_root_cache(shm::make<std::atomic<uint64_t>>(), shm::make<std::atomic<uint64_t>>(), &xattr_gen);
+    darwin::init_xattr_cache(xattr_gen);
+  }
   trap::init_status_lock();  // serialize file status flag updates across guest processes
   hostlink::init_brightness();  // before fork: guest backlight publishes into shm for the panel
   trap::init_ino_cache();  // before the first fork: shared fsgetpath/openbyid inode cache

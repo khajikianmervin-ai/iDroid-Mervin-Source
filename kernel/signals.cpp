@@ -1754,6 +1754,7 @@ extern int g_npokes;
 void probes_arm();
 static inline void sync_probes_active() {
   g_probes_active = g_probes_on && (g_nprobes > 0 || g_npokes > 0);
+  log_set_probes_active(g_probes_active);
 }
 
 void probe_add(uint64_t addr, int hits, int reg, int64_t off, int64_t off2) {

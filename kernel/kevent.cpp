@@ -796,10 +796,16 @@ void advance_periods(Knote& k, uint64_t now) {
   k.deadline += missed * k.interval;
 }
 
+// Darwin sys/event.h: NOTE_LEEWAY = 0x10, NOTE_CRITICAL = 0x20.
+constexpr uint32_t kNoteCritical = 0x20u;
+std::atomic<unsigned long> g_timer_sleep_slack{0};
+
 void* timer_main(void*) {
   uint64_t watchdog_at = 0;
   uint64_t network_at = 0;
-  unsigned long cur_slack = 50000;
+  long init_slack = prctl(PR_GET_TIMERSLACK, 0, 0, 0, 0);
+  const unsigned long base_slack = init_slack > 0 ? static_cast<unsigned long>(init_slack) : 50'000ul;
+  unsigned long cur_slack = base_slack;
   while (true) {
     uint32_t seq = g_timer_seq.load(std::memory_order_acquire);
     uint64_t next = UINT64_MAX;
@@ -829,17 +835,20 @@ void* timer_main(void*) {
         }
         if (k.deadline) {
           has_guest_timer = true;
+          const bool critical = (k.kev.fflags & kNoteCritical) != 0;
           if (k.deadline < next) {
             next = k.deadline;
-            next_critical = (k.kev.fflags & 0x10u /* NOTE_CRITICAL */) != 0;
+            next_critical = critical;
+          } else if (k.deadline == next && critical) {
+            next_critical = true;
           }
         }
       }
       if (g_wl_watch_armed) {
         if (watchdog_at == 0) {
-          watchdog_at = now + 2 * sec;
+          watchdog_at = now + sec;
         } else if (now >= watchdog_at) {
-          if (wl_watchdog_locked()) watchdog_at = commpage::absolute_time() + 2 * sec;
+          if (wl_watchdog_locked()) watchdog_at = commpage::absolute_time() + sec;
           else {
             g_wl_watch_armed = false;
             watchdog_at = 0;
@@ -854,10 +863,10 @@ void* timer_main(void*) {
       }
       if (trap::necp_has_route_watch()) {
         if (network_at == 0) {
-          network_at = now + 10 * sec;
+          network_at = now + 3 * sec;
         } else if (now >= network_at) {
           run_necp = true;
-          network_at = now + 10 * sec;
+          network_at = now + 3 * sec;
         }
         if (network_at < next) {
           next = network_at;
@@ -887,20 +896,25 @@ void* timer_main(void*) {
       uint64_t now = commpage::absolute_time();
       uint64_t ns = next > now ? abs_to_ns(next - now) : 0;
       if (has_guest_timer && ns > 1000000000ull) ns = 1000000000ull;
-      // Coalesce long-horizon non-critical daemon timers while keeping 50 us precision for
+      // Coalesce long-horizon non-critical daemon timers while keeping baseline precision for
       // <100 ms timers and any NOTE_CRITICAL (DISPATCH_TIMER_STRICT) timer.
       const unsigned long want_slack =
-          (next_critical || ns < 100'000'000ull) ? 50'000ul
+          (next_critical || ns < 100'000'000ull) ? base_slack
           : (ns >= 1'000'000'000ull)             ? 10'000'000ul
                                                  : 2'000'000ul;
-      if (want_slack != cur_slack) {
-        prctl(PR_SET_TIMERSLACK, want_slack, 0, 0, 0);
+      if (want_slack != cur_slack && prctl(PR_SET_TIMERSLACK, want_slack, 0, 0, 0) == 0) {
         cur_slack = want_slack;
       }
+      g_timer_sleep_slack.store(cur_slack, std::memory_order_release);
       ts = {static_cast<time_t>(ns / 1000000000), static_cast<long>(ns % 1000000000)};
       tp = &ts;
     }
     futex_call(&g_timer_seq, FUTEX_WAIT_PRIVATE, static_cast<int>(seq), tp);
+    // Restore baseline slack before dispatching expired timers so any newly spawned
+    // guest worker thread inherits the process baseline rather than coalescing slack.
+    if (cur_slack != base_slack && prctl(PR_SET_TIMERSLACK, base_slack, 0, 0, 0) == 0) {
+      cur_slack = base_slack;
+    }
   }
   return nullptr;
 }
@@ -1042,6 +1056,7 @@ void timer_set(Knote& k) {
     if (want_ns > 1000000000ull) want_ns = 1000000000ull;
     const uint64_t want_mono = saturating_add(now_mono, want_ns);
     if (!g_threads_started || k.deadline < g_timer_next_deadline ||
+        ((k.kev.fflags & kNoteCritical) && k.deadline <= g_timer_next_deadline) ||
         g_timer_next_deadline <= now_abs || want_mono < g_timer_wake_mono_ns ||
         g_timer_wake_mono_ns <= now_mono) {
       g_timer_next_deadline = k.deadline;
@@ -2299,6 +2314,10 @@ void reset_after_exec() {
 }
 
 void wake_timers() { kick_timers(); }
+
+unsigned long timer_sleep_slack_ns() {
+  return g_timer_sleep_slack.load(std::memory_order_acquire);
+}
 
 void watch_processes() {
   const int32_t pid = proc::self_pid();

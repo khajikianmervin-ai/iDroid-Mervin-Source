@@ -69,6 +69,7 @@ struct QuiesceGuard {
 void wake_all(std::atomic<uint32_t>* word);
 // Wakes waiters on *word without modifying *word (for unlock-before-wake after incrementing under lock).
 void futex_wake_one(std::atomic<uint32_t>* word);
+void futex_wake_n(std::atomic<uint32_t>* word, int count);
 void futex_wake_all(std::atomic<uint32_t>* word);
 // Waits while *word == expect; timeout_ns < 0: forever. Returns false on timeout.
 // interrupted, when given, says a signal ended the wait (futex EINTR) rather than a

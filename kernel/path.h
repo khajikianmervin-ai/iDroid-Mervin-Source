@@ -94,6 +94,12 @@ inline bool has_nofollow_prefix(const char* guest) {
 void set_root(const char* host_root);
 // Initializes the cross-process path resolution cache generation counter in shared memory.
 void init_cache(std::atomic<uint64_t>* shared_gen);
+// Maps a root-scoped shared generation page beside root() (<root>/../.ikernel-fsgen) so
+// independent ikernel runs sharing the same root (e.g. --scratch beside a booted system)
+// invalidate both directory and xattr caches across runs. Falls back to fallback_fs /
+// fallback_xattr when the parent directory is unavailable.
+void init_root_cache(std::atomic<uint64_t>* fallback_fs, std::atomic<uint64_t>* fallback_xattr,
+                     std::atomic<uint64_t>** xattr_out);
 // Invalidates all cached parent-directory resolutions across every guest process.
 void invalidate_cache();
 const char* root();

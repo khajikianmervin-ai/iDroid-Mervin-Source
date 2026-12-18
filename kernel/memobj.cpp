@@ -1106,9 +1106,7 @@ void init() { ensure_table(); }
 
 namespace {
 
-// Persistent /proc/self/maps fd (above fileport::kPrivate) for stateless PROCMAP_QUERY ioctls,
-// and cached host PID to avoid getpid() on every host_region() probe. Reset in reset_lock_after_fork().
-std::atomic<int> g_maps_fd{-1};
+// Cached host PID to avoid getpid() on every host_region() probe. Reset in reset_lock_after_fork().
 std::atomic<pid_t> g_maps_pid{0};
 
 int procmap_query_fd() {

@@ -9,6 +9,7 @@
 #include <string>
 #include <string_view>
 #include <sys/file.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/xattr.h>
 #include <cstdlib>
@@ -147,11 +148,19 @@ struct DirCacheEntry {
   uint64_t hash;
   uint16_t key_len;
   uint16_t val_len;
+  uint8_t links;
   char key[kDirCacheMaxPath];
   char val[kDirCacheMaxPath];
 };
 
+struct SharedFsGens {
+  alignas(64) std::atomic<uint64_t> fs_gen;
+  alignas(64) std::atomic<uint64_t> xattr_gen;
+};
+static_assert(sizeof(SharedFsGens) <= 4096);
+
 std::atomic<uint64_t>* g_fs_gen = nullptr;
+SharedFsGens* g_root_gens = nullptr;
 thread_local DirCacheEntry t_dir_cache[kDirCacheSize]{};
 
 // Returns the index of the last '/' in a clean absolute guest path (no "//", no trailing '/',
@@ -183,28 +192,73 @@ const DirCacheEntry* dir_cache_lookup(const char* key, size_t klen, uint64_t h, 
 }
 
 void dir_cache_insert(const char* key, size_t klen, uint64_t h, uint64_t gen,
-                      const char* val, size_t vlen) {
+                      const char* val, size_t vlen, uint8_t links) {
   if (klen == 0 || klen >= kDirCacheMaxPath || vlen == 0 || vlen >= kDirCacheMaxPath) return;
+  if (!g_fs_gen || g_fs_gen->load(std::memory_order_acquire) != gen) return;
   DirCacheEntry& e = t_dir_cache[h & (kDirCacheSize - 1)];
   e.gen = gen;
   e.hash = h;
   e.key_len = static_cast<uint16_t>(klen);
   e.val_len = static_cast<uint16_t>(vlen);
+  e.links = links;
   memcpy(e.key, key, klen);
   e.key[klen] = '\0';
   memcpy(e.val, val, vlen);
   e.val[vlen] = '\0';
 }
 
+uint64_t bump_nonzero(std::atomic<uint64_t>& v) {
+  uint64_t n = v.fetch_add(1, std::memory_order_acq_rel) + 1;
+  if (n == 0) n = v.fetch_add(1, std::memory_order_acq_rel) + 1;
+  return n;
+}
+
 }  // namespace
 
 void init_cache(std::atomic<uint64_t>* shared_gen) {
   g_fs_gen = shared_gen;
-  if (g_fs_gen) g_fs_gen->store(1, std::memory_order_release);
+  if (g_fs_gen) bump_nonzero(*g_fs_gen);
+}
+
+void init_root_cache(std::atomic<uint64_t>* fallback_fs, std::atomic<uint64_t>* fallback_xattr,
+                     std::atomic<uint64_t>** xattr_out) {
+  SharedFsGens* mapped = nullptr;
+  if (g_root_len > 1) {
+    char p[kMax + 32];
+    int n = snprintf(p, sizeof p, "%s/../.ikernel-fsgen", g_root);
+    if (n > 0 && static_cast<size_t>(n) < sizeof p) {
+      int fd = open(p, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+      if (fd >= 0) {
+        struct stat st{};
+        bool ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == getuid();
+        if (ok && st.st_size < 4096) {
+          char z = 0;
+          ok = pwrite(fd, &z, 1, 4095) == 1;
+        }
+        if (ok) {
+          void* m = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+          if (m != MAP_FAILED) mapped = static_cast<SharedFsGens*>(m);
+        }
+        close(fd);
+      }
+    }
+  }
+  if (mapped) {
+    if (g_root_gens) munmap(g_root_gens, 4096);
+    g_root_gens = mapped;
+    bump_nonzero(mapped->fs_gen);
+    bump_nonzero(mapped->xattr_gen);
+    g_fs_gen = &mapped->fs_gen;
+    if (xattr_out) *xattr_out = &mapped->xattr_gen;
+    return;
+  }
+  init_cache(fallback_fs);
+  if (fallback_xattr) bump_nonzero(*fallback_xattr);
+  if (xattr_out) *xattr_out = fallback_xattr;
 }
 
 void invalidate_cache() {
-  if (g_fs_gen) g_fs_gen->fetch_add(1, std::memory_order_acq_rel);
+  if (g_fs_gen) bump_nonzero(*g_fs_gen);
 }
 
 void set_root(const char* r_in) {
@@ -297,6 +351,7 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
         olen = hit->val_len;
         memcpy(out, hit->val, olen + 1);
         saved = olen;
+        links = hit->links;
         const size_t leaf_len = plen - pslash - 1;
         if (!append(out, &olen, guest + pslash + 1, leaf_len)) return darwin::ENAMETOOLONG_;
         inserted_parent = true;
@@ -362,7 +417,7 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
     if (last && !inserted_parent) {
       inserted_parent = true;
       if (can_cache_parent && prev_is_dir && saved < kDirCacheMaxPath) {
-        dir_cache_insert(guest, pslash, phash, cache_gen, out, saved);
+        dir_cache_insert(guest, pslash, phash, cache_gen, out, saved, static_cast<uint8_t>(links));
       }
     }
     if (!append(out, &olen, pending + pos, n)) return darwin::ENAMETOOLONG_;

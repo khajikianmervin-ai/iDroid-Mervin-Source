@@ -320,6 +320,11 @@ void futex_wake_one(std::atomic<uint32_t>* w) {
   syscall(SYS_futex, w, FUTEX_WAKE, 1, nullptr, nullptr, 0);
 }
 
+void futex_wake_n(std::atomic<uint32_t>* w, int count) {
+  if (count <= 0) return;
+  syscall(SYS_futex, w, FUTEX_WAKE, count, nullptr, nullptr, 0);
+}
+
 void futex_wake_all(std::atomic<uint32_t>* w) {
   syscall(SYS_futex, w, FUTEX_WAKE, INT_MAX, nullptr, nullptr, 0);
 }
@@ -466,12 +471,6 @@ void* alloc(size_t n) { return alloc_impl(n, true); }
 void* alloc_raw(size_t n) { return alloc_impl(n, false); }
 
 void zero(void* p, size_t len) {
-  // Only punch holes via MADV_REMOVE for large buffers (>= 256 KiB): MADV_REMOVE on the shared
-  // arena triggers unmap_mapping_range() and broadcast TLB shootdowns across every process.
-  if (len < (256u << 10)) {
-    memset(p, 0, len);
-    return;
-  }
   uintptr_t a = reinterpret_cast<uintptr_t>(p), e = a + len;
   // The kernel rounds the end up. Only discard pages wholly inside [a, e).
   const uintptr_t mask = g_page - 1;
