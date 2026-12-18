@@ -449,15 +449,6 @@ int clone_entry(char* src, char* dst, bool own, CloneScratch& scratch, int depth
   return 0;
 }
 
-// clonefile: dst becomes a copy of src, a file, a symbolic link or a whole directory tree,
-// with the guest's modes, extended attributes and (unless the caller is to own the copy)
-// owners. APFS shares the blocks; here a reflink is tried and otherwise the data is
-// copied. Returns a Darwin errno. Keep the scratch space off unrelated fs_call paths.
-__attribute__((noinline)) int clone_tree(char (&src)[path::kMax], char (&dst)[path::kMax], bool own) {
-  CloneScratch scratch;
-  return clone_entry(src, dst, own, scratch, 0);
-}
-
 uint32_t vnode_type(mode_t m) {
   if (S_ISREG(m)) return 1;
   if (S_ISDIR(m)) return 2;
@@ -963,6 +954,19 @@ Sys change_flags(int held, uint64_t arg, bool cas) {
 }
 
 }  // namespace
+
+// clonefile: dst becomes a copy of src, a file, a symbolic link or a whole directory tree,
+// with the guest's modes, extended attributes and (unless the caller is to own the copy)
+// owners. APFS shares the blocks; here a reflink is tried and otherwise the data is
+// copied. Returns a Darwin errno. Keep the scratch space off unrelated fs_call paths.
+__attribute__((noinline)) int clone_tree(char (&src)[path::kMax], char (&dst)[path::kMax], bool own) {
+  // Between entries only directory descriptors are open, which do not make
+  // a volume busy. Keep the source reserved across the entire recursive copy.
+  VolumeAccess source(src);
+  if (!source) return d::EBUSY_;
+  CloneScratch scratch;
+  return clone_entry(src, dst, own, scratch, 0);
+}
 
 // Unlink must not let a new inode take a name between staging and rename.
 // Finish interrupted saves first while the original name is still visible

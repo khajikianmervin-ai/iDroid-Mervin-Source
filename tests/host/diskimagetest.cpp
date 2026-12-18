@@ -320,6 +320,26 @@ static void test_list_write_fails(const std::string& top) {
   rmdir(vol.c_str());
 }
 
+namespace idroid::trap {
+int clone_tree(char (&src)[path::kMax], char (&dst)[path::kMax], bool own);
+}
+
+// Pause the real clone between entries, with only directory descriptors
+// open. A separate process attempts to eject before the first nested file.
+static const char* clone_pause;
+static bool clone_busy;
+extern "C" DIR* __real_opendir(const char*);
+extern "C" DIR* __wrap_opendir(const char* name) {
+  if (clone_pause && !strcmp(name, clone_pause)) {
+    clone_pause = nullptr;
+    pid_t child = fork();
+    if (!child) _exit(diskimage::detach("/Volumes/Busy", false) == darwin::EBUSY_ ? 0 : 1);
+    int status = 0;
+    clone_busy = child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status);
+  }
+  return __real_opendir(name);
+}
+
 // A file opened from another process while a non-forced eject waits for the list's lock keeps
 // the volume attached: the busy check is made under the lock. The eject runs in a child (in_use
 // looks at the guest's processes); this process, in the process table, opens the file.
@@ -348,6 +368,23 @@ static void test_busy_after_lock(const std::string& top) {
     check(opener > 0 && waitpid(opener, &status, 0) == opener && WIFEXITED(status) && !WEXITSTATUS(status),
           "concurrent open during busy scan refused only on the ejecting volume");
   }
+  char src[path::kMax], dst[path::kMax];
+  snprintf(src, sizeof src, "%s", vol.c_str());
+  snprintf(dst, sizeof dst, "%s/root/Copied", top.c_str());
+  {
+    trap::VolumeAccess scan(vol.c_str(), trap::VolumeAccess::Kind::Eject);
+    check(scan && trap::clone_tree(src, dst, false) == darwin::EBUSY_ && !exists(dst),
+          "clone during eject fails before creating its destination");
+  }
+  std::string pause = vol + "/App.app";
+  clone_pause = pause.c_str();
+  int copied = trap::clone_tree(src, dst, false);
+  clone_pause = nullptr;
+  check(!copied && clone_busy && trap::is_volume("/Volumes/Busy"),
+        "non-forced eject between recursive clone entries fails with EBUSY");
+  check(read_file(std::string(dst) + "/App.app/binary") == std::string(1 << 16, 'd') &&
+            read_file(std::string(dst) + "/readme") == std::string(100, 'd'),
+        "recursive copy completes with the whole bundle intact");
   int lock = hold_list_lock(top);
   pid_t child = fork();
   if (child == 0) {
