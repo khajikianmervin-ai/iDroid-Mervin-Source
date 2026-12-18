@@ -67,9 +67,10 @@ function contextId(pull) {
     return hash([pull.base_ref, pull.title, pull.body]).slice(0, 16);
 }
 
-// Hashes file headers and changed lines only (ignoring index blob SHAs, hunk line offsets,
-// and context lines) so git diff --unified=0 and GitHub's unified=3 diff agree across pure
-// rebases and commit-message amends.
+// Hashes file headers, hunk section headers, surrounding context lines, and changed lines
+// from a standard unified=3 diff (ignoring index blob SHAs and hunk line numbers) so pure
+// rebases and commit-message amends hash identically while moved edits do not collide.
+// Returns null for binary diffs so binary replacements are never falsely deduplicated.
 function diffDigest(diff) {
     const kept = [];
     let inHunks = false;
@@ -78,8 +79,10 @@ function diffDigest(diff) {
             inHunks = false;
             kept.push(line);
         } else if (!inHunks) {
+            if (line.startsWith('Binary files ') || line.startsWith('GIT binary patch')) return null;
             if (line.startsWith('@@ ')) {
                 inHunks = true;
+                kept.push(line.replace(/^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/, '@@'));
             } else if (line.startsWith('index ') || line.startsWith('similarity index ')
                 || line.startsWith('dissimilarity index ')) {
                 continue;
@@ -87,8 +90,8 @@ function diffDigest(diff) {
                 kept.push(line);
             }
         } else if (line.startsWith('@@ ')) {
-            continue;
-        } else if (line.startsWith('+') || line.startsWith('-') || line.startsWith('\\')) {
+            kept.push(line.replace(/^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/, '@@'));
+        } else if (line.startsWith(' ') || line.startsWith('+') || line.startsWith('-') || line.startsWith('\\')) {
             kept.push(line);
         }
     }
@@ -167,6 +170,23 @@ function hasReview(reviews, snapshot) {
         review.commit_id === snapshot.pull.head_sha
         && (review.body || '').trimEnd().endsWith(footer)
     );
+}
+
+// For explicit manual retries (where an earlier review already carries the same input_id),
+// reject publication only if another bot review landed after preparation ran.
+function hasCompetingReview(reviews, snapshot) {
+    const prevId = snapshot.previous_review?.id ?? null;
+    const prevTs = snapshot.previous_review?.submitted_at
+        ? Date.parse(snapshot.previous_review.submitted_at) : null;
+    return reviews.some(review => {
+        if (prevId !== null && review.id === prevId) return false;
+        if (prevId !== null && typeof review.id === 'number') return review.id > prevId;
+        if (prevTs !== null) {
+            const ts = Date.parse(review.submitted_at || review.created_at || 0);
+            if (Number.isFinite(ts) && ts > prevTs) return true;
+        }
+        return prevId === null;
+    });
 }
 
 function isBotAuthor(user) {
@@ -447,8 +467,8 @@ async function needsReview(github, repo, pull, env, options = {}) {
     snapshot.input_id = inputId(snapshot.pull);
     const request = { ...repo, pull_number: pull.number };
     const reviews = await listBotReviews(github, request, env);
-    if (hasReview(reviews, snapshot)) return { eligible: false, reason: 'these inputs have already been reviewed' };
     if (!manual) {
+        if (hasReview(reviews, snapshot)) return { eligible: false, reason: 'these inputs have already been reviewed' };
         const limits = reviewLimits(env);
         const decision = await evaluateAutoSkip({
             github, request, core: options.core, pull, snapshot, reviews, limits,
@@ -528,14 +548,15 @@ async function prepareReview({ github, context, core, env = process.env, nowMs, 
         repository: `${request.owner}/${request.repo}`,
         pull: snapshotPull(pull),
         policy_digest: digest,
+        manual,
     };
     if (!hasValidShas(snapshot.pull)) throw new Error('Invalid review commit SHA');
     snapshot.input_id = inputId(snapshot.pull);
     const allReviews = await listAllBotReviews(github, request, env);
     const reviews = allReviews.filter(review => !isLimitNotice(review));
-    if (hasReview(reviews, snapshot)) return skip(core, 'these inputs have already been reviewed');
 
     if (!manual) {
+        if (hasReview(reviews, snapshot)) return skip(core, 'these inputs have already been reviewed');
         const limits = reviewLimits(env);
         const decision = await evaluateAutoSkip({
             github, request, core, pull, snapshot, reviews, limits,
@@ -556,6 +577,10 @@ async function prepareReview({ github, context, core, env = process.env, nowMs, 
                     body,
                     comments: [],
                 });
+            }
+            // Do not leave a stale pass label on a materially changed, unreviewed head.
+            if (pull.labels?.some(label => label.name === VERDICT_LABELS.pass.name)) {
+                await syncVerdictLabel(github, request, core, pull.labels, null);
             }
             await syncPauseLabel(github, request, core, pull.labels, true);
             core.info(`Pausing automated reviews for PR #${request.pull_number}: ${decision.limit.reason}.`);
@@ -733,6 +758,16 @@ function readDiff(snapshot, workspace) {
     ], options);
 }
 
+// Standard 3-line context diff matching GitHub's diff API, used for diffDigest fingerprinting.
+function readContextDiff(snapshot, workspace) {
+    const options = { cwd: workspace, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 };
+    const base = execFileSync('git', ['merge-base', snapshot.pull.base_sha, snapshot.pull.head_sha], options).trim();
+    return execFileSync('git', [
+        '-c', 'core.quotePath=false', 'diff', '--no-ext-diff', '--no-textconv', '--no-color',
+        '--unified=3', '--find-renames', base, snapshot.pull.head_sha, '--',
+    ], options);
+}
+
 const LABELS = {
     en: {
         mode: 'Review mode', initial: 'initial', follow_up_context: 'follow-up after context changes',
@@ -809,7 +844,9 @@ function renderReview(result, snapshot, { diffId = null, limit = null } = {}) {
     return { event: 'COMMENT', commit_id: snapshot.pull.head_sha, body: parts.join('\n\n'), comments };
 }
 
-async function publishReview({ github, context, core, env = process.env, getDiff = readDiff }) {
+async function publishReview({
+    github, context, core, env = process.env, getDiff = readDiff, getContextDiff = null,
+}) {
     core.setOutput('published', 'false');
     const request = requestContext(context, env);
     const snapshot = JSON.parse(fs.readFileSync(env.REVIEW_CONTEXT_PATH, 'utf8'));
@@ -817,6 +854,7 @@ async function publishReview({ github, context, core, env = process.env, getDiff
     if (snapshot.version !== VERSION || snapshot.repository !== `${request.owner}/${request.repo}`
         || snapshot.pull?.number !== request.pull_number || snapshot.policy_digest !== digest
         || inputId(snapshot.pull) !== snapshot.input_id
+        || typeof snapshot.manual !== 'boolean'
         || !['initial', 'follow_up_context', 'follow_up_commits'].includes(snapshot.mode)) {
         throw new Error('Invalid or modified review context');
     }
@@ -826,27 +864,28 @@ async function publishReview({ github, context, core, env = process.env, getDiff
     const reason = staleReason(live);
     if (reason) return skip(core, reason);
     const existingReviews = await listBotReviews(github, request, env);
-    if (hasReview(existingReviews, snapshot)) {
+    const duplicate = snapshot.manual
+        ? hasCompetingReview(existingReviews, snapshot)
+        : hasReview(existingReviews, snapshot);
+    if (duplicate) {
         return skip(core, 'these inputs have already been reviewed');
     }
 
     const result = validateResult(env.REVIEW_RESULT);
-    let diffId = null;
     if (result.code.findings.length) {
-        const diff = getDiff(snapshot, env.GITHUB_WORKSPACE);
-        diffId = diffDigest(diff);
-        const lines = changedLines(diff);
+        const lines = changedLines(getDiff(snapshot, env.GITHUB_WORKSPACE));
         for (const finding of result.code.findings) {
             if (!lines.get(finding.path)?.[finding.side].some(([start, end]) => finding.line >= start && finding.line <= end)) {
                 throw new Error(`Finding is not on a changed line: ${finding.path}:${finding.line} (${finding.side})`);
             }
         }
-    } else {
-        try {
-            diffId = diffDigest(getDiff(snapshot, env.GITHUB_WORKSPACE));
-        } catch (error) {
-            core.warning(`Could not compute diff fingerprint: ${error.message}`);
-        }
+    }
+    const fingerprintReader = getContextDiff || (getDiff === readDiff ? readContextDiff : getDiff);
+    let diffId = null;
+    try {
+        diffId = diffDigest(fingerprintReader(snapshot, env.GITHUB_WORKSPACE));
+    } catch (error) {
+        core.warning(`Could not compute diff fingerprint: ${error.message}`);
     }
     const verdictKey = verdict(result);
     const meta = buildMeta(result, snapshot, diffId);
@@ -888,7 +927,7 @@ async function markReviewError({ github, context, core, env = process.env }) {
 
 module.exports = {
     VERDICT_LABELS, LIMIT_LABEL, LIMIT_MARKER, inputId, contextId, diffDigest, marker, metaMarker,
-    parseReviewMeta, botReviews, hasReview, checkLimit, cooldownReason, renderLimitNotice,
-    discoverReviews, prepareReview, validateResult, verdict, changedLines, readDiff, renderReview,
-    publishReview, markReviewError,
+    parseReviewMeta, botReviews, hasReview, hasCompetingReview, checkLimit, cooldownReason, renderLimitNotice,
+    discoverReviews, prepareReview, validateResult, verdict, changedLines, readDiff, readContextDiff,
+    renderReview, publishReview, markReviewError,
 };

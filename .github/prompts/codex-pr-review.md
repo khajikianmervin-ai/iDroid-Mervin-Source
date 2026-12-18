@@ -58,9 +58,9 @@ git log --format='%h %s%n%(trailers:key=Signed-off-by)' "$merge_base..$current_h
 gh pr view "$pr_number" -R "$repo" --json closingIssuesReferences,statusCheckRollup
 prev_since=$(jq -r '.previous_review.submitted_at // empty' "$REVIEW_CONTEXT_PATH")
 if [ -n "$prev_since" ]; then
-  gh api --method GET "repos/$repo/issues/$pr_number/comments?since=$prev_since&per_page=30"
+  gh api --method GET "repos/$repo/issues/$pr_number/comments?since=$prev_since&per_page=100" --jq '.[-30:]'
 else
-  gh api --method GET "repos/$repo/issues/$pr_number/comments?per_page=30"
+  gh api --method GET "repos/$repo/issues/$pr_number/comments?per_page=100" --jq '.[-30:]'
 fi
 ```
 

@@ -7,9 +7,9 @@ const path = require('node:path');
 const { test } = require('node:test');
 const {
     VERDICT_LABELS, LIMIT_LABEL, LIMIT_MARKER, inputId, contextId, diffDigest, marker, metaMarker,
-    parseReviewMeta, botReviews, hasReview, checkLimit, cooldownReason, renderLimitNotice,
-    discoverReviews, prepareReview, validateResult, verdict, changedLines, readDiff, renderReview,
-    publishReview, markReviewError,
+    parseReviewMeta, botReviews, hasReview, hasCompetingReview, checkLimit, cooldownReason, renderLimitNotice,
+    discoverReviews, prepareReview, validateResult, verdict, changedLines, readDiff, readContextDiff,
+    renderReview, publishReview, markReviewError,
 } = require('./pr-review.cjs');
 
 const HEAD = 'a'.repeat(40);
@@ -783,30 +783,89 @@ test('legacy review without verdict is context, not a duplicate', async t => {
     assert.equal((await h.prepare()).mode, 'follow_up_commits');
 });
 
-test('diffDigest ignores context lines, hunk line offsets, and index blob SHAs while catching real changes', () => {
-    const unified0 = `diff --git a/app/Foo.java b/app/Foo.java
+test('diffDigest ignores hunk line offsets and index blob SHAs, distinguishes moved edits, and disables dedup for binary diffs', () => {
+    const baseDiff = `diff --git a/app/Foo.java b/app/Foo.java
 index 1111111..2222222 100644
 --- a/app/Foo.java
 +++ b/app/Foo.java
-@@ -10 +10 @@
--old();
-+new();
-+++ literal plus line
-`;
-    const rebasedUnified3 = `diff --git a/app/Foo.java b/app/Foo.java
-index 9999999..aaaaaaa 100644
---- a/app/Foo.java
-+++ b/app/Foo.java
-@@ -42,7 +45,7 @@ void method() {
+@@ -10,5 +10,6 @@ void funcA() {
  contextBefore();
 -old();
 +new();
 +++ literal plus line
  contextAfter();
 `;
-    const modified = rebasedUnified3.replace('+new();', '+newer();');
-    assert.equal(diffDigest(unified0), diffDigest(rebasedUnified3));
-    assert.notEqual(diffDigest(unified0), diffDigest(modified));
+    const rebasedDiff = `diff --git a/app/Foo.java b/app/Foo.java
+index 9999999..aaaaaaa 100644
+--- a/app/Foo.java
++++ b/app/Foo.java
+@@ -42,5 +45,6 @@ void funcA() {
+ contextBefore();
+-old();
++new();
++++ literal plus line
+ contextAfter();
+`;
+    const movedEdit = `diff --git a/app/Foo.java b/app/Foo.java
+index 3333333..4444444 100644
+--- a/app/Foo.java
++++ b/app/Foo.java
+@@ -80,5 +80,6 @@ void funcB() {
+ otherBefore();
+-old();
++new();
++++ literal plus line
+ otherAfter();
+`;
+    const modified = rebasedDiff.replace('+new();', '+newer();');
+    const binaryDiff = `diff --git a/app/res/icon.png b/app/res/icon.png
+index 1111111..2222222 100644
+Binary files a/app/res/icon.png and b/app/res/icon.png differ
+`;
+    assert.equal(diffDigest(baseDiff), diffDigest(rebasedDiff));
+    assert.notEqual(diffDigest(baseDiff), diffDigest(movedEdit));
+    assert.notEqual(diffDigest(baseDiff), diffDigest(modified));
+    assert.equal(diffDigest(binaryDiff), null);
+});
+
+test('readContextDiff returns unified=3 context lines that stay invariant across pure rebases', t => {
+    const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'idroid-review-ctx-diff-'));
+    t.after(() => fs.rmSync(temporary, { recursive: true, force: true }));
+    const git = (...args) => execFileSync('git', args, { cwd: temporary, encoding: 'utf8' });
+    const commit = msg => git('-c', 'user.name=Review test', '-c', 'user.email=review@example.invalid',
+        '-c', 'commit.gpgSign=false', '-c', 'core.hooksPath=/dev/null', 'commit', '--quiet', '-m', msg);
+    git('init', '--quiet');
+    const lines = Array.from({ length: 20 }, (_, i) => `line ${i + 1}`);
+    fs.writeFileSync(path.join(temporary, 'file.txt'), `${lines.join('\n')}\n`);
+    git('add', '.');
+    commit('base');
+    const base = git('rev-parse', 'HEAD').trim();
+
+    const edited = [...lines];
+    edited[14] = 'line 15 changed';
+    fs.writeFileSync(path.join(temporary, 'file.txt'), `${edited.join('\n')}\n`);
+    git('add', '.');
+    commit('pr');
+    const head1 = git('rev-parse', 'HEAD').trim();
+    const diff1 = readContextDiff({ pull: { base_sha: base, head_sha: head1 } }, temporary);
+    assert.match(diff1, /\n line 14\n-line 15\n\+line 15 changed\n line 16\n/);
+
+    // Advance base with an unrelated edit far above the PR hunk, then rebase the PR onto it.
+    git('checkout', '--quiet', '--detach', base);
+    const shifted = ['top 1', 'top 2', 'top 3', ...lines];
+    fs.writeFileSync(path.join(temporary, 'file.txt'), `${shifted.join('\n')}\n`);
+    git('add', '.');
+    commit('base moved');
+    const newBase = git('rev-parse', 'HEAD').trim();
+
+    const rebased = [...shifted];
+    rebased[17] = 'line 15 changed';
+    fs.writeFileSync(path.join(temporary, 'file.txt'), `${rebased.join('\n')}\n`);
+    git('add', '.');
+    commit('pr rebased');
+    const head2 = git('rev-parse', 'HEAD').trim();
+    const diff2 = readContextDiff({ pull: { base_sha: newBase, head_sha: head2 } }, temporary);
+    assert.equal(diffDigest(diff1), diffDigest(diff2));
 });
 
 test('parseReviewMeta reads embedded metadata and falls back to legacy EN/ZH markdown', async t => {
@@ -836,10 +895,20 @@ test('parseReviewMeta reads embedded metadata and falls back to legacy EN/ZH mar
     });
 });
 
-test('already-passed PR skips description edits, legacy same-head, and identical-diff rebases, but reviews real changes or retargets', async t => {
+test('already-passed PR skips description edits, legacy same-head, and identical-diff rebases, but reviews moved edits, real changes or retargets', async t => {
     const h = harness(t);
+    const contextualDiff = `diff --git a/web/src/lib/sessionListSearch.ts b/web/src/lib/sessionListSearch.ts
+index 1111111..2222222 100644
+--- a/web/src/lib/sessionListSearch.ts
++++ b/web/src/lib/sessionListSearch.ts
+@@ -243,3 +244,3 @@ function rankA() {
+ context();
+-        sessions: group.sessions,
++        sessions: sortSessionsBySearchRelevance(group.sessions, index),
+ after();
+`;
     const initial = await h.prepare();
-    const passBody = renderReview(result(), initial, { diffId: diffDigest(DIFF) }).body;
+    const passBody = renderReview(result(), initial, { diffId: diffDigest(contextualDiff) }).body;
     h.state.reviews = [review({ body: passBody, commit_id: HEAD })];
     h.state.pull.labels = [{ name: label('pass') }];
 
@@ -857,19 +926,12 @@ test('already-passed PR skips description edits, legacy same-head, and identical
     })];
     assert.equal((await h.prepare()).skipped, true);
 
-    // Pure rebase (new head SHA, identical normalized diff) skips in both discover and prepare.
+    // Pure rebase (new head SHA, shifted hunk line numbers, same surrounding context) skips.
     h.state.reviews = [review({ body: passBody, commit_id: HEAD })];
     h.state.pull.head.sha = 'c'.repeat(40);
-    h.state.pullDiff = `diff --git a/web/src/lib/sessionListSearch.ts b/web/src/lib/sessionListSearch.ts
-index 1234567..89abcde 100644
---- a/web/src/lib/sessionListSearch.ts
-+++ b/web/src/lib/sessionListSearch.ts
-@@ -300,3 +301,3 @@
- context();
--        sessions: group.sessions,
-+        sessions: sortSessionsBySearchRelevance(group.sessions, index),
- after();
-`;
+    h.state.pullDiff = contextualDiff
+        .replace('index 1111111..2222222', 'index 1234567..89abcde')
+        .replace('@@ -243,3 +244,3 @@', '@@ -300,3 +301,3 @@');
     const rebaseSkip = await h.prepare();
     assert.equal(rebaseSkip.skipped, true);
     assert.match(rebaseSkip.reason, /identical diff/);
@@ -879,8 +941,16 @@ index 1234567..89abcde 100644
     assert.deepEqual(disc.prs, []);
     assert.match(disc.skipped[0].reason, /identical diff/);
 
+    // Moving the exact same edit into a different surrounding context triggers a follow-up review.
+    h.state.pullDiff = contextualDiff
+        .replace('function rankA()', 'function rankB()')
+        .replace(' context();', ' otherContext();');
+    const moved = await h.prepare();
+    assert.equal(moved.mode, 'follow_up_commits');
+    assert.equal(h.state.outputs.should_review, 'true');
+
     // Real code change on the new head triggers a follow-up review.
-    h.state.pullDiff = DIFF.replace('sortSessionsBySearchRelevance', 'rankSessions');
+    h.state.pullDiff = contextualDiff.replace('sortSessionsBySearchRelevance', 'rankSessions');
     const changed = await h.prepare();
     assert.equal(changed.mode, 'follow_up_commits');
     assert.equal(h.state.outputs.should_review, 'true');
@@ -1065,4 +1135,78 @@ test('rejects invalid limit and cooldown environment values', async t => {
         await assert.rejects(h.prepare(), new RegExp(`Invalid ${key}`));
         h.env[key] = '0';
     }
+});
+
+test('manual dispatch immediately retries the exact inputs that triggered the 5th-round pause, while still rejecting competing reviews', async t => {
+    const h = harness(t);
+    h.state.reviews = [1, 2, 3, 4].map(id => review({
+        id,
+        commit_id: String(id).repeat(40),
+        submitted_at: `2026-09-13T0${id}:00:00Z`,
+        body: '**⚠️ Needs changes** (1 Major)\n\n**Requirement — Pass**\n\n**Approach — Pass**\n\n*iDroid Bot*',
+    }));
+    await h.prepare();
+    const fail = result();
+    fail.code.findings = [finding({ severity: 'Major' })];
+    await h.publish(fail);
+    assert.deepEqual(h.labels().sort(), [label('needs_changes'), LIMIT_LABEL.name].sort());
+
+    // Record the just-published 5th review (same HEAD and exact input_id marker).
+    const fifth = review({
+        id: 5,
+        commit_id: HEAD,
+        submitted_at: '2026-09-13T05:00:00Z',
+        body: h.state.posts[0].body,
+    });
+    h.state.reviews = [fifth, ...h.state.reviews];
+
+    // Automatic sweep skips it, but manual PR_NUMBER selects it on the exact same HEAD.
+    const dh = discoverHarness([h.state.pull], { [h.state.pull.number]: h.state.reviews });
+    assert.deepEqual((await dh.discover()).prs, []);
+    assert.deepEqual((await dh.discover({ PR_NUMBER: String(h.state.pull.number) })).prs, [h.state.pull.number]);
+
+    // Manual prepare + publish succeeds on the same inputs and clears codex-review:limit on pass.
+    h.env.MANUAL_RUN = 'true';
+    const manualSnap = await h.prepare();
+    assert.equal(h.state.outputs.should_review, 'true');
+    assert.equal(manualSnap.manual, true);
+    assert.equal(manualSnap.previous_review.id, 5);
+    await h.publish(result());
+    assert.equal(h.state.outputs.published, 'true');
+    assert.deepEqual(h.labels(), [label('pass')]);
+
+    // If a competing review arrives after manual preparation, publishReview skips to prevent duplicates.
+    const manualSnap2 = await h.prepare();
+    assert.equal(hasCompetingReview(h.state.reviews, manualSnap2), false);
+    h.state.reviews = [review({ id: 6, commit_id: HEAD, submitted_at: '2026-09-13T06:00:00Z' }), ...h.state.reviews];
+    assert.equal(hasCompetingReview(h.state.reviews, manualSnap2), true);
+    assert.equal((await h.publish(result())).skipped, true);
+});
+
+test('re-applying the round cap on a materially changed head clears a stale codex-review:pass label', async t => {
+    const h = harness(t);
+    const prevCommit = '9'.repeat(40);
+    const oldPassBody = renderReview(result(), {
+        mode: 'follow_up_commits',
+        pull: { head_sha: prevCommit, base_ref: 'main', title: h.state.pull.title, body: h.state.pull.body },
+        input_id: inputId({ head_sha: prevCommit, base_ref: 'main', title: h.state.pull.title, body: h.state.pull.body }),
+    }, { diffId: diffDigest(DIFF) }).body;
+
+    h.state.pull.labels = [{ name: label('pass') }];
+    h.state.reviews = [
+        review({ id: 6, commit_id: prevCommit, submitted_at: '2026-09-13T06:00:00Z', body: oldPassBody }),
+        ...[5, 4, 3, 2, 1].map(id => review({
+            id,
+            commit_id: String(id).repeat(40),
+            submitted_at: `2026-09-13T0${id}:00:00Z`,
+            body: '**⚠️ Needs changes** (1 Major)\n\n**Requirement — Pass**\n\n**Approach — Pass**\n\n*iDroid Bot*',
+        })),
+    ];
+
+    // Push a new head with a materially different diff after the manual pass.
+    h.state.pullDiff = DIFF.replace('sortSessionsBySearchRelevance', 'completelyDifferentImpl');
+    const paused = await h.prepare();
+    assert.equal(paused.skipped, true);
+    assert.equal(paused.limited, true);
+    assert.deepEqual(h.labels(), [LIMIT_LABEL.name]);
 });
