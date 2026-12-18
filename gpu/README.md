@@ -34,7 +34,7 @@ same thing as adb's shell user, for development.
 | --- | --- |
 | `gpu/patches/` | this tree's changes to the upstream sources, each against one commit, a series of patches for each, one change a patch: `reims-vgpu/` (the library's Android port, its Android window, the bundle's iOS changes), `metal2vulkan/` (driver workarounds, the floor's optional features, the XR10 blends), and `mesa/` (Android gralloc modifier import for Turnip). `reims-vgpu/prepare.sh` runs `android-as-linux.py`, the mechanical first step of the port, on the pinned commit before the series: the patches hold only what was written by hand ([The patches](#the-patches)) |
 | `gpu/sources.lock` | the upstream sources and the commit of each this tree is made against |
-| `gpu/host/` | `gpu-host`, `vulkan_shim.c` for `--driver` (Turnip through libadrenotools, [docs/gpu/adreno-740-turnip.md](../docs/gpu/adreno-740-turnip.md)) and `vulkan_adapt.c` for `--adapt` (Vulkan 1.1 and 1.2) |
+| `gpu/host/` | `gpu-host`, `vulkan_shim.c` for `--driver` (Mesa's Turnip or PanVK through libadrenotools, [docs/gpu/adreno-740-turnip.md](../docs/gpu/adreno-740-turnip.md), [docs/gpu/mali-panvk.md](../docs/gpu/mali-panvk.md)) and `vulkan_adapt.c` for `--adapt` (Vulkan 1.1 and 1.2) |
 | `gpu/bundle/compat/` | what the iOS SDK lacks for the bundle's build: a few headers, and the link stub of the private IOGPU framework; `watch/`: two constants of Metal that watchOS's does not export, for the watch's bundle (the same objects linked once more and marked as watchOS's, `build/gpu/bundle-watch`, which `build-apk.sh` packs as `assets/gpu-watch`) |
 | `gpu/record/` | `record-device.c` writes what a driver reads of a device before it opens a context; `adreno840.igdv` is that record of an Adreno 840 (ikernel `--gpu-record FILE` answers the bundle from it with no host: a device object and nothing drawn) |
 | `gpu/tests/` | tests run on the device |
@@ -95,18 +95,29 @@ the app, puts the bundle into the root, and boots iOS with the options
 outside the app's sandbox; the frames reach the app's window through the same relay,
 which here only connects.
 
-Where the device's own driver is below the floor and the package carries Turnip
-(`scripts/build-gpu.sh driver`: Mesa's driver for the Adreno 6xx and 7xx, libadrenotools'
-hooks and `libidroid_vulkan.so`, which `build-apk.sh` packs as native libraries), the host
-is started again with `--driver` on the package's library directory, and Turnip draws:
-the Adreno 740's case ([docs/gpu/adreno-740-turnip.md](../docs/gpu/adreno-740-turnip.md)).
-`files/gpu-driver` keeps which driver the last host took a device with (and an optional
-third line, `adapt` or `small`, when the winning attempt used a reduced mode after a
-capability refusal), tried first at the next boot while the package and the system are the
-same (an update of either tries the device's own driver at the normal floor first again). The `driver` part needs Meson, Python's mako, packaging and pyyaml, flex,
-bison, glslangValidator and CMake; `TURNIP=FILE` takes a `libvulkan_freedreno.so` built elsewhere,
-with `TURNIP_NOTICES=FILE`, its notices (its Mesa, and the copyright notices and terms of what is
-built into it).
+Where the package carries bundled Mesa drivers (`scripts/build-gpu.sh driver`: Turnip for the
+Adreno 6xx and 7xx and PanVK for ARM Mali's kbase, with libadrenotools' hooks and
+`libidroid_vulkan.so`, which `build-apk.sh` packs as native libraries), Settings offers
+**GPU Driver**: Auto, a bundled driver, or the system driver. On a first boot or after the
+package or system changes, Auto tries the device's own driver first; a usable system driver
+keeps drawing, and a bundled driver is the fallback. A chosen bundled driver is tried first.
+Turnip is preferred on the SoCs that need it (the Adreno 740's case,
+[docs/gpu/adreno-740-turnip.md](../docs/gpu/adreno-740-turnip.md)), and in Auto PanVK is
+considered only on Mali's kbase
+([docs/gpu/mali-panvk.md](../docs/gpu/mali-panvk.md)). The host is started with `--driver`
+on the package's library directory. `files/gpu-driver` keeps which driver the last host took
+a device with (and an optional third line, `adapt` or `small`, when the winning attempt used
+a reduced mode after a capability refusal), tried first at the next boot while the package
+and the system are the same (an update of either tries the device's own driver at the normal
+floor first again). The `driver` part builds Turnip from the pinned Mesa and PanVK from the
+pinned JimVulkan/mali-panvk tree. It needs Meson, Python's mako, packaging and pyyaml, flex,
+bison, glslangValidator and CMake; PanVK additionally needs Linux, Ninja, pkg-config, clang,
+LLVM, libclc and the SPIR-V LLVM translator of one major version, and SPIRV-Tools 2024.1 or
+newer. `TURNIP=FILE` takes a `libvulkan_freedreno.so` built elsewhere, with
+`TURNIP_NOTICES=FILE`, its notices (its Mesa, and the copyright notices and terms of what is
+built into it); `PANVK=FILE` takes a `libvulkan_panfrost.so` with `PANVK_NOTICES=FILE`;
+`PANVK=none` leaves PanVK out (Turnip and the shim only), for hosts without PanVK's Linux
+toolchain ([docs/gpu/mali-panvk.md](../docs/gpu/mali-panvk.md)).
 
 Where the host does not start (no GPU the library takes, a package built without
 `build/gpu`), the device is not supported: the setup guide stops at its GPU step, and a
@@ -144,12 +155,15 @@ scripts/gpu-sources.sh reims-vgpu metal2vulkan libadrenotools
 scripts/build-gpu.sh lib bundle host shim
 ```
 
-For a phone, setup and boot try each driver at the normal floor first (unless
+For a phone or iPad, setup and boot try each driver at the normal floor first (unless
 `files/gpu-driver` remembers an earlier `adapt` or `small` winner for the current package
-and system build). If none qualifies, the app retries the system driver with
-`M2V_SMALL_FLOOR=1` and `gpu-host --adapt`. On success it passes `--gpu-not backboardd` to ikernel.
-The CPU compositor needs the same standard-gamut PNG snapshots in this mode
-as in services-only mode.
+and system build). If none qualifies, the app next tries the system driver with
+`M2V_SMALL_FLOOR=1` and no `--adapt`: native Vulkan 1.3+ drivers that only lack
+`shaderOutputLayer` or 1024-thread compute workgroups (such as ARM Mali-G57/G68) qualify
+for full GPU composition (capped at 60 Hz), while Vulkan 1.1/1.2 drivers fail the version
+check and fall through to `M2V_SMALL_FLOOR=1` with `gpu-host --adapt`, which keeps
+`backboardd` on the CPU (`--gpu-not backboardd`). The CPU compositor needs the same
+standard-gamut PNG snapshots in adapted mode as in services-only mode.
 
 On Vulkan 1.1 and 1.2, the adapter implements the Vulkan 1.3 operations used by
 metal2vulkan through extensions or equivalent older commands. Device creation
@@ -160,7 +174,7 @@ compute workgroup. A version number alone cannot establish compatibility.
 ## The development boot
 
 ```sh
-scripts/gpu-sources.sh          # work/src/reims-vgpu, work/src/metal2vulkan
+scripts/gpu-sources.sh          # work/src: the pinned GPU sources
 scripts/build-gpu.sh            # build/gpu: dist (the library), bundle, host
 scripts/build.sh                # ikernel
 scripts/build-apk.sh            # the app (its package carries the display's relay)
@@ -648,9 +662,12 @@ watch event semaphores or the device cannot export a fence for that submission.
   boot of a new Data volume with the GPU, and a device whose GPU the library refuses,
   have not been run.
 - `cameracaptured` gets no GPU, Core Animation's precompiled pipelines and compressed
-  images are off, SwiftUI's RenderBox draws on the CPU (`scripts/boot-gpu.sh` says why:
-  an Adreno shader compiler crash, and shaders that read the attachment they draw into;
-  RenderBox has not yet been re-tested with the in-place read fixes above).
+  images are off. The Android app enables SwiftUI's RenderBox on the GPU (`RB_DISABLE_GPU=0`)
+  by default on full-floor system Vulkan drivers with full compositor acceleration (verified
+  clean on Galaxy S25 / Adreno 830 with the system driver; Turnip SAFE on Adreno 830 still
+  exhibits rendering corruption and excessive render-pass restarts, so bundled Mesa drivers
+  and small-floor/adapter modes keep `RB_DISABLE_GPU=1`). The development boot script
+  (`scripts/boot-gpu.sh`) keeps `RB_DISABLE_GPU=1` by default.
 - Core Animation's compute kernels are slow on Adreno (an imageblock is emulated with
   threadgroup memory and barriers). Its blurs, and its variable blurs' base-mip copy and
   downsample, are switched to render passes for that (on a Mali-G715 one variable-blur kernel
@@ -737,7 +754,8 @@ or the GNU LGPL version 3 or later, at the user's choice. The patches here are c
 them and carry their licenses. `gpu-host` includes reims-vgpu's wire and kext headers and
 links its library.
 
-Turnip is Mesa's, under the MIT license; libadrenotools and its linkernsbypass are Billy Laws',
-under the BSD 2-clause license. Neither is in this repository: `scripts/gpu-sources.sh` fetches
-them, and `scripts/build-apk.sh` adds their licenses to the package's notices
+Turnip is Mesa's, under the MIT license; PanVK is JimVulkan/mali-panvk's fork of Mesa under the
+MIT license, with AOSP gralloc headers under Apache-2.0; libadrenotools and its linkernsbypass
+are Billy Laws', under the BSD 2-clause license. None is in this repository: `scripts/gpu-sources.sh`
+fetches them, and `scripts/build-apk.sh` adds their licenses to the package's notices
 (`build/gpu/driver/LICENSES.txt`).

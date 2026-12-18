@@ -16,6 +16,7 @@ import java.io.OutputStream;
 import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -69,6 +70,7 @@ final class Gpu {
     enum DriverMode {
         AUTO(R.string.settings_gpu_driver_auto),
         TURNIP(R.string.settings_gpu_driver_turnip),
+        PANVK(R.string.settings_gpu_driver_panvk),
         SYSTEM(R.string.settings_gpu_driver_system);
 
         private static final String PREF = "gpu_driver_mode";
@@ -93,6 +95,20 @@ final class Gpu {
         if (android.os.Build.VERSION.SDK_INT < 31) return false;
         String soc = android.os.Build.SOC_MODEL;
         return "SM6475".equalsIgnoreCase(soc);
+    }
+
+    /**
+     * Whether RenderBox GPU rendering (RB_DISABLE_GPU=0) is enabled by default for a boot attempt:
+     * requires the full Vulkan runtime floor (not small-floor or the 1.3 adapter) on the device's
+     * system driver with full compositor acceleration ({@link Probe#YES}). Bundled Mesa fallbacks
+     * (Turnip, PanVK) and reduced-floor or apps-only modes keep RB_DISABLE_GPU=1 (Turnip SAFE on
+     * Adreno 830 produces rendering corruption and excessive render-pass restarts). Overridable via
+     * files/ikernel.args.
+     */
+    static boolean supportsRenderBoxGpu(Attempt a) {
+        return a != null && !a.small && !a.adapt
+                && a.driver == Driver.SYSTEM
+                && a.probe == Probe.YES;
     }
 
     enum TurnipMode {
@@ -233,7 +249,7 @@ final class Gpu {
                     }
                     if (a.probe == Probe.SERVICES)
                         return serviceOptions(home, true, device == Device.PHONE && enableCamera);
-                    List<String> o = options(c, home, a.small, enableCamera);
+                    List<String> o = options(c, home, a, enableCamera);
                     if (a.probe == Probe.APPS) Collections.addAll(o, "--gpu-not", "backboardd");
                     return o;
                 }
@@ -390,8 +406,15 @@ final class Gpu {
             Probe mode = driver == Driver.PANVK ? Probe.EXPERIMENTAL : Probe.YES;
             order.add(new Attempt(driver, false, false, appsOnly ? Probe.APPS : mode));
         }
-        // Try the system driver with the adapter before settling for a services-only
-        // phone boot. The small floor cannot promise the iOS compositor's blends.
+        // Native Vulkan 1.3+ drivers that pass the small floor (lacking only shaderOutputLayer
+        // or 1024-thread compute workgroups, e.g. Mali-G57/G68) run full GPU composition without
+        // the adapter (BGR10_XR blends without dualSrcBlend fall back to shader blends, and
+        // options() caps their refresh rate at 60 Hz). Vulkan 1.1/1.2 drivers fail this unadapted
+        // probe and fall through to --adapt below (Probe.APPS).
+        if ((device == Device.PHONE || device == Device.PAD) && drivers.contains(Driver.SYSTEM))
+            order.add(new Attempt(Driver.SYSTEM, true, false, appsOnly ? Probe.APPS : Probe.YES));
+        // Try the system driver with the 1.3 adapter for Vulkan 1.1/1.2 devices before
+        // settling for lower-tier fallbacks; keep their window server on the CPU.
         if (shim && device == Device.PHONE)
             order.add(new Attempt(Driver.SYSTEM, true, true, Probe.APPS));
         for (Driver driver : drivers) {
@@ -399,15 +422,11 @@ final class Gpu {
                 order.add(new Attempt(driver, true, false, Probe.APPS));
             else if (driver == Driver.PANVK)
                 order.add(new Attempt(driver, true, false, appsOnly ? Probe.APPS : Probe.EXPERIMENTAL));
-            else if (device == Device.PHONE)
+            else if (device == Device.PHONE && driver != Driver.SYSTEM)
                 order.add(new Attempt(driver, true, false, Probe.SERVICES));
         }
         if (shim && device != Device.PHONE)
             order.add(new Attempt(Driver.SYSTEM, true, true, device == Device.MAC ? Probe.YES : Probe.APPS));
-        // Keep the iPad's app-capable attempts first. Without Metal the default
-        // Mercury wallpaper stays black even when the CPU draws the Home Screen.
-        if (device == Device.PAD)
-            order.add(new Attempt(Driver.SYSTEM, true, false, Probe.SERVICES));
         return order;
     }
 
@@ -419,42 +438,82 @@ final class Gpu {
         return new File(libs, lib).exists();
     }
 
+    /** ARM Mali's kbase kernel interface, the node PanVK loads against; no SoC name needed. */
+    static boolean hasMaliKbase() {
+        return new File("/dev/mali0").exists() || new File("/dev/mali").exists();
+    }
+
+    /** The driver choices this package carries, in the order Settings offers them. */
+    static List<DriverMode> driverModes(Context c) {
+        List<DriverMode> modes = new ArrayList<>();
+        modes.add(DriverMode.AUTO);
+        if (hasDriver(c, Driver.TURNIP)) modes.add(DriverMode.TURNIP);
+        if (hasDriver(c, Driver.PANVK)) modes.add(DriverMode.PANVK);
+        modes.add(DriverMode.SYSTEM);
+        return modes;
+    }
+
+    static boolean carriesBundledDriver(Context c) {
+        return hasDriver(c, Driver.TURNIP) || hasDriver(c, Driver.PANVK);
+    }
+
     /**
-     * The drivers to try, in order: the device's own first, then bundled Mesa drivers
-     * (Turnip, PanVK); whichever last succeeded with this package and system (or Turnip
-     * when macOS lost the system GPU early) goes first.
+     * The drivers to try, in order. On a first boot or after the package or system changes,
+     * Auto tries the device's own driver first, so a usable system driver is not passed over
+     * for PanVK; PanVK is offered only where Mali's kbase exists or where the user chose it.
+     * Turnip is preferred on the SoC named in preferTurnipSoc, and whichever driver last took
+     * the device (with this package and system) goes first, PanVK included.
      */
     private static List<Driver> drivers(Context c, File home) {
         List<Driver> available = new ArrayList<>();
         available.add(Driver.SYSTEM);
         if (hasDriver(c, Driver.TURNIP)) available.add(Driver.TURNIP);
-        if (hasDriver(c, Driver.PANVK)) available.add(Driver.PANVK);
         DriverMode pref = DriverMode.current(c);
-        if (pref == DriverMode.TURNIP && available.contains(Driver.TURNIP)) {
-            available.remove(Driver.TURNIP);
-            available.add(0, Driver.TURNIP);
-            return available;
-        }
-        if (pref == DriverMode.SYSTEM) {
-            return available;
-        }
+        if (includePanvk(hasDriver(c, Driver.PANVK), hasMaliKbase(), pref))
+            available.add(Driver.PANVK);
         String currentStamp = stamp(c);
-        if (available.contains(Driver.TURNIP) && preferTurnip(home, currentStamp, Device.current(c))) {
-            available.remove(Driver.TURNIP);
-            available.add(0, Driver.TURNIP);
-        } else if (home != null) {
-            List<String> saved = Kernel.lines(new File(home, DRIVER));
-            if (saved.size() >= 2 && currentStamp.equals(saved.get(1))) {
-                for (Driver d : available) {
-                    if (d.id.equals(saved.get(0))) {
-                        available.remove(d);
-                        available.add(0, d);
-                        break;
-                    }
+        boolean preferTurnip = available.contains(Driver.TURNIP)
+                && preferTurnip(home, currentStamp, Device.current(c));
+        List<String> saved = home != null
+                ? Kernel.lines(new File(home, DRIVER))
+                : Collections.emptyList();
+        return orderDrivers(available, pref, preferTurnip, saved, currentStamp);
+    }
+
+    /**
+     * Whether PanVK is offered: in Auto only on a Mali kbase, where PanVK can load; an
+     * explicit PanVK choice still tries a packaged driver.
+     */
+    static boolean includePanvk(boolean packaged, boolean maliKbase, DriverMode mode) {
+        return packaged && (maliKbase || mode == DriverMode.PANVK);
+    }
+
+    /**
+     * Applies the user's driver choice, the Turnip SoC preference and the last driver that
+     * took the device, in that order. Returns a new list; the inputs are not modified.
+     */
+    static List<Driver> orderDrivers(List<Driver> available, DriverMode pref, boolean preferTurnip,
+                                     List<String> saved, String currentStamp) {
+        List<Driver> order = new ArrayList<>(available);
+        if (pref == DriverMode.SYSTEM) return order;
+        Driver chosen = pref == DriverMode.TURNIP ? Driver.TURNIP
+                : pref == DriverMode.PANVK ? Driver.PANVK : null;
+        if (chosen != null && order.remove(chosen)) {
+            order.add(0, chosen);
+            return order;
+        }
+        if (preferTurnip && order.remove(Driver.TURNIP)) {
+            order.add(0, Driver.TURNIP);
+        } else if (saved.size() >= 2 && currentStamp.equals(saved.get(1))) {
+            for (Driver d : order) {
+                if (d.id.equals(saved.get(0))) {
+                    order.remove(d);
+                    order.add(0, d);
+                    break;
                 }
             }
         }
-        return available;
+        return order;
     }
 
     static List<String> hostFlags(File home) {
@@ -618,13 +677,14 @@ final class Gpu {
     }
 
     /** What scripts/boot-gpu.sh gives ikernel, and why, is said there. */
-    private static List<String> options(Context c, File home, boolean small, boolean enableCamera) {
+    private static List<String> options(Context c, File home, Attempt a, boolean enableCamera) {
         List<String> o = serviceOptions(home, false, enableCamera);
         if (Device.current(c) != Device.MAC) {
             Collections.addAll(o, "--system-env", "CA_DISABLE_PRECOMPILED_PIPELINES=1",
                     "--system-env", "CA_DISABLE_COMPRESSED_CG_IMAGES=1");
         }
-        Collections.addAll(o, "--system-env", "RB_DISABLE_GPU=1",
+        String rbDisable = supportsRenderBoxGpu(a) ? "RB_DISABLE_GPU=0" : "RB_DISABLE_GPU=1";
+        Collections.addAll(o, "--system-env", rbDisable,
                 "--system-env", "CA_DISABLE_COMPUTE_BLUR=1",
                 "--system-env", "CA_DISABLE_BACKDROP_COMPUTE=1",
                 "--system-env", "CA_DISABLE_COMPUTE_COPY_BASE_MIP=1",
@@ -642,7 +702,7 @@ final class Gpu {
         // Settings' refresh rate lowers that rate, for this boot, the same way: the guest then
         // paces its frames at the limit and PanelView asks the panel for its reported rate.
         // Keep 60 Hz on small-floor GPUs (e.g. 2-core Mali-G57) so high-refresh panels do not saturate them.
-        float allowed = allowedRate(c, small);
+        float allowed = allowedRate(c, a.small);
         int limit = RefreshMode.current(c).hz;
         if (limit > 0 && allowed > limit) allowed = limit;
         if (allowed >= 10) Collections.addAll(o, "--refresh", String.valueOf(Math.round(allowed)));
@@ -746,30 +806,41 @@ final class Gpu {
         } catch (IOException e) {
             Log.w(TAG, "cannot verify GPU cache compatibility", e);
         }
-        if (key == null || prev.size() != 2 || !key.equals(prev.get(1))) {
-            marker.delete();
-            File cacheDir = new File(dir, ".cache");
-            File rt = new File(cacheDir, "reims-vgpu-rt"), mesa = new File(cacheDir, "mesa");
-            deleteTree(rt);
-            deleteTree(mesa);
-            if (key == null || rt.exists() || mesa.exists()) return;
-        }
-        try (FileOutputStream out = new FileOutputStream(marker)) {
-            out.write((fp + "\n" + key + "\n").getBytes(StandardCharsets.UTF_8));
+        try {
+            updateCaches(dir, marker, prev, fp, key);
         } catch (IOException e) {
-            Log.w(TAG, "cannot write gpu cache version marker", e);
+            Log.w(TAG, "GPU cache invalidation incomplete; will retry", e);
         }
     }
 
-    private static void deleteTree(File f) {
-        if (f == null || !f.exists()) return;
-        if (!Files.isSymbolicLink(f.toPath())) {
-            File[] children = f.listFiles();
-            if (children != null) {
-                for (File child : children) deleteTree(child);
-            }
+    static void updateCaches(File dir, File marker, List<String> prev, String fp, String key) throws IOException {
+        if (key == null || prev.size() != 2 || !key.equals(prev.get(1))) {
+            // A failed cleanup must never leave a reusable key for a later rollback.
+            Files.deleteIfExists(marker.toPath());
+            resetCaches(dir);
+            if (key == null) return;
         }
-        f.delete();
+        try (FileOutputStream out = new FileOutputStream(marker)) {
+            out.write((fp + "\n" + key + "\n").getBytes(StandardCharsets.UTF_8));
+        }
+    }
+
+    private static void resetCaches(File dir) throws IOException {
+        File cacheDir = new File(dir, ".cache");
+        if (!Files.notExists(cacheDir.toPath(), LinkOption.NOFOLLOW_LINKS)
+                && !Files.isDirectory(cacheDir.toPath(), LinkOption.NOFOLLOW_LINKS))
+            throw new IOException("invalid GPU cache directory " + cacheDir);
+        deleteTree(new File(cacheDir, "reims-vgpu-rt"));
+        deleteTree(new File(cacheDir, "mesa"));
+    }
+
+    private static void deleteTree(File f) throws IOException {
+        if (Files.isDirectory(f.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+            File[] children = f.listFiles();
+            if (children == null) throw new IOException("cannot enumerate " + f);
+            for (File child : children) deleteTree(child);
+        }
+        Files.deleteIfExists(f.toPath());
     }
 
     /** The bundle's files (those under `from` in the package) into `to`, where they differ; false where the package has none. */
