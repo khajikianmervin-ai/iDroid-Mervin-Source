@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="dev.idroid.panel">
+    package="com.mervin.khajikian.idroid">
     <!-- No versionCode or versionName here: scripts/build-apk.sh takes them from git. -->
 
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="37" />
@@ -36,7 +36,7 @@
     </queries>
 
     <application
-        android:name=".IdroidApp"
+        android:name="dev.idroid.panel.IdroidApp"
         android:label="iDroid"
         android:icon="@mipmap/ic_launcher"
         android:allowBackup="false"
@@ -44,7 +44,7 @@
         android:enableOnBackInvokedCallback="true"
         android:theme="@style/Panel">
         <activity
-            android:name=".MainActivity"
+            android:name="dev.idroid.panel.MainActivity"
             android:exported="true"
             android:screenOrientation="unspecified"
             android:launchMode="singleTop"
@@ -61,30 +61,30 @@
         <!-- The settings, in a task of their own: opening them from the launcher's shortcut
              (which clears the task it starts in) leaves iOS's task as it is. -->
         <activity
-            android:name=".SettingsActivity"
+            android:name="dev.idroid.panel.SettingsActivity"
             android:exported="false"
             android:label="@string/settings_title"
             android:theme="@style/Theme.Idroid"
-            android:taskAffinity="dev.idroid.panel.settings"
+            android:taskAffinity="com.mervin.khajikian.idroid.settings"
             android:screenOrientation="portrait" />
         <activity
-            android:name=".SetupActivity"
+            android:name="dev.idroid.panel.SetupActivity"
             android:exported="false"
             android:theme="@style/Theme.Idroid"
             android:screenOrientation="portrait" />
         <!-- The logs' archives, to the app they are shared with (LogShare). -->
         <provider
-            android:name=".LogProvider"
-            android:authorities="dev.idroid.panel.logs"
+            android:name="dev.idroid.panel.LogProvider"
+            android:authorities="com.mervin.khajikian.idroid.logs"
             android:exported="false"
             android:grantUriPermissions="true" />
         <provider
-            android:name=".PrivilegeBinderProvider"
-            android:authorities="dev.idroid.panel.privilege"
+            android:name="dev.idroid.panel.PrivilegeBinderProvider"
+            android:authorities="com.mervin.khajikian.idroid.privilege"
             android:exported="false" />
         <provider
             android:name="rikka.shizuku.ShizukuProvider"
-            android:authorities="dev.idroid.panel.shizuku"
+            android:authorities="com.mervin.khajikian.idroid.shizuku"
             android:enabled="true"
             android:exported="true"
             android:multiprocess="false"
@@ -98,21 +98,21 @@
             android:value="true" />
         <!-- iOS kept running while the app is elsewhere (BackgroundService). -->
         <service
-            android:name=".BackgroundService"
+            android:name="dev.idroid.panel.BackgroundService"
             android:exported="false"
             android:foregroundServiceType="specialUse">
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Keep the user-started guest OS running while its display is in the background, until shutdown." />
         </service>
         <service
-            android:name=".DownloadService"
+            android:name="dev.idroid.panel.DownloadService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
         <!-- IPA files shared to iDroid or opened with it: installed in iOS (Installer).
              File managers give IPA files whatever type they like; these are the ones seen,
              and the activity looks at the name (Installer at the contents). -->
         <activity
-            android:name=".InstallActivity"
+            android:name="dev.idroid.panel.InstallActivity"
             android:exported="true"
             android:label="@string/ipa_target"
             android:theme="@android:style/Theme.Translucent.NoTitleBar"
@@ -145,7 +145,7 @@
         </activity>
         <!-- Files shared to On My iPhone in iOS's Files app (SendActivity). -->
         <activity
-            android:name=".SendActivity"
+            android:name="dev.idroid.panel.SendActivity"
             android:exported="true"
             android:label="@string/send_target"
             android:theme="@android:style/Theme.Translucent.NoTitleBar"
@@ -162,8 +162,8 @@
         </activity>
         <!-- iOS's files in Android's Files app and file pickers (IosFiles). -->
         <provider
-            android:name=".IosFiles"
-            android:authorities="dev.idroid.panel.files"
+            android:name="dev.idroid.panel.IosFiles"
+            android:authorities="com.mervin.khajikian.idroid.files"
             android:exported="true"
             android:grantUriPermissions="true"
             android:permission="android.permission.MANAGE_DOCUMENTS">
