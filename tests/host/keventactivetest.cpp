@@ -34,6 +34,7 @@ void logf(const char*, ...) {}
 static ThreadHost g_test_thread{};
 static ThreadHost* g_cur_thread = nullptr;
 ThreadHost* current_thread() { return g_cur_thread; }
+bool thread_ending() { return false; }
 
 int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)(void*), void* arg) {
   return pthread_create(t, attr, main, arg);
