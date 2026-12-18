@@ -1962,37 +1962,80 @@ func ensureMacFramebufferPrefs(root string) error {
 	return nil
 }
 
+// macIdentityPanel reads the panel geometry from the root's identity file.
+func macIdentityPanel(root string) (w, h, ppi uint32) {
+	b, err := os.ReadFile(filepath.Join(root, "System/Library/Caches/idroid/identity"))
+	if err != nil {
+		return 0, 0, 0
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		kv := strings.SplitN(strings.TrimSpace(line), "=", 2)
+		if len(kv) != 2 {
+			continue
+		}
+		v, _ := strconv.ParseUint(strings.TrimSpace(kv[1]), 10, 32)
+		switch kv[0] {
+		case "panel_width":
+			w = uint32(v)
+		case "panel_height":
+			h = uint32(v)
+		case "panel_ppi":
+			ppi = uint32(v)
+		}
+	}
+	return w, h, ppi
+}
+
 // macDisplayPanel returns the built-in panel the app boots macOS with: the mac-panel file
-// beside the root (written by Kernel.java: "WxH@PPI"), else the root's identity file, else
-// MacBookAir10,1's own 2560x1600 panel (the identity fwprep writes for it).
-func macDisplayPanel(root string) (w, h uint32) {
+// beside the root (written by Kernel.java or BootStats.resolvePanelSpec: "WxH@PPI"), else
+// the root's identity file, else MacBookAir10,1's own 2560x1600@227 panel (the identity
+// fwprep writes for it).
+func macDisplayPanel(root string) (w, h, ppi uint32) {
+	const defaultPPI = 227
 	clean := filepath.Clean(root)
+	iw, ih, ip := macIdentityPanel(clean)
 	if b, err := os.ReadFile(filepath.Join(filepath.Dir(clean), "mac-panel")); err == nil {
-		var pw, ph, ppi uint32
-		if n, _ := fmt.Sscanf(strings.TrimSpace(string(b)), "%dx%d@%d", &pw, &ph, &ppi); n >= 2 && pw >= 320 && ph >= 320 {
-			return pw, ph
+		var pw, ph, p uint32
+		n, _ := fmt.Sscanf(strings.TrimSpace(string(b)), "%dx%d@%d", &pw, &ph, &p)
+		if n >= 2 && pw >= 320 && ph >= 320 {
+			if n >= 3 && p >= 120 && p <= 1000 {
+				return pw, ph, p
+			}
+			// A mac-panel without a valid PPI keeps the identity's PPI, like ikernel --panel.
+			if ip >= 120 && ip <= 1000 {
+				return pw, ph, ip
+			}
+			return pw, ph, defaultPPI
 		}
 	}
-	if b, err := os.ReadFile(filepath.Join(clean, "System/Library/Caches/idroid/identity")); err == nil {
-		var pw, ph uint32
-		for _, line := range strings.Split(string(b), "\n") {
-			kv := strings.SplitN(strings.TrimSpace(line), "=", 2)
-			if len(kv) != 2 {
-				continue
-			}
-			v, _ := strconv.ParseUint(strings.TrimSpace(kv[1]), 10, 32)
-			switch kv[0] {
-			case "panel_width":
-				pw = uint32(v)
-			case "panel_height":
-				ph = uint32(v)
-			}
+	if iw >= 320 && ih >= 320 {
+		if ip < 120 || ip > 1000 {
+			ip = defaultPPI
 		}
-		if pw >= 320 && ph >= 320 {
-			return pw, ph
-		}
+		return iw, ih, ip
 	}
-	return 2560, 1600
+	return 2560, 1600, defaultPPI
+}
+
+// macTargetDefaultPPMM returns target-default-ppmm for a panel with the given PPI.
+// CoreDisplay picks as the default the mode whose logical width is closest to
+// target-default-ppmm / 2 points per millimetre across the panel's physical width
+// (GetDisplayArea). Pointing that target at the intended startup mode keeps the startup
+// default intact now that the scale-resolutions entries add 1.0x modes alongside the
+// native mode and its half-size 2.0x mode: native 1.0x on lower-density panels
+// (< 190 ppi, e.g. 1920x1080@160, 1440x900@144) and half-size 2.0x on higher-density
+// panels (e.g. 2560x1440@220, 2560x1600@227, 2560x1920@440). A fixed 10.0 targets
+// 1524 pt on 1920x1080@160, where the new 1600x900 @ 1.0x entry is closer than native
+// 1920x1080 and the desktop starts upscaled and blurry.
+func macTargetDefaultPPMM(ppi uint32) float64 {
+	if ppi < 120 || ppi > 1000 {
+		ppi = 227
+	}
+	ppmm := float64(ppi) / 25.4
+	if ppi < 190 {
+		ppmm *= 2 // native 1.0x logical width equals the panel width in pixels
+	}
+	return math.Round(ppmm*100) / 100
 }
 
 // macScaleResolutions lists the backing (pixel) sizes for a panel's display override:
@@ -2088,13 +2131,13 @@ func macScaleResolutions(w, h uint32) [][2]uint32 {
 // CoreDisplay picks as the default the mode whose logical width is closest to
 // target-default-ppmm / 2 points per millimetre across the panel's physical width
 // (GetDisplayArea), and for this Apple panel it offers the half-size 2.0x mode
-// (960x540 on 1920x1080) even with no scale-resolutions at all. 8.58 (4.29 pt/mm, the old
-// 13" MacBook Pro's 1280x800) therefore made 960x540 @ 2.0x the default on 1920x1080@160
-// (304.8 mm: 1308pt target, 348pt off against 612pt for the native 1920). 10.0 (5.0 pt/mm,
-// near today's 13" MacBook Air default of 1440x900) puts the boundary between the native
-// 1.0x and the half-size 2.0x mode at about 190 ppi: 1920x1080@160, 1920x1200@160 and
-// 1440x900@144 keep native 1.0x, 2560x1440@220 and 2560x1600@220 get 1280-point 2.0x, and
-// ~400 ppi phone panels get 2.0x as well.
+// (960x540 on 1920x1080) even with no scale-resolutions at all. With additional
+// scale-resolutions entries each also adding a 1.0x mode, a fixed target of 10.0 now
+// makes 1600x900 @ 1.0x the closest mode on 1920x1080@160 (1524 pt), replacing native
+// 1920x1080. target-default-ppmm is therefore derived from the panel PPI
+// (macTargetDefaultPPMM) so the mode that was the startup default before these entries
+// stays closest: native 1.0x on lower-density panels (< 190 ppi) and half-size 2.0x on
+// higher-density panels.
 //
 // scale-resolutions entries are 12 bytes: big-endian width, height, and 0x00000001. With
 // WindowServer's Apple Silicon mode list each such entry is a source timing that becomes
@@ -2109,7 +2152,7 @@ func ensureMacDisplayOverride(root string) error {
 	oldMask := syscall.Umask(0)
 	defer syscall.Umask(oldMask)
 
-	pw, ph := macDisplayPanel(root)
+	pw, ph, ppi := macDisplayPanel(root)
 	resolutions := macScaleResolutions(pw, ph)
 	if len(resolutions) == 0 {
 		resolutions = [][2]uint32{{pw, ph}}
@@ -2128,7 +2171,7 @@ func ensureMacDisplayOverride(root string) error {
 		"DisplayProductID":            uint64(0xA045),
 		"DisplayProductName":          "Color LCD",
 		"IOGFlags":                    uint64(4),
-		"target-default-ppmm":         float64(10.0),
+		"target-default-ppmm":         macTargetDefaultPPMM(ppi),
 		"display-refresh-rate-policy": []byte{0, 0, 0, 0, 0, 0, 0, 1},
 		"scale-resolutions":           scales,
 	}

@@ -50,6 +50,12 @@ public class BootStatsTest {
         expect(next, 560001, null);
     }
 
+    private static void checkPanelSpec(String base, java.util.List<String> extra, String expected) {
+        String got = BootStats.resolvePanelSpec(base, extra);
+        if (!expected.equals(got))
+            throw new AssertionError("panel spec for " + extra + ": expected " + expected + " got " + got);
+    }
+
     public static void main(String[] args) {
         slowBoot();
         java.util.List<String> filtered = BootStats.withoutPhonePackageFlags(java.util.Arrays.asList(
@@ -121,6 +127,26 @@ public class BootStatsTest {
             throw new AssertionError("stale sample after resume");
         b.sample(11100, 60, 60);
         if (b.fps != 20 || b.displayHz != 60 || b.first != 2100) throw new AssertionError();
+
+        // Effective macOS panel spec: last valid --panel before the program wins, like kernel/main.cpp.
+        String base = "2560x1920@440";
+        checkPanelSpec(base, java.util.Collections.<String>emptyList(), base);
+        checkPanelSpec(base, java.util.Arrays.asList("--panel", "1920x1080@160"), "1920x1080@160");
+        checkPanelSpec(base, java.util.Arrays.asList(
+                "--panel", "1920x1080@160", "--panel", "2560x1600@227"), "2560x1600@227");
+        checkPanelSpec(base, java.util.Arrays.asList(
+                "--panel", "1920x1080@160", "--panel", "10x10@160"), "1920x1080@160");
+        checkPanelSpec(base, java.util.Arrays.asList("--panel", "1920x1080"), "1920x1080@440");
+        checkPanelSpec(base, java.util.Arrays.asList("--panel", "1920x1080@50"), "1920x1080@440");
+        checkPanelSpec(base, java.util.Arrays.asList("--panel", "1920x1080@abc"), "1920x1080@440");
+        checkPanelSpec(base, java.util.Arrays.asList("--panel", "5000x1080@160"), base);
+        checkPanelSpec(base, java.util.Arrays.asList("--panel"), base);
+        checkPanelSpec(base, java.util.Arrays.asList(
+                "--sileo", "--panel", "1920x1080@160"), "1920x1080@160");
+        checkPanelSpec(base, java.util.Arrays.asList(
+                "--only", "--panel", "1920x1080@160"), base);
+        checkPanelSpec(base, java.util.Arrays.asList(
+                "/bin/example", "--panel", "1920x1080@160"), base);
         System.out.println("BootStats OK");
     }
 }

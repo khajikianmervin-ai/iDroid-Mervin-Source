@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -3318,9 +3319,10 @@ func TestEnsureMacDisplayOverride(t *testing.T) {
 	if doc["IOGFlags"] != uint64(4) {
 		t.Errorf("IOGFlags = %#v, want 4", doc["IOGFlags"])
 	}
-	// 8.58 made 960x540 @ 2.0x the default on a 1920x1080@160 panel; 10.0 keeps it native.
-	if ppmm, ok := doc["target-default-ppmm"].(float64); !ok || ppmm != 10.0 {
-		t.Errorf("target-default-ppmm = %#v, want 10.0", doc["target-default-ppmm"])
+	// The fallback MacBookAir10,1 panel (2560x1600@227) keeps its half-size 2.0x
+	// default, so target-default-ppmm is derived from the panel PPI.
+	if ppmm, ok := doc["target-default-ppmm"].(float64); !ok || math.Abs(ppmm-8.94) > 0.001 {
+		t.Errorf("target-default-ppmm = %#v, want 8.94", doc["target-default-ppmm"])
 	}
 	// Without mac-panel or identity the override follows the default MacBookAir10,1 panel,
 	// 2560x1600, as 12-byte (width, height, 1) entries WindowServer turns into 1x and 2x modes.
@@ -3345,7 +3347,7 @@ func TestEnsureMacDisplayOverride(t *testing.T) {
 	// The list follows the booted panel geometry: mac-panel beside the root gets 4:3
 	// resolutions fitting 2560x1920, without other aspects' modes; the identity file is
 	// the fallback (16:9 1920x1080).
-	checkPanel := func(name, macPanel, identity string, want [][2]uint32, reject [][2]uint32) {
+	checkPanel := func(name, macPanel, identity string, wantPPMM float64, want [][2]uint32, reject [][2]uint32) {
 		t.Helper()
 		base := t.TempDir()
 		root := filepath.Join(base, "root")
@@ -3372,6 +3374,9 @@ func TestEnsureMacDisplayOverride(t *testing.T) {
 		var d map[string]any
 		if _, err := plist.Unmarshal(raw, &d); err != nil {
 			t.Fatalf("%s: decode override: %v", name, err)
+		}
+		if ppmm, ok := d["target-default-ppmm"].(float64); !ok || math.Abs(ppmm-wantPPMM) > 0.001 {
+			t.Errorf("%s: target-default-ppmm = %#v, want %v", name, d["target-default-ppmm"], wantPPMM)
 		}
 		arr, _ := d["scale-resolutions"].([]any)
 		if len(arr) != len(want) {
@@ -3401,11 +3406,11 @@ func TestEnsureMacDisplayOverride(t *testing.T) {
 			}
 		}
 	}
-	checkPanel("mac-panel 4:3", "2560x1920@440", "",
+	checkPanel("mac-panel 4:3", "2560x1920@440", "", 17.32,
 		[][2]uint32{{2560, 1920}, {2400, 1800}, {2304, 1728}, {2240, 1680}, {2048, 1536}, {1920, 1440}, {1600, 1200}, {1440, 1080}, {1280, 960}},
 		[][2]uint32{{1280, 800}, {1920, 1080}, {1280, 720}})
 	checkPanel("identity 16:9", "",
-		"machine=MacBookAir10,1\npanel_width=1920\npanel_height=1080\npanel_ppi=160\n",
+		"machine=MacBookAir10,1\npanel_width=1920\npanel_height=1080\npanel_ppi=160\n", 12.6,
 		[][2]uint32{{1920, 1080}, {1600, 900}, {1440, 810}, {1280, 720}},
 		[][2]uint32{{1280, 800}, {2560, 1920}})
 
@@ -3432,6 +3437,70 @@ func TestEnsureMacDisplayOverride(t *testing.T) {
 	}
 	if _, err := os.Stat(ovrPath); err != nil {
 		t.Errorf("jobCmd did not create override: %v", err)
+	}
+}
+
+func TestMacDisplayOverrideStartupDefault(t *testing.T) {
+	type mode struct{ lw, lh, pw, ph uint32 }
+	cases := []struct {
+		name                           string
+		w, h, ppi                      uint32
+		wantPPMM                       float64
+		wantLW, wantLH, wantPW, wantPH uint32
+	}{
+		{"Full HD 1920x1080@160", 1920, 1080, 160, 12.6, 1920, 1080, 1920, 1080},
+		{"WUXGA 1920x1200@160", 1920, 1200, 160, 12.6, 1920, 1200, 1920, 1200},
+		{"WXGA 1440x900@144", 1440, 900, 144, 11.34, 1440, 900, 1440, 900},
+		{"HD 1280x720@120", 1280, 720, 120, 9.45, 1280, 720, 1280, 720},
+		{"QHD 2560x1440@220", 2560, 1440, 220, 8.66, 1280, 720, 2560, 1440},
+		{"WQXGA 2560x1600@220", 2560, 1600, 220, 8.66, 1280, 800, 2560, 1600},
+		{"MacBookAir10,1 2560x1600@227", 2560, 1600, 227, 8.94, 1280, 800, 2560, 1600},
+		{"4:3 2560x1920@440", 2560, 1920, 440, 17.32, 1280, 960, 2560, 1920},
+	}
+	for _, c := range cases {
+		ppmm := macTargetDefaultPPMM(c.ppi)
+		if math.Abs(ppmm-c.wantPPMM) > 0.001 {
+			t.Errorf("%s: target-default-ppmm = %v, want %v", c.name, ppmm, c.wantPPMM)
+		}
+		// CoreDisplay chooses the mode whose logical width is closest to the target
+		// points across the panel's physical width. Build the modes each 12-byte
+		// scale-resolutions entry adds (1.0x and its half-size 2.0x mode).
+		target := ppmm / 2 * (float64(c.w) / float64(c.ppi) * 25.4)
+		var modes []mode
+		for _, r := range macScaleResolutions(c.w, c.h) {
+			modes = append(modes, mode{r[0], r[1], r[0], r[1]})
+			modes = append(modes, mode{r[0] / 2, r[1] / 2, r[0], r[1]})
+		}
+		if len(modes) == 0 {
+			t.Fatalf("%s: no generated modes", c.name)
+		}
+		best := math.Inf(1)
+		for _, m := range modes {
+			if d := math.Abs(float64(m.lw) - target); d < best {
+				best = d
+			}
+		}
+		var closest []mode
+		for _, m := range modes {
+			if math.Abs(math.Abs(float64(m.lw)-target)-best) < 1e-6 {
+				closest = append(closest, m)
+			}
+		}
+		found := false
+		for _, m := range closest {
+			if m.lw != c.wantLW || m.lh != c.wantLH {
+				t.Errorf("%s: target %v picks logical %dx%d, want %dx%d", c.name, target, m.lw, m.lh, c.wantLW, c.wantLH)
+			}
+			if m.lw == c.wantLW && m.lh == c.wantLH && m.pw == c.wantPW && m.ph == c.wantPH {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("%s: target %v does not pick intended mode %dx%d backing %dx%d", c.name, target, c.wantLW, c.wantLH, c.wantPW, c.wantPH)
+		}
+		if c.ppi < 190 && len(closest) != 1 {
+			t.Errorf("%s: native mode is not the unique closest default: %v", c.name, closest)
+		}
 	}
 }
 
