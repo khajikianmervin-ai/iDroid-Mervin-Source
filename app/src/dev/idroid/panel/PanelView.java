@@ -877,17 +877,22 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                     if (q == 2) {  // upside-down: the camera is at the bottom
                         float pillBottom = bottom - w * ISLAND_MARGIN_FRAC;
                         if (!notch && useHole) {
-                            // Centre the pill on the hole so both its edges are covered.
-                            pillBottom = hole[1] + ph / 2f;
-                            pillBottom = Math.min(bottom, Math.max(top + ph, pillBottom));
+                            // Centre the pill on the hole so both its edges are covered, but no
+                            // closer to the edge than the margin it floats at: a cutout that starts
+                            // at the panel's own edge would pull it flush with that edge
+                            // (tiann/iDroid#3280).
+                            pillBottom = Math.min(bottom - w * ISLAND_MARGIN_FRAC,
+                                    Math.max(top + ph, hole[1] + ph / 2f));
                         }
                         islandPill.set(pillLeft, notch ? bottom - ph : pillBottom - ph, pillLeft + pw, notch ? bottom : pillBottom);
                     } else {
                         float pillTop = top + w * ISLAND_MARGIN_FRAC;
                         if (!notch && useHole) {
-                            // Centre the pill on the hole so both its edges are covered.
-                            pillTop = hole[1] - ph / 2f;
-                            pillTop = Math.max(top, Math.min(top + h - ph, pillTop));
+                            // The same at the top: the island floats below the status bar, so a
+                            // cutout at the panel's top edge does not pull it flush with it
+                            // (tiann/iDroid#3280).
+                            pillTop = Math.min(top + h - ph,
+                                    Math.max(top + w * ISLAND_MARGIN_FRAC, hole[1] - ph / 2f));
                         }
                         islandPill.set(pillLeft, notch ? top : pillTop, pillLeft + pw, (notch ? top : pillTop) + ph);
                     }
