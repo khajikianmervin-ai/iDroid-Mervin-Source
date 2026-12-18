@@ -21,19 +21,21 @@ public class GpuDriverTest {
         checkAttempt(phone.get(0), Gpu.Driver.TURNIP, false, false, Gpu.Probe.YES);
         checkAttempt(phone.get(1), Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES);
         checkAttempt(phone.get(2), Gpu.Driver.PANVK, false, false, Gpu.Probe.EXPERIMENTAL);
-        checkAttempt(phone.get(3), Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS);
-        checkAttempt(phone.get(4), Gpu.Driver.TURNIP, true, false, Gpu.Probe.SERVICES);
-        checkAttempt(phone.get(5), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.SERVICES);
+        // Native Vulkan 1.3+ small-floor system drivers get full GPU before the 1.1/1.2 adapter.
+        checkAttempt(phone.get(3), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.YES);
+        checkAttempt(phone.get(4), Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS);
+        checkAttempt(phone.get(5), Gpu.Driver.TURNIP, true, false, Gpu.Probe.SERVICES);
         checkAttempt(phone.get(6), Gpu.Driver.PANVK, true, false, Gpu.Probe.EXPERIMENTAL);
-        // A package without the shim retains the wallpaper and camera path.
+        // A package without the shim still tries the native small floor on Vulkan 1.3+ drivers.
         List<Gpu.Attempt> bare = Gpu.attempts(Device.PHONE, system, false, false);
         if (bare.size() != 2) throw new AssertionError("unexpected attempt without shim");
-        checkAttempt(bare.get(1), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.SERVICES);
-        checkAttempt(Gpu.attempts(Device.PHONE, system, true, true).get(0),
-                Gpu.Driver.SYSTEM, false, false, Gpu.Probe.APPS);
+        checkAttempt(bare.get(1), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.YES);
+        List<Gpu.Attempt> appsOnlyPhone = Gpu.attempts(Device.PHONE, system, true, true);
+        checkAttempt(appsOnlyPhone.get(0), Gpu.Driver.SYSTEM, false, false, Gpu.Probe.APPS);
+        checkAttempt(appsOnlyPhone.get(1), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.APPS);
         // Drawing on the CPU is a developer's: no attempt that leaves iOS to it otherwise.
         List<Gpu.Attempt> gpuOnly = Gpu.attempts(Device.PHONE, bundled, true, false, false);
-        if (gpuOnly.size() != 5) throw new AssertionError("attempts without CPU drawing");
+        if (gpuOnly.size() != 6) throw new AssertionError("attempts without CPU drawing");
         for (Gpu.Attempt a : gpuOnly)
             if (a.probe.cpuRendering()) throw new AssertionError(a.name() + " draws on the CPU");
         if (Gpu.attempts(Device.PHONE, bundled, true, false, true).size() != phone.size())
@@ -44,12 +46,12 @@ public class GpuDriverTest {
         List<Gpu.Attempt> pad = Gpu.attempts(Device.PAD, system, false, false);
         if (pad.size() != 2) throw new AssertionError("iPad without adapter");
         checkAttempt(pad.get(0), Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES);
-        checkAttempt(pad.get(1), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.SERVICES);
-        // An app-capable driver still wins over wallpaper-only acceleration.
+        checkAttempt(pad.get(1), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.YES);
+        // Native small-floor Vulkan 1.3+ runs full GPU before the Vulkan 1.1/1.2 adapter fallback.
         List<Gpu.Attempt> adapted = Gpu.attempts(Device.PAD, system, true, false);
         if (adapted.size() != 3) throw new AssertionError("iPad with adapter");
-        checkAttempt(adapted.get(1), Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS);
-        checkAttempt(adapted.get(2), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.SERVICES);
+        checkAttempt(adapted.get(1), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.YES);
+        checkAttempt(adapted.get(2), Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS);
         checkAttempt(Gpu.attempts(Device.MAC, system, true, false).get(1),
                 Gpu.Driver.SYSTEM, true, true, Gpu.Probe.YES);
 
@@ -59,6 +61,10 @@ public class GpuDriverTest {
         Gpu.promoteRemembered(panvkSmall, Arrays.asList("panvk", "current", "small"), "current");
         checkAttempt(panvkSmall.get(0), Gpu.Driver.PANVK, true, false, Gpu.Probe.EXPERIMENTAL);
         checkAttempt(panvkSmall.get(1), Gpu.Driver.PANVK, false, false, Gpu.Probe.EXPERIMENTAL);
+
+        List<Gpu.Attempt> systemSmall = Gpu.attempts(Device.PHONE, system, true, false);
+        Gpu.promoteRemembered(systemSmall, Arrays.asList("system", "current", "small"), "current");
+        checkAttempt(systemSmall.get(0), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.YES);
 
         List<Gpu.Attempt> systemAdapt = Gpu.attempts(Device.PHONE, system, true, false);
         Gpu.promoteRemembered(systemAdapt, Arrays.asList("system", "current", "adapt"), "current");
@@ -148,6 +154,38 @@ public class GpuDriverTest {
         if (Gpu.includePanvk(false, true, Gpu.DriverMode.AUTO)) throw new AssertionError("unpackaged PanVK");
     }
 
+    private static void checkCacheReset(File home) throws Exception {
+        File cache = new File(home, ".cache"), marker = new File(home, ".cache-version");
+        Files.write(marker.toPath(), Arrays.asList("old"));
+        Files.createFile(cache.toPath());
+        try {
+            Gpu.updateCaches(home, marker, Files.readAllLines(marker.toPath()), "new", "key");
+            throw new AssertionError("invalid cache root accepted");
+        } catch (java.io.IOException expected) {
+            if (marker.exists()) throw new AssertionError("failed cleanup left a reusable marker");
+        }
+        Files.delete(cache.toPath());
+        File rt = new File(cache, "reims-vgpu-rt"), mesa = new File(cache, "mesa");
+        for (File f : Arrays.asList(rt, mesa)) {
+            Files.createDirectories(f.toPath());
+            Files.createFile(new File(f, "stale").toPath());
+        }
+        Gpu.updateCaches(home, marker, java.util.Collections.emptyList(), "new", "key");
+        if (rt.exists() || mesa.exists() || !Files.readAllLines(marker.toPath()).equals(Arrays.asList("new", "key")))
+            throw new AssertionError("cache retry");
+        Files.createDirectory(rt.toPath());
+        Files.createDirectory(mesa.toPath());
+        Gpu.updateCaches(home, marker, Files.readAllLines(marker.toPath()), "again", "key");
+        if (!rt.exists() || !mesa.exists() || !Files.readAllLines(marker.toPath()).equals(Arrays.asList("again", "key")))
+            throw new AssertionError("same GPU inputs lost the cache on reinstall");
+        Gpu.updateCaches(home, marker, Files.readAllLines(marker.toPath()), "changed", "other");
+        if (rt.exists() || mesa.exists()) throw new AssertionError("different GPU inputs kept stale cache");
+        Files.createDirectory(rt.toPath());
+        Gpu.updateCaches(home, marker, Files.readAllLines(marker.toPath()), "unknown", null);
+        if (marker.exists() || rt.exists()) throw new AssertionError("unknown GPU inputs accepted");
+        Files.delete(cache.toPath());
+    }
+
     public static void main(String[] args) throws Exception {
         checkAttempts();
         checkDriverOrder();
@@ -160,6 +198,7 @@ public class GpuDriverTest {
         File driver = new File(home, "gpu-driver"), log = new File(home, "gpu-host.log");
         File isp = new File(home, "root/System/Library/MediaCapture/ISP.mediacapture");
         try {
+            checkCacheReset(home);
             List<String> expected = new java.util.ArrayList<>(Arrays.asList(
                     "--gpu", "@dev.idroid.panel.gpu", "--gpu-only", "MercuryPosterExtension",
                     "--gpu-only", "CollectionsPoster"));

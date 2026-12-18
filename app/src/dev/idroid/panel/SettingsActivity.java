@@ -87,7 +87,7 @@ public final class SettingsActivity extends Activity {
     private android.content.SharedPreferences panelPrefs;
     private final android.content.SharedPreferences.OnSharedPreferenceChangeListener panelPrefListener =
             (prefs, key) -> {
-                if (PanelView.MAC_TRACKPAD.equals(key)) refreshMacTouchIfVisible();
+                if (MacTouchMode.changed(key)) refreshMacTouchIfVisible();
                 // The iPad's Panel zoom can change from the panel's own zoom button: keep the
                 // switch and its explanation in step while Settings is open.
                 if (PanelView.PAD_ZOOM.equals(key) && page == Page.CONTROLS) render();  // the switch follows the panel's zoom button
@@ -113,8 +113,7 @@ public final class SettingsActivity extends Activity {
     private void refreshMacTouchIfVisible() {
         if (isFinishing() || isDestroyed() || Device.current(this) != Device.MAC) return;
         if (page == Page.CONTROLS && macTouchDetail != null) {
-            boolean trackpad = getSharedPreferences("panel", MODE_PRIVATE).getBoolean(PanelView.MAC_TRACKPAD, false);
-            macTouchDetail.setText(trackpad ? R.string.settings_mac_trackpad : R.string.settings_mac_touchscreen);
+            macTouchDetail.setText(MacTouchMode.get(getSharedPreferences("panel", MODE_PRIVATE)).label);
         }
     }
 
@@ -943,6 +942,11 @@ public final class SettingsActivity extends Activity {
                     "guest brightness dim 客户 访客 调光", Page.DISPLAY,
                     R.drawable.ic_ui_home_display, indigo);
         }
+        if (current == Device.MAC) {
+            indexSetting(R.string.settings_mac_resolution,
+                    "display resolution scale dpi 1920 1600 1440 1280 gpu 分辨率 缩放 显示",
+                    Page.DISPLAY, R.drawable.ic_ui_home_display, indigo);
+        }
         indexSetting(R.string.settings_refresh,
                 "refresh hz 120hz 90hz 60hz 30hz pro motion 刷新率 高刷 卡顿 自动 限帧 "
                         + searchTranslations(R.string.settings_refresh_auto,
@@ -1036,7 +1040,7 @@ public final class SettingsActivity extends Activity {
             }
             if (current == Device.MAC) {
                 indexSetting(R.string.settings_mac_touch,
-                        "trackpad touch input mac 触控板 触屏 鼠标", Page.CONTROLS,
+                        "trackpad touch mouse input mac 触控板 触屏 鼠标", Page.CONTROLS,
                         R.drawable.ic_ui_home_controls, purple);
                 indexSetting(R.string.settings_mac_keyboard_button,
                         "keyboard ime input modifier 键盘 输入法 按键", Page.CONTROLS,
@@ -1430,6 +1434,25 @@ public final class SettingsActivity extends Activity {
         }
         Gpu.RefreshMode refresh = Gpu.RefreshMode.current(this);
         LinearLayout rate = group(null);
+        if (current == Device.MAC) {
+            boolean desktopOverride = MacDesktopPrefs.load(this).enabled;
+            Device.MacResolutionCap cap = Device.MacResolutionCap.current(this);
+            int[] dm = Device.macLocalDisplayMetrics(this);
+            int[] geom = MacDesktop.resolveLocalGeometry(cap.maxWidth, dm[0], dm[1], dm[2]);
+            String dims = geom[0] + "\u00d7" + geom[1];
+            String detail = desktopOverride
+                    ? getString(R.string.settings_mac_resolution_desktop_override)
+                    : cap == Device.MacResolutionCap.AUTO
+                            ? getString(R.string.settings_mac_resolution_auto_detail, dims) : dims;
+            TextView detailView = ui.row(rate, getString(R.string.settings_mac_resolution), detail,
+                    R.string.settings_mac_resolution_help,
+                    desktopOverride ? null : v -> chooseMacResolution(cap, dm));
+            if (desktopOverride && detailView != null) {
+                LinearLayout rowView = (LinearLayout) detailView.getParent().getParent();
+                rowView.setAlpha(0.55f);
+                if (rowView.getChildCount() > 1) rowView.getChildAt(1).setVisibility(View.GONE);
+            }
+        }
         ui.row(rate, getString(R.string.settings_refresh), getString(refresh.detail),
                 R.string.settings_refresh_help, v -> chooseRefreshMode(refresh));
         ui.footer(rate, Device.current(this).words(getString(R.string.display_next_boot)));
@@ -1528,19 +1551,9 @@ public final class SettingsActivity extends Activity {
         }
         if (current == Device.MAC) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
-            String label = getString(R.string.settings_mac_touch);
-            String[] modes = {getString(R.string.settings_mac_touchscreen), getString(R.string.settings_mac_trackpad)};
             LinearLayout input = group(null);
-            macTouchDetail = row(input, label,
-                    modes[prefs.getBoolean(PanelView.MAC_TRACKPAD, false) ? 1 : 0], v -> {
-                        int currentSelected = prefs.getBoolean(PanelView.MAC_TRACKPAD, false) ? 1 : 0;
-                        ui.choose(label, modes, currentSelected, which -> {
-                            boolean wantTrackpad = which == 1;
-                            if (wantTrackpad == prefs.getBoolean(PanelView.MAC_TRACKPAD, false)) return;
-                            prefs.edit().putBoolean(PanelView.MAC_TRACKPAD, wantTrackpad).apply();
-                            render();
-                        });
-                    });
+            macTouchDetail = row(input, getString(R.string.settings_mac_touch),
+                    getString(MacTouchMode.get(prefs).label), v -> MacTouchMode.choose(ui, prefs));
             boolean kbButton = prefs.getBoolean(MacControls.PREF_KEYBOARD_BUTTON, true);
             ui.switchRow(input, getString(R.string.settings_mac_keyboard_button),
                     getString(R.string.settings_mac_keyboard_button_detail), kbButton,
@@ -1549,7 +1562,8 @@ public final class SettingsActivity extends Activity {
             ui.switchRow(input, getString(R.string.settings_mac_top_handle),
                     getString(R.string.settings_mac_top_handle_detail), topHandle,
                     (button, checked) -> prefs.edit().putBoolean(MacControls.PREF_TOP_HANDLE, checked).apply());
-            ui.footer(input, getString(R.string.settings_mac_touch_external));
+            ui.footer(input, getString(R.string.settings_mac_mouse_detail) + "\n" +
+                    getString(R.string.settings_mac_touch_external));
         }
     }
 
@@ -1819,6 +1833,25 @@ public final class SettingsActivity extends Activity {
                     item.setTextColor((Integer) animator.getAnimatedValue()));
             color.start();
         }
+    }
+
+    private void chooseMacResolution(Device.MacResolutionCap current, int[] dm) {
+        Device.MacResolutionCap[] all = Device.MacResolutionCap.values();
+        int[] allCaps = new int[all.length];
+        for (int i = 0; i < all.length; i++) allCaps[i] = all[i].maxWidth;
+        int[] choiceCaps = MacDesktop.localResolutionChoiceCaps(allCaps, dm[0], dm[1], dm[2]);
+        String[] labels = new String[choiceCaps.length];
+        for (int i = 0; i < choiceCaps.length; i++) {
+            int[] g = MacDesktop.resolveLocalGeometry(choiceCaps[i], dm[0], dm[1], dm[2]);
+            String dims = g[0] + "\u00d7" + g[1];
+            labels[i] = choiceCaps[i] == 0
+                    ? getString(R.string.settings_mac_resolution_auto_detail, dims) : dims;
+        }
+        int checked = MacDesktop.selectedLocalResolutionIndex(choiceCaps, current.maxWidth, dm[0], dm[1], dm[2]);
+        ui.choose(getString(R.string.settings_mac_resolution), labels, checked, which -> {
+            Device.MacResolutionCap.fromMaxWidth(choiceCaps[which]).save(this);
+            render();
+        });
     }
 
     private void chooseRefreshMode(Gpu.RefreshMode current) {
