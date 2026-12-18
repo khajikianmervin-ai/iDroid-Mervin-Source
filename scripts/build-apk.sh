@@ -11,8 +11,9 @@ SDK="${ANDROID_HOME:-$HOME/dev/env/android-sdk}"
 BT="$SDK/build-tools/$(ls "$SDK/build-tools" | sort -V | tail -1)"
 JAR="$SDK/platforms/android-37.0/android.jar"
 [ -f "$JAR" ] || JAR="$SDK/platforms/android-37/android.jar"
+[ -f "$JAR" ] || JAR="$(find "$SDK/platforms" -mindepth 2 -maxdepth 2 -name android.jar -print 2>/dev/null | sort -V | tail -1)"
 [ -f "$JAR" ] || { echo "Install Android SDK Platform 37" >&2; exit 1; }
-O=build/apk
+O="${BUILD_APK_DIR:-build/apk}"
 # The version, from git: the name is the last tag's ("v0.3" makes 0.3), with what came after
 # it as git describe says it ("0.3-2-gabc1234", "-dirty" with uncommitted changes); the code
 # is the number of commits, which only grows. Without git (a source archive) VERSION_NAME and
@@ -41,7 +42,8 @@ APKSIGNER="$(tool "$BT/apksigner")"
 command -v zip >/dev/null || { echo "build-apk.sh: no zip: it packs the APK (install zip, or zip.exe on Windows)"; exit 1; }
 rm -rf "$O" && mkdir -p "$O/classes" "$O/hidden-classes" "$O/dex" "$O/gen"
 "$BT/aapt2" compile --dir app/res -o "$O/res.zip"
-"$BT/aapt2" link --debug-mode -o "$O/base.apk" -I "$JAR" --manifest app/AndroidManifest.xml --java "$O/gen" \
+# Android R+ requires resources.arsc to be stored uncompressed; zipalign below aligns it to 4 bytes.
+"$BT/aapt2" link --debug-mode -0 arsc -o "$O/base.apk" -I "$JAR" --manifest app/AndroidManifest.xml --java "$O/gen" \
   --version-code "$VERSION_CODE" --version-name "$VERSION_NAME" "$O/res.zip"
 if [ -d app/hidden-api ]; then
   javac --release 8 -Xlint:-options -cp "$JAR" -d "$O/hidden-classes" $(find app/hidden-api -name '*.java')
@@ -209,7 +211,7 @@ mkdir -p "$O/assets" && cp LICENSE "$O/assets/LICENSE"
 (cd "$O" && zip -q base.apk assets/LICENSE)
 "$BT/zipalign" -f 4 "$O/base.apk" "$O/aligned.apk"
 # One signing key for every build, so a new build installs over the last one.
-KS=build/debug.keystore
+KS="${IDROID_KEYSTORE:-build/debug.keystore}"
 [ -f "$KS" ] || keytool -genkeypair -keystore "$KS" -storepass android -keypass android -alias debug -keyalg RSA \
   -keysize 2048 -validity 10000 -dname "CN=iDroid debug" >/dev/null 2>&1
 "$APKSIGNER" sign --ks "$KS" --ks-pass pass:android --key-pass pass:android --out "$O/idroid.apk" "$O/aligned.apk"

@@ -576,6 +576,17 @@ final class Kernel {
     }
 
     /**
+     * A live launchd process proves the newly booted guest is still starting even before its
+     * panel socket accepts connections. If this app did not start the guest, use the socket to
+     * detect a guest reattached from an earlier app process.
+     */
+    static boolean macGuestRunning(Context c) {
+        if (Device.current(c) != Device.MAC) return false;
+        Process p = process;
+        return (p != null && p.isAlive()) || panelAnswers(c);
+    }
+
+    /**
      * Probes whether macOS is running (in this process or reattached from an earlier app process)
      * and returns its panel spec, "" if running with unknown geometry, or null if not running.
      * Performs socket I/O when process is null; call off the main thread.

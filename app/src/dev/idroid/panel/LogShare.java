@@ -47,6 +47,8 @@ final class LogShare {
             for (String name : LOGS) tail(out, name, new File(home, name), LOG_TAIL);
             for (String name : SETTINGS) tail(out, name, new File(home, name), LOG_TAIL);
             tail(out, PREVIOUS, new File(home, PREVIOUS), PREVIOUS_BYTES);
+            tail(out, MacLandscapeDiagnostics.FILE_NAME,
+                    new File(c.getApplicationContext().getFilesDir(), MacLandscapeDiagnostics.FILE_NAME), 512 * 1024);
             logcat(out);
             for (String d : CRASH_DIRS) crashReports(out, new File(home, d));
         });
