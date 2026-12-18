@@ -3448,13 +3448,18 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // inert control sockets, fileports) at high numbers (>= 900, 2000+), and lowering
       // the hard limit in an unprivileged process would permanently break them.
       static std::atomic<uint64_t> g_nofile_cur{~0ull}, g_nofile_max{~0ull};
+      // No limit is RLIM_INFINITY on both sides, which Darwin spells INT64_MAX and Linux
+      // ~0: as Linux's, a guest reads a limit of -1 (V8 CHECKs RLIMIT_DATA's is not).
+      constexpr uint64_t kDarwinInfinity = 0x7fffffffffffffffull;
       if (n == B_setrlimit) {
         memcpy(&rl, gp<uint8_t>(a[1]), 16);
-        if (r == RLIMIT_NOFILE) {
+        if (r == RLIMIT_NOFILE) {  // kept as the guest gave them
           g_nofile_cur.store(rl.rlim_cur, std::memory_order_relaxed);
           g_nofile_max.store(rl.rlim_max, std::memory_order_relaxed);
           return Sys::ok();
         }
+        if (rl.rlim_cur >= kDarwinInfinity) rl.rlim_cur = RLIM_INFINITY;
+        if (rl.rlim_max >= kDarwinInfinity) rl.rlim_max = RLIM_INFINITY;
         setrlimit(r, &rl);  // best effort
         return Sys::ok();
       }
@@ -3468,6 +3473,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         }
       }
       if (getrlimit(r, &rl) != 0) return Sys::fail(d::err(errno));
+      if (rl.rlim_cur >= kDarwinInfinity) rl.rlim_cur = kDarwinInfinity;
+      if (rl.rlim_max >= kDarwinInfinity) rl.rlim_max = kDarwinInfinity;
       memcpy(gp<uint8_t>(a[1]), &rl, 16);
       return Sys::ok();
     }
