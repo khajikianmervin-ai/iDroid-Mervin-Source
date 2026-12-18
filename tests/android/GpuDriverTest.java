@@ -21,12 +21,12 @@ public class GpuDriverTest {
         checkAttempt(phone.get(0), Gpu.Driver.TURNIP, false, false, Gpu.Probe.YES);
         checkAttempt(phone.get(1), Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES);
         checkAttempt(phone.get(2), Gpu.Driver.PANVK, false, false, Gpu.Probe.EXPERIMENTAL);
-        // Native Vulkan 1.3+ small-floor system drivers get full GPU before the 1.1/1.2 adapter.
-        checkAttempt(phone.get(3), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.YES);
+        checkAttempt(phone.get(3), Gpu.Driver.TURNIP, false, true, Gpu.Probe.YES);
         checkAttempt(phone.get(4), Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS);
         checkAttempt(phone.get(5), Gpu.Driver.TURNIP, true, false, Gpu.Probe.SERVICES);
-        checkAttempt(phone.get(6), Gpu.Driver.PANVK, true, false, Gpu.Probe.EXPERIMENTAL);
-        // A package without the shim still tries the native small floor on Vulkan 1.3+ drivers.
+        checkAttempt(phone.get(6), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.SERVICES);
+        checkAttempt(phone.get(7), Gpu.Driver.PANVK, true, false, Gpu.Probe.EXPERIMENTAL);
+        // A package without the shim retains the wallpaper and camera path.
         List<Gpu.Attempt> bare = Gpu.attempts(Device.PHONE, system, false, false);
         if (bare.size() != 2) throw new AssertionError("unexpected attempt without shim");
         checkAttempt(bare.get(1), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.YES);
@@ -62,9 +62,9 @@ public class GpuDriverTest {
         checkAttempt(panvkSmall.get(0), Gpu.Driver.PANVK, true, false, Gpu.Probe.EXPERIMENTAL);
         checkAttempt(panvkSmall.get(1), Gpu.Driver.PANVK, false, false, Gpu.Probe.EXPERIMENTAL);
 
-        List<Gpu.Attempt> systemSmall = Gpu.attempts(Device.PHONE, system, true, false);
-        Gpu.promoteRemembered(systemSmall, Arrays.asList("system", "current", "small"), "current");
-        checkAttempt(systemSmall.get(0), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.YES);
+        List<Gpu.Attempt> turnipAdapt = Gpu.attempts(Device.PHONE, bundled, true, false);
+        Gpu.promoteRemembered(turnipAdapt, Arrays.asList("turnip", "current", "adapt"), "current");
+        checkAttempt(turnipAdapt.get(0), Gpu.Driver.TURNIP, false, true, Gpu.Probe.YES);
 
         List<Gpu.Attempt> systemAdapt = Gpu.attempts(Device.PHONE, system, true, false);
         Gpu.promoteRemembered(systemAdapt, Arrays.asList("system", "current", "adapt"), "current");

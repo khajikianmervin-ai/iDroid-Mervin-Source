@@ -284,8 +284,11 @@ bool connect_host(int fd) {
 
 int dial() {
   int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
-  if (fd >= 0 && !connect_host(fd)) {
+  if (fd < 0) return -1;
+  if (!connect_host(fd)) {
+    const int error = errno;
     ::close(fd);
+    errno = error;
     return -1;
   }
   return fd;
@@ -303,7 +306,15 @@ bool exchange(int fd, const gpulink::Request& rq, const void* struct_in, gpulink
   ssize_t n;
   do n = sendmsg(fd, &msg, MSG_NOSIGNAL);
   while (n < 0 && errno == EINTR);
-  if (n != static_cast<ssize_t>(sizeof rq + rq.struct_in_size)) return false;
+  if (n < 0) {
+    logf("ikernel: GPU host send failed (op %#x, errno %d)", rq.op, errno);
+    return false;
+  }
+  if (n != static_cast<ssize_t>(sizeof rq + rq.struct_in_size)) {
+    logf("ikernel: GPU host short send (op %#x, sent %zd of %zu bytes)", rq.op, n,
+         sizeof rq + rq.struct_in_size);
+    return false;
+  }
   const bool small_reply = rq.op != gpulink::kHello && rq.struct_out_max <= 256;
   alignas(gpulink::Reply) uint8_t small_buf[sizeof rp + 256];
   uint8_t* recv_buf = small_buf;
@@ -324,7 +335,14 @@ bool exchange(int fd, const gpulink::Request& rq, const void* struct_in, gpulink
   reply.msg_controllen = sizeof control;
   do n = recvmsg(fd, &reply, MSG_CMSG_CLOEXEC);
   while (n < 0 && errno == EINTR);
-  if (n < 0) return false;  // No control message was received.
+  if (n < 0) {
+    logf("ikernel: GPU host reply failed (op %#x, errno %d)", rq.op, errno);
+    return false;
+  }
+  if (n == 0) {
+    logf("ikernel: GPU host closed the connection before replying (op %#x)", rq.op);
+    return false;
+  }
   int got = -1;
   for (cmsghdr* cm = CMSG_FIRSTHDR(&reply); cm; cm = CMSG_NXTHDR(&reply, cm))
     if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) memcpy(&got, CMSG_DATA(cm), sizeof got);
@@ -336,6 +354,9 @@ bool exchange(int fd, const gpulink::Request& rq, const void* struct_in, gpulink
   if (ok) {
     if (rp.struct_out_size) bytes.assign(recv_buf + sizeof rp, recv_buf + n);
     else bytes.clear();
+  } else {
+    logf("ikernel: invalid GPU host reply (op %#x, bytes %zd, flags %#x)", rq.op, n,
+         reply.msg_flags);
   }
   if (ok && passed) *passed = got;
   else if (got >= 0) ::close(got);
@@ -394,10 +415,21 @@ int take_connection(uint32_t* generation, bool require_open = false) {
   std::vector<uint8_t> bytes;
   int region = -1;
   const bool answered = exchange(fd, rq, nullptr, rp, bytes, &region);
+
   std::lock_guard<std::mutex> hold(g_lock);
   auto it = std::find(g_connecting.begin(), g_connecting.end(), fd);
   if (it != g_connecting.end()) g_connecting.erase(it);
-  if (!answered || rp.result != 0 || (!client && region < 0)) {
+
+  if (!answered) {
+    logf("ikernel: GPU host handshake failed (op %#x)", rq.op);
+    if (region >= 0) ::close(region);
+    ::close(fd);
+    return -1;
+  }
+
+  if (rp.result != 0 || (!client && region < 0)) {
+    logf("ikernel: GPU host rejected handshake (op %#x, result %d, region fd %d)",
+         rq.op, rp.result, region);
     if (region >= 0) ::close(region);
     ::close(fd);
     return -1;

@@ -196,6 +196,10 @@ final class Gpu {
             invalidateStaleCache(c, dir, host, bundleDst);
             // Inspect the previous boot's log before clearing it (preferTurnip).
             List<Attempt> order = attempts(c, home, device);
+            // Keep the last host log before this boot replaces it. A host can start
+            // successfully and then exit while iOS is running; the next launch must not
+            // erase the evidence needed to diagnose that failure.
+            LogShare.beforeGpuStart(home);
             log.delete();
             boolean prepDone = false;
             if (beforeOptions != null && needsIdentityPanel(device, display)) {
@@ -232,6 +236,7 @@ final class Gpu {
                 // It listens once it has its device: a moment where there is one.
                 if (listens(p, log, from, SOCKET)) {
                     Log.i(TAG, "the GPU's host is up (" + a.name() + ", " + a.probe + ")");
+                    watchHost(p, new File(home, "gpu-host-lifecycle.log"), a);
                     remember(c, home, a, !timedOut);
                     if (beforeOptions != null && !prepDone) {
                         beforeOptions.run();
@@ -406,15 +411,12 @@ final class Gpu {
             Probe mode = driver == Driver.PANVK ? Probe.EXPERIMENTAL : Probe.YES;
             order.add(new Attempt(driver, false, false, appsOnly ? Probe.APPS : mode));
         }
-        // Native Vulkan 1.3+ drivers that pass the small floor (lacking only shaderOutputLayer
-        // or 1024-thread compute workgroups, e.g. Mali-G57/G68) run full GPU composition without
-        // the adapter (BGR10_XR blends without dualSrcBlend fall back to shader blends, and
-        // options() caps their refresh rate at 60 Hz). Vulkan 1.1/1.2 drivers fail this unadapted
-        // probe and fall through to --adapt below (Probe.APPS).
-        if ((device == Device.PHONE || device == Device.PAD) && drivers.contains(Driver.SYSTEM))
-            order.add(new Attempt(Driver.SYSTEM, true, false, appsOnly ? Probe.APPS : Probe.YES));
-        // Try the system driver with the 1.3 adapter for Vulkan 1.1/1.2 devices before
-        // settling for lower-tier fallbacks; keep their window server on the CPU.
+        // Turnip can expose Vulkan 1.1 on older Adreno devices. Try its Vulkan 1.3
+        // adapter at the full floor before falling back to the system driver's small floor.
+        if (shim && device == Device.PHONE && drivers.contains(Driver.TURNIP))
+            order.add(new Attempt(Driver.TURNIP, false, true, appsOnly ? Probe.APPS : Probe.YES));
+        // The system driver may also need the adapter, but its small floor cannot promise
+        // the iOS compositor's blends, so it is apps-only.
         if (shim && device == Device.PHONE)
             order.add(new Attempt(Driver.SYSTEM, true, true, Probe.APPS));
         for (Driver driver : drivers) {
@@ -616,6 +618,33 @@ final class Gpu {
         b.environment().put("TMPDIR", new File(dir, "tmp").getPath());
         b.environment().put(ShaderPrecompile.ENV, ShaderPrecompile.dir(dir).getPath());
         return b.start();
+    }
+
+    /**
+     * Keep the host's eventual exit status in the same log as its startup diagnostics. Readiness
+     * only proves that the host acquired the device and opened its socket; it does not prove that
+     * the process survives while the guest is using it.
+     */
+    private static void watchHost(Process p, File log, Attempt attempt) {
+        long pid = p.pid();
+        Thread watcher = new Thread(() -> {
+            try {
+                int status = p.waitFor();
+                String line = "gpu-host: process exited (pid=" + pid + ", status=" + status
+                        + ", driver=" + attempt.name() + ", probe=" + attempt.probe + ")\n";
+                try (FileOutputStream out = new FileOutputStream(log, true)) {
+                    out.write(line.getBytes(StandardCharsets.UTF_8));
+                } catch (IOException e) {
+                    Log.w(TAG, "cannot record GPU host exit status", e);
+                }
+                Log.w(TAG, "GPU host exited (pid=" + pid + ", status=" + status
+                        + ", driver=" + attempt.name() + ", probe=" + attempt.probe + ")");
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }, "gpu-host-watch");
+        watcher.setDaemon(true);
+        watcher.start();
     }
 
     /**
