@@ -379,6 +379,9 @@ static void descriptor_validation(uint32_t port) {
   uint8_t m[256];
   auto fresh = [&](uint32_t ndesc) { memset(m, 0, sizeof m); memcpy(m + 24, &ndesc, 4); };
 
+  fresh(1);
+  check(send_raw(m, 48u * 1024 * 1024 - 64, port, true) == kLarge,
+        "an oversized message is refused before descriptor allocation");
   fresh(0);
   check(send_raw(m, 24, port, true) == kSmall, "complex message shorter than its count word: too small");
   fresh(2);
