@@ -1210,11 +1210,32 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
           n = r.simple(KERN_INVALID_ARGUMENT);
           return 0;
         }
+        // More than the entry gives, now or at most, is refused (tests/abi/memory_entry_prot).
+        // Chromium maps a read-only entry writable and CHECKs that this fails. The
+        // protections are worked out in XNU's order (vm_sanitize_cur_and_max_prots, then
+        // vm_map_enter_mem_object): a current one beyond the maximum is cut to it (the
+        // sanitizer's compatibility rewrite); an executable one is readable too (arm64);
+        // each marked VM_PROT_IS_MASK is cut to what the entry gives; then both are checked.
+        // What is left is mapped as it is, no access included (kExactProt): a mask can
+        // leave nothing, and nothing must not become the mapping helpers' default.
+        const int given = memobj::entry_prot(idx);
+        const int32_t max = arg<int32_t>(rq, 44);
+        int want_max = max & 7;
+        int want_cur = cur & 7 & want_max;
+        if (want_cur & 4 /*VM_PROT_EXECUTE*/) want_cur |= 1 /*VM_PROT_READ*/;
+        if (max & 0x40 /*VM_PROT_IS_MASK*/) want_max &= given;
+        if (cur & 0x40 /*VM_PROT_IS_MASK*/) want_cur &= given;
+        if ((want_cur | want_max) & ~given) {
+          n = r.simple(17 /*KERN_INVALID_RIGHT*/);
+          return 0;
+        }
+        want_cur |= memobj::kExactProt;
+        idx = memobj::entry_index(idx);
         int kr = (target_task != ipc::current_task())
                      ? memobj::map_entry_remote(target_task, idx, &addr, size, mask, flags,
-                                                arg<uint64_t>(rq, 28), arg<int32_t>(rq, 36) != 0, cur & 7)
+                                                arg<uint64_t>(rq, 28), arg<int32_t>(rq, 36) != 0, want_cur)
                      : memobj::map_entry(idx, &addr, size, mask, flags, arg<uint64_t>(rq, 28),
-                                         arg<int32_t>(rq, 36) != 0, cur & 7);
+                                         arg<int32_t>(rq, 36) != 0, want_cur);
         n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, &addr, 8);
         return 0;
       }
@@ -1225,7 +1246,8 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
         if (!kr) {
           uint64_t idx = 0;
           if (ipc::kobject_of(mport, &idx) == Kobj::kMemEntry)
-            kr = memobj::map_entry_remote(target_task, idx, &addr, size, mask, flags, 0, false, cur & 7);
+            kr = memobj::map_entry_remote(target_task, memobj::entry_index(idx), &addr, size, mask, flags,
+                                          0, false, cur & 7);
           else
             kr = KERN_INVALID_ARGUMENT;
           ipc::port_deallocate(mport);
