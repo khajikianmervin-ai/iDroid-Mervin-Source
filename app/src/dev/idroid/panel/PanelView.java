@@ -92,6 +92,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
      */
     private final boolean watch;
     private final boolean mac;
+    private final boolean duo;  // an iPhone Duo's (DuoDisplay)
+    private int[] duoPanel;     // guarded by lock: the Duo's panel the screen in use shows (DuoDisplay.shown)
+    private long otherPanelSince;  // guarded by lock: since when the other panel's pictures alone come; 0: not
+    private Bitmap otherFrame;     // guarded by lock: the other panel's last picture, kept through the grace
+    private static final long OTHER_PANEL_GRACE_MS = 1500;
     private static final float WATCH_FILL = 0.70f;
     static final float WATCH_CORNER = 0.2f;
     private volatile float pixelScale;  // this screen's pixels for one of the panel's
@@ -338,6 +343,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         int slop = ViewConfiguration.get(context).getScaledTouchSlop();
         menuBar = mac ? new MacMenuBar(device.home(context), slop, this::sendDirect) : null;
         touchMouse = mac ? new MacTouchMouse(slop, this::sendContacts) : null;
+        duo = device == Device.DUO;
         phoneDisplayPrefs = device == Device.PHONE
                 ? context.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE) : null;
         macTouchPrefs = mac ? context.getSharedPreferences("panel", Context.MODE_PRIVATE) : null;
@@ -351,6 +357,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             naturalScroll = MacDesktop.effectiveNaturalScroll(MacDesktopPrefs.load(context));
             int[] geom = Device.macPanelGeometry(context);
             defaultAspect = (float) geom[0] / geom[1];
+        } else if (duo) {
+            int[] panel = DuoDisplay.shown(context);
+            defaultAspect = (float) panel[0] / panel[1];
         } else {
             defaultAspect = device.aspect;
         }
@@ -450,7 +459,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
      * appears (orientationResync), which a lock must not come before. Any thread.
      */
     boolean orientationSettled() {
-        synchronized (lock) { return quarterTurns == 0 || (orientationSynced && !orientationResyncPosted); }
+        synchronized (lock) { return toldTurns == 0 || (orientationSynced && !orientationResyncPosted); }
     }
 
     /** Told (on the main thread) each time the panel has re-sent its orientation to SpringBoard. */
@@ -474,7 +483,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     void syncRotation() {
         if (watch || mac) return;
         int w = getWidth(), h = getHeight();
-        int q = updateQuarterTurns(w, h);
+        updateQuarterTurns(w, h);
+        int q;  // the window's, which the picture's may not be (an iPhone Duo's)
+        synchronized (lock) { q = screenTurns; }
         if (w > 0 && h > 0) {
             // Apply immediately for the current bounds (handles split-screen/PiP and 180-degree
             // flips where view dimensions stay unchanged). If Android still has a resize pending,
@@ -498,6 +509,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         syncRotation();
     }
 
+    private int screenTurns;  // guarded by lock: the screen's own turns (quarterTurns: the picture's)
+    private int toldTurns;    // guarded by lock: the device's, which iOS is told (PanelLink)
+
     private int updateQuarterTurns(int width, int height) {
         int q = 0;
         if (!watch && !mac && !portraitLocked) {
@@ -517,13 +531,22 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             }
             if (naturalLandscape) q = (q + 1) & 3;
         }
+        int[] panel = duo ? DuoDisplay.shown(getContext()) : null;
+        // An iPhone Duo's inner panel on an unfolded screen held its own way up like a book (a MIX
+        // Fold 4's) is shown a quarter turn from the screen's (DuoTurns).
+        int shownTurns = duo ? DuoDisplay.pictureTurns(getContext(), q) : q;
+        int told = duo ? DuoDisplay.deviceTurns(getContext(), shownTurns) : shownTurns;
         PanelLink target;
         synchronized (lock) {
-            quarterTurns = q;
+            if (panel != duoPanel) otherPanelSince = 0;
+            duoPanel = panel;
+            quarterTurns = shownTurns;
+            screenTurns = q;
+            toldTurns = told;
             target = link;
         }
-        if (target != null) target.setDisplayQuarterTurns(q);
-        return q;
+        if (target != null) target.setDisplayQuarterTurns(shownTurns);
+        return shownTurns;
     }
 
     // ---- drawing ----
@@ -828,8 +851,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (nativeSize) {
             w = frameWidth;
             h = frameHeight;
-        } else if (!watch && !mac && zoomButton == null && Math.abs(width / displayAspect - height) <= width / 320f) {
-            // A guest height rounded to an even point can leave a hairline at either edge.
+        } else if (!watch && !mac && zoomButton == null
+                && Math.abs(width / displayAspect - height) <= width / (duo ? 80f : 320f)) {
+            // A guest height rounded to an even point can leave a hairline at either edge. An
+            // iPhone Duo's panels keep their own sizes, within a percent of the foldable's
+            // screens' shapes: they fill them too.
             w = width;
             h = height;
         }
@@ -1132,7 +1158,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                                 // The frames the link brings are under the animation, which fades off them;
                                 // the GPU's layer is over it and fades in instead (placeLayer), the animation
                                 // whole under it.
-                                if (frame != null && panelOn && shown > 0) {
+                                if (frame != null && panelOn && shown > 0 && ofThisScreen(frame.getWidth(), frame.getHeight())) {
                                     if (quarterTurns == 0) {
                                         c.drawBitmap(frame, null, screen, bitmapPaint);
                                     } else {
@@ -1568,6 +1594,44 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         return true;
     }
 
+    /**
+     * Whether a picture of the size is one to show on this screen (guarded by lock). An iPhone
+     * Duo's are its two panels': as the foldable moves to the other screen, the link brings the
+     * other panel's pictures until iOS has moved too, and the last of them is no picture for this
+     * screen, so it stays black until this one's comes. Where only the other's come for longer,
+     * iOS stays on that panel (Settings' choice, a SpringBoard starting again): they are shown.
+     */
+    private boolean ofThisScreen(int width, int height) {
+        int[] p = duoPanel;
+        if (p == null || (p[0] == width && p[1] == height)) {
+            otherPanelSince = 0;
+            return true;
+        }
+        long now = android.os.SystemClock.uptimeMillis();
+        if (otherPanelSince == 0) otherPanelSince = now;
+        return now - otherPanelSince >= OTHER_PANEL_GRACE_MS;
+    }
+
+    /**
+     * An iPhone Duo's picture of the other panel than this screen's (ofThisScreen; guarded by
+     * lock, under drawLock): kept aside, to be shown as the grace ends where no picture of this
+     * screen's panel came meanwhile, as the link sends a picture that stands still only once.
+     * False for a picture to show now.
+     */
+    private boolean keptAside(int width, int height, ByteBuffer pixels) {
+        if (ofThisScreen(width, height)) {
+            otherFrame = null;
+            return false;
+        }
+        if (otherFrame == null || otherFrame.getWidth() != width || otherFrame.getHeight() != height)
+            otherFrame = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+        otherFrame.copyPixelsFromBuffer(pixels);
+        removeCallbacks(showOtherFrame);
+        postDelayed(showOtherFrame,
+                Math.max(0, otherPanelSince + OTHER_PANEL_GRACE_MS - android.os.SystemClock.uptimeMillis()));
+        return true;
+    }
+
     @Override
     public boolean onFrame(int width, int height, ByteBuffer pixels) {
         if (skipLinkFrame()) return false;
@@ -1576,6 +1640,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         synchronized (drawLock) {
             if (skipLinkFrame()) return false; // GPU may have taken over while waiting
             synchronized (lock) {
+                if (keptAside(width, height, pixels)) return false;
                 if (frame == null || frame.getWidth() != width || frame.getHeight() != height) {
                     frame = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
                     resized = true;
@@ -1594,6 +1659,46 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         draw();
         return true;
+    }
+
+    /** The other panel's kept picture, once the grace is over and none of this one's came. */
+    private final Runnable showOtherFrame = () -> {
+        boolean resized;
+        long again = -1;
+        synchronized (drawLock) {  // as onFrame: the frame changes between drawings only
+            synchronized (lock) {
+                Bitmap b = otherFrame;
+                if (b == null) return;
+                if (!ofThisScreen(b.getWidth(), b.getHeight())) {
+                    again = Math.max(1,
+                            otherPanelSince + OTHER_PANEL_GRACE_MS - android.os.SystemClock.uptimeMillis());
+                    resized = false;
+                } else {
+                    otherFrame = null;
+                    resized = frame == null || frame.getWidth() != b.getWidth()
+                            || frame.getHeight() != b.getHeight();
+                    frame = b;
+                    ++linkFrames;
+                }
+            }
+        }
+        if (again > 0) {
+            postDelayed(this.showOtherFrame, again);
+            return;
+        }
+        frameShown(resized);
+    };
+
+    private void frameShown(boolean resized) {
+        if (resized) {
+            int lw, lh;
+            synchronized (lock) {
+                lw = externalHolder != null && externalWidth > 0 ? externalWidth : getWidth();
+                lh = externalHolder != null && externalHeight > 0 ? externalHeight : getHeight();
+            }
+            if (lw > 0 && lh > 0) layoutScreen(lw, lh);
+        }
+        draw();
     }
 
     private void syncCursorLayer() {
