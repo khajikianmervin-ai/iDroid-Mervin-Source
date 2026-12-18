@@ -2546,6 +2546,10 @@ int terminate_process(int32_t gpid) {
 trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
   int32_t gpid = static_cast<int32_t>(a[0]);
   int dsig = static_cast<int>(a[1]);
+  // Signal numbers are 0..31. Anything else is refused before the target is looked at, so a
+  // missing process with a bad number is EINVAL, and no number outside the guest's range
+  // (a real-time signal, or the kernel's own suspend signal) reaches the host.
+  if (static_cast<uint32_t>(dsig) >= 32) return trap::Sys::fail(d::EINVAL_);
   int sig = darwin_signal_to_linux(dsig);
   if (gpid == -1) {
     ILOG(kMissing, "kill to all processes (-1)");
