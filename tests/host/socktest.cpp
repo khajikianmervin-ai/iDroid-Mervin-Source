@@ -80,7 +80,15 @@ int resolve(const char* guest, bool, char* host_out, char*, const char*, bool) {
 }
 }  // namespace path
 namespace memobj {
-bool prepare_write(uint64_t, uint64_t) { return false; }
+// Simulate a writable guest page protected for a CoW snapshot. A host
+// recv into it cannot trigger the guest's write-fault handler.
+static uint64_t guarded;
+bool prepare_write(uint64_t addr, uint64_t len) {
+  if (!guarded || !len || addr >= guarded + vm::kPage || addr + len <= guarded) return false;
+  if (mprotect(reinterpret_cast<void*>(guarded), vm::kPage, PROT_READ | PROT_WRITE)) abort();
+  guarded = 0;
+  return true;
+}
 }  // namespace memobj
 namespace kevent {
 bool watch_network(int fd) {
@@ -972,6 +980,41 @@ int main() {
     check("recvmsg_x partial batch of 2/3",
           r.err == 0 && r.v0 == 2 && rmsg[0].datalen == 5 && rmsg[1].datalen == 6 &&
           memcmp(gmem + 4608, "hello", 5) == 0 && memcmp(gmem + 4624, "world!", 6) == 0);
+
+    // A retry after EFAULT can consume the *next* packet. Send two
+    // distinguishable packets and check both their order and their contents.
+    constexpr size_t page = 8 * vm::kPage;
+    auto protect = [&] {
+      memset(gmem + page, 0, 16);
+      if (mprotect(gmem + page, vm::kPage, PROT_READ)) abort();
+      memobj::guarded = G(page);
+    };
+    auto send_pair = [&] {
+      auto sent = call(B_sendmsg_x, {static_cast<uint64_t>(u), G(4400), 2, 0});
+      check("send UDP pair for CoW receive", !sent.err && sent.v0 == 2 && readable(u, 1000));
+    };
+    send_pair();
+    protect();
+    r = call(B_recvfrom, {static_cast<uint64_t>(u), G(page), 16, 0x80, 0, 0});
+    auto second = call(B_recvfrom_nocancel, {static_cast<uint64_t>(u), G(page + 8), 8, 0x80, 0, 0});
+    check("recvfrom keeps the first datagram across a CoW guard",
+          !r.err && r.v0 == 5 && !second.err && second.v0 == 6 &&
+          !memcmp(gmem + page, "hello", 5) && !memcmp(gmem + page + 8, "world!", 6));
+
+    send_pair();
+    protect();
+    memset(gmem + 4608, 0, 2);
+    riov[0] = {gmem + 4608, 2};
+    riov[1] = {gmem + page, 8};
+    riov[2] = {gmem + page + 8, 8};
+    rmsg[0].count = 2;
+    rmsg[1].iov = G(4736 + 2 * sizeof(iovec));
+    rmsg[0].datalen = rmsg[1].datalen = 0;
+    r = call(B_recvmsg_x, {static_cast<uint64_t>(u), G(4864), 2, 0x80});
+    check("recvmsg_x keeps both datagrams when a later iovec has a CoW guard",
+          !r.err && r.v0 == 2 && rmsg[0].datalen == 5 && rmsg[1].datalen == 6 &&
+          !memcmp(gmem + 4608, "he", 2) && !memcmp(gmem + page, "llo", 3) &&
+          !memcmp(gmem + page + 8, "world!", 6));
 
     // Compare the guest send path with the metadata on the actual UDP packet.
     // Darwin takes the first int's low byte, rather than rejecting its high bits

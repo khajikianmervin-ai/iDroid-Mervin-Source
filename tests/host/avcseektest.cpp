@@ -7,6 +7,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
+#include <vector>
 
 namespace {
 using namespace idroid::avc;
@@ -93,10 +94,89 @@ void seek(unsigned codec, bool preview, Sample after, unsigned expected) {
   }
   finalize(&v);
 }
+// Run the iOS parameter-set and sample conversions without a system codec.
+struct Format {
+  int length;
+  std::vector<std::vector<uint8_t>> sets;
+};
+Size parameterBytes;
+bool parameters(Video& v, Format& f) {
+  v.format = &f;
+  v.api.getParameterSet = [](Ref p, Size i, const uint8_t** data, Size* size, Size* count, int* length) {
+    auto& format = *static_cast<Format*>(p);
+    if (i >= format.sets.size()) return -1;
+    *length = format.length;
+    *count = format.sets.size();
+    *data = format.sets[i].data();
+    *size = format.sets[i].size();
+    return 0;
+  };
+  v.api.send = [](int, const void*, Size n, int) { parameterBytes += n; return static_cast<long>(n); };
+  parameterBytes = 0;
+  return v.sendParameters();
+}
+
+void lengths(unsigned codec, int length) {
+  Video v{};
+  v.codec = codec;
+  v.api.malloc = malloc;
+  v.api.free = free;
+  v.api.CMBlockBufferCopyDataBytes = [](Ref src, Size, Size n, Ref dst) {
+    memcpy(dst, src, n);
+    return 0;
+  };
+  bool hevc = codec == kHevc;
+  Format f{length, {{0x67, 1}, {0x68, 1}, {0x67, 1}}};
+  if (hevc) f.sets = {{0x40, 1, 1}, {0x42, 1, 2}, {0x44, 1, 3}, {0x4e, 1, 4}, {0x42, 1, 2}};
+  assert(parameters(v, f) && parameterBytes == (hevc ? 21 : 12));
+  f.sets.back().back()++;
+  assert(!parameters(v, f) && parameterBytes == 0);
+  f.sets.pop_back();
+  assert(parameters(v, f));
+  std::vector<uint8_t> src, expected;
+  for (unsigned size : {3u, length == 1 ? 255u : 513u}) {
+    for (int i = length - 1; i >= 0; --i) src.push_back(static_cast<uint8_t>(size >> (8 * i)));
+    std::vector<uint8_t> nal(size, 1);
+    nal[0] = hevc ? 0x26 : 0x65;
+    src.insert(src.end(), nal.begin(), nal.end());
+    expected.insert(expected.end(), {0, 0, 0, 1});
+    expected.insert(expected.end(), nal.begin(), nal.end());
+  }
+  auto convert = [&] {
+    Size n = src.size();
+    Picture picture = Picture::Other;
+    unsigned temporal = 0;
+    if (copySample(v, src.data(), n) || !annexB(v.bytes, n, hevc, picture, temporal)) return false;
+    assert(picture == Picture::Idr && temporal == (hevc ? 1u : 0u));
+    assert(n == expected.size() && !memcmp(v.bytes, expected.data(), n));
+    return true;
+  };
+  assert(convert());
+  auto storage = v.bytes;
+  assert(convert() && v.bytes == storage);
+  src.pop_back();
+  assert(!convert());
+  src.assign(length, 0);
+  assert(!convert());
+  if (length == 1) {
+    src.assign(kMaxBytes / 2, 1);
+    Size n = src.size();
+    assert(copySample(v, src.data(), n) == kBadData);
+  }
+  free(v.bytes);
+}
 }  // namespace
 
 int main() {
   active.resolve = reinterpret_cast<uintptr_t>(resolve);
+  for (unsigned codec : {kAvc, kHevc}) {
+    for (int length : {1, 2, 4}) lengths(codec, length);
+    Video v{};
+    v.codec = codec;
+    Format invalid{3, {{0x67, 1}, {0x68, 1}}};
+    assert(!parameters(v, invalid));
+  }
+  puts("ok AVC/HEVC lengths and repeated parameter sets");
   for (unsigned codec : {kVp9, kAv1}) {
     seek(codec, false, Key, 1);
     seek(codec, false, Unmarked, 1);

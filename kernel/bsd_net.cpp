@@ -2183,6 +2183,18 @@ Sys send_result(int fd, const Address& dst, bool has_dst, bool dgram, long r, si
   return lo_sent(dst, dgram, r, size);
 }
 
+// Linux may dequeue a datagram before copyout fails. Resolve existing
+// guest CoW guards before receiving, including on later scatter buffers.
+// If a new guard appeared while blocked, only a stream can retry safely.
+static bool retry_stream_receive(int fd) {
+  int type = 0;
+  socklen_t len = sizeof type;
+  int saved = errno;
+  bool stream = getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len) == 0 && type == SOCK_STREAM;
+  errno = saved;
+  return stream;
+}
+
 // Darwin's msghdr has 32-bit vector and control lengths. The iovec array
 // itself has the native arm64 layout.
 Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
@@ -2340,19 +2352,20 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
     msg.msg_name = peer.ptr();
     msg.msg_namelen = peer.len;
   }
+  auto prepare = [&] {
+    bool changed = false;
+    for (size_t i = 0; i < msg.msg_iovlen; ++i) {
+      const auto& v = msg.msg_iov[i];
+      if (v.iov_len) changed |= memobj::prepare_write(reinterpret_cast<uint64_t>(v.iov_base), v.iov_len);
+    }
+    return changed;
+  };
+  prepare();
   ssize_t r;
   {
     threads::BlockingGuard bg(!(flags & MSG_DONTWAIT) && threads::fd_may_block(fd));
     r = recvmsg(fd, &msg, flags);
-    if (r < 0 && errno == EFAULT) {
-      bool prepared = false;
-      for (int32_t i = 0; i < h.count; ++i) {
-        if (h.iov[i].iov_len &&
-            memobj::prepare_write(reinterpret_cast<uint64_t>(h.iov[i].iov_base), h.iov[i].iov_len))
-          prepared = true;
-      }
-      if (prepared) r = recvmsg(fd, &msg, flags);
-    }
+    if (r < 0 && errno == EFAULT && retry_stream_receive(fd) && prepare()) r = recvmsg(fd, &msg, flags);
   }
   if (r < 0) return Sys::fail(d::err(errno));
   if (r >= 8 && icmp6_rx) {
@@ -4414,12 +4427,12 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       Address addr;
       ssize_t r;
       if (recv) {
+        if (a[2] && !vm::range_in_guest(a[1], a[2])) {
+          *out = Sys::fail(d::EFAULT_);
+          return true;
+        }
+        if (a[2]) memobj::prepare_write(a[1], a[2]);
         if (is_icmp_v4_fd(fd)) {
-          if (a[2] && !vm::range_in_guest(a[1], a[2])) {
-            *out = Sys::fail(d::EFAULT_);
-            return true;
-          }
-          if (a[2]) memobj::prepare_write(a[1], a[2]);
           sockaddr_storage icmp_peer{};
           socklen_t icmp_peer_len = 0;
           const int rflags = message_flags(a[3]);
@@ -4443,7 +4456,8 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
           {
             threads::BlockingGuard bg(!(rflags & MSG_DONTWAIT) && threads::fd_may_block(fd));
             r = receive();
-            if (r < 0 && errno == EFAULT && memobj::prepare_write(a[1], a[2])) r = receive();
+            if (r < 0 && errno == EFAULT && retry_stream_receive(fd) && memobj::prepare_write(a[1], a[2]))
+              r = receive();
           }
           if (r >= 8 && a[2] >= 8 && icmp6_rx) {
             uint8_t hdr8[8];

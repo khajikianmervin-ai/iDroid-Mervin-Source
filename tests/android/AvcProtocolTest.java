@@ -97,8 +97,24 @@ public final class AvcProtocolTest {
         if (!stream.hevc || stream.tenBit || !stream.csd0.equals(ByteBuffer.wrap(config)))
             throw new AssertionError("HEVC Main configuration");
         submit(stream, 1, idr);
+        if (stream.outputWaitMs(false) != 18 || stream.outputWaitMs(true) != 250)
+            throw new AssertionError("reordered HEVC first request");
+        stream.checkReply(false, false);
         if (stream.readSample() != 0 || stream.takeTag(1000) != 1) throw new AssertionError("HEVC EOS");
         stream.checkReply(true, false);
+        // Set sps_max_num_reorder_pics to zero, then truncate before the
+        // ordering fields. Neither case can assume a delayed first picture.
+        for (String prefix : new String[]{SPS8.substring(0, 50) + "9780", SPS8.substring(0, 50)}) {
+            ByteBuffer request = hevc(prefix);
+            sample(request, 1, idr);
+            sample(request, 2, idr);
+            AvcProtocol ordered = open(request);
+            submit(ordered, 1, idr);
+            if (ordered.outputWaitMs(false) != 250) throw new AssertionError("first picture budget");
+            ordered.takeTag(1000);
+            submit(ordered, 2, idr);
+            if (ordered.outputWaitMs(false) != 18) throw new AssertionError("subsequent picture budget");
+        }
         reject("wrong VPS", IOException.class, () -> open(hevc(SPS8).put(16, (byte) 0x42)));
         reject("bad HEVC temporal ID", IOException.class, () -> open(hevc(SPS8).put(17, (byte) 0)));
         reject("short SPS", IOException.class, () -> open(hevc("420101")));
@@ -345,12 +361,54 @@ public final class AvcProtocolTest {
         submit(hstream, 1, hevcSample);
     }
 
+    private static void overlap() {
+        AvcProtocol.Player first = new AvcProtocol.Player(AvcProtocol.HEVC, 4);
+        AvcProtocol.Player next = new AvcProtocol.Player(AvcProtocol.HEVC, 3);
+        AvcProtocol.Player avc = new AvcProtocol.Player(AvcProtocol.AVC, 3);
+        java.util.List<AvcProtocol.Player> pair = Arrays.asList(first, next);
+        if (AvcProtocol.offer(0x83, false, Arrays.asList(), 2000) != 0x83
+                || AvcProtocol.offer(0x83, false, Arrays.asList(avc), 2000) != 0x81
+                || AvcProtocol.offer(0x83, false, Arrays.asList(first), 2000) != 0x82
+                || AvcProtocol.offer(0x81, false, Arrays.asList(first), 2000) != 0
+                || AvcProtocol.offer(0x83, false, Arrays.asList(new AvcProtocol.Player(1, 1)), 2000) != 0
+                || AvcProtocol.offer(0x83, false, pair, 2000) != 0)
+            throw new AssertionError("component admission");
+        first.waitingSince = 1000;
+        if (AvcProtocol.offer(0x83, false, pair, 1999) != 0
+                || AvcProtocol.offer(0x83, false, pair, 2000) != 0x82
+                || AvcProtocol.offer(0x83, false, Arrays.asList(next, first), 2000) != 0x82
+                || AvcProtocol.offer(0x83, false, Arrays.asList(first, avc), 2000) != 0
+                || AvcProtocol.offer(0x83, false, Arrays.asList(first, null), 2000) != 0
+                || AvcProtocol.offer(0x83, false, Arrays.asList(first, new AvcProtocol.Player(2, 2)), 2000) != 0
+                || AvcProtocol.offer(0x83, false, Arrays.asList(first, next, next), 2000) != 0)
+            throw new AssertionError("paused player handoff");
+        if (AvcProtocol.offer(0xc7, true, pair, 2000) != 0
+                || AvcProtocol.offer(0xc7, true, Arrays.asList(first), 2000) != 0xc7)
+            throw new AssertionError("macOS session limits");
+        first.waitingSince = 0;
+        if (AvcProtocol.offer(0x83, false, pair, 3000) != 0)
+            throw new AssertionError("resumed player");
+
+        // A preloaded player can finish configuration but receive no
+        // samples across several player changes. A new connection must
+        // still reserve its slot before it has parsed the stream header.
+        AvcProtocol.Player preload = new AvcProtocol.Player(AvcProtocol.HEVC, 3);
+        preload.waitingSince = 100;
+        for (long now : new long[]{14000, 24000, 27000}) {
+            next.waitingSince = now - 22;
+            if (AvcProtocol.offer(0x83, false, Arrays.asList(preload, next), now) != 0x82
+                    || AvcProtocol.offer(0x83, false, Arrays.asList(preload, next, null), now) != 0)
+                throw new AssertionError("preload during player switch");
+        }
+    }
+
     public static void main(String[] args) throws IOException {
         // AVC is independent. Main alone cannot guarantee Main 10 before the SPS arrives.
         int[] masks = {0x80, 0x81, 0x80, 0x81, 0x80, 0x81, 0x82, 0x83};
         for (int i = 0; i < masks.length; i++)
             if (AvcProtocol.admission((i & 1) != 0, (i & 2) != 0, (i & 4) != 0) != masks[i])
                 throw new AssertionError("decoder admission " + i);
+        overlap();
         videoRange();
         hevc();
         hevcReplies();
@@ -369,6 +427,8 @@ public final class AvcProtocolTest {
                 !stream.pps.equals(ByteBuffer.wrap(new byte[]{0, 0, 0, 1, 0x68, 1})))
             throw new AssertionError("AVC configuration");
         submit(stream, 1, IDR);
+        if (stream.outputWaitMs(false) != 250 || stream.outputWaitMs(true) != 1000)
+            throw new AssertionError("AVC first picture budget");
         stream.checkReply(false, false); // presentation order may wait for more input
         reject("decode order timeout", IOException.class, () -> stream.checkReply(false, true));
         submit(stream, 2, SLICE);

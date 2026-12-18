@@ -143,7 +143,7 @@ struct Video {
   Api api;
   Ref session, format;
   int fd;
-  unsigned codec;
+  unsigned codec, nalLength;
   bool stopped, changingFd, primeIsCra, skipRasl, surfaces;
   unsigned pixelFormat, rowBytes, temporalLimit;
   unsigned width, height, submitted, delivered;
@@ -249,18 +249,32 @@ struct Video {
       const uint8_t* data = nullptr;
       Size size = 0;
       int length = 0;
-      if (api.getParameterSet(format, i, &data, &size, &count, &length) || length != 4 || count < sets ||
-          count > (hevc ? 16 : 2) || size < 2 || size > 65535 || !data)
+      if (api.getParameterSet(format, i, &data, &size, &count, &length) ||
+          (length != 4 && (active.mac || (length != 1 && length != 2))) ||
+          count < sets || count > 16 || size < 2 || size > 65535 || !data)
         return false;
-      Size slot = i;
+      if (nalLength && nalLength != static_cast<unsigned>(length)) return false;
+      nalLength = static_cast<unsigned>(length);
+      Size slot;
       if (hevc) {
         // hvcC may include prefix/suffix SEI alongside the decoder parameter sets.
         unsigned type = (data[0] >> 1) & 63;
         if (type == 39 || type == 40) continue;
         if (type < 32 || type > 34) return false;
         slot = type - 32;
+      } else {
+        unsigned type = data[0] & 31;
+        if (type != 7 && type != 8) return false;
+        slot = type - 7;
       }
-      if (params[slot]) return false;
+      // The link carries one set of each kind. Repeating that exact set
+      // is harmless, but selecting among different sets needs slice IDs.
+      if (params[slot]) {
+        if (sizes[slot] != size) return false;
+        for (Size j = 0; j < size; ++j)
+          if (params[slot][j] != data[j]) return false;
+        continue;
+      }
       params[slot] = data;
       sizes[slot] = size;
     }
@@ -481,7 +495,43 @@ int start(Ref obj, Ref session, Ref format) {
 
 enum class Picture { Other, Idr, Cra, Rasl };
 
-// Only the four-byte lengths advertised in the format description are accepted.
+// ISO/IEC 14496-15 AVC and HEVC configuration records can specify
+// one-, two- or four-byte lengths. Keep the common four-byte path in place.
+// For shorter lengths, stage the sample after the output so that expanding
+// a prefix never overwrites an unread NAL. Both fit in one reusable allocation.
+int copySample(Video& v, Ref block, Size& n) {
+  Size room = 0;
+  if (v.nalLength == 1 || v.nalLength == 2) {
+    // Each NAL has at least one payload byte.
+    room = n + (n / (v.nalLength + 1)) * (4 - v.nalLength);
+    if (room > kMaxBytes) room = kMaxBytes;
+  }
+  if (n + room > v.capacity) {
+    auto data = static_cast<uint8_t*>(v.api.malloc(n + room));
+    if (!data) return kFailed;
+    v.api.free(v.bytes);
+    v.bytes = data;
+    v.capacity = n + room;
+  }
+  uint8_t* src = v.bytes + room;
+  if (v.api.CMBlockBufferCopyDataBytes(block, 0, n, src)) return kBadData;
+  if (!room) return 0;
+  Size out = 0;
+  for (Size pos = 0; pos < n;) {
+    if (n - pos < v.nalLength) return kBadData;
+    uint32_t size = src[pos++];
+    if (v.nalLength == 2) size = (size << 8) | src[pos++];
+    if (!size || size > n - pos || 4 + size > room - out) return kBadData;
+    uint32_t length = __builtin_bswap32(size);
+    __builtin_memcpy(v.bytes + out, &length, 4);
+    __builtin_memcpy(v.bytes + out + 4, src + pos, size);
+    pos += size;
+    out += 4 + size;
+  }
+  n = out;
+  return 0;
+}
+
 bool annexB(uint8_t* bytes, Size n, bool hevc, Picture& picture, unsigned& temporal) {
   bool seenVcl = false;
   for (Size pos = 0; pos < n;) {
@@ -545,17 +595,10 @@ int decode(Ref obj, Ref frame, Ref sample, unsigned flags, unsigned* info) {
   if (!block) return kBadData;
   Size n = v.api.CMBlockBufferGetDataLength(block);
   if (!n || n > kMaxBytes) return kBadData;
-  if (n > v.capacity) {
-    auto data = static_cast<uint8_t*>(v.api.malloc(n));
-    if (!data) return kFailed;
-    v.api.free(v.bytes);
-    v.bytes = data;
-    v.capacity = n;
-  }
+  if (int rc = copySample(v, block, n)) return rc;
   Picture picture = Picture::Other;
   unsigned temporal = 0;
-  if (v.api.CMBlockBufferCopyDataBytes(block, 0, n, v.bytes) ||
-      (!packet_codec(v.codec) && !annexB(v.bytes, n, v.codec == kHevc, picture, temporal)))
+  if (!packet_codec(v.codec) && !annexB(v.bytes, n, v.codec == kHevc, picture, temporal))
     return kBadData;
   if (v.temporalLimit && temporal > v.temporalLimit)
     return v.api.VTDecoderSessionEmitDecodedFrame(v.session, frame, 0, kDropped, nullptr);

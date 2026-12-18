@@ -3,7 +3,23 @@
 #include <jni.h>
 #include <stdint.h>
 #include <stddef.h>
+#include <string.h>
 #include <sys/mman.h>
+
+// The decoder usually exposes the same interleaved NV12 bytes twice,
+// starting one byte apart. JNI addresses are relative to the buffer base,
+// so account for each view's position (including a nonzero crop).
+JNIEXPORT jboolean JNICALL Java_dev_idroid_panel_CameraYuv_equalBytes(JNIEnv* env, jclass type,
+    jobject u, jint up, jobject v, jint vp, jint length) {
+  (void)type;
+  if (up < 0 || vp < 0 || length <= 0 ||
+      (jlong)up + length > (*env)->GetDirectBufferCapacity(env, u) ||
+      (jlong)vp + length > (*env)->GetDirectBufferCapacity(env, v)) return JNI_FALSE;
+  const uint8_t* a = (*env)->GetDirectBufferAddress(env, u);
+  const uint8_t* b = (*env)->GetDirectBufferAddress(env, v);
+  if (!a || !b) return JNI_FALSE;
+  return a + up == b + vp || memcmp(a + up, b + vp, (size_t)length) == 0;
+}
 
 // For source triples a b c, the two destination centres lie at
 // a + (b-a)/4 and c + (b-c)/4. Round once per axis.
