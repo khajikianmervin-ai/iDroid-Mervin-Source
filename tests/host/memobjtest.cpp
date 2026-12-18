@@ -1705,6 +1705,87 @@ int main() {
     vm::release(src, 3 * len);
   }
 
+  // mach_vm_remap_new (prot_inout = true): shared/copy permission checks and destination clamping.
+  {
+    const uint64_t rw_src = 0x400800000ull, ro_src = 0x400810000ull, none_src = 0x400820000ull;
+    uint64_t dst_shared = 0x400840000ull, dst_copy = 0x400850000ull, dst_fail = 0x400860000ull;
+    uint64_t sh_sz = vm::kPage;
+    uint32_t sh_port = 0;
+    uint64_t sh_eid = 0;
+    uint64_t tmp = rw_src;
+    check(memobj::make_entry(&sh_sz, 0, (PROT_READ | PROT_WRITE) | 0x020000u /*NAMED_CREATE*/, 0, &sh_port) == 0 &&
+              sh_port != 0 && ipc::kobject_of(sh_port, &sh_eid) == mig::Kobj::kMemEntry &&
+              memobj::map_entry(sh_eid, &tmp, vm::kPage, 0, 0, 0, /*copy=*/false,
+                                PROT_READ | PROT_WRITE) == 0,
+          "remap_new: map shared RW source page");
+    tmp = ro_src;
+    check(vm::map_anon(&tmp, vm::kPage, 0, 0, PROT_READ) == 0,
+          "remap_new: map RO source page");
+    tmp = none_src;
+    check(vm::map_anon(&tmp, vm::kPage, 0, 0, PROT_NONE) == 0,
+          "remap_new: map PROT_NONE source page");
+    auto* rw_bytes = reinterpret_cast<volatile uint8_t*>(rw_src);
+    rw_bytes[123] = 0x42;
+
+    // 1. Shared remap (copy=false) of RW page clamped to cur=RO, max=RO; unaligned offset preserved.
+    int cur = PROT_READ, max = PROT_READ;
+    uint64_t out = dst_shared;
+    check(memobj::remap(&out, 64, 0, 0, rw_src + 123, /*copy=*/false, &cur, &max, /*prot_inout=*/true) == 0 &&
+              out == dst_shared + 123 && cur == PROT_READ && max == PROT_READ,
+          "remap_new: shared RO remap of RW page succeeds with clamped cur/max and data offset");
+    memobj::Region rreg{};
+    check(memobj::region(dst_shared, &rreg) && rreg.prot == PROT_READ,
+          "remap_new: shared destination region has PROT_READ");
+    rw_bytes[123] = 0x99;
+    check(*reinterpret_cast<volatile uint8_t*>(out) == 0x99,
+          "remap_new: shared destination sees writes to source");
+    vm::release(dst_shared, vm::kPage);
+
+    // 2. Shared remap (copy=false) of RO source asking RW cur fails KERN_PROTECTION_FAILURE (2).
+    cur = PROT_READ | PROT_WRITE;
+    max = PROT_READ | PROT_WRITE;
+    out = dst_fail;
+    check(memobj::remap(&out, vm::kPage, 0, 0, ro_src, /*copy=*/false, &cur, &max, /*prot_inout=*/true) == 2,
+          "remap_new: shared RW request on RO source returns KERN_PROTECTION_FAILURE");
+
+    // 3. Copy remap (copy=true) of RW source with cur=RO, max=RW succeeds and stays isolated.
+    cur = PROT_READ;
+    max = PROT_READ | PROT_WRITE;
+    out = dst_copy;
+    check(memobj::remap(&out, vm::kPage, 0, 0, rw_src, /*copy=*/true, &cur, &max, /*prot_inout=*/true) == 0 &&
+              out == dst_copy && cur == PROT_READ && max == (PROT_READ | PROT_WRITE) &&
+              *reinterpret_cast<volatile uint8_t*>(dst_copy + 123) == 0x99,
+          "remap_new: copy RO/RW remap snapshots source bytes");
+    rw_bytes[123] = 0xAA;
+    check(*reinterpret_cast<volatile uint8_t*>(dst_copy + 123) == 0x99,
+          "remap_new: copy destination is isolated from later source writes");
+    vm::release(dst_copy, vm::kPage);
+
+    // 4. Copy remap of PROT_NONE page fails KERN_PROTECTION_FAILURE (2).
+    cur = PROT_READ;
+    max = PROT_READ;
+    out = dst_fail;
+    check(memobj::remap(&out, vm::kPage, 0, 0, none_src, /*copy=*/true, &cur, &max, /*prot_inout=*/true) == 2,
+          "remap_new: copy remap of PROT_NONE page returns KERN_PROTECTION_FAILURE");
+
+    // 5. W^X and cur > max rejected.
+    cur = PROT_READ;
+    max = PROT_READ | PROT_WRITE | PROT_EXEC;
+    out = dst_fail;
+    check(memobj::remap(&out, vm::kPage, 0, 0, rw_src, /*copy=*/true, &cur, &max, /*prot_inout=*/true) == 2,
+          "remap_new: W^X max_prot rejected with KERN_PROTECTION_FAILURE");
+    cur = PROT_READ | PROT_WRITE;
+    max = PROT_READ;
+    out = dst_fail;
+    check(memobj::remap(&out, vm::kPage, 0, 0, rw_src, /*copy=*/true, &cur, &max, /*prot_inout=*/true) == 4,
+          "remap_new: cur > max rejected with KERN_INVALID_ARGUMENT");
+
+    ipc::port_deallocate(sh_port);
+    vm::release(rw_src, vm::kPage);
+    vm::release(ro_src, vm::kPage);
+    vm::release(none_src, vm::kPage);
+  }
+
   cleanup_dir(path::g_shm_dir);
   if (rmdir(root) != 0) fatal("rmdir %s failed", root);
   printf("memobjtest: %d passed, %d failed\n", g_pass, g_fail);
