@@ -6,6 +6,7 @@
 //   scripts/test-host.sh
 #include <unistd.h>
 
+#include <atomic>
 #include <condition_variable>
 #include <cstdarg>
 #include <cstdio>
@@ -210,6 +211,69 @@ int main() {
         "a denied ID update leaves the selected credential unchanged");
   check(proc::assume_identity(proc::kAuthIdNone, proc::kAuthIdNone) == 0 && same(proc::cred(), root),
         "return from the assumed identity to the process credential");
+
+  // Group lists (setgroups/initgroups, getgroups): XNU's one list of at most NGROUPS whose
+  // first entry is the effective group.
+  proc::cred() = root;
+  uint32_t list[proc::Cred::kNgroups], got[proc::Cred::kNgroups];
+  for (uint32_t i = 0; i < proc::Cred::kNgroups; ++i) list[i] = 100 + i;
+  list[0] = 20;
+  check(proc::set_groups(list, proc::Cred::kNgroups) == 0 && proc::cred().egid == 20, "a full list sets the effective group");
+  uint32_t n = proc::group_list(got);
+  bool same_list = n == proc::Cred::kNgroups;
+  for (uint32_t i = 0; same_list && i < n; ++i) same_list = got[i] == list[i];
+  check(same_list, "getgroups gives the full list back, NGROUPS entries at most");
+  check(proc::set_groups(got, n) == 0 && proc::group_list(got) == n, "the list getgroups gives can be set again");
+  check(proc::set_groups(list, proc::Cred::kNgroups + 1) == darwin::EINVAL_, "more than NGROUPS is EINVAL");
+  check(proc::set_groups(nullptr, 0) == 0 && proc::group_list(got) == 1 && got[0] == 0 && proc::cred().egid == 0,
+        "an empty list is [0], as on XNU");
+  const uint32_t admin[] = {20, 12, 61, 80};
+  check(proc::set_groups(admin, 4) == 0 && proc::in_group(proc::cred(), 80) && proc::in_group(proc::cred(), 20) &&
+            !proc::in_group(proc::cred(), 0),
+        "supplementary groups count, others do not");
+  check(proc::set_groups(admin, 3) == 0 && !proc::in_group(proc::cred(), 80), "a group taken out of the list no longer counts");
+  // A real-ID check (access without AT_EACCESS) takes the real group and the supplementary
+  // ones, not the effective group.
+  proc::Cred setgid{501, 501, 501, 20, 80, 80, true};
+  check(proc::in_group(setgid, 80) && !proc::in_supplementary(setgid, 80), "the effective group is no supplementary group");
+  proc::cred() = {501, 501, 501, 20, 20, 20, false};
+  check(proc::set_groups(admin, 4) == darwin::EPERM_ && proc::group_list(got) == 1, "only root sets the group list");
+  // A snapshot (what fork and spawn copy) never sees half a change: a writer swaps between
+  // [20, 12, 80] and [20, 61] while another thread takes snapshots.
+  proc::cred() = root;
+  const uint32_t a3[] = {20, 12, 80}, b2[] = {20, 61};
+  std::atomic<bool> stop{false};
+  std::thread writer([&] {
+    for (int k = 0; k < 20000 && !stop; ++k) proc::set_groups(k & 1 ? b2 : a3, k & 1 ? 2 : 3);
+  });
+  bool torn = false;
+  for (int k = 0; k < 20000; ++k) {
+    proc::Cred snap;
+    if (!proc::cred_of_pid(proc::self_pid(), &snap)) continue;
+    if (snap.ngroups == 2 && !(snap.groups[0] == 12 && snap.groups[1] == 80)) torn = true;
+    if (snap.ngroups == 1 && snap.groups[0] != 61) torn = true;
+  }
+  stop = true;
+  writer.join();
+  check(!torn, "a credential snapshot never mixes two group lists");
+
+  // A permission check never sees a group neither list has: [20, 12, 80] shortened to
+  // [20, 12], then swapped with [20, 12, 61], must never answer 80 (a stale entry past the
+  // count, or a count published before its entries).
+  proc::cred() = root;
+  check(proc::set_groups(a3, 3) == 0 && proc::has_supplementary(80), "80 is in [20, 12, 80]");
+  const uint32_t two[] = {20, 12}, three[] = {20, 12, 61};
+  check(proc::set_groups(two, 2) == 0 && !proc::has_supplementary(80), "80 is gone from [20, 12]");
+  stop = false;
+  std::thread swapper([&] {
+    for (int k = 0; k < 20000 && !stop; ++k) proc::set_groups(k & 1 ? two : three, k & 1 ? 2 : 3);
+  });
+  bool stale = false;
+  for (int k = 0; k < 20000; ++k) stale |= proc::has_supplementary(80);
+  stop = true;
+  swapper.join();
+  check(!stale, "a permission check never sees a group neither list has");
+  proc::cred() = root;
 
   printf("proccredtest: %s\n", failures ? "FAILED" : "all ok");
   return failures ? 1 : 0;
