@@ -101,10 +101,14 @@ int deallocate(uint64_t addr, uint64_t size) {
 namespace proc {
 Cred g_cred{};
 Cred& cred() { return g_cred; }
-int32_t asid() { return 100000; }
+int32_t asid() { return g_cred.euid ? 100011 : 100000; }
 }  // namespace proc
 namespace trap {
-int32_t audit_auid_of(int32_t) { return -1; }
+std::atomic<unsigned> queries{0};
+int32_t audit_auid_of(int32_t asid) {
+  ++queries;
+  return asid == 100011 ? 71 : -1;
+}
 }  // namespace trap
 namespace gpu {
 void event_port_gone(uint64_t) {}
@@ -121,11 +125,19 @@ namespace iosurface {
 void port_gone(uint32_t) {}
 }
 namespace mig {
-bool parse(Request&) { return false; }
-uint64_t serve(trap::Ctx&, Kobj, const Request&, uint8_t*, uint32_t, uint32_t* out_size,
+constexpr uint32_t kTestRequest = 0x7373;
+constexpr uint32_t kTestSize = 4096 + 512;
+bool parse(Request& rq) { return rq.id == kTestRequest; }
+uint64_t serve(trap::Ctx&, Kobj kind, const Request& rq, uint8_t* out, uint32_t cap, uint32_t* out_size,
                uint64_t* reply_notifier) {
   *out_size = 0;
   *reply_notifier = 0;
+  if (kind == Kobj::kIoObject && rq.kobj_data == 42 && cap >= kTestSize) {
+    uint32_t header[6] = {0, kTestSize, 0, 0, 0, rq.id + 100};
+    memcpy(out, header, sizeof header);
+    memset(out + sizeof header, 0x12, kTestSize - sizeof header);
+    *out_size = kTestSize;
+  }
   return 0;
 }
 }  // namespace mig
@@ -184,13 +196,21 @@ static Received roundtrip(uint32_t port, uint32_t copy, uint32_t payload_size) {
   check(r == ipc::MACH_MSG_SUCCESS, "send");
 
   uint8_t rcv[512 + 68] = {};
+  // A short receive includes the requested audit trailer in the required
+  // capacity. Retry the same complex message with just the basic trailer.
+  constexpr uint64_t large_audit = 2 | 4 | (3ull << 24);  // RCV_MSG | RCV_LARGE | TRAILER_AUDIT
+  uint32_t required = 0;
+  r = ipc::receive_into(port, large_audit, reinterpret_cast<uint64_t>(rcv), size + 52 - 1, &required);
+  check(r == ipc::MACH_RCV_TOO_LARGE && required == size + 52, "complex receive needs audit trailer");
+
   ipc::MsgArgs b{};
-  b.options = 2;  // MACH_RCV_MSG
+  b.options = 2 | 0x100;  // MACH_RCV_MSG | MACH_RCV_TIMEOUT (no wait if the retry was lost)
   b.buf = reinterpret_cast<uint64_t>(rcv);
-  b.rcv_size = sizeof rcv;
+  b.rcv_size = size + 8;
   b.rcv_name = port;
   r = ipc::mach_msg(ctx, b);
   check(r == ipc::MACH_MSG_SUCCESS, "receive");
+  if (r) return {};
 
   Received got{};
   uint32_t rbits, rsize, rndesc;
@@ -335,7 +355,20 @@ static void drain(uint32_t port) {
   b.buf = reinterpret_cast<uint64_t>(rcv);
   b.rcv_size = sizeof rcv;
   b.rcv_name = port;
-  ipc::mach_msg(ctx, b);
+  if (ipc::mach_msg(ctx, b)) {
+    check(false, "receive validation message");
+    return;
+  }
+  if (rcv[28 + 11] == 2) {
+    uint64_t addr;
+    uint32_t count;
+    memcpy(&addr, rcv + 28, 8);
+    memcpy(&count, rcv + 40, 4);
+    auto* names = reinterpret_cast<const uint32_t*>(addr);
+    for (uint32_t i = 0; i < count; ++i)
+      if (names[i]) check(!ipc::port_deallocate(names[i]), "release received array right");
+    if (count) vm::deallocate(addr, count * 4ull);
+  }
 }
 
 // What a send with malformed descriptors answers (the first failing check decides), and that a
@@ -356,6 +389,10 @@ static void descriptor_validation(uint32_t port) {
   fresh(1);
   put_desc(m + 28, 0, 0, 20);
   check(send_raw(m, 28 + 12, port, true) == 0, "one port descriptor with a null name: sent");
+  drain(port);
+  fresh(6);
+  for (int i = 0; i < 6; ++i) put_desc(m + 28 + 12 * i, 0, 0, 20);
+  check(send_raw(m, 28 + 72, port, true) == 0, "port descriptors beyond the inline snapshot: sent");
   drain(port);
   fresh(1);
   put_desc(m + 28, 2, 1, 20);  // an out-of-line ports descriptor needs its 16 bytes
@@ -385,6 +422,9 @@ static void descriptor_validation(uint32_t port) {
   uint32_t good[2] = {port, 0};
   fresh(1);
   put_desc(m + 28, 2, 2, 20, reinterpret_cast<uint64_t>(good));
+  m[28 + 9] = 2;
+  check(send_raw(m, 28 + 16, port, true) == kType, "invalid copy option on a valid port array");
+  m[28 + 9] = 1;
   check(send_raw(m, 28 + 16, port, true) == 0, "a good name and a null name in the array: sent");
   drain(port);
   // A guarded port descriptor whose name is no right.
@@ -406,7 +446,8 @@ static void descriptor_validation(uint32_t port) {
   int32_t dest0[10], dest1[10], q0[10], q1[10];
 
   // (a) A send right made for a port descriptor, then a guarded-port descriptor with a bogus name.
-  check(ipc::port_space_basic_info(self, tsz, inuse0) && status(port, dest0), "state before the failing sends");
+  check(ipc::port_space_basic_info(self, tsz, inuse0) && status(port, dest0) && dest0[6] == 0,
+        "destination starts without send rights");
   uint32_t q = ipc::port_allocate(1);
   check(q && status(q, q0) && q0[6] == 0, "a port with no send right made yet");
   fresh(2);
@@ -415,7 +456,7 @@ static void descriptor_validation(uint32_t port) {
   check(send_raw(m, 28 + 28, port, true) == kRight, "a send right, then a guarded port with a bogus name: invalid right");
   check(status(q, q1) && q1[6] == 0, "the send right made for the first descriptor was released");
   check(q1[2] == q0[2] + 1, "...and it had been made (the make-send count went up by one)");
-  check(status(port, dest1) && dest1[6] == dest0[6] && dest1[4] == 0,
+  check(status(port, dest1) && dest1[6] == 0 && dest1[4] == 0,
         "the destination: no send right kept, no message queued");
 
   // (b) The same with an out-of-line port array: MAKE_SEND for q, then a bogus name.
@@ -425,7 +466,7 @@ static void descriptor_validation(uint32_t port) {
   check(send_raw(m, 28 + 16, port, true) == kRight, "an array of a good name then a bogus one: invalid right");
   check(status(q, q1) && q1[6] == 0 && q1[2] == q0[2] + 2,
         "the send right made for the array's first name was released (made once more, none held)");
-  check(status(port, dest1) && dest1[6] == dest0[6] && dest1[4] == 0, "the destination: nothing kept, nothing queued");
+  check(status(port, dest1) && dest1[6] == 0 && dest1[4] == 0, "the destination: nothing kept, nothing queued");
 
   // (c) Rights that are the sender's own, moved by an earlier descriptor: MOVE_RECEIVE of a port
   // that also holds a send right. The failed send destroys the message and the port with it, so
@@ -664,6 +705,44 @@ static void blocked_receiver_round_trip() {
   cleanup(pid);
 }
 
+// Synthetic messages only. The first case is exactly the HID wake header.
+static void sender_test(uint32_t port) {
+  const auto saved = proc::g_cred;
+  proc::g_cred = {41, 42, 0, 51, 52, 0};
+  const int32_t kernel_token[8] = {-1, 0, 0, 0, 0, 0, 100000, 1};
+  const int32_t task_token[8] = {71, 42, 52, 41, 51, getpid(), 100011, 1};
+  for (int n = 0; n < 4; ++n) {
+    const bool task = n & 1;
+    const uint32_t size = n < 2 ? 24 : 32;
+    uint32_t msg[] = {20, size, port, 0, 0, n < 2 ? 0u : 5u, 123, 456};
+    const auto prior = trap::queries.load();
+    uint64_t result;
+    if (task) {
+      trap::Ctx ctx{};
+      ipc::MsgArgs a{};
+      a.options = 1;
+      a.bits = msg[0];
+      a.send_size = size;
+      a.remote = port;
+      a.id = msg[5];
+      a.buf = reinterpret_cast<uint64_t>(msg);
+      result = ipc::mach_msg(ctx, a);
+    } else {
+      result = ipc::kernel_send(port, 20, reinterpret_cast<const uint8_t*>(msg), size);
+    }
+    check(!result, "sender: send");
+    check(trap::queries.load() - prior == (task ? 1u : 0u), task ? "task queries session" : "no kernel lookup");
+    uint32_t out[32] = {}, got = 0;
+    result = ipc::receive_into(port, 3ull << 24, reinterpret_cast<uint64_t>(out), sizeof out, &got);
+    check(!result && got == size && out[1] == size && out[3] == port && out[5] == msg[5] &&
+          !memcmp(out + 6, msg + 6, size - 24), "sender: header and body");
+    check(out[size / 4 + 1] == 52 &&
+          !memcmp(out + size / 4 + 5, task ? task_token : kernel_token, sizeof kernel_token),
+          task ? "task audit trailer" : "kernel audit trailer");
+  }
+  proc::g_cred = saved;
+}
+
 // Hold the real watch thread at its entry, then leave an old id queued
 // after replacing its hook and draining its message. A later marker proves
 // that the watcher processed that exact prefix; no timing-based wait is used.
@@ -725,6 +804,7 @@ int main(int argc, char** argv) {
   uint32_t port = ipc::port_allocate(1);  // MACH_PORT_RIGHT_RECEIVE
   descriptor_validation(port);
 
+  sender_test(port);
   Received virt = roundtrip(port, 1, 64);  // MACH_MSG_VIRTUAL_COPY
   check(virt.deallocate == 1, "virtual copy: receiver deallocates");
 
@@ -2786,6 +2866,28 @@ int main(int argc, char** argv) {
           "xname: MACH_PORT_NULL as the task is MACH_SEND_INVALID_DEST");
     ipc::become_task(me);
     ipc::task_destroy(broker, bpid);
+  }
+
+  // The reply buffer belongs to the kobject handler. Delivery must still
+  // reach the receive phase after that handler returns.
+  {
+    trap::Ctx ctx{};
+    uint32_t buf[mig::kTestSize / 4 + 2]{};
+    ipc::MsgArgs a{};
+    a.options = 1 | 2 | 0x100;  // send, receive, zero timeout
+    a.bits = 19 | (21 << 8);  // COPY_SEND, MAKE_SEND_ONCE
+    a.remote = ipc::kobject_port(mig::Kobj::kIoObject, 42);
+    a.rcv_name = a.local = ipc::port_allocate(1);
+    a.send_size = 24;
+    a.buf = reinterpret_cast<uint64_t>(buf);
+    a.rcv_size = sizeof buf;
+    check(ipc::mach_msg(ctx, a) == ipc::MACH_SEND_INVALID_DATA, "kobject parse error precedes receive");
+    a.id = mig::kTestRequest;
+    bool ok = !ipc::mach_msg(ctx, a) && buf[1] == mig::kTestSize && buf[5] == a.id + 100;
+    for (uint32_t i = 6; i < mig::kTestSize / 4; ++i) ok &= buf[i] == 0x12121212;
+    check(ok, "full kobject reply survives handler return");
+    ipc::port_deallocate(a.remote);
+    ipc::port_destruct(a.local, 0, 0);
   }
 
   if (failures) {

@@ -2168,6 +2168,21 @@ uint32_t control_to_guest(int fd, msghdr& msg, uint8_t* dst, uint32_t room, bool
 
 bool global_ipv6_unreachable(int fd, const sockaddr* sa);
 
+// Preserve ENETUNREACH on failed sends to unreachable global IPv6 destinations without
+// probing on the successful fast path.
+Sys send_result(int fd, const Address& dst, bool has_dst, bool dgram, long r, size_t size) {
+  if (r < 0 && has_dst && !lo_routed(dst)) {
+    int saved_errno = errno;
+    if ((saved_errno == ENETUNREACH || saved_errno == EHOSTUNREACH ||
+         saved_errno == EADDRNOTAVAIL || saved_errno == EACCES) &&
+        global_ipv6_unreachable(fd, reinterpret_cast<const sockaddr*>(&dst.storage))) {
+      return Sys::fail(d::err(ENETUNREACH));
+    }
+    errno = saved_errno;
+  }
+  return lo_sent(dst, dgram, r, size);
+}
+
 // Darwin's msghdr has 32-bit vector and control lengths. The iovec array
 // itself has the native arm64 layout.
 Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
@@ -2259,9 +2274,8 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
     }
     bool dgram = local_dgram(fd);
     bool lo_udp = lo_routed(peer) || (dgram && lo_bound_port(fd) >= 0);
-    if (h.name && !lo_routed(peer) && global_ipv6_unreachable(fd, peer.ptr())) {
-      return Sys::fail(d::err(ENETUNREACH));
-    }
+    // Datagram sendmsg() checks the host IPv6 route synchronously; skip the per-packet
+    // global_ipv6_unreachable() probe socket so UDP/QUIC sends avoid 4 extra syscalls.
     if (h.control && h.control_len && !lo_udp) {
       if (int e = control_to_host(h.control, h.control_len, control)) return Sys::fail(e);
       msg.msg_control = control.empty() ? nullptr : control.data();
@@ -2276,7 +2290,7 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
       r = sendmsg(fd, &msg, sflags);
       if (r < 0 && !h.name && net_lo_reconnect(fd)) r = sendmsg(fd, &msg, sflags);
     }
-    return lo_sent(peer, dgram, r, size);
+    return send_result(fd, peer, h.name != 0, dgram, r, size);
   }
   if (is_icmp_v4_fd(fd)) {
     size_t total_cap = 0;
@@ -4262,16 +4276,21 @@ Sys resolve4(const uint64_t* a) {
   setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
   sockaddr_un server{AF_UNIX, "/dev/socket/dnsproxyd"};
   bool used_android_dns = false;
-  if (connect(fd, reinterpret_cast<sockaddr*>(&server), sizeof server) == 0) {
-    used_android_dns = true;
-    query_dnsproxyd_stream(fd, name, a[5], stage, stage_cap, &out_len);
-  }
-  close(fd);
-  // Only an unreachable resolver socket falls back: a connected dnsproxyd that
-  // answers nothing (a negative answer, or strict Private DNS refusing plain
-  // queries) is Android's answer to respect, not a cue to retry over UDP.
-  if (!used_android_dns) {
-    resolve4_linux_dns(name, a[5], stage, stage_cap, &out_len);
+  {
+    // DNS resolution can block for seconds on dnsproxyd or UDP nameservers;
+    // release constrained workqueue concurrency while waiting on the host.
+    threads::BlockingGuard bg;
+    if (connect(fd, reinterpret_cast<sockaddr*>(&server), sizeof server) == 0) {
+      used_android_dns = true;
+      query_dnsproxyd_stream(fd, name, a[5], stage, stage_cap, &out_len);
+    }
+    close(fd);
+    // Only an unreachable resolver socket falls back: a connected dnsproxyd that
+    // answers nothing (a negative answer, or strict Private DNS refusing plain
+    // queries) is Android's answer to respect, not a cue to retry over UDP.
+    if (!used_android_dns) {
+      resolve4_linux_dns(name, a[5], stage, stage_cap, &out_len);
+    }
   }
   if (out_len && !copy_out(a[2], stage, out_len)) return Sys::fail(d::EFAULT_);
   if (!copy_out(a[3], &out_len, sizeof out_len)) return Sys::fail(d::EFAULT_);
@@ -4433,8 +4452,6 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       bool done;
       if (!e && a[4]) {
         e = lo_route(fd, addr, false, &done);
-        if (!e && !lo_routed(addr) && global_ipv6_unreachable(fd, addr.ptr()))
-          e = d::err(ENETUNREACH);
       }
       if (!e && is_icmp_v4_fd(fd)) {
         if (a[2] > 65536) { *out = Sys::fail(d::EINVAL_); return true; }
@@ -4464,7 +4481,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
         r = send();
         if (r < 0 && !a[4] && net_lo_reconnect(fd)) r = send();
       }
-      *out = e ? Sys::fail(e) : lo_sent(addr, dgram, r, a[2]);
+      *out = e ? Sys::fail(e) : send_result(fd, addr, a[4] != 0, dgram, r, a[2]);
       return true;
     }
     case B_sendmsg: case B_sendmsg_nocancel: case B_recvmsg: case B_recvmsg_nocancel: {

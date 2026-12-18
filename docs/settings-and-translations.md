@@ -96,7 +96,8 @@ For example, a translation of the information button goes in
   and remaining gaps. Follow the [sign-off rules](../CONTRIBUTING.md#sign-off-developer-certificate-of-origin).
 - Add a reviewed language to `AppLanguage.TAGS` and its native name to
   `AppLanguage.NATIVE_NAMES` when it should appear in Settings → Language. Offered
-  languages should have a complete translation (`values-tr` is complete). This
+  languages should have a complete translation. Check the proposed locale with
+  `--require-complete` before adding it to the picker. This
   project builds with aapt2, without Gradle, and uses `AppLanguage` rather than a
   manifest locale config. Keep the Android UI language separate from the system
   preferences passed to the guest by `Locales.apply` and `fwprep locale`: App language
@@ -108,9 +109,8 @@ For example, a translation of the information button goes in
 ```sh
 python3 scripts/check-translations.py
 python3 tests/android/test_translations.py
-# Optional full coverage check for selected directories
-python3 scripts/check-translations.py --require-complete values-zh values-ja
-python3 scripts/check-translations.py --require-complete values-tr
+# Optional: require full coverage for a particular locale (here, Simplified Chinese).
+python3 scripts/check-translations.py --require-complete values-zh
 ```
 
 The Test workflow checks `string` and `string-array` resources in the default and

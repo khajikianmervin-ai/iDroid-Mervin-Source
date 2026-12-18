@@ -752,8 +752,14 @@ int g_nknown;
 
 void register_file(uint64_t dev, uint64_t ino, const char* guest_path) {
   if (g_nknown < 16) {
-    g_known[g_nknown] = {dev, ino, {}};
-    snprintf(g_known[g_nknown].path, sizeof g_known[0].path, "%s", guest_path);
+    // Exec restarts at slot zero. Keep identical inherited records shared
+    // and write only the new C string when a path changes.
+    KnownFile& file = g_known[g_nknown];
+    if (file.dev != dev || file.ino != ino || strcmp(file.path, guest_path) != 0) {
+      file.dev = dev;
+      file.ino = ino;
+      snprintf(file.path, sizeof file.path, "%s", guest_path);
+    }
     ++g_nknown;
   }
 }
@@ -1003,21 +1009,16 @@ static void find_dyld_info(const uint8_t* seg, uint32_t cmdsize, uint64_t mapped
   }
 }
 
-static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
-  *out = Image{};
-  char host[path::kMax], canonical[path::kMax];
-  if (int e = path::resolve(guest_path, true, host, canonical)) return e;
-  int fd = open(host, O_RDONLY | O_CLOEXEC);
-  if (fd < 0) return darwin::err(errno);
-  struct stat st;
-  fstat(fd, &st);
-  uint64_t base = 0, limit = st.st_size > 0 ? static_cast<uint64_t>(st.st_size) : 0;
-  uint8_t fat[8];
-  if (pread(fd, fat, 8, 0) == 8) {
-    uint32_t magic = be32(fat);
+// Reuse a complete thin-image probe; fat slices retain their own header read.
+static bool read_macho_header(int fd, const char* guest_path, uint64_t& base, uint64_t& limit,
+                              uint8_t (&hdr)[macho::kHeaderSize]) {
+  if (limit < sizeof hdr) return false;
+  const ssize_t got = pread(fd, hdr, sizeof hdr, 0);
+  if (got >= 8) {
+    uint32_t magic = be32(hdr);
     if (magic == 0xCAFEBABE || magic == 0xCAFEBABF) {
       bool wide = magic == 0xCAFEBABF;
-      uint32_t n = be32(fat + 4), entsize = wide ? 32 : 20;
+      uint32_t n = be32(hdr + 4), entsize = wide ? 32 : 20;
       std::vector<uint8_t> arch(entsize);
       bool found = false;
       // Universal Mac binaries can carry both arm64 and arm64e. Keep the first
@@ -1038,14 +1039,28 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
           if (arm64e || !identity::mac()) break;
         }
       }
-      if (!found) { close(fd); return 8; }
+      if (!found) return false;
       ILOG(kLoad, "fat %s: slice at %#llx+%#llx", guest_path, (unsigned long long)base,
            (unsigned long long)limit);
+    } else if (got == sizeof hdr) {
+      return true;
     }
   }
+  // Read the selected slice, or retry a short probe as before.
+  return limit >= sizeof hdr && pread(fd, hdr, sizeof hdr, static_cast<off_t>(base)) == sizeof hdr;
+}
+
+static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
+  *out = Image{};
+  char host[path::kMax], canonical[path::kMax];
+  if (int e = path::resolve(guest_path, true, host, canonical)) return e;
+  int fd = open(host, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return darwin::err(errno);
+  struct stat st;
+  fstat(fd, &st);
+  uint64_t base = 0, limit = st.st_size > 0 ? static_cast<uint64_t>(st.st_size) : 0;
   uint8_t hdr[macho::kHeaderSize];
-  if (limit < macho::kHeaderSize ||
-      pread(fd, hdr, sizeof hdr, static_cast<off_t>(base)) != sizeof hdr) {
+  if (!read_macho_header(fd, guest_path, base, limit, hdr)) {
     close(fd);
     return 8;  // ENOEXEC
   }
