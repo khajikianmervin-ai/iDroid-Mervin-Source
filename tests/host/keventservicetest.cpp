@@ -43,6 +43,7 @@ ipc::ReadyHook ready;
 uint64_t token;
 void (*on_peek)();
 bool message;
+uint64_t receiver_key = 1;
 
 void check(bool ok, const char* what) {
   if (!ok) {
@@ -173,6 +174,29 @@ void batch() {
   kevent::workq_apply(reinterpret_cast<uint64_t>(ports), 130);
   check(!kevent::workq_pending(false), "batch drained");
 }
+// The same numeric name can now belong to another receiver. A retained
+// knote must neither report it ready nor consume its queued message.
+void reused_receiver(bool consume) {
+  Batch result{};
+  Event watch{700 + static_cast<uint64_t>(consume), -8, 1, 0x400, 0,
+              consume ? static_cast<uint32_t>(0x2) : 0u, 0, 0, {}};
+  check(serve(700 + consume, kSelf, &watch, 1, result) == 0, "register original receiver");
+  const uint64_t original = receiver_key;
+  ++receiver_key;
+  message = true;
+  ready(token);  // a previously posted activation of the old registration
+  check(serve(700 + consume, kSelf, nullptr, 0, result, true) == 0,
+        consume ? "old knote cannot receive from a replacement" : "old knote cannot peek at a replacement");
+  check(message, "replacement's message stays queued");
+  watch.flags = 4;  // EV_ENABLE must use the captured identity too.
+  check(serve(700 + consume, kSelf, &watch, 1, result, true) == 0,
+        "re-enable cannot redirect a retained watch");
+  watch.flags = 2;
+  check(serve(700 + consume, kSelf, &watch, 1, result, true) == 0, "withdraw old watch");
+  receiver_key = original;
+  message = false;
+}
+
 // Darwin struct kevent64_s, for kevent64 (369) on an ordinary queue.
 struct Event64 {
   uint64_t id;
@@ -278,21 +302,28 @@ static void post(ReadyHook hook, uint64_t cookie) {
   token = cookie;
   ready(token);
 }
-void set_ready_hook(uint32_t, ReadyHook hook, uint64_t cookie) { post(hook, cookie); }
+uint64_t set_ready_hook(uint32_t, ReadyHook hook, uint64_t cookie) {
+  post(hook, cookie);
+  return receiver_key;
+}
 void clear_ready_hook(uint32_t) {}
 // Also exercise this test when stacked with Maple #22's registration cookies.
 void set_ready_hook(uint32_t, ReadyHook hook, uint64_t cookie, const std::atomic<uint64_t>*) {
   post(hook, cookie);
 }
 void clear_ready_hook(uint32_t, uint64_t) {}
-bool peek(uint32_t, uint32_t*, uint32_t*) {
+bool peek(uint32_t, uint32_t*, uint32_t*, uint64_t key) {
   if (auto run = on_peek) {
     on_peek = nullptr;
     run();
   }
-  return message;
+  return message && (!key || key == receiver_key);
 }
-uint64_t receive_into(uint32_t, uint64_t, uint64_t, uint32_t, uint32_t*, uint32_t*, bool*) {
+uint64_t receive_into(uint32_t, uint64_t, uint64_t, uint32_t, uint32_t*, uint32_t*, bool* more,
+                      uint64_t key) {
+  if (more) *more = false;
+  if (key && key != receiver_key) return MACH_RCV_INVALID_NAME;
+  if (!message) return MACH_RCV_TIMED_OUT;
   std::abort();
 }
 }  // namespace ipc
@@ -307,6 +338,8 @@ int main() {
   workq();
   batch();
   rearmed();
+  reused_receiver(false);
+  reused_receiver(true);
   if (failures) return 1;
   puts("kevent: workloop ownership, workqueue rescan, batches and rearmed descriptors passed");
 }

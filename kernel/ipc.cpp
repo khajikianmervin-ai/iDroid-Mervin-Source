@@ -1603,10 +1603,13 @@ void finish_copyout_msg(Msg* m, const CopyoutMeta& meta, uint8_t* out, uint64_t 
   free_msg_storage(m);
 }
 
-uint32_t ready_port(uint32_t name, bool* bad) {
+uint32_t ready_port(uint32_t name, bool* bad, uint64_t key = 0) {
   *bad = false;
   Entry* e = entry(name);
-  if (!e) { *bad = true; return 0; }
+  if (!e || (key && (e->port == kDead || port_key(e->port) != key))) {
+    *bad = true;
+    return 0;
+  }
   if (e->pset) {
     // Only a member whose receive right is in the set's own space: a receive right that has
     // left takes its set membership with it (copyin), this is the guard behind that.
@@ -1622,7 +1625,8 @@ uint32_t ready_port(uint32_t name, bool* bad) {
 }
 
 uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, int64_t timeout_ms,
-                 uint32_t* out_size, uint32_t* out_member = nullptr, bool* out_more = nullptr) {
+                 uint32_t* out_size, uint32_t* out_member = nullptr, bool* out_more = nullptr,
+                 uint64_t key = 0) {
   struct timespec deadline{};
   if (timeout_ms > 0) {
     clock_gettime(CLOCK_MONOTONIC, &deadline);
@@ -1658,7 +1662,7 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
         }
       }
       bool bad;
-      uint32_t id = ready_port(name, &bad);
+      uint32_t id = ready_port(name, &bad, key);
       if (bad) {
         if (out_more) *out_more = false;
         return MACH_RCV_INVALID_NAME;
@@ -3578,10 +3582,10 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
   return MACH_MSG_SUCCESS;
 }
 
-bool peek(uint32_t name, uint32_t* size, uint32_t* member_name) {
+bool peek(uint32_t name, uint32_t* size, uint32_t* member_name, uint64_t key) {
   IpcHold h;
   bool bad;
-  uint32_t id = ready_port(name, &bad);
+  uint32_t id = ready_port(name, &bad, key);
   if (!id) return false;
   if (size) *size = msg_size(g->ports[id].head);
   if (member_name) {
@@ -3592,19 +3596,21 @@ bool peek(uint32_t name, uint32_t* size, uint32_t* member_name) {
 }
 
 uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t size, uint32_t* out_size,
-                      uint32_t* out_member, bool* out_more) {
+                      uint32_t* out_member, bool* out_more, uint64_t key) {
   return receive(name, options, reinterpret_cast<uint8_t*>(buf), size, 0, out_size, out_member,
-                 out_more);
+                 out_more, key);
 }
 
 void set_ready_batch_hook(ReadyBatchHook hook) { g_batch_hook.store(hook, std::memory_order_release); }
 
-void set_ready_hook(uint32_t name, ReadyHook hook, uint64_t cookie) {
+uint64_t set_ready_hook(uint32_t name, ReadyHook hook, uint64_t cookie) {
   bool ready = false;
+  uint64_t key;
   {
     IpcHold h;
     Entry* e = entry(name);
-    if (!e || e->port == kDead) return;
+    if (!e || e->port == kDead) return 0;
+    key = port_key(e->port);
     g_hook.store(hook, std::memory_order_release);
     Port& p = g->ports[e->port];
     p.hook_task = g_task;
@@ -3617,6 +3623,7 @@ void set_ready_hook(uint32_t name, ReadyHook hook, uint64_t cookie) {
   }
   start_watch();
   if (ready) hook(cookie);
+  return key;
 }
 
 void clear_ready_hook(uint32_t name, uint64_t cookie) {

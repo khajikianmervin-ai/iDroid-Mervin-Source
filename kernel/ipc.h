@@ -222,16 +222,18 @@ void io_interest_cancel(uint64_t key);
 bool io_interest_notify(uint64_t key, uint32_t msg_id, const void* body, uint32_t size);
 
 // Receive readiness for kevent: does the port or port set have a message, and its size.
-bool peek(uint32_t name, uint32_t* size, uint32_t* member_name = nullptr);
+// A nonzero key binds a knote to the original port generation, checked under the IPC lock.
+bool peek(uint32_t name, uint32_t* size, uint32_t* member_name = nullptr, uint64_t key = 0);
 // Receives into buf (kevent's MACH_RCV_MSG); returns a mach_msg return code.
 uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t size,
                       uint32_t* out_size, uint32_t* out_member = nullptr,
-                      bool* out_more = nullptr);
+                      bool* out_more = nullptr, uint64_t key = 0);
 
 // kevent hooks: a knote is told when its port or set gets a message.
 using ReadyHook = void (*)(uint64_t cookie);
 using ReadyBatchHook = void (*)(const uint64_t* cookies, int n);
-void set_ready_hook(uint32_t name, ReadyHook hook, uint64_t cookie);
+// Returns the watched port identity, including its generation (0 if the name is invalid).
+uint64_t set_ready_hook(uint32_t name, ReadyHook hook, uint64_t cookie);
 void set_ready_batch_hook(ReadyBatchHook hook);
 void clear_ready_hook(uint32_t name, uint64_t cookie);
 
