@@ -8,6 +8,7 @@
 //   0               indirect BSD syscall, number in x0, arguments from x1
 //   positive        BSD syscall; on error PSTATE.C is set and x0 = errno
 #pragma once
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <ucontext.h>
@@ -87,6 +88,7 @@ bool begin_open_exec();
 void end_open_exec();
 void open_before_fork();
 void open_after_fork(bool child);
+inline std::atomic<bool> g_has_so_linger{false};
 
 // Serialize close and replacement against file range operations.
 void reset_fd_slots_after_fork();

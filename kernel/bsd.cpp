@@ -379,6 +379,25 @@ Lock g_open_lock;
 std::vector<int> g_pending_opens;
 bool g_execing;
 unsigned g_opening;
+// Dekker pair between change_fd() (fast path) and any g_open_lock holder that creates
+// temporary or pending descriptors (OpenSyncGuard). While g_open_sync_active == 0 and no
+// blocking SO_LINGER socket has been configured, change_fd() skips g_open_lock and the
+// extra fcntl(fd, F_GETFD) syscall.
+std::atomic<uint32_t> g_open_sync_active{0};
+std::atomic<uint32_t> g_fast_fd_changes{0};
+
+void begin_open_fd_sync() {
+  g_open_sync_active.fetch_add(1, std::memory_order_seq_cst);
+  while (g_fast_fd_changes.load(std::memory_order_seq_cst) != 0) sched_yield();
+}
+void end_open_fd_sync() { g_open_sync_active.fetch_sub(1, std::memory_order_release); }
+
+struct OpenSyncGuard {
+  OpenSyncGuard() { begin_open_fd_sync(); }
+  ~OpenSyncGuard() { end_open_fd_sync(); }
+  OpenSyncGuard(const OpenSyncGuard&) = delete;
+  OpenSyncGuard& operator=(const OpenSyncGuard&) = delete;
+};
 
 struct LockedOpen {
   bool active;
@@ -401,6 +420,16 @@ struct LockedOpen {
 // For an empty slot, serialize the replacement with descriptor delivery.
 template<class F>
 int change_fd(int fd, F change) {
+  if (!g_has_so_linger.load(std::memory_order_relaxed) &&
+      g_open_sync_active.load(std::memory_order_acquire) == 0) {
+    g_fast_fd_changes.fetch_add(1, std::memory_order_seq_cst);
+    if (g_open_sync_active.load(std::memory_order_seq_cst) == 0) {
+      int r = change();
+      g_fast_fd_changes.fetch_sub(1, std::memory_order_release);
+      return r;
+    }
+    g_fast_fd_changes.fetch_sub(1, std::memory_order_release);
+  }
   {
     Hold hold(g_open_lock);
     for (int pending : g_pending_opens) {
@@ -518,6 +547,7 @@ int checked_write_open(const char* name, int flags, mode_t mode, bool& created) 
   }
   int pinned;
   int reopen = flags & ~(O_CREAT | O_EXCL | O_NOFOLLOW);
+  OpenSyncGuard sync;
   {
     Hold hold(g_open_lock);
     int how = O_PATH | O_CLOEXEC | (flags & (O_NOFOLLOW | O_DIRECTORY));
@@ -714,6 +744,7 @@ int truncate_locked(int fd, int flags) {
 
 int locked_open(ThreadHost* th, const char* name, int flags, mode_t mode, int op, bool& created) {
   int receiver, child;
+  OpenSyncGuard sync;
   {
     Hold hold(g_open_lock);
     int pair[2];
@@ -1126,6 +1157,7 @@ void* map_file(void* addr, size_t len, int prot, int flags, int fd, off_t off,
   {
     // Protect the probe slot from guest close/dup2 and fork from allocation
     // through release. Never keep this guard across mmap or clone.
+    OpenSyncGuard sync;
     Hold guard(g_open_lock);
     ownership = mapped_flock(fd);
   }
@@ -1168,6 +1200,7 @@ Sys do_mmap(const uint64_t* a) {
   if (len == 0) return Sys::fail(d::EINVAL_);
   bool anon = flags & d::MAP_ANON_;
   if (!anon && memobj::is_internal_fd(fd)) return Sys::fail(d::EBADF_);
+  bool freshly_allocated = false;
   if (flags & d::MAP_FIXED_) {
     if ((addr & (vm::kPage - 1)) || !vm::range_in_guest(addr, len)) return Sys::fail(d::EINVAL_);
     vm::note_ro_cache_write(addr, len);
@@ -1175,6 +1208,7 @@ Sys do_mmap(const uint64_t* a) {
     bool heap = anon && vm::is_heap_tag(static_cast<uint32_t>(fd) >> 24);
     addr = vm::allocate(len, heap ? vm::kHeapRangeLo : (addr ? addr : vm::kAllocHint));
     if (!addr) return Sys::fail(d::ENOMEM_);
+    freshly_allocated = true;
   }
   // JavaScriptCore remaps MAP_JIT pages into a writable alias. A private
   // executable mapping would be copied by remap, leaving the code view empty.
@@ -1241,7 +1275,7 @@ Sys do_mmap(const uint64_t* a) {
       }
     }
   }
-  vm::mark(addr, len, true);
+  if (!freshly_allocated) vm::mark(addr, len, true);
   memobj::bump_maps_gen();
   ILOG(kVm, "mmap %#llx+%#llx prot %d flags %#x fd %d off %#llx", (unsigned long long)addr,
        (unsigned long long)len, prot, flags, fd, (unsigned long long)off);
@@ -1285,6 +1319,9 @@ Sys duplicated(int from, int to, bool clofork = false) {
 // All three read-modify-write paths (F_SETFL, F_SETNOSIGPIPE and FIONBIO)
 // share this lock across fork and descriptor passing. Never hold it over a write.
 shm::Lock* g_status_lock;
+// Shared flag set once any process in the session enables F_SETNOSIGPIPE on a pipe,
+// so pipe_write() skips fcntl(F_GETFL) on every write()/writev() until then.
+std::atomic<uint32_t>* g_pipe_nosigpipe_ever;
 
 // F_SETNOSIGPIPE belongs to the open file description. On anonymous pipes there
 // is no file access time to maintain, so a Linux flag hidden from Darwin keeps
@@ -1298,6 +1335,11 @@ bool anonymous_pipe(int fd) {
 // consume only a newly pending signal before restoring the thread's mask.
 template <typename Write, typename ShortWrite>
 ssize_t pipe_write(int fd, Write op, ShortWrite short_write) {
+  if (g_pipe_nosigpipe_ever &&
+      g_pipe_nosigpipe_ever->load(std::memory_order_acquire) == 0) {
+    threads::BlockingGuard bg(threads::fd_may_block(fd));
+    return op();
+  }
   int flags = fcntl(fd, F_GETFL);
   const bool may_block = flags >= 0 && !(flags & O_NONBLOCK);
   if (flags < 0 || !(flags & O_NOATIME) || !anonymous_pipe(fd)) {
@@ -1351,6 +1393,8 @@ Sys do_fcntl(const uint64_t* a) {
       if (flags < 0) return host(flags);
       if (!anonymous_pipe(fd)) return Sys::fail(d::EINVAL_);
       if (cmd == 74) return Sys::ok((flags & O_NOATIME) != 0);
+      if (arg && g_pipe_nosigpipe_ever)
+        g_pipe_nosigpipe_ever->store(1, std::memory_order_release);
       return host(fcntl(fd, F_SETFL, arg ? flags | O_NOATIME : flags & ~O_NOATIME));
     }
     case 0: return duplicated(fd, fcntl(fd, F_DUPFD, static_cast<int>(arg)));
@@ -1652,6 +1696,7 @@ struct DevSynthState {
 uint64_t g_dev_synth_next_group = 1;
 Lock g_dev_synth_lock;
 std::vector<DevSynthState> g_dev_synth;
+std::atomic<size_t> g_dev_synth_count{0};
 
 DevSynthState* dev_synth_find(int fd) {
   for (auto& st : g_dev_synth)
@@ -1660,8 +1705,10 @@ DevSynthState* dev_synth_find(int fd) {
 }
 
 void dev_synth_drop(int fd) {
+  if (g_dev_synth_count.load(std::memory_order_acquire) == 0) return;
   Hold hold(g_dev_synth_lock);
   std::erase_if(g_dev_synth, [fd](const DevSynthState& st) { return st.fd == fd; });
+  g_dev_synth_count.store(g_dev_synth.size(), std::memory_order_release);
 }
 
 // The cursor belongs to the open file description, so a dup alias shares
@@ -1684,6 +1731,7 @@ void dev_synth_sync_group(const DevSynthState& src) {
 void dev_synth_duplicated(int from, int to) {
   char dir[path::kMax];
   const bool is_dev = fd_guest_path(from, dir) && !strcmp(dir, "/dev");
+  if (!is_dev && g_dev_synth_count.load(std::memory_order_acquire) == 0) return;
   Hold hold(g_dev_synth_lock);
   DevSynthState copy;
   bool have = false;
@@ -1710,6 +1758,7 @@ void dev_synth_duplicated(int from, int to) {
   }
   std::erase_if(g_dev_synth, [to](const DevSynthState& st) { return st.fd == to; });
   if (have) g_dev_synth.push_back(copy);
+  g_dev_synth_count.store(g_dev_synth.size(), std::memory_order_release);
 }
 
 // Serves synthetic entries starting at *index, advancing it past the ones
@@ -1814,6 +1863,7 @@ Sys do_getdirentries64(const uint64_t* a) {
     DevSynthState* st = dev_synth_find(fd);
     if (st && (!have_stat || st->dev != fst.st_dev || st->ino != fst.st_ino)) {
       std::erase_if(g_dev_synth, [fd](const DevSynthState& x) { return x.fd == fd; });
+      g_dev_synth_count.store(g_dev_synth.size(), std::memory_order_release);
       st = nullptr;
     }
     if (st && st->active && st->host_eof >= 0 &&
@@ -1865,6 +1915,7 @@ Sys do_getdirentries64(const uint64_t* a) {
           fresh.ino = fst.st_ino;
           fresh.group = g_dev_synth_next_group++;
           g_dev_synth.push_back(fresh);
+          g_dev_synth_count.store(g_dev_synth.size(), std::memory_order_release);
           st = &g_dev_synth.back();
         }
         st->host_eof = lseek(fd, 0, SEEK_CUR);
@@ -2330,15 +2381,20 @@ Lock g_ulock_waiters_lock;
 // Serialize pipe creation and retirement with fork, never a socket or
 // fence wait. The high slots also keep guest fd operations off the pipe.
 VideoFence::VideoFence() {
+  begin_open_fd_sync();
   Hold hold(g_open_lock);
   int pair[2];
-  if (g_execing || pipe2(pair, O_CLOEXEC | O_NONBLOCK)) return;
+  if (g_execing || pipe2(pair, O_CLOEXEC | O_NONBLOCK)) {
+    end_open_fd_sync();
+    return;
+  }
   reader = fcntl(pair[0], F_DUPFD_CLOEXEC, fileport::kPrivate);
   if (reader >= 0) writer = fcntl(pair[1], F_DUPFD_CLOEXEC, fileport::kPrivate);
   close(pair[0]);
   close(pair[1]);
   if (writer < 0) {
     if (reader >= 0) close(std::exchange(reader, -1));
+    end_open_fd_sync();
     return;
   }
   g_pending_opens.push_back(reader);
@@ -2354,14 +2410,17 @@ void VideoFence::drop_reader() {
 
 VideoFence::~VideoFence() {
   if (writer < 0) return;
-  Hold hold(g_open_lock);
-  if (reader >= 0) {
-    std::erase(g_pending_opens, reader);
-    close(reader);
+  {
+    Hold hold(g_open_lock);
+    if (reader >= 0) {
+      std::erase(g_pending_opens, reader);
+      close(reader);
+    }
+    std::erase(g_pending_opens, writer);
+    close(writer);
+    --g_opening;
   }
-  std::erase(g_pending_opens, writer);
-  close(writer);
-  --g_opening;
+  end_open_fd_sync();
 }
 
 // SETEXEC can otherwise replace a descriptor under an outstanding flock
@@ -2389,6 +2448,8 @@ void open_after_fork(bool child) {
     g_pending_opens.clear();
     g_opening = 0;
     g_execing = false;
+    g_open_sync_active.store(0, std::memory_order_relaxed);
+    g_fast_fd_changes.store(0, std::memory_order_relaxed);
   }
   g_dev_synth_lock.unlock();
   g_open_lock.unlock();
@@ -2402,6 +2463,7 @@ int spawn_open(const char* name, int flags, unsigned mode) {
 Sys checked_truncate(const char* name, int64_t length) {
   const auto& cr = proc::cred();
   if (!cr.euid) return host(truncate(name, length));
+  OpenSyncGuard sync;
   Hold hold(g_open_lock);
   struct Request {
     const char* path;
@@ -2444,7 +2506,8 @@ Sys checked_truncate(const char* name, int64_t length) {
 }
 
 bool is_open_receiver(int fd) {
-  if (fd < fileport::kPrivate) return false;
+  if (fd < fileport::kPrivate || g_open_sync_active.load(std::memory_order_acquire) == 0)
+    return false;
   Hold hold(g_open_lock);
   for (int pending : g_pending_opens)
     if (pending == fd) return true;
@@ -2462,6 +2525,7 @@ bool is_anonymous_pipe(int fd) { return anonymous_pipe(fd); }
 void init_status_lock() {
   g_status_lock = new (shm::alloc(sizeof(shm::Lock))) shm::Lock();
   g_open_mode_lock = new (shm::alloc(sizeof(shm::Lock))) shm::Lock();
+  g_pipe_nosigpipe_ever = new (shm::alloc(sizeof(std::atomic<uint32_t>))) std::atomic<uint32_t>(0);
 }
 
 void reset_sync_after_fork() {
@@ -2885,7 +2949,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       const int fd = static_cast<int>(a[0]);
       const off_t off = static_cast<off_t>(a[1]);
       char dev_dir[path::kMax];
-      if (fd_guest_path(fd, dev_dir) && !strcmp(dev_dir, "/dev")) {
+      if (g_dev_synth_count.load(std::memory_order_acquire) != 0 &&
+          fd_guest_path(fd, dev_dir) && !strcmp(dev_dir, "/dev")) {
         Hold hold(g_dev_synth_lock);
         DevSynthState* st = dev_synth_find(fd);
         if (st && (whence == SEEK_SET || whence == SEEK_CUR)) {

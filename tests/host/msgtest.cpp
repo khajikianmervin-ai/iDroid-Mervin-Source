@@ -3139,6 +3139,39 @@ int main(int argc, char** argv) {
     ipc::port_destroy(ipc::current_task(), lp);
   }
 
+  // Per-task FIFO name reuse keeps name_hi bounded while bumping the 6-bit generation
+  // in bits 2..7 so stale names fail with KERN_INVALID_NAME even after index reuse.
+  {
+    const int orig = ipc::current_task();
+    const int32_t npid = 609;
+    int nt = ipc::task_create_for_spawn(npid, orig);
+    check(nt >= 0, "name-reuse: create task");
+    if (nt >= 0) {
+      ipc::become_task(nt);
+      uint32_t first = ipc::port_allocate(1);
+      check(first != 0 && ipc::port_destruct(first, 0, 0) == 0, "name-reuse: alloc+destruct first");
+      bool saw_same_idx_new_gen = false;
+      bool stale_rejected = true;
+      for (int i = 0; i < 300; ++i) {
+        uint32_t p = ipc::port_allocate(1);
+        check(p != 0, "name-reuse: alloc succeeds");
+        if ((p >> 8) == (first >> 8) && p != first) {
+          saw_same_idx_new_gen = true;
+          uint32_t ty = 0;
+          if (ipc::port_type(first, &ty) != 15 /*KERN_INVALID_NAME*/) stale_rejected = false;
+        }
+        check(ipc::port_destruct(p, 0, 0) == 0, "name-reuse: destruct succeeds");
+      }
+      uint32_t tsz = 0, inuse = 0;
+      check(ipc::port_space_basic_info(nt, tsz, inuse) && tsz < 200,
+            "name-reuse: name_hi stays bounded under FIFO reuse");
+      check(saw_same_idx_new_gen, "name-reuse: reuses freed index with incremented generation");
+      check(stale_rejected, "name-reuse: stale generation name rejected after index reuse");
+      ipc::become_task(orig);
+      ipc::task_destroy(nt, npid);
+    }
+  }
+
   if (failures) {
     fprintf(stderr, "msgtest: %d failed\n", failures);
     return 1;

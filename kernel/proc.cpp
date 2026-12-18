@@ -31,6 +31,9 @@
 #include <cstdlib>
 
 extern "C" __attribute__((visibility("hidden"))) int32_t g_fast_self_pid = 0;
+extern "C" __attribute__((visibility("hidden"))) const int32_t* g_fast_ppid_ptr = nullptr;
+extern "C" __attribute__((visibility("hidden"))) const void* g_fast_cred_ptr = nullptr;
+extern "C" __attribute__((visibility("hidden"))) uint8_t g_fast_cred_assumed = 0;
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -566,8 +569,16 @@ void init_first(int32_t pid) {
   p.coalition_id[0] = 1;
   p.coalition_id[1] = 2;
   p.start_abstime = commpage::absolute_time();
+  static_assert(offsetof(Cred, ruid) == 0);
+  static_assert(offsetof(Cred, euid) == 4);
+  static_assert(offsetof(Cred, rgid) == 12);
+  static_assert(offsetof(Cred, egid) == 16);
+  static_assert(offsetof(Cred, sugid) == 24);
   g_self = 0;
   g_fast_self_pid = p.pid;
+  g_fast_ppid_ptr = &p.ppid;
+  g_fast_cred_ptr = &p.cred;
+  g_fast_cred_assumed = 0;
 }
 
 int32_t self_pid() { return self().pid; }
@@ -784,6 +795,7 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
 // info so observers never see stale pre-exec or cleared state.
 [[noreturn]] void exec_image_impl(const char* path_in, const char* invoked_path, const char* const* argv_in,
                                   const char* const* envp_in, bool notify_exec) {
+  g_fast_cred_assumed = 0;
   // Copy everything that may live in the old image first.
   char path_buf[path::kMax];
   snprintf(path_buf, sizeof path_buf, "%s", path_in);
@@ -2227,6 +2239,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     g_self = pslot;
     claim_reservation_or_exit(pslot, pid);
     g_fast_self_pid = g->procs[pslot].pid;
+    g_fast_ppid_ptr = &g->procs[pslot].ppid;
+    g_fast_cred_ptr = &g->procs[pslot].cred;
+    g_fast_cred_assumed = 0;
     ipc::become_task(slot);
     threads::reset_after_fork();
     g_ending.store(0, std::memory_order_relaxed);  // (another thread of the parent's may have begun to end it)
@@ -2412,6 +2427,9 @@ trap::Sys fork() {
   g_self = pslot;
   claim_reservation_or_exit(pslot, pid);
   g_fast_self_pid = g->procs[pslot].pid;
+  g_fast_ppid_ptr = &g->procs[pslot].ppid;
+  g_fast_cred_ptr = &g->procs[pslot].cred;
+  g_fast_cred_assumed = 0;
   ipc::become_task(slot);
   threads::reset_after_fork();
   g_ending.store(0, std::memory_order_relaxed);  // (another thread of the parent's may have begun to end it)
@@ -2498,6 +2516,7 @@ int assume_identity(uint32_t uid, uint32_t gid) {
   t_cred = {uid, uid, uid, gid, gid, gid};
   t_cred.sugid = self().cred.sugid;
   t_assumed_by = self().pid;
+  g_fast_cred_assumed = 1;
   return 0;
 }
 

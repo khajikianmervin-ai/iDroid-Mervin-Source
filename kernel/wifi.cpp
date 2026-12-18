@@ -191,6 +191,7 @@ struct KevSocket {
 
 std::mutex g_kev_lock;
 std::vector<KevSocket> g_kev_sockets;
+std::atomic<size_t> g_kev_sock_count{0};
 bool g_kev_watching = false;
 uint32_t g_kev_id_counter = 1;
 
@@ -1077,6 +1078,7 @@ int open_kev_socket() {
   }
   std::lock_guard<std::mutex> hold(g_kev_lock);
   g_kev_sockets.push_back(KevSocket{pair[0], write_fd, 0, 0, 0, false});
+  g_kev_sock_count.store(g_kev_sockets.size(), std::memory_order_release);
   ensure_kev_watcher_locked();
   return pair[0];
 }
@@ -1132,16 +1134,18 @@ bool set_kev_filter(int fd, uint64_t arg, Sys* out) {
 }
 
 void on_fd_closed(int fd) {
+  if (g_kev_sock_count.load(std::memory_order_acquire) == 0) return;
   std::lock_guard<std::mutex> hold(g_kev_lock);
   std::erase_if(g_kev_sockets, [&](const KevSocket& s) {
     if (s.guest_fd != fd) return false;
     close(s.write_fd);
     return true;
   });
+  g_kev_sock_count.store(g_kev_sockets.size(), std::memory_order_release);
 }
 
 bool is_internal_fd(int fd) {
-  if (fd < 0) return false;
+  if (fd < 0 || g_kev_sock_count.load(std::memory_order_acquire) == 0) return false;
   std::lock_guard<std::mutex> hold(g_kev_lock);
   for (const auto& s : g_kev_sockets)
     if (s.write_fd == fd) return true;
@@ -1184,6 +1188,7 @@ void after_fork(bool child) {
   if (child) {
     for (const auto& s : g_kev_sockets) close(s.write_fd);
     g_kev_sockets.clear();
+    g_kev_sock_count.store(0, std::memory_order_release);
     g_kev_watching = false;
   }
   g_kev_lock.unlock();

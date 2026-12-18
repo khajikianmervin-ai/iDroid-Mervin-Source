@@ -155,6 +155,18 @@ idroid_fast_svc_entry:
     cbz  x15, .Lfast_bsd_zero
     sub  x15, x16, #20                  // 20: getpid
     cbz  x15, .Lfast_getpid
+    sub  x15, x16, #39                  // 39: getppid
+    cbz  x15, .Lfast_getppid
+    sub  x15, x16, #24                  // 24: getuid
+    cbz  x15, .Lfast_getuid
+    sub  x15, x16, #25                  // 25: geteuid
+    cbz  x15, .Lfast_geteuid
+    sub  x15, x16, #47                  // 47: getgid
+    cbz  x15, .Lfast_getgid
+    sub  x15, x16, #43                  // 43: getegid
+    cbz  x15, .Lfast_getegid
+    sub  x15, x16, #327                 // 327: issetugid
+    cbz  x15, .Lfast_issetugid
     sub  x15, x16, #372                 // 372: thread_selfid
     cbz  x15, .Lfast_thread_selfid
     b    .Lfast_svc_slow
@@ -191,6 +203,57 @@ idroid_fast_svc_entry:
     adrp x15, g_fast_self_pid
     ldr  w15, [x15, :lo12:g_fast_self_pid]
     cbz  w15, .Lfast_svc_slow
+    b    .Lfast_bsd_ret
+.Lfast_getppid:
+    adrp x15, g_fast_ppid_ptr
+    ldr  x15, [x15, :lo12:g_fast_ppid_ptr]
+    cbz  x15, .Lfast_svc_slow
+    ldr  w15, [x15]
+    b    .Lfast_bsd_ret
+.Lfast_getuid:
+    adrp x16, g_fast_cred_assumed
+    ldrb w16, [x16, :lo12:g_fast_cred_assumed]
+    cbnz w16, .Lfast_svc_slow
+    adrp x15, g_fast_cred_ptr
+    ldr  x15, [x15, :lo12:g_fast_cred_ptr]
+    cbz  x15, .Lfast_svc_slow
+    ldr  w15, [x15, #0]                 // Cred::ruid
+    b    .Lfast_bsd_ret
+.Lfast_geteuid:
+    adrp x16, g_fast_cred_assumed
+    ldrb w16, [x16, :lo12:g_fast_cred_assumed]
+    cbnz w16, .Lfast_svc_slow
+    adrp x15, g_fast_cred_ptr
+    ldr  x15, [x15, :lo12:g_fast_cred_ptr]
+    cbz  x15, .Lfast_svc_slow
+    ldr  w15, [x15, #4]                 // Cred::euid
+    b    .Lfast_bsd_ret
+.Lfast_getgid:
+    adrp x16, g_fast_cred_assumed
+    ldrb w16, [x16, :lo12:g_fast_cred_assumed]
+    cbnz w16, .Lfast_svc_slow
+    adrp x15, g_fast_cred_ptr
+    ldr  x15, [x15, :lo12:g_fast_cred_ptr]
+    cbz  x15, .Lfast_svc_slow
+    ldr  w15, [x15, #12]                // Cred::rgid
+    b    .Lfast_bsd_ret
+.Lfast_getegid:
+    adrp x16, g_fast_cred_assumed
+    ldrb w16, [x16, :lo12:g_fast_cred_assumed]
+    cbnz w16, .Lfast_svc_slow
+    adrp x15, g_fast_cred_ptr
+    ldr  x15, [x15, :lo12:g_fast_cred_ptr]
+    cbz  x15, .Lfast_svc_slow
+    ldr  w15, [x15, #16]                // Cred::egid
+    b    .Lfast_bsd_ret
+.Lfast_issetugid:
+    adrp x16, g_fast_cred_assumed
+    ldrb w16, [x16, :lo12:g_fast_cred_assumed]
+    cbnz w16, .Lfast_svc_slow
+    adrp x15, g_fast_cred_ptr
+    ldr  x15, [x15, :lo12:g_fast_cred_ptr]
+    cbz  x15, .Lfast_svc_slow
+    ldrb w15, [x15, #24]                // Cred::sugid
     b    .Lfast_bsd_ret
 .Lfast_thread_selfid:
     ldr  w15, [x17, #TH_HOST_TID]

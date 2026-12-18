@@ -112,6 +112,25 @@ bool generic_pac(mcontext_t& m, unsigned rm, unsigned rn, unsigned rd) {
 // plain form and go on being done in software.
 plain_forms::CodeRanges g_ranges;
 Lock g_ranges_lock;
+std::atomic<int> g_range_count{0};
+std::atomic<uint64_t> g_range_lo{UINT64_MAX};
+std::atomic<uint64_t> g_range_hi{0};
+
+void sync_range_bounds_locked() {
+  if (g_ranges.count > 0) {
+    uint64_t lo = g_ranges.ranges[0].lo;
+    uint64_t hi = g_ranges.ranges[0].hi;
+    for (int i = 1; i < g_ranges.count; ++i) {
+      if (g_ranges.ranges[i].lo < lo) lo = g_ranges.ranges[i].lo;
+      if (g_ranges.ranges[i].hi > hi) hi = g_ranges.ranges[i].hi;
+    }
+    uint64_t cur_lo = g_range_lo.load(std::memory_order_relaxed);
+    if (lo < cur_lo) g_range_lo.store(lo, std::memory_order_release);
+    uint64_t cur_hi = g_range_hi.load(std::memory_order_relaxed);
+    if (hi > cur_hi) g_range_hi.store(hi, std::memory_order_release);
+  }
+  g_range_count.store(g_ranges.count, std::memory_order_release);
+}
 
 plain_forms::Lacks lacks() {
   return {g_address_pac, g_rcpc, g_cntpct.load(std::memory_order_relaxed)};
@@ -318,16 +337,23 @@ void note_image(uint64_t header, uint64_t len) {
   Hold hold(g_ranges_lock);
   g_ranges.forget(header, header + len);
   plain_forms::each_code_section(header, len, [](uint64_t lo, uint64_t hi) { g_ranges.add(lo, hi); });
+  sync_range_bounds_locked();
 }
 
 void note_copy(uint64_t src, uint64_t dst, uint64_t len) {
   Hold hold(g_ranges_lock);
   g_ranges.copy(src, dst, len);
+  sync_range_bounds_locked();
 }
 
 void forget(uint64_t addr, uint64_t len) {
+  if (!len || g_range_count.load(std::memory_order_acquire) == 0) return;
+  if (addr + len <= g_range_lo.load(std::memory_order_acquire) ||
+      addr >= g_range_hi.load(std::memory_order_acquire))
+    return;
   Hold hold(g_ranges_lock);
   g_ranges.forget(addr, addr + len);
+  g_range_count.store(g_ranges.count, std::memory_order_release);
 }
 
 void reset_after_fork() { new (&g_ranges_lock) Lock(); }  // (the lock may be another thread's, not here)
@@ -335,6 +361,9 @@ void reset_after_fork() { new (&g_ranges_lock) Lock(); }  // (the lock may be an
 void forget_all() {
   reset_after_fork();
   g_ranges.count = 0;
+  g_range_count.store(0, std::memory_order_release);
+  g_range_lo.store(UINT64_MAX, std::memory_order_release);
+  g_range_hi.store(0, std::memory_order_release);
 }
 
 bool emulate(ucontext_t* uc) {
