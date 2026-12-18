@@ -6,8 +6,10 @@ const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
 const {
-    VERDICT_LABELS, inputId, marker, botReviews, hasReview, discoverReviews, prepareReview, validateResult, verdict,
-    changedLines, readDiff, renderReview, publishReview, markReviewError,
+    VERDICT_LABELS, LIMIT_LABEL, LIMIT_MARKER, inputId, contextId, diffDigest, marker, metaMarker,
+    parseReviewMeta, botReviews, hasReview, checkLimit, cooldownReason, renderLimitNotice,
+    discoverReviews, prepareReview, validateResult, verdict, changedLines, readDiff, renderReview,
+    publishReview, markReviewError,
 } = require('./pr-review.cjs');
 
 const HEAD = 'a'.repeat(40);
@@ -85,7 +87,11 @@ function harness(t) {
         createdLabels: [], warnings: [], existingLabels: new Set(),
     };
     const labelNames = () => state.pull.labels.map(label => label.name);
-    const env = { GITHUB_WORKSPACE: path.resolve(__dirname, '../..'), RUNNER_TEMP: temporary };
+    const env = {
+        GITHUB_WORKSPACE: path.resolve(__dirname, '../..'),
+        RUNNER_TEMP: temporary,
+        REVIEW_COOLDOWN_MINUTES: '0',
+    };
     const context = { repo: { owner: 'tiann', repo: 'iDroid' }, payload: { pull_request: { number: 1842 } } };
     const core = {
         info: () => {},
@@ -115,7 +121,12 @@ function harness(t) {
                 }
             },
         }, pulls: {
-            get: async () => {
+            get: async params => {
+                if (params?.mediaType?.format === 'diff') {
+                    state.pullDiffCalls = (state.pullDiffCalls || 0) + 1;
+                    if (state.pullDiffError) throw state.pullDiffError;
+                    return { data: state.pullDiff ?? DIFF };
+                }
                 state.getCalls++;
                 state.onGet?.();
                 return { data: structuredClone(state.pull) };
@@ -135,8 +146,8 @@ function harness(t) {
     };
     return {
         state, env,
-        prepare: async () => {
-            const snapshot = await prepareReview({ github, context, core, env });
+        prepare: async options => {
+            const snapshot = await prepareReview({ github, context, core, env, ...options });
             env.REVIEW_CONTEXT_PATH = state.outputs.context_path;
             return snapshot;
         },
@@ -161,12 +172,13 @@ for (const [requirement, approach] of [
         await h.prepare();
         await h.publish(result(requirement, approach));
         assert.equal(h.state.outputs.published, 'true');
-        assert.equal(h.state.diffReads, 0);
+        assert.equal(h.state.diffReads, 1);
         assert.equal(h.state.posts.length, 1);
         assert.equal(h.state.posts[0].event, 'COMMENT');
         assert.deepEqual(h.state.posts[0].comments, []);
         assert.match(h.state.posts[0].body, /Code — Not reviewed/);
         assert.doesNotMatch(h.state.posts[0].body, /No reportable code issues/);
+        assert.equal(parseReviewMeta(h.state.posts[0]).diff, diffDigest(DIFF));
     });
 }
 
@@ -231,11 +243,11 @@ test('sorts inline findings by severity and supports removed-line anchors in one
     assert.equal(h.state.posts[0].comments[0].side, 'LEFT');
 });
 
-test('skips identical inputs but reviews a description edit on the same head', async t => {
+test('skips identical inputs but reviews a description edit on a non-passing PR', async t => {
     const h = harness(t);
     const initial = await h.prepare();
     assert.equal(initial.mode, 'initial');
-    h.state.reviews = [review({ body: renderReview(result(), initial).body })];
+    h.state.reviews = [review({ body: renderReview(result('needs_clarification'), initial).body })];
     assert.equal((await h.prepare()).skipped, true);
     assert.equal(h.state.outputs.should_review, 'false');
 
@@ -245,31 +257,20 @@ test('skips identical inputs but reviews a description edit on the same head', a
     assert.notEqual(revised.input_id, initial.input_id);
     assert.equal(revised.pull.head_sha, initial.pull.head_sha);
     assert.equal(revised.previous_review.id, 1);
+    assert.equal(revised.previous_review.submitted_at, '2026-09-13T00:00:00Z');
     assert.equal(h.state.outputs.should_review, 'true');
     // Text clarification can unlock a full review without any code push.
     await h.publish(result());
     assert.match(h.state.posts[0].body, /follow-up after context changes/);
 });
 
-test('legacy review is context, not a new-policy approval or duplicate', async t => {
-    const h = harness(t);
-    h.state.reviews = [review()];
-    const snapshot = await h.prepare();
-    assert.equal(snapshot.mode, 'follow_up_context');
-    assert.equal(snapshot.previous_review.body, h.state.reviews[0].body);
-    assert.equal(h.state.outputs.should_review, 'true');
-    h.state.pull.head.sha = 'c'.repeat(40);
-    assert.equal((await h.prepare()).mode, 'follow_up_commits');
-});
-
-test('fingerprint includes title, body, head, target and policy, excluding normal base-tip movement', () => {
+test('fingerprint includes title, body, head and target, excluding base-tip movement and policy edits', () => {
     const value = { head_sha: HEAD, base_sha: BASE, base_ref: 'main', title: 'Title', body: '' };
-    const original = inputId(value, 'policy-v2');
+    const original = inputId(value);
     for (const key of ['head_sha', 'base_ref', 'title', 'body']) {
-        assert.notEqual(inputId({ ...value, [key]: `${value[key]}changed` }, 'policy-v2'), original);
+        assert.notEqual(inputId({ ...value, [key]: `${value[key]}changed` }), original);
     }
-    assert.notEqual(inputId(value, 'new-policy'), original);
-    assert.equal(inputId({ ...value, base_sha: 'c'.repeat(40) }, 'policy-v2'), original);
+    assert.equal(inputId({ ...value, base_sha: 'c'.repeat(40) }), original);
 });
 
 test('requires a submitted review from an allowed bot and an exact generated footer', () => {
@@ -609,9 +610,9 @@ test('an error label set after discovery stops a sweep, not a run by hand for th
     assert.deepEqual(h.labels(), []);
 });
 
-function discoverHarness(pulls, reviewsByPr = {}) {
-    const state = { outputs: {}, infos: [], getCalls: [], reviewCalls: [], listCalls: 0 };
-    const env = { GITHUB_WORKSPACE: path.resolve(__dirname, '../..') };
+function discoverHarness(pulls, reviewsByPr = {}, diffsByPr = {}) {
+    const state = { outputs: {}, infos: [], getCalls: [], diffCalls: [], reviewCalls: [], listCalls: 0 };
+    const env = { GITHUB_WORKSPACE: path.resolve(__dirname, '../..'), REVIEW_COOLDOWN_MINUTES: '0' };
     const context = { repo: { owner: 'tiann', repo: 'iDroid' }, payload: {} };
     const core = {
         info: message => { state.infos.push(message); },
@@ -622,7 +623,12 @@ function discoverHarness(pulls, reviewsByPr = {}) {
             pulls: {
                 list: () => {},
                 listReviews: () => {},
-                get: async ({ pull_number }) => {
+                get: async ({ pull_number, mediaType }) => {
+                    if (mediaType?.format === 'diff') {
+                        state.diffCalls.push(pull_number);
+                        if (diffsByPr[pull_number] instanceof Error) throw diffsByPr[pull_number];
+                        return { data: diffsByPr[pull_number] ?? DIFF };
+                    }
                     state.getCalls.push(pull_number);
                     const found = pulls.find(item => item.number === pull_number);
                     if (!found) throw Object.assign(new Error('Not Found'), { status: 404 });
@@ -647,7 +653,9 @@ function discoverHarness(pulls, reviewsByPr = {}) {
     };
     return {
         state, env,
-        discover: extraEnv => discoverReviews({ github, context, core, env: { ...env, ...extraEnv } }),
+        discover: (extraEnv, options = {}) => discoverReviews({
+            github, context, core, env: { ...env, ...extraEnv }, ...options,
+        }),
     };
 }
 
@@ -762,4 +770,299 @@ test('prepareReview and publishReview skip bot-authored PRs', async t => {
     assert.equal((await h.publish(result())).skipped, true);
     assert.equal((await h.prepare()).skipped, true);
     assert.equal(h.state.posts.length, 0);
+});
+
+test('legacy review without verdict is context, not a duplicate', async t => {
+    const h = harness(t);
+    h.state.reviews = [review()];
+    const snapshot = await h.prepare();
+    assert.equal(snapshot.mode, 'follow_up_context');
+    assert.equal(snapshot.previous_review.body, h.state.reviews[0].body);
+    assert.equal(h.state.outputs.should_review, 'true');
+    h.state.pull.head.sha = 'c'.repeat(40);
+    assert.equal((await h.prepare()).mode, 'follow_up_commits');
+});
+
+test('diffDigest ignores context lines, hunk line offsets, and index blob SHAs while catching real changes', () => {
+    const unified0 = `diff --git a/app/Foo.java b/app/Foo.java
+index 1111111..2222222 100644
+--- a/app/Foo.java
++++ b/app/Foo.java
+@@ -10 +10 @@
+-old();
++new();
++++ literal plus line
+`;
+    const rebasedUnified3 = `diff --git a/app/Foo.java b/app/Foo.java
+index 9999999..aaaaaaa 100644
+--- a/app/Foo.java
++++ b/app/Foo.java
+@@ -42,7 +45,7 @@ void method() {
+ contextBefore();
+-old();
++new();
++++ literal plus line
+ contextAfter();
+`;
+    const modified = rebasedUnified3.replace('+new();', '+newer();');
+    assert.equal(diffDigest(unified0), diffDigest(rebasedUnified3));
+    assert.notEqual(diffDigest(unified0), diffDigest(modified));
+});
+
+test('parseReviewMeta reads embedded metadata and falls back to legacy EN/ZH markdown', async t => {
+    const h = harness(t);
+    const snapshot = await h.prepare();
+    const rendered = renderReview(result('pass', 'needs_evidence'), snapshot, { diffId: 'deadbeef01234567' });
+    const meta = parseReviewMeta({ body: rendered.body });
+    assert.equal(meta.verdict, 'needs_evidence');
+    assert.equal(meta.req, 'pass');
+    assert.equal(meta.app, 'needs_evidence');
+    assert.equal(meta.base_ref, 'main');
+    assert.equal(meta.ctx, contextId(snapshot.pull));
+    assert.equal(meta.diff, 'deadbeef01234567');
+
+    const legacyEn = parseReviewMeta({
+        body: '**⚠️ Needs changes** (1 Major)\n\n**Requirement — Pass**\n\n**Approach — Needs changes**\n\n*iDroid Bot*',
+    });
+    assert.deepEqual(legacyEn, {
+        verdict: 'needs_changes', req: 'pass', app: 'needs_changes', base_ref: null, ctx: null, diff: null,
+    });
+
+    const legacyZh = parseReviewMeta({
+        body: '**✅ 全部通过**\n\n**需求合理性 — 通过**\n\n**实现方向 — 通过**\n\n*iDroid Bot*',
+    });
+    assert.deepEqual(legacyZh, {
+        verdict: 'pass', req: 'pass', app: 'pass', base_ref: null, ctx: null, diff: null,
+    });
+});
+
+test('already-passed PR skips description edits, legacy same-head, and identical-diff rebases, but reviews real changes or retargets', async t => {
+    const h = harness(t);
+    const initial = await h.prepare();
+    const passBody = renderReview(result(), initial, { diffId: diffDigest(DIFF) }).body;
+    h.state.reviews = [review({ body: passBody, commit_id: HEAD })];
+    h.state.pull.labels = [{ name: label('pass') }];
+
+    // Editing title/body on an already-passed PR skips without clearing codex-review:pass.
+    h.state.pull.body += '\nUpdated checklist.';
+    const descSkip = await h.prepare();
+    assert.equal(descSkip.skipped, true);
+    assert.match(descSkip.reason, /already passed/);
+    assert.deepEqual(h.labels(), [label('pass')]);
+
+    // Legacy pass review (no metadata tag) on the same head also skips.
+    h.state.reviews = [review({
+        body: '**✅ All stages passed**\n\n**Requirement — Pass**\n\n**Approach — Pass**\n\n*iDroid Bot*',
+        commit_id: HEAD,
+    })];
+    assert.equal((await h.prepare()).skipped, true);
+
+    // Pure rebase (new head SHA, identical normalized diff) skips in both discover and prepare.
+    h.state.reviews = [review({ body: passBody, commit_id: HEAD })];
+    h.state.pull.head.sha = 'c'.repeat(40);
+    h.state.pullDiff = `diff --git a/web/src/lib/sessionListSearch.ts b/web/src/lib/sessionListSearch.ts
+index 1234567..89abcde 100644
+--- a/web/src/lib/sessionListSearch.ts
++++ b/web/src/lib/sessionListSearch.ts
+@@ -300,3 +301,3 @@
+ context();
+-        sessions: group.sessions,
++        sessions: sortSessionsBySearchRelevance(group.sessions, index),
+ after();
+`;
+    const rebaseSkip = await h.prepare();
+    assert.equal(rebaseSkip.skipped, true);
+    assert.match(rebaseSkip.reason, /identical diff/);
+
+    const dh = discoverHarness([h.state.pull], { [h.state.pull.number]: h.state.reviews }, { [h.state.pull.number]: h.state.pullDiff });
+    const disc = await dh.discover();
+    assert.deepEqual(disc.prs, []);
+    assert.match(disc.skipped[0].reason, /identical diff/);
+
+    // Real code change on the new head triggers a follow-up review.
+    h.state.pullDiff = DIFF.replace('sortSessionsBySearchRelevance', 'rankSessions');
+    const changed = await h.prepare();
+    assert.equal(changed.mode, 'follow_up_commits');
+    assert.equal(h.state.outputs.should_review, 'true');
+
+    // Retargeting base_ref on the same head also triggers a review.
+    h.state.pull.head.sha = HEAD;
+    h.state.pull.base.ref = 'release';
+    const retargeted = await h.prepare();
+    assert.equal(retargeted.mode, 'follow_up_context');
+});
+
+test('non-passing PR skips unchanged diff + unchanged description, but reviews when either changes or diff fetch fails', async t => {
+    const h = harness(t);
+    const initial = await h.prepare();
+    const failBody = renderReview(result('pass', 'pass'), initial, { diffId: diffDigest(DIFF) }).body
+        .replace('✅ All stages passed', '⚠️ Needs changes (1 Major)')
+        .replace('"verdict":"pass"', '"verdict":"needs_changes"');
+    h.state.reviews = [review({ body: failBody, commit_id: HEAD })];
+
+    // Amend commit message / rebase with identical diff and unchanged description -> skip.
+    h.state.pull.head.sha = 'c'.repeat(40);
+    const amendSkip = await h.prepare();
+    assert.equal(amendSkip.skipped, true);
+    assert.match(amendSkip.reason, /unchanged/);
+
+    // Oversized diff (HTTP 406) falls back conservatively without skipping.
+    h.state.pullDiffError = Object.assign(new Error('Diff too large'), { status: 406 });
+    const fallback = await h.prepare();
+    assert.equal(fallback.mode, 'follow_up_commits');
+    delete h.state.pullDiffError;
+
+    // Editing the description with an unchanged diff still triggers review.
+    h.state.pull.body += '\nAdded device screenshot.';
+    const edited = await h.prepare();
+    assert.equal(edited.mode, 'follow_up_commits');
+});
+
+test('publishReview pauses automatically on the 5th non-passing round and attaches codex-review:limit', async t => {
+    const h = harness(t);
+    h.state.reviews = [1, 2, 3, 4].map(id => review({
+        id,
+        commit_id: String(id).repeat(40),
+        submitted_at: `2026-09-13T0${id}:00:00Z`,
+        body: '**⚠️ Needs changes** (1 Major)\n\n**Requirement — Pass**\n\n**Approach — Pass**\n\n*iDroid Bot*',
+    }));
+    await h.prepare();
+    const value = result();
+    value.code.findings = [finding({ severity: 'Major' })];
+    await h.publish(value);
+
+    assert.equal(h.state.outputs.published, 'true');
+    assert.equal(h.state.outputs.verdict, 'needs_changes');
+    assert.match(h.state.posts[0].body, /Automatic reviews paused \(`codex-review:limit`\)/);
+    assert.match(h.state.posts[0].body, /5 non-passing automated review rounds/);
+    assert.deepEqual(h.labels().sort(), [label('needs_changes'), LIMIT_LABEL.name].sort());
+});
+
+test('publishReview pauses early on the 3rd consecutive requirement/approach rejection (ZH notice)', async t => {
+    const h = harness(t);
+    h.state.reviews = [1, 2].map(id => review({
+        id,
+        commit_id: String(id).repeat(40),
+        submitted_at: `2026-09-13T0${id}:00:00Z`,
+        body: '**⚠️ 需要调整**\n\n**需求合理性 — 需要调整**\n\n**实现方向 — 未评审**\n\n*iDroid Bot*',
+    }));
+    await h.prepare();
+    const value = result('needs_changes');
+    value.language = 'zh';
+    value.requirement.summary = '范围不合适。';
+    value.requirement.evidence = ['与现有方案重叠。'];
+    value.requirement.suggestions = ['请拆分最小改动。'];
+    value.approach.summary = value.code.summary = '等待前序阶段通过。';
+    await h.publish(value);
+
+    assert.match(h.state.posts[0].body, /自动评审已暂停（`codex-review:limit`）/);
+    assert.match(h.state.posts[0].body, /连续 3 轮/);
+    assert.deepEqual(h.labels().sort(), [label('needs_changes'), LIMIT_LABEL.name].sort());
+});
+
+test('non-consecutive stage 1/2 rejections do not trip the consecutive limit', () => {
+    const mk = (verdictKey, req, app) => ({ meta: { verdict: verdictKey, req, app } });
+    const history = [
+        mk('needs_changes', 'pass', 'needs_changes'),
+        mk('needs_changes', 'pass', 'needs_changes'),
+        mk('pass', 'pass', 'pass'),
+        mk('needs_changes', 'needs_changes', 'not_reviewed'),
+    ];
+    assert.equal(checkLimit(history, { maxRounds: 5, maxStage12: 3 }), null);
+});
+
+test('legacy over-limit PR is paused once by prepareReview without running Codex, and manual run overrides and clears limit on pass', async t => {
+    const h = harness(t);
+    h.state.pull.labels = [{ name: label('needs_changes') }];
+    h.state.reviews = [1, 2, 3, 4, 5].map(id => review({
+        id,
+        commit_id: String(id).repeat(40),
+        submitted_at: `2026-09-13T0${id}:00:00Z`,
+        body: '**⚠️ Needs changes** (1 Major)\n\n**Requirement — Pass**\n\n**Approach — Pass**\n\n*iDroid Bot*',
+    }));
+    // New commit arrives on a legacy PR that has not yet been labeled codex-review:limit.
+    const paused = await h.prepare();
+    assert.equal(paused.skipped, true);
+    assert.equal(paused.limited, true);
+    assert.equal(h.state.outputs.should_review, 'false');
+    assert.equal(h.state.posts.length, 1);
+    assert.ok(h.state.posts[0].body.includes(LIMIT_MARKER));
+    assert.deepEqual(h.labels().sort(), [label('needs_changes'), LIMIT_LABEL.name].sort());
+
+    // Limit notices are filtered out of botReviews so they never become previous_review.
+    const noticeReview = review({ id: 99, commit_id: HEAD, body: h.state.posts[0].body, submitted_at: '2026-09-13T06:00:00Z' });
+    assert.equal(botReviews([noticeReview, ...h.state.reviews]).length, 5);
+
+    // Subsequent sweeps skip immediately via codex-review:limit without listing reviews.
+    const dh = discoverHarness([h.state.pull], { [h.state.pull.number]: [noticeReview, ...h.state.reviews] });
+    const sweep = await dh.discover();
+    assert.deepEqual(sweep.prs, []);
+    assert.deepEqual(dh.state.reviewCalls, []);
+    assert.match(sweep.skipped[0].reason, /codex-review:limit/);
+
+    // Manual workflow_dispatch overrides codex-review:limit and clears it if the review passes.
+    const manualDisc = await dh.discover({ PR_NUMBER: String(h.state.pull.number) });
+    assert.deepEqual(manualDisc.prs, [h.state.pull.number]);
+
+    h.env.MANUAL_RUN = 'true';
+    h.state.reviews = [noticeReview, ...h.state.reviews];
+    const manualSnap = await h.prepare();
+    assert.equal(h.state.outputs.should_review, 'true');
+    assert.equal(manualSnap.previous_review.id, 5);
+    await h.publish(result());
+    assert.deepEqual(h.labels(), [label('pass')]);
+});
+
+test('cooldown skips rapid pushes from round 3 onward, allows fast round 2, and is bypassed by manual runs', async t => {
+    const h = harness(t);
+    h.env.REVIEW_COOLDOWN_MINUTES = '30';
+    const baseMs = Date.parse('2026-09-13T10:00:00Z');
+    const r1 = review({
+        id: 1,
+        commit_id: '1'.repeat(40),
+        submitted_at: '2026-09-13T09:50:00Z',
+        body: '**⚠️ Needs changes** (1 Major)\n\n**Requirement — Pass**\n\n**Approach — Pass**\n\n*iDroid Bot*',
+    });
+    // Round 2 (1 prior review, only 10m ago) runs immediately without waiting for cooldown.
+    h.state.reviews = [r1];
+    assert.equal(cooldownReason(h.state.reviews, 30, baseMs), null);
+    await h.prepare({ nowMs: baseMs });
+    assert.equal(h.state.outputs.should_review, 'true');
+
+    // Round 3 (2 prior reviews, latest 10m ago) waits in cooldown in both discover and prepare.
+    const r2 = review({
+        id: 2,
+        commit_id: '2'.repeat(40),
+        submitted_at: '2026-09-13T09:50:00Z',
+        body: '**⚠️ Needs changes** (1 Major)\n\n**Requirement — Pass**\n\n**Approach — Pass**\n\n*iDroid Bot*',
+    });
+    h.state.reviews = [r2, r1];
+    const cooled = await h.prepare({ nowMs: baseMs });
+    assert.equal(cooled.skipped, true);
+    assert.match(cooled.reason, /cooldown \(20m remaining\)/);
+
+    const dh = discoverHarness([h.state.pull], { [h.state.pull.number]: h.state.reviews });
+    const discCooled = await dh.discover({ REVIEW_COOLDOWN_MINUTES: '30' }, { nowMs: baseMs });
+    assert.deepEqual(discCooled.prs, []);
+    assert.match(discCooled.skipped[0].reason, /cooldown/);
+
+    // After 30 minutes, automatic review proceeds.
+    const readyMs = Date.parse('2026-09-13T10:21:00Z');
+    const discReady = await dh.discover({ REVIEW_COOLDOWN_MINUTES: '30' }, { nowMs: readyMs });
+    assert.deepEqual(discReady.prs, [h.state.pull.number]);
+
+    // Manual run bypasses cooldown even within the window.
+    h.env.MANUAL_RUN = 'true';
+    await h.prepare({ nowMs: baseMs });
+    assert.equal(h.state.outputs.should_review, 'true');
+});
+
+test('rejects invalid limit and cooldown environment values', async t => {
+    const h = harness(t);
+    h.state.reviews = [review({ commit_id: '1'.repeat(40) })];
+    for (const key of ['MAX_REVIEW_ROUNDS', 'MAX_STAGE12_REJECTIONS', 'REVIEW_COOLDOWN_MINUTES']) {
+        h.env[key] = '-1';
+        await assert.rejects(h.prepare(), new RegExp(`Invalid ${key}`));
+        h.env[key] = '0';
+    }
 });
