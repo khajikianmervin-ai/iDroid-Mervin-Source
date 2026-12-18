@@ -679,6 +679,28 @@ int main() {
                 !trap::identity_matches(kData, (root3_s + "/System/Library").c_str()),
             "Data's fsid matches firmlinked files only");
     }
+    {
+      // A stale shared hint under the device of "/" (another process cached and dropped a
+      // second name) leaves this process's own entry reachable by the Data volume's fsid.
+      constexpr uint64_t kLibIno = 860001;
+      const char* lib = "/Users/darwin/Library/Containers/a/b/deep-note.txt";
+      trap::record_inode_path(kSystem, kLibIno, lib);
+      pid_t hint = fork();
+      if (hint == 0) {
+        trap::note_inode_path(kSystem, kLibIno, "/Users/darwin/Library/gone-second-link");
+        _exit(0);
+      }
+      int hint_status = 0;
+      check(hint > 0 && waitpid(hint, &hint_status, 0) == hint && WIFEXITED(hint_status) &&
+                WEXITSTATUS(hint_status) == 0,
+            "stale Mac hint child exited cleanly");
+      char local[512];
+      check(trap::lookup_local_inode_path(kData, kLibIno, local, sizeof local) && strcmp(local, lib) == 0,
+            "the local fallback answers the Data volume's fsid beside a stale shared hint");
+      trap::record_inode_path(kSystem, kLibIno + 1, "/System/Library/not-firmlinked");
+      check(!trap::lookup_local_inode_path(kData, kLibIno + 1, local, sizeof local),
+            "the local fallback keeps Data's fsid to firmlinked paths");
+    }
     // macOS joins the System and Data volumes into one tree: "/" and the firmlinked trees on
     // Data report one device, and /Users has its parent at that device's object 2, "/".
     // Finder walks up to it from the home folder; on Data's own device, object 2 would be
@@ -693,7 +715,8 @@ int main() {
           "the Data mount stays its own volume, lookalikes and system paths stay on /");
     check(recover(kSystem, editor) && recover(kSystem, std::string(editor) + "/Contents/MacOS/Editor"),
           "cold references to a Mac utility and its executable");
-    check(!recover(kData, extra), "a System volume file is not found by the Data volume's fsid");
+    check(!recover(kData, std::string(editor) + "/Contents/MacOS/Editor"),
+          "a System volume file is not found by the Data volume's fsid");
     // Allow the root directory to open, but not its children. An interrupted
     // scan must not poison the shared index for a caller with more descriptors.
     auto limited_child = [&](bool expected) {

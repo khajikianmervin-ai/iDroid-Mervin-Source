@@ -2047,7 +2047,7 @@ const char* firmlink_mount(const char* guest) {
   return nullptr;
 }
 
-bool lookup_local_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap) {
+static bool lookup_local_exact(int32_t fsid, uint64_t ino, char* out, size_t cap) {
   if (!g_ino_cache || !out || cap == 0 || ino <= 2) return false;
   const LocalInoSlot& s = g_local_ino_cache[local_ino_slot(fsid, ino)];
   uint32_t v1 = s.seq.load(std::memory_order_acquire);
@@ -2063,6 +2063,14 @@ bool lookup_local_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap) 
   if (len == 0 || len + 1 > cap) return false;
   memcpy(out, entry.path, len + 1);
   return true;
+}
+
+bool lookup_local_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap) {
+  if (lookup_local_exact(fsid, ino, out, cap)) return true;
+  // As lookup_inode_path: the Data volume's own fsid names a firmlinked file, whose entry is
+  // under the device of "/".
+  const int32_t alias = firmlink_alias(fsid);
+  return alias != fsid && lookup_local_exact(alias, ino, out, cap) && firmlink_mount(out);
 }
 
 bool lookup_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap) {
