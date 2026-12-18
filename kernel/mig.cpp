@@ -1520,6 +1520,26 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       n = r.simple(ipc::port_set_context(arg<uint32_t>(rq, 0), arg<uint64_t>(rq, 4)));
       return 0;
     }
+    case gen::MIG_mach_port_set_attributes: {
+      // (name: u32, flavor: i32, port_infoCnt: u32, port_info[cnt]: i32[])
+      uint32_t cnt = rq.data_size >= 12 ? arg<uint32_t>(rq, 8) : 0;
+      if ((rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.data_size < 12 || cnt > 10 || rq.data_size != 12 + 4 * cnt) {
+        n = r.simple(-304 /*MIG_BAD_ARGUMENTS*/);
+        return 0;
+      }
+      if (kind != Kobj::kTask) {
+        n = r.simple(16 /*KERN_INVALID_TASK*/);
+        return 0;
+      }
+      if (static_cast<int>(rq.kobj_data) != ipc::current_task()) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      int32_t info[10] = {};
+      if (cnt) memcpy(info, rq.data + 12, 4 * cnt);
+      n = r.simple(ipc::port_set_attributes(arg<uint32_t>(rq, 0), arg<int32_t>(rq, 4), info, cnt));
+      return 0;
+    }
     case gen::MIG_host_request_notification:  // calendar changes: never sent here
       n = r.simple(KERN_SUCCESS);
       return 0;
@@ -1672,7 +1692,6 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
     case gen::MIG_thread_policy:
     case gen::MIG_thread_wire:
     case gen::MIG_thread_depress_abort_from_user:
-    case gen::MIG_mach_port_set_attributes:
       n = r.simple(KERN_SUCCESS);
       return 0;
     default:
