@@ -208,6 +208,17 @@ const Mount& mount_of(const char* guest) {
   return *best;
 }
 
+// The mount whose fsid a path reports as its device: stat's st_dev, getattrlist's
+// ATTR_CMN_DEVID and ATTR_CMN_FSID, and the inode-path caches. macOS joins its System and
+// Data volumes into one tree, and "/" and the firmlinked trees on Data (/Users, /Library,
+// ...) report the same device there. /Users has its parent at that device's object 2, which
+// is "/", and Finder walks up to it from the home folder. statfs, the volume attributes and
+// ATTR_CMNEXT_REALDEVID/REALFSID still name the Data volume (mount_of).
+const Mount& identity_mount(const char* guest) {
+  if (firmlink_mount(guest)) return kMacMounts[0];  // "/"
+  return mount_of(guest);
+}
+
 void fill_statfs(const Mount& m, const char* host_path, uint8_t* out) {
   memset(out, 0, 2168);
   struct statfs hs{};
@@ -657,6 +668,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   const char* name = strrchr(guest_path, '/');
   name = name && name[1] ? name + 1 : guest_path;
   Mount mnt = mount_of(guest_path);
+  const int32_t devid = identity_mount(guest_path).fsid;
   bool sealed_sys = strcmp(mnt.on, "/") == 0 && d::is_macos_sealed_guest_path(guest_path);
   if (sealed_sys) mnt.flags |= 0x1u | 0x40000000u;  // MNT_RDONLY | MNT_SNAPSHOT
   uint32_t flags = 0, document = 0;
@@ -671,7 +683,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   if (vol_root)
     st.st_ino = 2;
   else
-    record_inode_path(mnt.fsid, st.st_ino, guest_path, listed);
+    record_inode_path(devid, st.st_ino, guest_path, listed);
   uint64_t parent_ino = vol_root ? 1 : 2;
   if (!vol_root && (rc & (0x80u | 0x4000000u))) {
     const char* slash = strrchr(guest_path, '/');
@@ -687,7 +699,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
           struct stat pst{};
           if (stat(ph, &pst) == 0) {
             parent_ino = pst.st_ino;
-            record_inode_path(mnt.fsid, parent_ino, pg, listed);
+            record_inode_path(devid, parent_ino, pg, listed);
           }
         }
       }
@@ -698,8 +710,8 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
     if (!(rc & (1u << b))) continue;
     switch (1u << b) {
       case 0x1: o.ref(name, static_cast<uint32_t>(strlen(name) + 1)); break;
-      case 0x2: o.put32(static_cast<uint32_t>(mnt.fsid)); break;  // DEVID: the fsid's first word
-      case 0x4: { int32_t f[2] = {mnt.fsid, 0x1a}; o.put(f, 8); break; }
+      case 0x2: o.put32(static_cast<uint32_t>(devid)); break;  // DEVID: the fsid's first word
+      case 0x4: { int32_t f[2] = {devid, 0x1a}; o.put(f, 8); break; }
       case 0x8: o.put32(vnode_type(st.st_mode)); break;
       case 0x10: o.put32(29 /*VT_APFS*/); break;
       case 0x20: case 0x40: o.put64(st.st_ino); break;
@@ -1717,8 +1729,6 @@ void record_inode_path(int32_t fsid, uint64_t ino, const char* guest_path, bool 
 // one of them by number afterwards (Foundation replaces a file in place that way, and the
 // Files app's zip of a folder is written that way).
 void note_inode_path(int32_t fsid, uint64_t ino, const char* guest_path) {
-  // A listing of "/" can contain both System and Data entries.
-  if (fsid == kMacMounts[0].fsid && firmlink_mount(guest_path)) fsid = kMacData.fsid;
   record_inode_path(fsid, ino, guest_path, true);
 }
 
@@ -1960,12 +1970,12 @@ bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap, const ch
     // fwprep provisions this home on the Mac. Do not walk ~/Library or
     // /System recursively just to recover a bookmark after a restart.
     for (const char* r : {"/Users/darwin/Downloads", "/Users/darwin/Documents", "/Users/darwin/Desktop"}) {
-      if (mount_of(r).fsid != fsid) continue;
+      if (identity_mount(r).fsid != fsid) continue;
       int budget = 1024;
       if (try_root(r, 3, &budget, nullptr, 0)) return true;
     }
     for (const char* r : {"/Applications", "/System/Applications", "/System/Applications/Utilities"}) {
-      if (mount_of(r).fsid != fsid) continue;
+      if (identity_mount(r).fsid != fsid) continue;
       int budget = 2048;
       if (try_root(r, 0, &budget, nullptr, 0, Walk::Apps)) return true;
     }
@@ -2087,7 +2097,7 @@ int32_t volume_dev(const char* host_path, bool* at_root) {
   const size_t rl = path::root_len();
   if (strncmp(host_path, path::root(), rl) == 0 && (host_path[rl] == '/' || !host_path[rl])) {
     const char* guest = host_path[rl] ? host_path + rl : "/";
-    const Mount& m = mount_of(guest);
+    const Mount& m = identity_mount(guest);
     if (at_root) *at_root = !strcmp(guest, m.on);
     return m.fsid;
   }

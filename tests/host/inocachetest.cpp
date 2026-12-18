@@ -663,11 +663,19 @@ int main() {
     check(!recover(kSystem, download), "Mac home is not an iOS search root");
     darwin::g_macos_ssv = true;
     save_checks(root3_s + "/Users/darwin/Downloads");
-    check(recover(kData, download) && !recover(kSystem, download), "cold Mac Downloads bookmark on Data only");
-    check(trap::volume_dev((root3_s + "/private/var/folders").c_str()) == kData &&
+    check(recover(kSystem, download) && !recover(kData, download), "cold Mac Downloads bookmark on the device of /");
+    // macOS joins the System and Data volumes into one tree: "/" and the firmlinked trees on
+    // Data report one device, and /Users has its parent at that device's object 2, "/".
+    // Finder walks up to it from the home folder; on Data's own device, object 2 would be
+    // /System/Volumes/Data, which has no darwin in it. statfs still names Data (mount_of).
+    check(trap::volume_dev((root3_s + "/private/var/folders").c_str()) == kSystem &&
+              trap::volume_dev((root3_s + "/Users/darwin").c_str()) == kSystem &&
+              trap::volume_dev((root3_s + "/Users").c_str()) == trap::volume_dev(root3_s.c_str()),
+          "the Mac home folder shares the device of /");
+    check(trap::volume_dev((root3_s + "/System/Volumes/Data").c_str()) == kData &&
               trap::volume_dev((root3_s + "/Users2").c_str()) == kSystem &&
               trap::volume_dev((root3_s + "/System/Library").c_str()) == kSystem,
-          "temporary files share the document volume, lookalikes and system paths do not");
+          "the Data mount stays its own volume, lookalikes and system paths stay on /");
     check(recover(kSystem, editor) && recover(kSystem, std::string(editor) + "/Contents/MacOS/Editor"),
           "cold references to a Mac utility and its executable");
     // Allow the root directory to open, but not its children. An interrupted
