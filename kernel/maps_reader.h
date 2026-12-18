@@ -307,6 +307,7 @@ class MapsReader {
   template <typename Fn>
   bool take_all(const char* text, size_t n, Fn&& fn) {
     const char* end = text + n;
+    bool past = false;
     if (kept_) {
       const char* nl = static_cast<const char*>(memchr(text, '\n', n));
       const size_t more = nl ? static_cast<size_t>(nl - text) : n;
@@ -314,8 +315,8 @@ class MapsReader {
       if (!nl) return false;
       const size_t len = kept_;
       kept_ = 0;
-      if (past_hi(line_, line_ + len)) return true;
-      if (line(line_, line_ + len)) fn(lo, hi, offset, prot, shared);
+      if (line(line_, line_ + len, &past)) fn(lo, hi, offset, prot, shared);
+      if (past) return true;
       text = nl + 1;
     }
     while (text < end) {
@@ -324,8 +325,8 @@ class MapsReader {
         keep(text, static_cast<size_t>(end - text));
         return false;
       }
-      if (past_hi(text, nl)) return true;
-      if (line(text, nl)) fn(lo, hi, offset, prot, shared);
+      if (line(text, nl, &past)) fn(lo, hi, offset, prot, shared);
+      if (past) return true;
       text = nl + 1;
     }
     return false;
@@ -351,16 +352,16 @@ class MapsReader {
     }
     return v;
   }
-  bool past_hi(const char* p, const char* e) const {
-    const uint64_t a = hex(p, e);
-    return p < e && *p == '-' && a >= ghi_;
-  }
   // "LO-HI PERM OFFSET ..."
-  bool line(const char* p, const char* e) {
+  bool line(const char* p, const char* e, bool* past = nullptr) {
     const uint64_t a = hex(p, e);
     if (p == e || *p++ != '-') return false;
+    if (a >= ghi_) {
+      if (past) *past = true;
+      return false;
+    }
     const uint64_t b = hex(p, e);
-    if (b <= at_ || b <= glo_ || a >= ghi_) return false;
+    if (b <= at_ || b <= glo_) return false;
     if (e - p < 7 || *p++ != ' ') return false;
     const char* perm = p;
     if (perm[0] == '-' && perm[1] == '-' && perm[2] == '-') return false;

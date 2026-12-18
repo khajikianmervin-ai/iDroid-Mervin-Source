@@ -1175,7 +1175,13 @@ bool try_procmap_point(int fd, uint64_t start, uint64_t glo, uint64_t ghi, Regio
   }
 }
 
-bool read_maps_snapshot(int fd, uint64_t glo, uint64_t ghi, std::vector<Region>* regs) {
+// When the mapping generation changes between queries, most of a large
+// app's map may never be used. Cache the prefix covering the first probe.
+// Keep two following VMAs for a possible anonymous tail and file remainder,
+// and never serve a query from that unconfirmed lookahead.
+bool read_maps_snapshot(int fd, uint64_t glo, uint64_t ghi, uint64_t probe,
+                        std::vector<Region>* regs, uint64_t* limit) {
+  *limit = UINT64_MAX;
   regs->clear();
   MapsReader reader(0, glo, ghi);
   char* chunk = maps_scratch().chunk;
@@ -1193,6 +1199,13 @@ bool read_maps_snapshot(int fd, uint64_t glo, uint64_t ghi, std::vector<Region>*
                            [&](uint64_t lo, uint64_t hi, uint64_t off, int prot, bool shared) {
                              regs->push_back({lo, hi, off, prot, shared, reader.dev, reader.inode});
                            });
+    if (!done && regs->size() >= 3) {
+      const uint64_t covered = (*regs)[regs->size() - 3].hi;
+      if (covered > probe) {
+        *limit = covered;
+        break;
+      }
+    }
   }
   coalesce_subpage_tails(*regs);
   return true;
@@ -1201,10 +1214,11 @@ bool read_maps_snapshot(int fd, uint64_t glo, uint64_t ghi, std::vector<Region>*
 // The first mapping of the guest's that ends above `at`, from the host's map (the PROT_NONE
 // reservation counts as unmapped). Uses Linux 6.11+ PROCMAP_QUERY for point probes so single
 // queries after mmap/mprotect do not serialize the whole /proc/self/maps, and falls back to
-// a per-thread full snapshot (invalidated via g_maps_gen) for multi-region walks or older kernels.
+// a per-thread snapshot (invalidated via g_maps_gen) for multi-region walks or older kernels.
 bool host_region(uint64_t at, Region* out) {
   struct MapsSnap {
     uint64_t gen = 0;
+    uint64_t limit = 0;
     uint64_t single_gen = 0;
     uint64_t ghi = 0;
     pid_t pid = 0;
@@ -1218,7 +1232,8 @@ bool host_region(uint64_t at, Region* out) {
   const uint64_t gen = g_maps_gen.load(std::memory_order_acquire);
   const pid_t pid = getpid();
 
-  if (snap.gen != gen || snap.pid != pid || snap.ghi != ghi) {
+  const bool current = snap.gen == gen && snap.pid == pid && snap.ghi == ghi;
+  if (!current || at >= snap.limit) {
     const int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
     if (procmap_query_enabled().load(std::memory_order_relaxed)) {
@@ -1241,7 +1256,10 @@ bool host_region(uint64_t at, Region* out) {
         }
       }
     }
-    const bool ok = read_maps_snapshot(fd, glo, ghi, &snap.regs);
+    // A walk from the start, or beyond the saved prefix, pays for one
+    // full snapshot. Never re-scan a growing prefix for every step.
+    const uint64_t probe = current || at <= glo ? UINT64_MAX : at;
+    const bool ok = read_maps_snapshot(fd, glo, ghi, probe, &snap.regs, &snap.limit);
     close(fd);
     if (!ok) {
       snap.gen = 0;
@@ -1273,6 +1291,11 @@ void coalesce_subpage_tails(std::vector<Region>& regs) {
   if (regs.size() < 2) return;
   size_t out = 0;
   for (size_t i = 0; i < regs.size(); ++i) {
+    // Most snapshots consist entirely of aligned mappings already in place.
+    if (out == i && (regs[i].hi & (vm::kPage - 1)) == 0) {
+      ++out;
+      continue;
+    }
     Region cur = regs[i];
     if (!cur.shared && cur.inode != 0 && (cur.hi & (vm::kPage - 1)) != 0 && i + 1 < regs.size()) {
       const uint64_t g_end = vm::round_up(cur.hi);

@@ -1029,7 +1029,8 @@ int main() {
 
   // 12. Cached host_region snapshot walks & immediate invalidation on protect / unmap / CoW fault.
   {
-    constexpr int kBlocks = 128;
+    // Enough rows to span a 32 KiB read even without the gaps.
+    constexpr int kBlocks = 768;
     const uint64_t base = 0x400600000ull;
     const uint64_t stride = 2 * vm::kPage;  // leave a 1-page PROT_NONE gap between blocks
     for (int i = 0; i < kBlocks; ++i) {
@@ -1037,6 +1038,18 @@ int main() {
       int prot = (i & 1) ? (PROT_READ | PROT_WRITE) : PROT_READ;
       vm::map_anon(&va, vm::kPage, 0, 0, prot);
     }
+
+    // Exercise the text reader even on hosts with PROCMAP_QUERY. Probe the
+    // start, jump past the first chunk and return to the earlier address.
+    const bool query = memobj::procmap_query_enabled().exchange(false);
+    const uint64_t last = base + (kBlocks - 1) * stride;
+    memobj::Region first{}, far{}, again{};
+    check(memobj::region(base, &first) && first.lo == base && first.hi == base + vm::kPage &&
+          memobj::region(last - vm::kPage, &far) && far.lo == last && far.hi == last + vm::kPage &&
+          memobj::region(base, &again) && again.lo == first.lo && again.hi == first.hi,
+          "region snapshot: a distant probe extends the map without losing its prefix");
+    memobj::procmap_query_enabled().store(query);
+    memobj::bump_maps_gen();
 
     int walked = 0;
     bool walk_ok = true;
@@ -1054,7 +1067,7 @@ int main() {
       ++walked;
       cur = reg.hi;
     }
-    check(walk_ok && walked == kBlocks, "region snapshot: full walk across 128 separated VMAs");
+    check(walk_ok && walked == kBlocks, "region snapshot: full walk across separated VMAs");
 
     // Mutate protection on an interior block and verify immediate cache invalidation.
     const uint64_t mid = base + 37 * stride;
@@ -1547,15 +1560,10 @@ int main() {
     const long hpage_raw = sysconf(_SC_PAGESIZE);
     const uint64_t host_page = hpage_raw > 0 ? static_cast<uint64_t>(hpage_raw) : 4096ull;
     if (host_page < vm::kPage) {
-      char path[] = "/data/local/tmp/idroid-memobj-tail.XXXXXX";
-      int fd = mkstemp(path);
-      if (fd < 0) {
-        char fallback[] = "/tmp/idroid-memobj-tail.XXXXXX";
-        fd = mkstemp(fallback);
-        if (fd >= 0) unlink(fallback);
-      } else {
-        unlink(path);
-      }
+      char temp[sizeof root + sizeof "/tail.XXXXXX"];
+      snprintf(temp, sizeof temp, "%s/tail.XXXXXX", root);
+      const int fd = mkstemp(temp);
+      if (fd >= 0) unlink(temp);
       check(fd >= 0, "region tail: created temporary 8 KiB file");
       if (fd >= 0) {
         uint8_t zeros[8192] = {};
