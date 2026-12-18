@@ -787,6 +787,41 @@ static void scan(void) {
   registerJBApps();
 }
 
+// Read the mobile user's current setting, not the daemon's root-user cache or
+// the state the Android menu remembers from an earlier tap.
+static BOOL changeAssistiveTouch(BOOL toggle) {
+  void *ax = dlopen("/usr/lib/libAccessibility.dylib", RTLD_LAZY);
+  void (*setEnabled)(Boolean) = ax ? dlsym(ax, "_AXSAssistiveTouchSetEnabled") : NULL;
+  if (!setEnabled) return NO;
+
+  CFStringRef domain = CFSTR("com.apple.Accessibility"), user = CFSTR("mobile");
+  CFStringRef key = CFSTR("AssistiveTouchEnabled"), uiKey = CFSTR("AssistiveTouchUIEnabled");
+  Boolean enabled = true;
+  if (toggle) {
+    if (!CFPreferencesSynchronize(domain, user, kCFPreferencesAnyHost)) return NO;
+    CFPropertyListRef current = CFPreferencesCopyValue(key, domain, user, kCFPreferencesAnyHost);
+    if (current) {
+      BOOL valid = CFGetTypeID(current) == CFBooleanGetTypeID();
+      if (valid) enabled = !CFBooleanGetValue((CFBooleanRef)current);
+      CFRelease(current);
+      if (!valid) return NO;
+    }
+    // An absent setting is iOS's default: AssistiveTouch is off.
+  }
+
+  CFBooleanRef value = enabled ? kCFBooleanTrue : kCFBooleanFalse;
+  CFPreferencesSetValue(key, value, domain, user, kCFPreferencesAnyHost);
+  CFPreferencesSetValue(uiKey, value, domain, user, kCFPreferencesAnyHost);
+  if (!CFPreferencesSynchronize(domain, user, kCFPreferencesAnyHost)) return NO;
+  setEnabled(enabled);
+  void (*setUIEnabled)(Boolean) = dlsym(ax, "_AXSAssistiveTouchSetUIEnabled");
+  if (setUIEnabled) setUIEnabled(enabled);
+  CFStringRef *changed = dlsym(ax, "kAXSAssistiveTouchEnabledNotification");
+  if (changed && *changed)
+    CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), *changed, NULL, NULL, true);
+  return YES;
+}
+
 // Only fixed actions and Settings pages are accepted.
 static void runAction(char command) {
   if (command == 'D') { checkNetwork(); return; }
@@ -808,22 +843,9 @@ static void runAction(char command) {
     if (!ok) alert(@"Guest quick actions", @"SpringBoard could not open the requested center.");
     return;
   }
-  if (command=='E') {
-    void *ax=dlopen("/usr/lib/libAccessibility.dylib",RTLD_LAZY);
-    void (*enable)(Boolean)=ax?dlsym(ax,"_AXSAssistiveTouchSetEnabled"):NULL;
-    if (enable) {
-      CFStringRef domain=CFSTR("com.apple.Accessibility"), user=CFSTR("mobile");
-      for (NSString *key in @[@"AssistiveTouchEnabled", @"AssistiveTouchUIEnabled"])
-        CFPreferencesSetValue((__bridge CFStringRef)key,kCFBooleanTrue,domain,user,kCFPreferencesAnyHost);
-      CFPreferencesSynchronize(domain,user,kCFPreferencesAnyHost);
-      enable(true);
-      void (*enableUI)(Boolean)=dlsym(ax,"_AXSAssistiveTouchSetUIEnabled");
-      if(enableUI) enableUI(true);
-      CFStringRef *changed=(CFStringRef*)dlsym(ax,"kAXSAssistiveTouchEnabledNotification");
-      if(changed && *changed) CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),*changed,NULL,NULL,true);
-      return;
-    }
-    command='A';
+  if (command == 'E' || command == 'T') {
+    if (changeAssistiveTouch(command == 'T')) return; // E remains enable-only for older panels.
+    command = 'A'; // Missing native support: open the real Settings switch instead.
   }
   NSString *page = command=='W' ? @"WIFI" : command=='L' ? @"Privacy&path=LOCATION" : command=='A' ? @"ACCESSIBILITY&path=TOUCH_REACHABILITY_TITLE/AIR_TOUCH_TITLE" : nil;
   if (!page) return;

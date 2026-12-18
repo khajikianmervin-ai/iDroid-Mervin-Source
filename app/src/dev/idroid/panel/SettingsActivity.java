@@ -45,7 +45,23 @@ import java.util.List;
  * own (AndroidManifest.xml), so that opening it leaves iOS's where it is.
  */
 public final class SettingsActivity extends Activity {
-    private enum Page { MAIN, DEVICE, DISPLAY, CONTROLS, APPS, HARDWARE, LANGUAGE, SUPPORT, ABOUT, LICENSES, TEXT, MAC_DESKTOP }
+    private enum Page { MAIN, DEVICE, DEVICES, DISPLAY, CONTROLS, APPS, HARDWARE, LANGUAGE, SUPPORT, ABOUT, LICENSES, TEXT, MAC_DESKTOP }
+
+    private static final String SHOW_DEVICES = "dev.idroid.panel.SHOW_DEVICES";
+
+    static void open(Activity from, boolean devices) {
+        Intent intent = new Intent(from, SettingsActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP
+                        | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        if (devices) intent.setAction(SHOW_DEVICES);
+        from.startActivity(intent);
+    }
+
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        go(SHOW_DEVICES.equals(intent.getAction()) ? Page.DEVICES : Page.MAIN);
+    }
 
     private Ui ui;
     private int WHITE, GREY, GREEN, RED;  // the palette (Ui), under the names the code reads
@@ -252,6 +268,8 @@ public final class SettingsActivity extends Activity {
             if (!available(page)) page = Page.MAIN;  // the device may be another by now
             textAsset = saved.getString("text");
             showDesktopSetup = saved.getBoolean("desktop_setup", false);
+        } else if (SHOW_DEVICES.equals(getIntent().getAction())) {
+            page = Page.DEVICES;
         }
         if (Build.VERSION.SDK_INT >= 33) takeBack();
         render();
@@ -390,6 +408,10 @@ public final class SettingsActivity extends Activity {
         switch (page) {
             case MAIN: main(); break;
             case DEVICE: device(); break;
+            case DEVICES:
+                title.setText(R.string.nav_switch);
+                deviceRows(group(null));
+                break;
             case DISPLAY: display(); break;
             case CONTROLS: controls(); break;
             case APPS: apps(); break;
@@ -464,7 +486,6 @@ public final class SettingsActivity extends Activity {
     private boolean available(Page p) {
         Device current = Device.current(this);
         switch (p) {
-            case CONTROLS: return current != Device.WATCH;
             case APPS: return current.ios() || current == Device.MAC;
             case HARDWARE: return current.ios() || Build.VERSION.SDK_INT >= 37;
             case MAC_DESKTOP: return current == Device.MAC;
@@ -1244,6 +1265,14 @@ public final class SettingsActivity extends Activity {
         }
     }
 
+    private void deviceRows(LinearLayout group) {
+        for (Device d : Device.listed()) {
+            boolean now = d == Device.current(this);
+            String detail = d.system + " " + d.version + (now ? " · " + getString(R.string.settings_device_current) : "");
+            row(group, d.name, detail, v -> { if (!now) switchTo(d); });
+        }
+    }
+
     private void device() {
         title.setText(R.string.settings_device);
         Device current = Device.current(this);
@@ -1508,7 +1537,7 @@ public final class SettingsActivity extends Activity {
     private void controls() {
         title.setText(R.string.settings_cat_controls);
         Device current = Device.current(this);
-        LinearLayout g = current == Device.MAC ? null : group(null);
+        LinearLayout g = group(null);
         if (current == Device.PHONE) {
             row(g, getString(R.string.nav_title), getString(R.string.nav_detail), v -> {
                 startActivity(new android.content.Intent(this, MainActivity.class)
@@ -1517,11 +1546,12 @@ public final class SettingsActivity extends Activity {
                                 | android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP
                                 | android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP));
             });
-            android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
-            ui.switchRow(g, getString(R.string.nav_button), getString(R.string.nav_button_detail),
-                    prefs.getBoolean(QuickButton.ENABLED, false),
-                    (button, checked) -> prefs.edit().putBoolean(QuickButton.ENABLED, checked).apply());
         }
+        android.content.SharedPreferences floatingPrefs = getSharedPreferences("panel", MODE_PRIVATE);
+        ui.switchRow(g, getString(current == Device.PHONE ? R.string.nav_button : R.string.nav_settings_button),
+                getString(current == Device.PHONE ? R.string.nav_button_detail : R.string.nav_settings_button_detail),
+                floatingPrefs.getBoolean(QuickButton.ENABLED, false),
+                (button, checked) -> floatingPrefs.edit().putBoolean(QuickButton.ENABLED, checked).apply());
         if (current == Device.PHONE && MainActivity.hasPip(this)) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
             boolean on = prefs.getBoolean(MainActivity.PIP, false);

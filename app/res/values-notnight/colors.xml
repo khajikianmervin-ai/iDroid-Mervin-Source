@@ -23,6 +23,14 @@
     <color name="segment_track">#FFE9E9EB</color>
     <color name="segment_selected">#FFFFFFFF</color>
 
+    <color name="quick_navigation_tile">#FFE3F2EE</color>
+    <color name="quick_navigation">#FF146652</color>
+    <color name="quick_icon">@color/text_primary</color>
+    <color name="quick_restart">#FF854600</color>
+    <color name="quick_restart_tile">#FFFFEED9</color>
+    <color name="quick_shutdown">#FFA01B25</color>
+    <color name="quick_shutdown_tile">#FFFCE8E9</color>
+    <color name="quick_divider">@color/line</color>
     <color name="quick_ripple">#1F000000</color>
     <color name="quick_tile_top">#F2FFFFFF</color>
     <color name="quick_tile_bottom">#E6E3E8EF</color>

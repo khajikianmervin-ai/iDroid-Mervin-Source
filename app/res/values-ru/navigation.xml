@@ -14,7 +14,6 @@
     <string name="nav_online">В сети</string>
     <string name="nav_limited">Не проверено</string>
     <string name="nav_enable_assist">Включить AssistiveTouch iOS</string>
-    <string name="nav_control_hint">Нажмите для Пункта управления, удерживайте для Центра уведомлений</string>
     <string name="nav_title">Быстрые действия гостевой системы</string>
     <string name="nav_detail">AssistiveTouch, Wi-Fi, геолокация и управление гостевой системой</string>
     <string name="nav_button">Плавающая кнопка быстрых действий</string>

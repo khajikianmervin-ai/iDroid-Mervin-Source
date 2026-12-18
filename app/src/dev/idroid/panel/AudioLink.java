@@ -4,8 +4,10 @@ package dev.idroid.panel;
 
 import android.content.Context;
 import android.media.AudioAttributes;
+import android.media.AudioDeviceCallback;
 import android.media.AudioDeviceInfo;
 import android.media.AudioFormat;
+import android.media.AudioManager;
 import android.media.AudioTimestamp;
 import android.media.AudioTrack;
 import android.os.Build;
@@ -52,6 +54,102 @@ final class AudioLink {
     private Thread thread;
     private android.content.Context app;
     private volatile int latencyMs;
+    // The UI can select an output while the audio thread opens or replaces its track.
+    // Guard the reference and every UI access through it against release().
+    private AudioTrack routingTrack;
+    private static final SessionAudioOutput SESSION_OUTPUT = new SessionAudioOutput();
+    private static boolean observingOutputs;
+    private AudioManager outputs;
+    private SessionAudioOutput.Selection outputSelection = new SessionAudioOutput.Selection();
+    private volatile boolean reprimeForOutput;
+
+    synchronized AudioDeviceInfo preferredOutput() {
+        int selected = outputSelection.get();
+        if (selected == SessionAudioOutput.Selection.DEFAULT || outputs == null) return null;
+        for (AudioDeviceInfo output : outputs.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
+            if (output.getId() == selected && output.isSink()) return output;
+        }
+        outputSelection.clearIf(selected);
+        return null;
+    }
+
+    // The listener belongs to the app's audio manager, not to the transient panel link.
+    private static synchronized void observeOutputs(AudioManager manager) {
+        if (observingOutputs) return;
+        manager.registerAudioDeviceCallback(new AudioDeviceCallback() {
+            @Override public void onAudioDevicesRemoved(AudioDeviceInfo[] removed) {
+                for (AudioDeviceInfo output : removed)
+                    if (output.isSink()) SESSION_OUTPUT.removed(output.getId());
+            }
+        }, null);
+        observingOutputs = true;
+    }
+
+    synchronized AudioDeviceInfo routedOutput() {
+        return routingTrack == null ? null : routingTrack.getRoutedDevice();
+    }
+
+    synchronized boolean usesAutomaticOutput() {
+        return outputSelection.isAutomatic();
+    }
+
+    synchronized boolean preferOutput(AudioDeviceInfo output) {
+        if (!running || outputs == null || (output != null && !output.isSink())) return false;
+        int selected = output == null ? SessionAudioOutput.Selection.DEFAULT : output.getId();
+        if (selected == outputSelection.get() && !outputSelection.isAutomatic()) return true;
+        outputSelection.set(selected);
+        reprimeForOutput = routingTrack != null;
+        return true;
+    }
+
+    private synchronized boolean takeOutputReprime() {
+        boolean requested = reprimeForOutput;
+        reprimeForOutput = false;
+        return requested;
+    }
+
+    private static boolean setTrackOutput(AudioTrack track, AudioDeviceInfo output) {
+        try {
+            return track.setPreferredDevice(output);
+        } catch (IllegalStateException | IllegalArgumentException | SecurityException | UnsupportedOperationException ignored) {
+            return false;
+        }
+    }
+
+    private synchronized AudioTrack openTrack(int rate, int mask, int bufferBytes) throws IOException {
+        if (!running) throw new IOException("audio link stopped");
+        AudioDeviceInfo selected = preferredOutput();
+        AudioDeviceInfo preferredOutput = selected != null ? selected : automaticOutput();
+        // An OEM can pin a low-latency track to the system route. For an explicit
+        // device prefer a normal media track, still scoped to iDroid alone.
+        AudioTrack track = new AudioTrack.Builder()
+                .setAudioAttributes(new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
+                .setAudioFormat(new AudioFormat.Builder()
+                        .setSampleRate(rate).setChannelMask(mask)
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
+                .setBufferSizeInBytes(bufferBytes)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .setPerformanceMode(selected == null && !systemAudioEffects()
+                        ? AudioTrack.PERFORMANCE_MODE_LOW_LATENCY : AudioTrack.PERFORMANCE_MODE_NONE)
+                .build();
+        routingTrack = track;
+        if (preferredOutput != null && !setTrackOutput(track, preferredOutput) && selected != null) {
+            outputSelection.clearIf(selected.getId());
+            AudioDeviceInfo fallback = automaticOutput();
+            if (fallback != null && fallback.getId() != selected.getId()) setTrackOutput(track, fallback);
+        }
+        reprimeForOutput = false;
+        return track;
+    }
+
+    private static int startThreshold(AudioTrack track, int rate, int bufferFrames) {
+        int target = Math.min(rate * TARGET_MS / 1000, Math.max(1, bufferFrames / 2));
+        // A short alert may never fill the whole track, the default streaming threshold.
+        if (Build.VERSION.SDK_INT >= 31) track.setStartThresholdInFrames(target);
+        return target;
+    }
 
     /**
      * Current end-to-end speaker output latency in milliseconds while audio is actively playing,
@@ -62,41 +160,27 @@ final class AudioLink {
     }
 
     private AudioDeviceInfo headset;
-    private AudioTrack active;
 
-    // Both input and audio device callbacks can be first on plug or unplug.
-    // Hold the same lock when detaching a track, so callbacks never race release().
+    private AudioDeviceInfo automaticOutput() {
+        return outputSelection.isAutomatic() ? headset : null;
+    }
+
+    private static int outputId(AudioDeviceInfo device) {
+        return device == null ? SessionAudioOutput.Selection.DEFAULT : device.getId();
+    }
+
+    // The input-device and audio-device notifications can arrive in either order.
+    // A controller route change reprimes only the host AudioTrack, never the guest socket.
     void devicesChanged(Context context) {
         if (!running) return;
         AudioDeviceInfo device = GamepadAudio.headset(context);
         synchronized (this) {
             if (!running) return;
             headset = device;
-            if (active != null) route();
-        }
-    }
-
-    private void route() {
-        AudioDeviceInfo previous = active.getPreferredDevice();
-        if (previous != null) {
-            if (headset != null && previous.getId() == headset.getId()) return;
-            if (!prefer(null)) {
-                // A stale preference that cannot be cleared must not survive
-                // unplug. Reconnect with a fresh track, as for a failed write.
-                try { socket.close(); } catch (IOException ignored) { }
-                return;
-            }
-        }
-        // A disappearing or unsupported sink can reject the request. Leave the
-        // default in effect in that case. Never change Android's global route.
-        if (headset != null) prefer(headset);
-    }
-
-    private boolean prefer(AudioDeviceInfo device) {
-        try {
-            return active.setPreferredDevice(device);
-        } catch (SecurityException | IllegalArgumentException | IllegalStateException | UnsupportedOperationException e) {
-            return false;
+            AudioDeviceInfo selected = preferredOutput();
+            AudioDeviceInfo desired = selected != null ? selected : automaticOutput();
+            if (routingTrack != null && outputId(desired) != outputId(routingTrack.getPreferredDevice()))
+                reprimeForOutput = true;
         }
     }
 
@@ -119,6 +203,16 @@ final class AudioLink {
         started = true;
         thread = new Thread(this::run, "audio-link");
         thread.start();
+    }
+
+    synchronized void start(android.content.Context app, File path, AudioManager manager, int generation) {
+        if (!running || started || path == null) return;
+        if (manager != null) {
+            outputs = manager;
+            outputSelection = SESSION_OUTPUT.forBoot(generation);
+            observeOutputs(manager);
+        }
+        start(app, path);
     }
 
     void stop() {
@@ -171,32 +265,9 @@ final class AudioLink {
                 if (minBytes <= 0) throw new IOException("AudioTrack.getMinBufferSize: " + minBytes);
                 int bufBytes = Math.max(minBytes, rate * BUFFER_MS / 1000 * frame);
                 bufBytes += (frame - bufBytes % frame) % frame;
-                // Opt-in: normal mixer keeps OEM/system effects (Dolby, spatial audio)
-                // applied to this track, as on v0.7.1. Default stays low latency so the
-                // haptic-sync timing introduced in #1568/#741 is unchanged.
-                AudioTrack.Builder builder = new AudioTrack.Builder()
-                        .setAudioAttributes(new AudioAttributes.Builder()
-                                .setUsage(AudioAttributes.USAGE_MEDIA)
-                                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
-                        .setAudioFormat(new AudioFormat.Builder()
-                                .setSampleRate(rate).setChannelMask(mask)
-                                .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
-                        .setBufferSizeInBytes(bufBytes)
-                        .setTransferMode(AudioTrack.MODE_STREAM);
-                if (!systemAudioEffects()) {
-                    builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY);
-                }
-                track = builder.build();
-                synchronized (this) {
-                    if (!running) break;
-                    active = track;
-                    route();
-                }
+                track = openTrack(rate, mask, bufBytes);
                 int bufFrames = Math.max(1, track.getBufferSizeInFrames());
-                int target = Math.min(rate * TARGET_MS / 1000, Math.max(1, bufFrames / 2));
-                // Start as soon as the cushion is queued. A short alert may never fill the
-                // whole track, which is the default start threshold on streaming tracks.
-                if (Build.VERSION.SDK_INT >= 31) track.setStartThresholdInFrames(target);
+                int target = startThreshold(track, rate, bufFrames);
                 // Reset retry backoff only after format validation and AudioTrack init succeed.
                 attempt = 0;
                 int maxLagBytes = Math.max(bufBytes, rate * MAX_LAG_MS / 1000 * frame);
@@ -239,6 +310,25 @@ final class AudioLink {
                         n = in.read(buf, carry, buf.length - carry);
                     } catch (SocketTimeoutException e) {
                         n = 0;
+                    }
+                    // A fresh host track can negotiate a new route. Keep the guest
+                    // playback and PCM connection alive across this brief transition.
+                    if (n >= 0 && reprimeForOutput && takeOutputReprime()) {
+                        synchronized (this) { routingTrack = null; }
+                        track.release();
+                        track = null;
+                        track = openTrack(rate, mask, bufBytes);
+                        bufFrames = Math.max(1, track.getBufferSizeInFrames());
+                        target = startThreshold(track, rate, bufFrames);
+                        keepBytes = (target + rate * 15 / 1000) * frame;
+                        cushion = new byte[target * frame];
+                        playing = rate;
+                        rateAdjustable = true;
+                        latencyMs = 0;
+                        halLatencyMs = DEFAULT_HAL_MS;
+                        trackActive = false;
+                        drainDeadline = 0;
+                        s.setSoTimeout(0);
                     }
                     // A clean speaker close can follow the final PCM write immediately.
                     // Drain on EOF too, before release discards the queued frames.
@@ -366,7 +456,8 @@ final class AudioLink {
                 latencyMs = 0;
                 synchronized (this) {
                     socket = null;
-                    active = null;
+                    routingTrack = null;
+                    reprimeForOutput = false;
                 }
                 if (track != null) track.release();
             }

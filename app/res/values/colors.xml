@@ -20,6 +20,16 @@
     <color name="glass_bottom">#F51C1E27</color>
     <color name="glass_line">#77FFFFFF</color>
 
+    <!-- Quick actions: navigation in mint, restart in amber, shutdown in coral. -->
+    <color name="quick_tile">#FF303844</color>
+    <color name="quick_navigation_tile">#FF2C3C44</color>
+    <color name="quick_navigation">#FFABEADA</color>
+    <color name="quick_icon">#FFD7E1EB</color>
+    <color name="quick_restart">#FFFFD08D</color>
+    <color name="quick_restart_tile">#FF493D34</color>
+    <color name="quick_shutdown">#FFFFB6AF</color>
+    <color name="quick_shutdown_tile">#FF432F39</color>
+    <color name="quick_divider">#4AD9E4F4</color>
     <!-- Dialog text and filled input fields. -->
     <color name="dialog_message">#FFD1D1D6</color>
     <color name="dialog_input_fill">#FF2C2C2E</color>

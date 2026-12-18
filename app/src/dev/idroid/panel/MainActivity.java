@@ -33,6 +33,10 @@ public final class MainActivity extends Activity {
     private MicLink mic;
     private MotionLink motionLink;
     private AudioLink sound;
+
+    AudioLink panelAudio() {
+        return sound;  // only read by the foreground menu on the Android UI thread
+    }
     private CameraLink camera;
     private HapticLink haptics;         // iOS's haptics, for this device's motor
     private VolumeLink volume;          // iOS's volume, for the phone's media volume
@@ -312,6 +316,12 @@ public final class MainActivity extends Activity {
             finish();
             return;
         }
+        if (Kernel.phoneOff(this)) {
+            setContentView(GuestQuickActions.powerOffPage(this));
+            // Stage a fresh share now. The guest reads the inbox when Start iOS boots it.
+            if (savedInstanceState == null) Installer.handle(this, getIntent());
+            return;
+        }
         displayManager = getSystemService(DisplayManager.class);
         powerManager = getSystemService(android.os.PowerManager.class);
         BatteryLink.start(this);  // the phone's battery, for the iOS running here
@@ -397,10 +407,8 @@ public final class MainActivity extends Activity {
         else if (Build.VERSION.SDK_INT >= 33) takeBack();
         if (!watch) Installer.recover(this);
         if (savedInstanceState == null) Installer.handle(this, getIntent());  // IPA files (InstallActivity)
-        if (device == Device.PHONE) {
-            quickActions = new GuestQuickActions(this, panel);
-            bootHelp = new BootHelp(this);
-        }
+        quickActions = new GuestQuickActions(this, panel, device);
+        if (device == Device.PHONE) bootHelp = new BootHelp(this);
         if (savedInstanceState == null) handleQuickActions(getIntent());
         else pendingQuickActions = savedInstanceState.getBoolean("pending_quick_actions", false);
         UpdateCheck.onLaunch(this);  // a newer release on GitHub: offered in a dialog
@@ -413,7 +421,7 @@ public final class MainActivity extends Activity {
             if (!isFinishing() && !isDestroyed()) recreate();
             return;
         }
-        if (hasWindowFocus()) GuestClipboard.onPanelFocus(this);
+        if (panel != null && hasWindowFocus()) GuestClipboard.onPanelFocus(this);
         Installer.handle(this, intent);
         handleQuickActions(intent);
     }
@@ -566,6 +574,7 @@ public final class MainActivity extends Activity {
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent e) {
+        if (panel == null) return super.dispatchKeyEvent(e);
         if (mac && e.getKeyCode() == KeyEvent.KEYCODE_BACK
                 && (e.isFromSource(InputDevice.SOURCE_MOUSE) || e.isFromSource(InputDevice.SOURCE_TOUCHPAD))) {
             return true;
@@ -944,6 +953,7 @@ public final class MainActivity extends Activity {
             recreate();
             return;
         }
+        if (panel == null) return;
         resumed = true;
         refreshPowerState();
         syncMacDisplay();
@@ -1001,6 +1011,7 @@ public final class MainActivity extends Activity {
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
+        if (panel == null) return;
         View decor = getWindow().peekDecorView();
         if (mic != null) mic.focus(resumed && hasFocus && !isInPictureInPictureMode());
         if (hasFocus) GuestClipboard.onPanelFocus(this);
@@ -1021,9 +1032,19 @@ public final class MainActivity extends Activity {
         }
     }
 
+    void openGpuSetup() {
+        if (isFinishing() || isDestroyed()) return;
+        startActivity(new android.content.Intent(this, SetupActivity.class)
+                .putExtra(SetupActivity.GPU_STEP, true)
+                .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
+                        | android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK));
+        finish();
+    }
+
     @Override
     protected void onStart() {
         super.onStart();
+        if (panel == null) return;
         if (displayManager != null) {
             if (Build.VERSION.SDK_INT >= 36) registerDisplayListenerApi36();
             else displayManager.registerDisplayListener(displayListener, volumeHandler);
@@ -1056,15 +1077,24 @@ public final class MainActivity extends Activity {
             BootStats previous = Kernel.stats;
             // The service follows the guest, not the Activity connection. Keep the
             // decision with boot so an old failure cannot stop a newer guest.
+            final int bootGeneration;
             synchronized (Kernel.class) {
                 Kernel.State state = Kernel.boot(app);
                 if (state != Kernel.State.RUNNING) {
                     BackgroundService.stop();
-                    boolean gpu = state == Kernel.State.FAILED && Kernel.gpuRequired();
-                    runOnUiThread(() -> showBootFailure(startLink, state, gpu));
+                    if (state == Kernel.State.POWERED_OFF) {
+                        // This activity came back while a confirmed shutdown was running.
+                        runOnUiThread(() -> {
+                            if (!isFinishing() && !isDestroyed() && Kernel.phoneOff(this)) recreate();
+                        });
+                    } else {
+                        boolean gpu = state == Kernel.State.FAILED && Kernel.gpuRequired();
+                        runOnUiThread(() -> showBootFailure(startLink, state, gpu));
+                    }
                     return;
                 }
                 BackgroundService.start(app);
+                bootGeneration = Kernel.generation();
             }
             // The Mac has no SendToAndroid poller. Refresh Android's cached roots after repair.
             if (Device.current(app) == Device.MAC) IosFiles.rootsChanged(app);
@@ -1080,7 +1110,10 @@ public final class MainActivity extends Activity {
             panel.observe(startLink, current, previous != current);
             if (orientationLock != null) orientationLock.onBootObserved(current, previous != current);
             startLink.start(PanelLink.socketPath(app));
-            startSound.start(app, AudioLink.socketPath(app));
+            startSound.start(app, AudioLink.socketPath(app),
+                    Device.current(app) == Device.PHONE
+                            ? app.getSystemService(android.media.AudioManager.class) : null,
+                    bootGeneration);
             if (homeReady != null) {
                 // A new boot has now removed the previous marker. onStop retires the link
                 // before stopping these watches; check it under the same lock as stop().
@@ -1124,13 +1157,7 @@ public final class MainActivity extends Activity {
         else
             detail = getString(R.string.settings_title) + " → " + getString(R.string.settings_logs);
         panel.showFailure(device.words(getString(R.string.status_failed)).toString(), detail);
-        if (gpu) {
-            // The guide explains what's missing and lets the user choose CPU rendering.
-            startActivity(new android.content.Intent(this, SetupActivity.class).putExtra(SetupActivity.GPU_STEP, true)
-                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
-                            | android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK));
-            finish();
-        }
+        if (gpu) openGpuSetup();
     }
 
     /**
@@ -1327,6 +1354,10 @@ public final class MainActivity extends Activity {
     @Override
     protected void onStop() {
         if (mic != null) { mic.focus(false); mic = null; }
+        if (panel == null) {
+            super.onStop();
+            return;
+        }
         View decor = getWindow().peekDecorView();
         if (decor != null) decor.removeCallbacks(releaseKeysIfUnfocused);
         if (macControls != null) macControls.releaseAllKeys();

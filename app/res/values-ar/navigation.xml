@@ -13,7 +13,6 @@
     <string name="nav_online">متصل</string>
     <string name="nav_limited">غير متحقَّق منه</string>
     <string name="nav_enable_assist">تفعيل AssistiveTouch في iOS</string>
-    <string name="nav_control_hint">انقر لفتح مركز التحكم، واضغط مطولًا لفتح مركز الإشعارات</string>
     <string name="nav_title">إجراءات سريعة للنظام الضيف</string>
     <string name="nav_detail">AssistiveTouch وWi-Fi والموقع وعناصر التحكم في النظام الضيف</string>
     <string name="nav_button">زر الإجراءات السريعة العائم</string>

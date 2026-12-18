@@ -13,7 +13,6 @@
     <string name="nav_online">En línea</string>
     <string name="nav_limited">Sin verificar</string>
     <string name="nav_enable_assist">Activar AssistiveTouch en iOS</string>
-    <string name="nav_control_hint">Toca para abrir el Centro de control; mantén presionado para abrir el Centro de notificaciones</string>
     <string name="nav_title">Acciones rápidas del sistema invitado</string>
     <string name="nav_detail">AssistiveTouch, Wi-Fi, ubicación y controles del sistema invitado</string>
     <string name="nav_button">Botón flotante de acciones rápidas</string>

@@ -38,7 +38,19 @@ final class Kernel {
     private static volatile int generation;  // one more for each boot, to tell a watcher its boot is gone
     private static final Object bootLock = new Object();  // a boot beginning and a watcher reporting do not cross
 
-    enum State { NO_FIRMWARE, RUNNING, FAILED }
+    enum State { NO_FIRMWARE, RUNNING, FAILED, POWERED_OFF }
+
+    // An explicit panel shutdown lasts for this app session only. A System Settings
+    // switch or a new process must not inherit a previous phone's off screen.
+    private static volatile boolean phoneOff;
+
+    static boolean phoneOff(Context c) {
+        return phoneOff && Device.current(c) == Device.PHONE;
+    }
+
+    static void powerOnPhone() {
+        phoneOff = false;
+    }
 
     /** The last boot did not start because the GPU cannot draw for iOS (Gpu.cpuAllowed). */
     private static volatile boolean gpuRequired;
@@ -62,6 +74,7 @@ final class Kernel {
     /** Boots iOS unless it is running already (from this or an earlier app process). */
     static synchronized State boot(Context c) {
         if (shuttingDown) return State.FAILED;
+        if (phoneOff(c)) return State.POWERED_OFF;
         return boot(c, false);
     }
 
@@ -441,6 +454,7 @@ final class Kernel {
      * never takes the old one's last moments for the new one running.
      */
     static synchronized void switchTo(Context c, Device d) {
+        phoneOff = false;
         BackgroundService.stop();
         WifiLink.stop();
         ExitReport.finish();
@@ -449,12 +463,18 @@ final class Kernel {
         process = null;
         activeMacPanelSpec = null;
         saveMacPanelSpec(c, null);
-        // The processes are ending, not ended: the new device's system starts once the old
-        // one's panel link is gone (its own socket), not beside the old one's last moments.
-        long deadline = android.os.SystemClock.uptimeMillis() + PANEL_GONE_MS;
-        while (panelAnswers(c) && android.os.SystemClock.uptimeMillis() < deadline)
-            android.os.SystemClock.sleep(50);
+        // Wait for the old guest's private panel socket before selecting the next device.
+        waitForPanelExit(c);
         Device.select(c, d);
+    }
+
+    private static boolean waitForPanelExit(Context c) {
+        long deadline = android.os.SystemClock.uptimeMillis() + PANEL_GONE_MS;
+        while (panelAnswers(c)) {
+            if (android.os.SystemClock.uptimeMillis() >= deadline) return false;
+            android.os.SystemClock.sleep(50);
+        }
+        return true;
     }
 
     static synchronized void offline(Context c) throws IOException {
@@ -520,6 +540,26 @@ final class Kernel {
     /** Deletes what deleteSystem moved aside, a deletion an ended app left too; returns whether all is gone. */
     static boolean finishDeleting(Context c) {
         return FirmwareInstall.deleteTree(trash(c));
+    }
+
+    enum PowerResult { CHANGED, UNAVAILABLE, STOP_FAILED, BOOT_FAILED }
+
+    /** A confirmation belongs to the phone that showed it, not a later boot or a different device. */
+    static synchronized PowerResult changePhonePower(Context c, int expectedBoot, boolean restart) {
+        if (Device.current(c) != Device.PHONE || phoneOff || !hasFirmware(c)) return PowerResult.UNAVAILABLE;
+        synchronized (bootLock) {
+            if (generation != expectedBoot) return PowerResult.UNAVAILABLE;
+            ++generation;  // an intentional stop, not a failure for the old boot's watchers
+        }
+        shutdown();
+        if (!waitForPanelExit(c)) return PowerResult.STOP_FAILED;
+        if (restart) {
+            // Finish a requested restart even if its activity goes away while the guest stops.
+            if (boot(c) != State.RUNNING) return PowerResult.BOOT_FAILED;
+        } else {
+            phoneOff = true;
+        }
+        return PowerResult.CHANGED;
     }
 
     /** Whether ikernel.args leaves the app's own panel socket enabled. */
