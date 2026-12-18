@@ -10,7 +10,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.Arrays;
 
-/** IAV1/IHV1 framing, levels and decoder bookkeeping. No Android runtime or hardware required. */
+/** Video packet framing, levels and decoder bookkeeping. No Android runtime or hardware required. */
 public final class AvcProtocolTest {
     private static final byte[] IDR = {0, 0, 0, 1, 0x65, 9};
     private static final byte[] SLICE = {0, 0, 1, 0x41, 8};
@@ -104,6 +104,47 @@ public final class AvcProtocolTest {
         reject("short HEVC NAL", IOException.class, () -> open(hevc(SPS8).putInt(5).putInt(1).put(IDR)).readSample());
     }
 
+    private static void hevcReplies() throws IOException {
+        byte[] idr = hex("000000012601ab");
+        ByteBuffer requests = hevc(SPS8);
+        for (int tag = 1; tag <= 14; tag++) sample(requests, tag, idr);
+        AvcProtocol stream = open(requests.putInt(0));
+
+        // A one-at-a-time client. The codec reports TRY_AGAIN_LATER several
+        // times before a picture becomes available, without another request.
+        for (int tag = 1; tag <= 2; tag++) {
+            submit(stream, tag, idr);
+            long readyMs = tag == 1 ? 43 : 24;
+            long now = 0;
+            while (now < readyMs) {
+                long waitUs = stream.hevcWaitUs(now, now != 0);
+                if (waitUs < 1000) throw new AssertionError("premature empty HEVC reply");
+                now += waitUs / 1000;
+            }
+            if (stream.takeTag(tag * 1000L) != tag || stream.hevcWaitUs(now, false) >= 0)
+                throw new AssertionError("completed HEVC picture");
+            stream.checkReply(false, false);
+        }
+
+        // Reordered stream. The first picture needs more input. Permit the
+        // next request after the deadline, then fill the pipeline without
+        // a per-sample wait until it reaches the lead limit.
+        submit(stream, 3, idr);
+        if (stream.hevcWaitUs(250, true) >= 0) throw new AssertionError("unbounded HEVC wait");
+        for (int tag = 4; tag <= 13; tag++) {
+            submit(stream, tag, idr);
+            if (stream.hevcWaitUs(0, false) != 0 || stream.hevcWaitUs(0, true) >= 0)
+                throw new AssertionError("HEVC pipeline stalled");
+        }
+        submit(stream, 14, idr);
+        if (stream.hevcWaitUs(0, false) <= 0 || stream.hevcWaitUs(18, true) >= 0)
+            throw new AssertionError("HEVC lead limit");
+        if (stream.takeTag(4000) != 4 || stream.readSample() != 0) throw new AssertionError("HEVC drain");
+        reject("missing HEVC pictures", IOException.class, () -> stream.checkReply(true, false));
+        for (int tag = 3; tag <= 14; tag++) if (tag != 4) stream.takeTag(tag * 1000L);
+        stream.checkReply(true, false);
+    }
+
     private static void p010() throws IOException {
         AvcProtocol stream = open(hevc(SPS10));
         if (!stream.hevc || !stream.tenBit) throw new AssertionError("HEVC Main 10");
@@ -169,6 +210,38 @@ public final class AvcProtocolTest {
         reject("short Cr", IOException.class, () -> stream.packP010(dst, y, yPitch, u, uvPitch, shortView(v), uvPitch));
         stream.packP010(dst, y, yPitch, u, uvPitch, v, uvPitch);
         if (!Arrays.equals(dst, expected)) throw new AssertionError("cropped interleaved P010");
+    }
+
+    private static ByteBuffer packet(int magic, String record) {
+        return ByteBuffer.allocate(256).putInt(magic | 0x80000000).putInt(1280).putInt(720)
+                .putInt(record.length() / 2).put(hex(record));
+    }
+
+    private static void packets() throws IOException {
+        int vp9 = 0x49565039, av1 = 0x49414f31;
+        for (boolean vp : new boolean[]{true, false}) {
+            for (boolean ten : new boolean[]{false, true}) {
+                String config = vp ? (ten ? "01000000021fa20202010000" : "01000000001f820202010000")
+                        : (ten ? "81054c00" : "81050c00");
+                byte[] picture = hex(vp ? "82498342" : "12000a0160");
+                ByteBuffer data = packet(vp ? vp9 : av1, config);
+                sample(data, 1, picture);
+                AvcProtocol stream = open(data.putInt(0));
+                if (stream.vp9 != vp || stream.av1 == vp || stream.tenBit != ten || !stream.surfaces
+                        || (vp ? stream.csd0 != null : !ByteBuffer.wrap(hex(config)).equals(stream.csd0)))
+                    throw new AssertionError("Packet codec configuration");
+                submit(stream, 1, picture);
+                if (stream.takeTag(1000) != 1 || stream.readSample() != 0) throw new AssertionError("packet tag");
+                stream.checkReply(true, false);
+            }
+        }
+        reject("truncated vpcC", IOException.class, () -> open(packet(vp9, "01000000")));
+        reject("VP9 4:4:4", IOException.class, () -> open(packet(vp9, "01000000011f860202010000")));
+        reject("AV1 12-bit", IOException.class, () -> open(packet(av1, "81056c00")));
+        reject("AV1 version", IOException.class, () -> open(packet(av1, "82050c00")));
+        ByteBuffer invalid = packet(av1, "");
+        sample(invalid, 1, new byte[]{(byte) 0x80});
+        reject("invalid OBU", IOException.class, () -> open(invalid).readSample());
     }
 
     private static byte[] concat(byte[]... parts) {
@@ -248,6 +321,8 @@ public final class AvcProtocolTest {
                 throw new AssertionError("decoder admission " + i);
         videoRange();
         hevc();
+        hevcReplies();
+        packets();
         p010();
         croppedP010();
         trailingNonVcl();

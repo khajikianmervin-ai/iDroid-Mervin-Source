@@ -29,6 +29,7 @@ Signed-off-by: Lancy <i@lancy.me>
  .../src/tests/sampled_view.rs                 |  34 ++++
  .../src/tests/storage_alias.rs                |  24 ++-
  crates/metal2vulkan-runtime/src/texture.rs    |  98 ++++++++-
+ .../runtime-sources.sha256                    |   2 +-
  crates/metal2vulkan/src/cache/mod.rs          |   4 +-
  crates/metal2vulkan/src/lower/sampler/emit.rs |   2 +-
  .../src/lower/sampler/extended.rs             |  20 +-
@@ -37,7 +38,8 @@ Signed-off-by: Lancy <i@lancy.me>
  crates/metal2vulkan/src/metal/format/mod.rs   |  16 ++
  .../src/tests/engine_extended_range/levels.rs |  18 +-
  crates/metal2vulkan/tests/api_signatures.tsv  |   2 +
- 19 files changed, 484 insertions(+), 47 deletions(-)
+ crates/metal2vulkan/tests/golden_hashes.tsv   |   2 +-
+ 21 files changed, 486 insertions(+), 49 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
 index 167cafb99a4f90ca7b0c54d9e3c1d11bc16da8d0..36547c5a7ca61128ab5e771b78d011ffcd5f2a8b 100644
@@ -79,18 +81,18 @@ index 167cafb99a4f90ca7b0c54d9e3c1d11bc16da8d0..36547c5a7ca61128ab5e771b78d011ff
    the padded formats is measured (the conformance ledger's eleven `padded-fetch-*` rows), with no
    lane until a guest meets it; Metal's read of the bfloat formats and the `_sRGB` twins is
 diff --git a/crates/metal2vulkan-runtime/src/encoder.rs b/crates/metal2vulkan-runtime/src/encoder.rs
-index 9758b4f9402af9e72035019035c1a4826e455a70..48f5698c9665bb61acd8aa519a3dc27839453c39 100644
+index 85c981d54738c94cda8c5fdca8e24913b28e238c..6acdaa0f8785c5913b6c3b8868e409b585cc4e47 100644
 --- a/crates/metal2vulkan-runtime/src/encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/encoder.rs
 @@ -26,7 +26,7 @@ use crate::pipeline::{
  use crate::record::Reach;
- use crate::ring::{Placed, CHUNK};
+ use crate::ring::{CHUNK, Placed};
  use crate::sampler::SamplerState;
 -use crate::texture::{Region, StorageGap, Texture, TextureObject};
 +use crate::texture::{DeclaredHeaps, Region, StorageGap, Texture, TextureObject};
  use ash::vk;
- use metal2vulkan::metal::format::{integer_channels_word, BICUBIC_TEXELS_UNBOUND};
  use metal2vulkan::metal::TextureUsage;
+ use metal2vulkan::metal::format::{BICUBIC_TEXELS_UNBOUND, integer_channels_word};
 @@ -306,6 +306,7 @@ pub struct ComputeCommandEncoder {
      imageblock: [u32; 2],
      /// `use_resource` declarations.
@@ -260,7 +262,7 @@ index 5b04f87a333154d12d03133395fe2dfff3dfea61..af11469f0db2f363ef308afe3a17a6f4
          return formats::extended_unorm_clear(pf, rgba)
              .map(|float32| vk::ClearColorValue { float32 });
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index e5a3b1785086c4b5e555802b652a57532177446b..8b9fa81af11571b20274b2568d44e2041f41a1d1 100644
+index 772784ded968f96c3648276a9d95ca28a649b1a0..e6d3575e7d11bbee72e631bc26ef190587e28f9f 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
 @@ -162,7 +162,7 @@ use crate::render::{
@@ -290,7 +292,7 @@ index e5a3b1785086c4b5e555802b652a57532177446b..8b9fa81af11571b20274b2568d44e204
      }
  }
  
-@@ -1940,11 +1940,21 @@ impl RenderCommandEncoder {
+@@ -1941,11 +1941,21 @@ impl RenderCommandEncoder {
          let mut aliases = Aliases::default();
          for &(table, slot, access) in &draws.textures {
              let stored = access.writes() || draws.storage_reads.contains(&(table, slot));
@@ -317,7 +319,7 @@ index e5a3b1785086c4b5e555802b652a57532177446b..8b9fa81af11571b20274b2568d44e204
              }
          }
          let mut words = 0;
-@@ -3777,6 +3787,10 @@ impl RenderCommandEncoder {
+@@ -3779,6 +3789,10 @@ impl RenderCommandEncoder {
                  if !texture.is_of(building.device.core()) {
                      return Err(Error::Refused(Refusal::OtherDevice));
                  }
@@ -328,7 +330,7 @@ index e5a3b1785086c4b5e555802b652a57532177446b..8b9fa81af11571b20274b2568d44e204
                  // A texture of `Memoryless` storage: plain Metal fails the command buffer.
                  if texture.memoryless() {
                      building.invalid_resource();
-@@ -3861,8 +3875,7 @@ impl RenderCommandEncoder {
+@@ -3863,8 +3877,7 @@ impl RenderCommandEncoder {
              // A read moves nothing in place, so the rendering goes on.
              building.aliases(&uses, true)?;
          }
@@ -338,7 +340,7 @@ index e5a3b1785086c4b5e555802b652a57532177446b..8b9fa81af11571b20274b2568d44e204
              // An attachment in the heap that the pass holds out of its home layout.
              self.declared.held |= (self.pass.held())
                  .any(|attachment| TextureObject::object(attachment).heap_block() == Some(heap));
-@@ -4661,6 +4674,9 @@ impl RenderCommandEncoder {
+@@ -4691,6 +4704,9 @@ impl RenderCommandEncoder {
          // either binds its content again.
          if let Some(base) = &self.base {
              let floats = base.inner.compiled.draws.handle_float_images;
@@ -546,7 +548,7 @@ index 63159280dd91cec2f9b7f26a264fb49802af87f0..7cc29ec484758b47ba5135607426d013
      fn every_device_reads_samples_and_gathers_extended_range_values() {
          let Some(library) = library() else {
 diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
-index 326b5755564ab8896096628d3e337a7f73f5c441..0d10e4351d289a0e7793146d00fde1514525b442 100644
+index 87f744127681b9f5d70b2ecfdbc42d535a37b320..1b14b30c454bac5fa40bea1ccfa3cf8bc503bdb0 100644
 --- a/crates/metal2vulkan-runtime/src/tests/labels.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
 @@ -452,6 +452,8 @@ labels! {
@@ -583,11 +585,11 @@ index 3ca6962d850e23b74d34b302baafe2caaedbac15..feb169aa54f699032964eb1b2da425e7
      assert!(none(PixelFormat::BGR10XR, FormatEmulation::ExtendedRange));
      assert!(none(PixelFormat::RGBA16Float, FormatEmulation::Bfloat));
 diff --git a/crates/metal2vulkan-runtime/src/tests/sampled_view.rs b/crates/metal2vulkan-runtime/src/tests/sampled_view.rs
-index aae5e725d673d320ca653df20c90b1506e8d21b2..5d44d934ad9ffe9801ff8aff8c828c5563c8e01b 100644
+index a5e006575f88a574412cbf0b10a64c160712d3bd..f63b5c1bc15e3f61245f5a720cfaaaebc11ae860 100644
 --- a/crates/metal2vulkan-runtime/src/tests/sampled_view.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/sampled_view.rs
-@@ -109,3 +109,37 @@ fn a_compressed_texture_with_render_target_usage_keeps_its_sampled_view() {
-         assert!(plan.attachment_word.is_none());
+@@ -517,3 +517,37 @@ mod on_device {
+         run_fetch(lbl, ATTACHMENT_READ_EXTENSIONS, false, true);
      }
  }
 +
@@ -674,7 +676,7 @@ index 44e8990061998af9f2e225fa18ec2071e17f7ad3..56ee1d9508d693ca85331e754d945e95
              if !direct {
                  through.push(format);
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index c0cb9bc927ede464a6868241c81f30c443a6995e..37492144a80b627861ae570c3365344b13ba4e24 100644
+index 86574f508dab264acd1c143670785f43fac13362..830ea1a77c04f8e6e133aa6efa26670ff66a8d89 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
 @@ -74,7 +74,7 @@ use metal2vulkan::metal::{
@@ -686,7 +688,7 @@ index c0cb9bc927ede464a6868241c81f30c443a6995e..37492144a80b627861ae570c3365344b
  use std::sync::{Arc, Mutex};
  
  /// `MTLStorageMode` of a texture. Shared, Managed, Private and Memoryless textures are all device
-@@ -1489,6 +1489,9 @@ pub(crate) struct Shape {
+@@ -1552,6 +1552,9 @@ pub(crate) struct Shape {
  
  impl Drop for TextureInner {
      fn drop(&mut self) {
@@ -696,7 +698,7 @@ index c0cb9bc927ede464a6868241c81f30c443a6995e..37492144a80b627861ae570c3365344b
          let core = &self.core;
          let attachments =
              (self.attachments.get_mut()).unwrap_or_else(std::sync::PoisonError::into_inner);
-@@ -2740,6 +2743,9 @@ impl Device {
+@@ -2810,6 +2813,9 @@ impl Device {
              normalized_color,
              planes,
          };
@@ -706,7 +708,7 @@ index c0cb9bc927ede464a6868241c81f30c443a6995e..37492144a80b627861ae570c3365344b
          // Over a buffer of no device copy, the commands track what they write while it lives
          // (`crate::over`).
          let copied = (inner.named.as_ref()).filter(|named| matches!(named.form, Form::Copied(_)));
-@@ -4238,6 +4244,10 @@ fn planned(
+@@ -4316,6 +4322,10 @@ fn planned(
              cause,
          })
      };
@@ -717,7 +719,7 @@ index c0cb9bc927ede464a6868241c81f30c443a6995e..37492144a80b627861ae570c3365344b
      // The parts the device profile alone decides, from the descriptor's format, type, swizzle and
      // sample count and the usage: kept by those (`crate::facts::FormKey`).
      let key = crate::facts::FormKey {
-@@ -4573,6 +4583,12 @@ pub(crate) enum AliasForm {
+@@ -4651,6 +4661,12 @@ pub(crate) enum AliasForm {
      Codes(ExtendedRange),
  }
  
@@ -730,7 +732,7 @@ index c0cb9bc927ede464a6868241c81f30c443a6995e..37492144a80b627861ae570c3365344b
  /// The storage alias of a texture of `pf` whose image is of `image` ([`StorageAlias`]): for
  /// `BGR10_XR` and `BGRA10_XR`, held as the UNORM codes of their bits, their raw texels through
  /// `R32_UINT` and `R16G16B16A16_UINT` (`ExtendedRange::of_codes`), where the device stores that
-@@ -4589,7 +4605,7 @@ fn storage_alias(
+@@ -4667,7 +4683,7 @@ fn storage_alias(
      pf: PixelFormat,
      image: vk::Format,
  ) -> Option<StorageAlias> {
@@ -739,7 +741,7 @@ index c0cb9bc927ede464a6868241c81f30c443a6995e..37492144a80b627861ae570c3365344b
          let raw = codes.raw_format();
          return profile
              .supports_format(raw, FormatUsage::StorageImage)
-@@ -4691,7 +4707,16 @@ fn form(
+@@ -4769,7 +4785,16 @@ fn form(
      }
      let mapping = (formats::vk_format(pf, &usages, profile))
          .map_err(|_| gap(TextureFormatCause::FormatQuery))?;
@@ -757,7 +759,7 @@ index c0cb9bc927ede464a6868241c81f30c443a6995e..37492144a80b627861ae570c3365344b
          return Err(gap(TextureFormatCause::Conversion));
      }
      let direct = mapping.emulation == FormatEmulation::Direct
-@@ -6867,7 +6892,55 @@ impl TextureInner {
+@@ -6983,7 +7008,55 @@ impl TextureInner {
      }
  }
  
@@ -813,7 +815,7 @@ index c0cb9bc927ede464a6868241c81f30c443a6995e..37492144a80b627861ae570c3365344b
      /// The block of the heap its image lies in, where it is a heap's texture: the block a
      /// `use_heap` declaration names.
      pub(crate) fn heap_block(&self) -> Option<BlockId> {
-@@ -7622,6 +7695,9 @@ impl Texture {
+@@ -7745,6 +7818,9 @@ impl Texture {
              normalized_color,
              planes: None,
          };
@@ -823,7 +825,7 @@ index c0cb9bc927ede464a6868241c81f30c443a6995e..37492144a80b627861ae570c3365344b
          Ok(Texture {
              inner: Arc::new(view),
              device: self.device.clone(),
-@@ -9033,6 +9109,22 @@ pub(crate) trait TextureObject {
+@@ -9173,6 +9249,22 @@ pub(crate) trait TextureObject {
          self.object().alias
      }
  
@@ -846,25 +848,32 @@ index c0cb9bc927ede464a6868241c81f30c443a6995e..37492144a80b627861ae570c3365344b
      /// Whether it is a view with a storage element through the storage usage its image took for
      /// the view's format alone (`View`'s `extended`), which
      /// [`Metrics::extended_view_dispatches`](crate::Metrics::extended_view_dispatches) counts.
+diff --git a/crates/metal2vulkan-validation/runtime-sources.sha256 b/crates/metal2vulkan-validation/runtime-sources.sha256
+index ea4ebf28e3b446c334c72af898c28f001cc6eb45..326c6bc892f7669e6f960e1dd7666e6532ef74a6 100644
+--- a/crates/metal2vulkan-validation/runtime-sources.sha256
++++ b/crates/metal2vulkan-validation/runtime-sources.sha256
+@@ -1 +1 @@
+-bfc61115cfcad946528b7c0f9a31fd053a621f599a9ce34eb827ae786feb0b4b
++0e3150a3e732d86e56d54645b10071ee99b21bbe59ef7575654ca96842a0315a
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index 2779185f71a391c918967093af505d4779ac20e7..c96874117a023f596d555337036e60dcc727572d 100644
+index 65a0c05a045e81c65d4d86c4de2b1a0ed10b0461..579875a49f7cbd197274f01b1ad36c1e2285c88f 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
 @@ -60,7 +60,7 @@ mod tests;
  /// unchanged version, and its bless records the version. Independent of the crate's version and of
  /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
  /// history.
--pub const SEMANTICS_VERSION: u32 = 2482;
-+pub const SEMANTICS_VERSION: u32 = 2483;
+-pub const SEMANTICS_VERSION: u32 = 2484;
++pub const SEMANTICS_VERSION: u32 = 2485;
  
  /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
  /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
-@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 634;
+@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 635;
  /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
  /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
  /// keeps no history.
--pub const RUNTIME_VERSION: u32 = 2630;
-+pub const RUNTIME_VERSION: u32 = 2631;
+-pub const RUNTIME_VERSION: u32 = 2631;
++pub const RUNTIME_VERSION: u32 = 2632;
  
  /// Writes a digest as lowercase hex.
  pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
@@ -1035,10 +1044,10 @@ index 50ea43c7611b4147c93cf80103045b1c1c33290d..17a5e6216e84aba88bce5e15e2eac96d
  
  /// [`sample_kernel`]'s nearest or linear sample through `through`, of `texture3d<float, sample>`
 diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
-index 8951acb7a2db638c217ff8c2ccb9c0185548e82e..03024e987849f98b9c871995c070ee435c966a22 100644
+index f83bdab8acdb2b29ddd48da747a7a86c06d53ad9..7c207ca8d0b702fb5fb2bc1ec060e026a5213fb4 100644
 --- a/crates/metal2vulkan/tests/api_signatures.tsv
 +++ b/crates/metal2vulkan/tests/api_signatures.tsv
-@@ -6874,9 +6874,11 @@ method	metal2vulkan::metal::format::ExtendedRange::bfloat	pub fn bfloat(self) ->
+@@ -6876,9 +6876,11 @@ method	metal2vulkan::metal::format::ExtendedRange::bfloat	pub fn bfloat(self) ->
  method	metal2vulkan::metal::format::ExtendedRange::channels	pub fn channels(self) -> crate::metal::ColorWriteMask
  method	metal2vulkan::metal::format::ExtendedRange::heap_read	pub fn heap_read(self) -> Option<u32>
  method	metal2vulkan::metal::format::ExtendedRange::holds_metal_bytes	pub fn holds_metal_bytes(self) -> bool
@@ -1050,3 +1059,16 @@ index 8951acb7a2db638c217ff8c2ccb9c0185548e82e..03024e987849f98b9c871995c070ee43
  method	metal2vulkan::metal::format::ExtendedRange::padded_srgb	pub fn padded_srgb(self) -> bool
  method	metal2vulkan::metal::format::ExtendedRange::raw_components	pub fn raw_components(self) -> u32
  method	metal2vulkan::metal::format::ExtendedRange::raw_format	pub fn raw_format(self) -> vk::Format
+diff --git a/crates/metal2vulkan/tests/golden_hashes.tsv b/crates/metal2vulkan/tests/golden_hashes.tsv
+index 6b22443b6c1da31a779f84a48fcb7a409e23b46e..8644fc89a303fc0bbed0d211170875e59a3a303e 100644
+--- a/crates/metal2vulkan/tests/golden_hashes.tsv
++++ b/crates/metal2vulkan/tests/golden_hashes.tsv
+@@ -4,7 +4,7 @@
+ # A cell is the first 64 bits of SHA-256 over the final SPIR-V of its subject, or its
+ # refusal class. A cell that changes under an unchanged fixture source and profile
+ # fingerprint needs cache::SEMANTICS_VERSION above the semantics line, its bless's.
+-semantics	2484
++semantics	2485
+ profile	amd-780m-hawkpoint-radv	d7a544dfc4bc3e5c
+ profile	amd-780m-radv	d7a544dfc4bc3e5c
+ profile	amd-rdna2-apu-radv	97743e61c7d2d5e5
