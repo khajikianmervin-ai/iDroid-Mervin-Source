@@ -5400,6 +5400,16 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             swaps_blank();
             if (identity::mac()) hostlink::cursor_pos(0, 0, 0, 0, kPanelWidth, kPanelHeight, false);
           }
+        } else if (selector == 55 && scalars.size() == 1 && scalars[0] == 9 && inband.size() == 72) {
+          // IOMobileFramebufferSetMatrix(9, m): the matrix CoreBrightness ramps for Night Shift
+          // and True Tone, nine S31.32 values, row-major, on linear RGB. The host applies it.
+          float m[9];
+          for (int i = 0; i < 9; ++i) {
+            int64_t v;
+            memcpy(&v, inband.data() + 8 * i, 8);
+            m[i] = static_cast<float>(static_cast<double>(v) / 4294967296.0);
+          }
+          hostlink::color_matrix(m);
         } else if (selector == 18 && scalar_out >= 1) {  // IsMainDisplay
           // The virtual framebuffer drives the sole built-in panel.
           oscal[0] = 1;
