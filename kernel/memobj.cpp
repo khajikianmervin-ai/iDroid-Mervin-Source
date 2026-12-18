@@ -406,12 +406,10 @@ void finish_collect_locked(uint64_t claim_token, int* used_out) {
 }
 
 bool scan_mapped_entries(bool (&cand)[kEntries], size_t remaining) {
-  // Preserve the existing full scan for an initially empty snapshot.
-  const bool scan_all = remaining == 0;
   int32_t pids[1024];
   int n = proc::host_pids(pids, 1024);
   bool complete = true;
-  for (int k = 0; k < n && complete && (scan_all || remaining); ++k) {
+  for (int k = 0; k < n && complete && remaining; ++k) {
     char p[64];
     path::format_proc_pid(p, sizeof p, pids[k], "/maps");
     int fd = open(p, O_RDONLY | O_CLOEXEC);
