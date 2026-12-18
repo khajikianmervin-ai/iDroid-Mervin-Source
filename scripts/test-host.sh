@@ -81,6 +81,8 @@ HOST_TESTS="
   gpuperftest
   cputopotest
   iosurfacetest
+  avcseektest
+  videosurfacetest
   plainformtest
   panelreadtest
   regiontest
@@ -228,6 +230,8 @@ if [ -x "$CXX" ]; then
   link_test gpuperftest    tests/host/gpuperftest.cpp
   link_test cputopotest    tests/host/cputopotest.cpp
   link_test iosurfacetest  tests/host/iosurfacetest.cpp "$OBJ/iosurface.o"
+  link_test avcseektest     tests/host/avcseektest.cpp
+  link_test videosurfacetest tests/host/videosurfacetest.cpp kernel/bsd.cpp "$OBJ/log.o"
   link_test plainformtest  tests/host/plainformtest.cpp
   link_test panelreadtest  tests/host/panelreadtest.cpp
   link_test regiontest     tests/host/regiontest.cpp
@@ -403,6 +407,16 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/iosurfacetest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/iosurfacetest.cpp kernel/iosurface.cpp -o build/host/iosurfacetest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/avcseektest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/avcseektest.cpp -o build/host/avcseektest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/videosurfacetest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/videosurfacetest.cpp kernel/bsd.cpp kernel/log.cpp -o build/host/videosurfacetest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/plainformtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
