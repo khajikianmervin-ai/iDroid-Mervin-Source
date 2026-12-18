@@ -2887,6 +2887,8 @@ constexpr uint32_t kUsageStylus = 0x20;
 constexpr uint32_t kUsagePageAppleVendor = 0xFF00, kUsagePageAppleVendorMotion = 0xFF0C, kUsagePageSensor = 0x20;
 constexpr uint32_t kUsageAccel = 0x03, kUsageGyro = 0x09, kUsageCompass = 0x0A;
 constexpr uint32_t kUsageDeviceMotion = 0x05, kUsageDeviceOrientation = 0x8A;
+// The AOP's ambient light sensor (tools/fwprep/registry.go lightService), on the vendor page.
+constexpr uint32_t kUsageAmbientLight = 0x04;
 // The ring/silent switch: a key of the telephony page (Ringer) on a telephony device, down
 // when the switch is at ring. backboardd reads its position at start with copyEvent and
 // takes a phone that gives none for one at silent.
@@ -3605,7 +3607,47 @@ void device_motion_from_host(int node, const float* m, uint64_t time_ns) {
     if (h.node == node) hid_enqueue(h, &e, sizeof e);
 }
 
-// The host's motion sensors: their services' usages and the events they report.
+struct HidAmbientLightEventData {  // IOHIDAmbientLightSensorEventData, 80 bytes (iOS 27.2.1's IOKit)
+  uint32_t size, type, options;
+  uint8_t depth, reserved[3];
+  uint32_t level;  // lux
+  uint32_t channel[4];
+  uint8_t brightness_changed, color_space, pad[2];  // color_space 1: the components are XYZ
+  double color[3], illuminance, color_temperature;
+};
+static_assert(sizeof(HidAmbientLightEventData) == 80);
+
+// A sample of the ambient light: its CIE XYZ, Y in lux. CoreBrightness takes the components as
+// the light's XYZ when the event's colour space is 1 (and divides them by π for luminance),
+// works out the chromaticity from them, and True Tone follows it.
+void ambient_light_from_host(HidService& d, double x, double y, double z, uint64_t time_ns) {
+  struct {
+    HidEventHeader h;
+    HidAmbientLightEventData e;
+  } __attribute__((packed)) q{};
+  q.h.timestamp = mach_time_of(d.input_time, time_ns);
+  q.h.sender = g_nodes[d.node].id;
+  q.h.options = kHidOptAbsolute;
+  q.h.event_count = 1;
+  q.e.size = sizeof q.e;
+  q.e.type = 12;  // kIOHIDEventTypeAmbientLightSensor
+  q.e.options = kHidOptAbsolute;
+  q.e.level = y < 0 ? 0 : y > 1e6 ? 1000000u : static_cast<uint32_t>(y);
+  q.e.color_space = 1;
+  q.e.color[0] = x;
+  q.e.color[1] = y;
+  q.e.color[2] = z;
+  q.e.illuminance = y;
+  // McCamy's approximation, from the chromaticity.
+  const double sum = x + y + z;
+  if (sum > 0) {
+    const double n = (x / sum - 0.3320) / (0.1858 - y / sum);
+    q.e.color_temperature = ((449 * n + 3525) * n + 6823.3) * n + 5520.33;
+  }
+  hid_enqueue(d, &q, sizeof q);
+}
+
+// The host's sensors: their services' usages and the events they report.
 struct MotionSensor {
   hostlink::Sensor sensor;
   uint32_t page, usage, event_type;
@@ -3615,7 +3657,8 @@ constexpr MotionSensor kMotionSensors[] = {
     {hostlink::kGyro, kUsagePageAppleVendor, kUsageGyro, 20},
     {hostlink::kMagnetometer, kUsagePageAppleVendor, kUsageCompass, 21},
     {hostlink::kDeviceMotion, kUsagePageAppleVendorMotion, kUsageDeviceMotion, 1},
-    {hostlink::kOrientation, kUsagePageSensor, kUsageDeviceOrientation, 10}};
+    {hostlink::kOrientation, kUsagePageSensor, kUsageDeviceOrientation, 10},
+    {hostlink::kAmbientLight, kUsagePageAppleVendor, kUsageAmbientLight, 12}};
 
 const MotionSensor* motion_sensor_of(uint32_t page, uint32_t usage) {
   for (const auto& m : kMotionSensors)
@@ -4338,6 +4381,10 @@ void input_from_host(const hostlink::Input& in) {
       }
       HidService* d = hid_service_for(m.page, m.usage);
       if (!d) return;
+      if (m.sensor == hostlink::kAmbientLight) {
+        ambient_light_from_host(*d, in.x, in.y, in.z, in.time_ns);
+        return;
+      }
       const double k = m.sensor == hostlink::kGyro ? 180 / M_PI : 1;
       motion_from_host(*d, m.event_type, in.x * k, in.y * k, in.z * k, in.time_ns);
     }

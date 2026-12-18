@@ -31,7 +31,6 @@ final class PanelLink {
     private static final int WHEEL = 0x52434449;  // 'IDCR'
     private static final int NO_PICTURES = 0x504E4449;  // 'IDNP'
     private static final int SENSOR_RATE = 0x52534449;  // 'IDSR'
-    private static final int SENSOR = 0x4E534449;       // 'IDSN'
     private static final int DEVICE_MOTION = 0x4D444449;  // 'IDDM'
     private static final int CURSOR_OPT_IN = 0x55434449;  // 'IDCU'
     private static final int CURSOR_IMAGE = 0x42434449;   // 'IDCB'
@@ -214,13 +213,9 @@ final class PanelLink {
     /** A motion sensor's sample (MotionSensors), taken at `nanos` of the monotonic clock. */
     synchronized void sensor(long nanos, int sensor, float x, float y, float z) {
         if (sensor == MotionSensors.ORIENTATION && x >= 1 && x <= 4) panelOrientation = (int) x;
-        // A stalled writer must not build a backlog of samples ahead of touches. The
-        // orientation is sent only when it changes: never left out.
         if (!running || socket == null) return;
-        boolean priority = sensor == MotionSensors.ORIENTATION;
-        if (!priority && outbox.full()) return;
-        (priority ? sample(nanos, SENSOR) : motionSample(nanos, SENSOR))
-                .putInt(sensor).putFloat(x).putFloat(y).putFloat(z);
+        if (outbox.isEmpty()) notifyAll();
+        outbox.reading(nanos, sensor, x, y, z);
     }
 
     /** Device motion: attitude x, y, z, w, rotation rate, user acceleration (hostlink.h). */
