@@ -26,6 +26,11 @@ emulation and no hypervisor: a small program, `ikernel`, stands in for Apple's X
 > **Work in progress.** Expect rough edges and missing features. iDroid contains no Apple
 > software: the app downloads the firmware directly from Apple's servers onto your device.
 
+> **Getting iOS apps.** [iOS Store](https://github.com/WindySha/iOSStore) is a companion
+> Android app that searches and downloads apps from the App Store, decrypts them offline,
+> and installs them into iDroid with one tap. Download its APK from the
+> [latest release](https://github.com/WindySha/iOSStore/releases/latest).
+
 ## Demo
 
 <p align="center">
