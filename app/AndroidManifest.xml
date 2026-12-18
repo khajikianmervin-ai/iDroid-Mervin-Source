@@ -66,12 +66,12 @@
             android:label="@string/settings_title"
             android:theme="@style/Theme.Idroid"
             android:taskAffinity="dev.idroid.panel.settings"
-            android:screenOrientation="portrait" />
+            android:screenOrientation="unspecified" />
         <activity
             android:name=".SetupActivity"
             android:exported="false"
             android:theme="@style/Theme.Idroid"
-            android:screenOrientation="portrait" />
+            android:screenOrientation="unspecified" />
         <!-- The logs' archives, to the app they are shared with (LogShare). -->
         <provider
             android:name=".LogProvider"
