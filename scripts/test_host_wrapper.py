@@ -92,6 +92,7 @@ EXPECTED_HOST_ORDER = [
     "coalitionpolicytest",
     "systemeventtest",
     "diskimagetest",
+    "methodreplytest",
     "mmaptailtest",
     "workqueue_pending",
     "sandboxtest",
