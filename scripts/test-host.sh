@@ -78,6 +78,7 @@ HOST_TESTS="
   gpuperftest
   cputopotest
   iosurfacetest
+  gpuramtest
   plainformtest
   panelreadtest
   regiontest
@@ -224,6 +225,7 @@ if [ -x "$CXX" ]; then
   link_test gpuperftest    tests/host/gpuperftest.cpp
   link_test cputopotest    tests/host/cputopotest.cpp
   link_test iosurfacetest  tests/host/iosurfacetest.cpp "$OBJ/iosurface.o"
+  link_test gpuramtest     tests/host/gpuramtest.cpp kernel/gpu.cpp
   link_test plainformtest  tests/host/plainformtest.cpp
   link_test panelreadtest  tests/host/panelreadtest.cpp
   link_test regiontest     tests/host/regiontest.cpp
@@ -398,6 +400,11 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/iosurfacetest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/iosurfacetest.cpp kernel/iosurface.cpp -o build/host/iosurfacetest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/gpuramtest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/gpuramtest.cpp kernel/gpu.cpp -o build/host/gpuramtest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/plainformtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \

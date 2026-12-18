@@ -18,6 +18,9 @@ bool is_internal_fd(int fd);
 // Register the process's NECP notification source on the existing epoll thread.
 // Returns 0 or a Darwin errno; -1 starts periodic checks only.
 int watch_network(int fd);
+// Move the internal epoll descriptor off any guest file-action target.
+// Returns 0 or a Darwin errno.
+int evacuate_epoll_targets(const int* targets, size_t count);
 // Move the internal epoll descriptor off fd if it is the guest file-action target.
 // Returns 0 or a Darwin errno.
 int evacuate_epoll(int fd);

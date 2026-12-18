@@ -1635,6 +1635,32 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   bool setexec = flags & 0x40;
   const bool want_setpgroup = (flags & 0x02) && !(flags & 0x400);
   if (want_setpgroup && spawn_pgroup < 0) return trap::Sys::fail(d::EINVAL_);
+  // Preflight file-action targets that collide with kernel-owned descriptors before taking
+  // the execution reservation or changing SETEXEC state. OPEN targets `fd`; DUP2 targets `nfd`.
+  std::vector<int> fd_action_targets;
+  {
+    const size_t n = fa_actions.size() / 1040;
+    fd_action_targets.reserve(n * 2);
+    for (size_t i = 0; i < n; ++i) {
+      const uint8_t* act = fa_actions.data() + i * 1040;
+      int type, fd;
+      memcpy(&type, act, 4);
+      memcpy(&fd, act + 4, 4);
+      if (type == 0) {
+        if (fd >= 0) fd_action_targets.push_back(fd);
+      } else if (type == 2) {
+        int nfd;
+        memcpy(&nfd, act + 8, 4);
+        if (nfd >= 0) fd_action_targets.push_back(nfd);
+      }
+    }
+    if (int e = gpu::evacuate_surface_ram_targets(fd_action_targets.data(), fd_action_targets.size()))
+      return trap::Sys::fail(e);
+    if (setexec) {
+      if (int e = kevent::evacuate_epoll_targets(fd_action_targets.data(), fd_action_targets.size()))
+        return trap::Sys::fail(e);
+    }
+  }
   if (setexec && !trap::begin_open_exec()) return trap::Sys::fail(d::EBUSY_);
   if (want_setpgroup) {
     if (setexec) {
@@ -1775,6 +1801,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     for (char** s = envp; *s; ++s) free(*s);
     free(argv);
     free(envp);
+    if (setexec && result.err) trap::end_open_exec();
     return result;
   };
   pid_t host = setexec ? 0 : fork_guest();
@@ -1847,14 +1874,10 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     int type, fd;
     memcpy(&type, act, 4);
     memcpy(&fd, act + 4, 4);
-    if (type == 0) {
-      if (int e = kevent::evacuate_epoll(fd)) return trap::Sys::fail(e);
-    }
     if (type >= 0 && type <= 3 && trap::is_internal_fd(fd)) continue;
     if (type == 2) {
       int nfd;
       memcpy(&nfd, act + 8, 4);
-      if (int e = kevent::evacuate_epoll(nfd)) return trap::Sys::fail(e);
       if (trap::is_internal_fd(nfd)) continue;
       if (nfd >= 0 && nfd < 1024) keep[nfd] = true;
     } else if (fd >= 0 && fd < 1024 && type != 1) keep[fd] = true;

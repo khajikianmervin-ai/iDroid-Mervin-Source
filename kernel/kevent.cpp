@@ -548,7 +548,7 @@ bool persistent_edge(uint16_t flags) {
   return (flags & (EV_CLEAR | EV_ONESHOT | EV_DISPATCH)) == EV_CLEAR;
 }
 
-constexpr int kEdgeFdMin = 900;
+constexpr int kEdgeFdMin = fileport::kProtectedMin;
 uint64_t edge_generation;
 int arm_edge(int i, int fd, int op) {
   Knote& k = g_knotes[i];
@@ -926,19 +926,6 @@ void* proc_main(void*) {
   return nullptr;
 }
 
-// Prefer the fileport private range. When the host limit excludes kPrivate, use the
-// high range kevent's edge descriptors already treat as private, or the top slot when
-// even that is unattainable.
-int private_fd_floor() {
-  struct rlimit rl{};
-  if (getrlimit(RLIMIT_NOFILE, &rl) != 0 || rl.rlim_cur == RLIM_INFINITY ||
-      rl.rlim_cur > static_cast<rlim_t>(fileport::kPrivate))
-    return fileport::kPrivate;
-  if (rl.rlim_cur > static_cast<rlim_t>(kEdgeFdMin)) return kEdgeFdMin;
-  if (rl.rlim_cur > 4) return static_cast<int>(rl.rlim_cur) - 1;
-  return -1;
-}
-
 int start_threads() {
   if (g_threads_started) return 0;
   {
@@ -946,7 +933,7 @@ int start_threads() {
     // observe both the low epoll descriptor and its private duplicate.
     Hold eh(g_edge_lock);
     if (g_threads_started) return 0;
-    const int floor = private_fd_floor();
+    const int floor = fileport::private_fd_floor();
     if (floor < 0) return d::EMFILE_;
     int fd = epoll_create1(EPOLL_CLOEXEC);
     if (fd < 0) return d::err(errno);
@@ -2318,19 +2305,35 @@ bool is_internal_fd(int fd) {
   return false;
 }
 
+// Move the internal epoll descriptor off any guest file-action target.
+// Returns 0 or a Darwin errno.
+int evacuate_epoll_targets(const int* targets, size_t count) {
+  if (!targets || count == 0) return 0;
+  Hold eh(g_edge_lock);
+  const int cur = g_epoll.load(std::memory_order_acquire);
+  if (cur < 0) return 0;
+  bool targeted = false;
+  for (size_t i = 0; i < count; ++i) {
+    if (targets[i] == cur) {
+      targeted = true;
+      break;
+    }
+  }
+  if (!targeted) return 0;
+  const int floor = fileport::private_fd_floor();
+  if (floor < 0) return d::EMFILE_;
+  const int high = fileport::duplicate_private_fd(cur, floor, targets, count);
+  if (high < 0) return d::err(errno);
+  g_epoll.store(high, std::memory_order_release);
+  close(cur);
+  return 0;
+}
+
 // Move the internal epoll descriptor off `fd` when a guest file action targets it.
 // Returns 0 (including when fd is not the epoll descriptor) or a Darwin errno.
 int evacuate_epoll(int fd) {
-  if (fd < 0) return 0;
-  Hold eh(g_edge_lock);
-  if (g_epoll.load(std::memory_order_acquire) != fd) return 0;
-  const int floor = private_fd_floor();
-  if (floor < 0) return d::EMFILE_;
-  const int high = fcntl(fd, F_DUPFD, floor);
-  if (high < 0) return d::err(errno);
-  g_epoll.store(high, std::memory_order_release);
-  close(fd);
-  return 0;
+  const int target = fd;
+  return evacuate_epoll_targets(&target, 1);
 }
 
 // kevent(kq, changelist, nchanges, eventlist, nevents, timeout)

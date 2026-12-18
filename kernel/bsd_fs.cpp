@@ -1896,10 +1896,13 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           memcpy(cg + gbase, de->d_name, bytes);
           // Built aside: an entry is returned whole or not at all (getattrlist itself
           // truncates what does not fit, and a cut-off record would end the buffer).
+          // FULLPATH and RELPATH can each approach path::kMax; size the scratch for both
+          // plus NAME/fixed attributes and report full size on overflow.
           uint64_t left = a[3] - used;
-          alignas(8) uint8_t rec[8192];
+          alignas(8) uint8_t rec[16384];
           Sys r = do_getattrlist(ch, cg, a[1], reinterpret_cast<uint64_t>(rec), sizeof rec - 8,
-                                 1 /*NOFOLLOW*/ | 0x20 /*FSOPT_ATTR_CMN_EXTENDED*/ |
+                                 1 /*NOFOLLOW*/ | 0x4 /*REPORT_FULLSIZE*/ |
+                                     0x20 /*FSOPT_ATTR_CMN_EXTENDED*/ |
                                      (a[4] & 0x8 /*FSOPT_PACK_INVAL_ATTRS*/),
                                  -1, false, /*listed=*/true);
           if (r.err) { pos = de->d_off; continue; }
@@ -1908,7 +1911,8 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           // Records are 8-byte aligned and their length includes the padding (fts walks
           // them by length).
           uint64_t adv = (len + 7) & ~7ull;
-          if (len < 4 || len > sizeof rec - 8) { pos = de->d_off; continue; }  // gone meanwhile
+          if (len < 4) { pos = de->d_off; continue; }  // gone meanwhile
+          if (len > sizeof rec - 8) { *out = Sys::fail(d::EOVERFLOW_); return true; }
           if (adv > left) { full = true; break; }
           memset(rec + len, 0, adv - len);
           uint32_t l32 = static_cast<uint32_t>(adv);

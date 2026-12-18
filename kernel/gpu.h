@@ -115,6 +115,12 @@ gpulink::SwapResult swap_surface(uint32_t surface, uint64_t since_ns, uint64_t p
 bool surface_ram(int* fd, uint64_t* size);
 // Whether `fd` is the process's persistent surface RAM descriptor.
 bool is_internal_fd(int fd);
+// Move the persistent surface RAM descriptor off any guest file-action target.
+// Returns 0 or a Darwin errno.
+int evacuate_surface_ram_targets(const int* targets, size_t count);
+// Move the persistent surface RAM descriptor off fd for a guest file action.
+// Returns 0 or a Darwin errno.
+int evacuate_surface_ram(int fd);
 // A CPU's lock of surface `id`, one a block in place was asked for: returns once its pages
 // hold what the GPU drew; a lock that writes has the GPU read them again.
 void surface_lock(uint32_t id, bool read_only);

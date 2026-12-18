@@ -20,6 +20,7 @@
 #include <mutex>
 #include <new>
 
+#include "darwin.h"
 #include "fileport.h"
 #include "gpu_link.h"
 #include "iosurface.h"
@@ -449,8 +450,9 @@ void give_plain(int fd, bool good) {
 // spawn's CLOEXEC_DEFAULT closes the low descriptors, and a shell can reuse
 // their numbers for unrelated files before its first GPU call.
 int prefer_private(int fd) {
-  if (fd >= fileport::kPrivate) return fd;
-  const int high = fcntl(fd, F_DUPFD_CLOEXEC, fileport::kPrivate);
+  const int floor = fileport::private_fd_floor();
+  if (floor < 0 || fd >= floor) return fd;
+  const int high = fcntl(fd, F_DUPFD_CLOEXEC, floor);
   if (high < 0) return fd;
   ::close(fd);
   return high;
@@ -990,12 +992,13 @@ bool present_surface(uint32_t surface, bool* copied, uint64_t since_ns, uint64_t
 bool surface_ram(int* fd, uint64_t* size) {
   if (g_host.empty()) return false;
   std::lock_guard<std::mutex> hold(g_ram_lock);
-  if (g_ram_fd >= 0 && g_ram_fd < fileport::kPrivate && !owns_low_ram_fd()) {
+  int cached = g_ram_fd.load(std::memory_order_relaxed);
+  if (cached >= 0 && cached < fileport::kPrivate && !owns_low_ram_fd()) {
     g_ram_fd.store(-1, std::memory_order_relaxed);
     g_ram_size = 0;
+    cached = -1;
   }
-  if (g_ram_fd == -1) {
-    g_ram_fd.store(-2, std::memory_order_relaxed);
+  if (cached == -1) {
     const int link = dial();
     if (link >= 0) {
       gpulink::Request rq{};
@@ -1004,28 +1007,49 @@ bool surface_ram(int* fd, uint64_t* size) {
       gpulink::Reply rp{};
       std::vector<uint8_t> bytes;
       int file = -1;
-      if (exchange(link, rq, nullptr, rp, bytes, &file) && rp.result == 0 && file >= 0 && rp.out[0] != 0) {
-        int backing = prefer_private(file);
-        if (backing < fileport::kPrivate) {
-          struct stat st;
-          if (fstat(backing, &st) < 0) {
-            ::close(backing);
-            ::close(link);
-            g_ram_fd.store(-1, std::memory_order_relaxed);
-            return false;
+      if (exchange(link, rq, nullptr, rp, bytes, &file)) {
+        if (rp.result == 0 && file >= 0 && rp.out[0] != 0) {
+          int backing = file;
+          const int floor = fileport::private_fd_floor();
+          if (floor >= 0 && backing < floor) {
+            const int high = fcntl(backing, F_DUPFD, floor);
+            const int move_error = high < 0 ? errno : 0;
+            if (high >= 0) {
+              ::close(backing);
+              backing = high;
+            } else if (move_error == EMFILE || move_error == ENFILE) {
+              // Private descriptor pressure is transient: retry on a later request.
+              ::close(backing);
+              backing = -1;
+            }
           }
-          g_ram_dev = st.st_dev;
-          g_ram_ino = st.st_ino;
+          if (backing >= 0 && backing < fileport::kPrivate) {
+            struct stat st;
+            if (fstat(backing, &st) < 0) {
+              ::close(backing);
+              backing = -1;
+            } else {
+              g_ram_dev = st.st_dev;
+              g_ram_ino = st.st_ino;
+            }
+          }
+          if (backing >= 0) {
+            g_ram_fd.store(backing, std::memory_order_release);
+            g_ram_size = rp.out[0];
+            cached = backing;
+          } else {
+            g_ram_fd.store(-1, std::memory_order_relaxed);
+          }
+        } else {
+          if (file >= 0) ::close(file);
+          // The host answered without surface RAM: no later request will find it.
+          g_ram_fd.store(-2, std::memory_order_relaxed);
         }
-        g_ram_size = rp.out[0];
-        g_ram_fd.store(backing, std::memory_order_release);
-      } else if (file >= 0) {
-        ::close(file);
       }
       ::close(link);
     }
   }
-  const int cached = g_ram_fd.load(std::memory_order_acquire);
+  if (cached < 0) cached = g_ram_fd.load(std::memory_order_acquire);
   if (cached < 0) return false;
   *fd = cached;
   *size = g_ram_size;
@@ -1038,6 +1062,37 @@ bool is_internal_fd(int fd) {
   // g_plain_all holds every clientless socket, idle (also in g_plain) or in flight.
   std::lock_guard<std::mutex> hold(g_plain_lock);
   return std::find(g_plain_all.begin(), g_plain_all.end(), fd) != g_plain_all.end();
+}
+
+// Move the persistent surface RAM descriptor off any guest file-action target.
+// Returns 0 or a Darwin errno.
+int evacuate_surface_ram_targets(const int* targets, size_t count) {
+  if (!targets || count == 0) return 0;
+  std::lock_guard<std::mutex> hold(g_ram_lock);
+  const int cur = g_ram_fd.load(std::memory_order_acquire);
+  if (cur < 0) return 0;
+  bool targeted = false;
+  for (size_t i = 0; i < count; ++i) {
+    if (targets[i] == cur) {
+      targeted = true;
+      break;
+    }
+  }
+  if (!targeted) return 0;
+  int floor = fileport::private_fd_floor();
+  if (floor < 0) floor = 0;
+  const int high = fileport::duplicate_private_fd(cur, floor, targets, count);
+  if (high < 0) return darwin::err(errno);
+  g_ram_fd.store(high, std::memory_order_release);
+  ::close(cur);
+  return 0;
+}
+
+// Move the persistent surface RAM descriptor off `fd` when a guest file action targets it.
+// Returns 0 (including when fd is not the surface RAM descriptor) or a Darwin errno.
+int evacuate_surface_ram(int fd) {
+  const int target = fd;
+  return evacuate_surface_ram_targets(&target, 1);
 }
 
 void surface_lock(uint32_t id, bool read_only) { any_call(gpulink::kSurfaceLock, {id, read_only ? 1u : 0u}); }

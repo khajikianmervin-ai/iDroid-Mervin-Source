@@ -97,6 +97,75 @@ static const char* packed_string(const unsigned char* r, unsigned len, unsigned 
   return (const char*)r + at;
 }
 
+static int deep_bulk(void) {
+  const char* root = "/tmp/bigdir-deep";
+  removefile(root, NULL, REMOVEFILE_RECURSIVE);
+  if (mkdir(root, 0755)) return 0;
+  char path[4096];
+  if (snprintf(path, sizeof path, "%s", root) <= 0) return 0;
+  char comp[256];
+  memset(comp, 'd', 200);
+  comp[200] = 0;
+  while (strlen(path) + 201 <= 3720) {
+    strcat(path, "/");
+    strcat(path, comp);
+    if (mkdir(path, 0755)) return 0;
+  }
+  size_t remain = 3720 - strlen(path);
+  if (remain >= 2) {
+    size_t n = remain - 1;
+    if (n > sizeof comp - 1) return 0;
+    memset(comp, 'e', n);
+    comp[n] = 0;
+    strcat(path, "/");
+    strcat(path, comp);
+    if (mkdir(path, 0755)) return 0;
+  }
+  char parent[4096];
+  if (snprintf(parent, sizeof parent, "%s", path) <= 0) return 0;
+  char fname[256];
+  memset(fname, 'f', 255);
+  fname[255] = 0;
+  strcat(path, "/");
+  strcat(path, fname);
+  int fd = open(path, O_CREAT | O_WRONLY | O_CLOEXEC, 0644);
+  if (fd < 0) return 0;
+  close(fd);
+
+  int d = open(parent, O_RDONLY | O_DIRECTORY);
+  if (d < 0) return 0;
+  struct attrlist al = {0};
+  al.bitmapcount = ATTR_BIT_MAP_COUNT;
+  al.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_FULLPATH;
+  al.forkattr = ATTR_CMNEXT_RELPATH | ATTR_CMNEXT_LINKID;
+  static unsigned char buf[16384];
+  int n = getattrlistbulk(d, &al, buf, sizeof buf, FSOPT_ATTR_CMN_EXTENDED);
+  close(d);
+  int ok = 0;
+  if (n == 1) {
+    unsigned len = 0;
+    memcpy(&len, buf, 4);
+    if (len >= 48 && len <= sizeof buf) {
+      const char* name = packed_string(buf, len, 24);
+      const char* full = packed_string(buf, len, 32);
+      const char* rel = packed_string(buf, len, 40);
+      size_t nl = strlen(fname);
+      ok = name && full && rel && !strcmp(name, fname) && strlen(full) > nl &&
+           !strcmp(full + strlen(full) - nl, fname) && strlen(rel) > nl &&
+           !strcmp(rel + strlen(rel) - nl, fname) && strlen(full) > 3500 && strlen(rel) > 3500;
+    }
+  }
+  unlink(path);
+  for (;;) {
+    char* slash = strrchr(path, '/');
+    if (!slash || slash <= path + strlen(root)) break;
+    *slash = 0;
+    if (rmdir(path)) break;
+  }
+  rmdir(root);
+  return ok;
+}
+
 int main(void) {
   const char* dir = "/tmp/bigdir";
   enum { kFiles = 700 };
@@ -156,7 +225,9 @@ int main(void) {
   printf("open by id after rename: %s\n", renamed ? "found" : "lost");
   int rr = removefile(dir, NULL, REMOVEFILE_RECURSIVE);
   printf("removefile: %d, directory %s\n", rr, access(dir, F_OK) == 0 ? "still there" : "gone");
-  printf(total == kFiles && once == kFiles && !bad && walked == kFiles + 1 && kept && renamed && rr == 0
+  int deep = deep_bulk();
+  printf("deep bulk references: %s\n", deep ? "ok" : "FAILED");
+  printf(total == kFiles && once == kFiles && !bad && walked == kFiles + 1 && kept && renamed && rr == 0 && deep
              ? "done\n" : "FAILED\n");
   return 0;
 }

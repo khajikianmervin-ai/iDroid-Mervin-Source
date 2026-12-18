@@ -307,6 +307,55 @@ static void check_necp_monitor_pressure(void) {
   assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
+static void check_setexec_evacuation_failure(const char* program) {
+  if (!fd_table_small_enough()) return;
+  pid_t child = fork();
+  assert(child >= 0);
+  if (!child) {
+    alarm(30);
+    for (int fd = 3; fd < 64; ++fd) (void)close(fd);
+    int low = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    assert(low == 3);
+    int target = -1, spare = -1;
+    for (;;) {
+      int fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+      if (fd < 0) break;
+      if (fd >= 2000) {
+        if (target < 0) target = fd;
+        else if (spare < 0) spare = fd;
+      }
+    }
+    assert(errno == EMFILE && target >= 0 && spare >= 0);
+    // Leave low and target free so epoll relocates to target and kqueue takes low.
+    assert(close(low) == 0 && close(target) == 0);
+    int kq = kqueue();
+    assert(kq == low);
+    posix_spawnattr_t attr;
+    posix_spawn_file_actions_t fa;
+    assert(posix_spawnattr_init(&attr) == 0);
+    assert(posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETEXEC) == 0);
+    assert(posix_spawn_file_actions_init(&fa) == 0);
+    assert(posix_spawn_file_actions_addopen(&fa, target, "/dev/null", O_RDONLY, 0) == 0);
+    char targ[32];
+    snprintf(targ, sizeof targ, "%d", target);
+    char* args[] = {(char*)program, (char*)"after-setexec-evacuate", targ, NULL};
+    pid_t pid = 0;
+    errno = 0;
+    // The protected range is full, so epoll evacuation must fail before SETEXEC changes
+    // anything and must release the execution reservation for a retry.
+    int error = posix_spawn(&pid, program, &fa, &attr, args, environ);
+    assert(error == EMFILE);
+    assert(close(spare) == 0);
+    pid = 0;
+    error = posix_spawn(&pid, program, &fa, &attr, args, environ);
+    assert(error == 0);
+    _exit(3);
+  }
+  int status = 0;
+  assert(waitpid(child, &status, 0) == child);
+  assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
 static int check_after_full_table(void) {
   int fd = open("/dev/null", O_RDONLY);
   if (fd < 0) return 1;
@@ -606,6 +655,8 @@ static void check_spawn_redirection(const char* program) {
 int main(int argc, char** argv) {
   if (argc == 3 && !strcmp(argv[1], "after-range")) return check_after_range(argv[2]);
   if (argc == 2 && !strcmp(argv[1], "after-full-table")) return check_after_full_table();
+  if (argc == 3 && !strcmp(argv[1], "after-setexec-evacuate"))
+    return check_fd_is_dev_null(atoi(argv[2]));
   if (argc == 2 && !strcmp(argv[1], "after-kqueue-setexec")) return check_after_kqueue_setexec();
   if (argc == 2 && !strcmp(argv[1], "after-necp-setexec")) return check_after_necp_setexec();
   if (argc == 2 && !strcmp(argv[1], "setexec-after")) return check_after_setexec();
@@ -626,6 +677,7 @@ int main(int argc, char** argv) {
   check_fifo_spawn();
   check_full_table_exec(argv[0]);
   check_kqueue_relocation_failure();
+  check_setexec_evacuation_failure(argv[0]);
   check_necp_monitor_pressure();
   check_kqueue_setexec(argv[0]);
   check_necp_setexec(argv[0]);
