@@ -899,6 +899,24 @@ static void test_attach_mount_point(const std::string& top) {
   check(n == 32 && read_file(top + "/attached-volumes").find(std::string(token) + " " + mp + "\n") != std::string::npos,
         "it is marked and listed with the same token");
   check(diskimage::detach("/Volumes/MP", true) == 0 && !exists(mp), "and ejects");
+  // The suspended spawn path may select /bin/sh but must leave the mount table
+  // alone until the second phase runs after resume.
+  bool was_mac = darwin::g_macos_ssv;
+  darwin::g_macos_ssv = true;
+  const char* attach[] = {"hdiutil", "attach", "-mountpoint", "/Volumes/MP", "/Users/u/Fake.dmg", nullptr};
+  const char* eject[] = {"hdiutil", "detach", "/Volumes/MP", nullptr};
+  auto suspended = [](const char* const* args, bool mounted) {
+    diskimage::ExecRequest request;
+    if (!diskimage::plan_exec("/usr/bin/hdiutil", args, request)) fatal("plan hdiutil");
+    check(trap::is_volume("/Volumes/MP") == mounted, "suspended hdiutil leaves the mount table alone");
+    char** reply = diskimage::run_exec(request);
+    check(!strcmp(reply[6], "0") && trap::is_volume("/Volumes/MP") != mounted, "hdiutil acts after resume");
+    for (int i = 0; reply[i]; ++i) free(reply[i]);
+    free(reply);
+  };
+  suspended(attach, false);
+  suspended(eject, true);
+  darwin::g_macos_ssv = was_mac;
   diskimage::g_fwprep = nullptr;
 }
 

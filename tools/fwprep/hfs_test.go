@@ -304,7 +304,18 @@ func TestDMGVolumes(t *testing.T) {
 				}
 			}
 			out := filepath.Join(dir, "out")
+			q := []byte("0081;65f01234;Browser;download")
+			if err := unix.Setxattr(img, quarantineAttr, q, 0); err != nil {
+				t.Fatal(err)
+			}
 			unpack(img, out)
+			for _, entry := range []string{".", "App.app", "App.app/Contents", "App.app/Contents/small", "App.app/link"} {
+				var buf [128]byte
+				n, err := unix.Getxattr(filepath.Join(out, entry), quarantineAttr, buf[:])
+				if err != nil || string(buf[:n]) != string(q) {
+					t.Fatalf("quarantine lost on %s: %v", entry, err)
+				}
+			}
 			for name, data := range files {
 				b, err := os.ReadFile(filepath.Join(out, name))
 				if err != nil || string(b) != data {

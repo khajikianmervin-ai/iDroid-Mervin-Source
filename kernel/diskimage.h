@@ -29,7 +29,7 @@
 // ejects it cut short (their hidden folders in /Volumes). fwprep ends with the thread that
 // runs it, so no extraction goes on after the guest is powered off.
 //
-// Who asks for it: hdiutil attach/detach (its exec is answered here: exec_hook) and
+// Who asks for it: hdiutil attach/detach (its exec is answered here: plan_exec) and
 // DiskImageMounter (a double-click on an image in Finder, `open X.dmg`): its open of the
 // image attaches it, and then it becomes a shell that announces the volume and opens it.
 // hdiutil info lists the images attached. Encrypted images are refused with a message.
@@ -130,10 +130,14 @@ int attach(const char* image, const char* mount_point, bool browse, char* on, si
 // has one of its files open or mapped, unless forced).
 int detach(const char* on, bool force);
 
-// exec_image's hook: an exec of hdiutil to attach or detach an image is done here, and the
-// exec replaced with one that prints what hdiutil would have (/bin/sh). path (path::kMax) and
-// argv are replaced when true (argv with a calloc'd array of strdup'd strings).
-bool exec_hook(char* path, char*** argv);
+// Parse only, borrowing the saved argv strings. No disk operation or lookup until
+// the replacement image has loaded and a START_SUSPENDED child has resumed.
+struct ExecRequest {
+  const char *verb = nullptr, *target = nullptr, *mount_point = nullptr, *mount_root = nullptr;
+  bool attaching = false, plist = false, quiet = false, browse = true, force = false;
+};
+bool plan_exec(const char* path, const char* const* argv, ExecRequest& request);
+char** run_exec(const ExecRequest& request);  // argv for /bin/sh to print the result
 
 // do_open's hook, before the open of host path `host_path` (Linux open flags): when it is
 // DiskImageMounter opening a disk image, the image is attached and the process becomes a

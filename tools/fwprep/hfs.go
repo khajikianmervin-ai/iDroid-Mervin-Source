@@ -52,11 +52,22 @@ func dmgCmd(args []string) error {
 	if err := endWithParent(); err != nil {
 		return err
 	}
-	disk, size, closer, err := openDiskImage(args[0])
+	source, err := os.Open(args[0])
 	if err != nil {
 		return err
 	}
-	defer closer()
+	defer source.Close()
+	q, err := imageQuarantine(int(source.Fd()))
+	if err != nil {
+		return err
+	}
+	disk, size, closer, err := openDiskImage(source)
+	if err != nil {
+		return err
+	}
+	if closer != nil {
+		defer closer()
+	}
 	dest := args[1]
 	if part, n, ok := hfsPartition(disk, size); ok {
 		v, err := openHFS(part, n)
@@ -64,6 +75,9 @@ func dmgCmd(args []string) error {
 			return fmt.Errorf("%s: %w", args[0], err)
 		}
 		if err := v.extract(dest); err != nil {
+			return err
+		}
+		if err := quarantineVolume(dest, q); err != nil {
 			return err
 		}
 		bs := int64(v.blockSize)
@@ -86,6 +100,9 @@ func dmgCmd(args []string) error {
 	if err := extract(img, "", dest, extractOptions{meta: true}, nil); err != nil {
 		return err
 	}
+	if err := quarantineVolume(dest, q); err != nil {
+		return err
+	}
 	name := strings.TrimSuffix(filepath.Base(args[0]), filepath.Ext(args[0]))
 	if r, err := img.reader(); err == nil {
 		if vn := r.VolumeName(); vn != "" {
@@ -97,25 +114,41 @@ func dmgCmd(args []string) error {
 	return nil
 }
 
+// Mark the private staging tree before ikernel publishes it. Do not follow
+// links such as /Applications, or allow an image attribute to override the download.
+func quarantineVolume(dest string, q []byte) error {
+	if q == nil {
+		return nil
+	}
+	return filepath.WalkDir(dest, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !entry.IsDir() && !entry.Type().IsRegular() {
+			return nil
+		}
+		if err := unix.Lsetxattr(path, quarantineAttr, q, 0); err != nil {
+			return fmt.Errorf("quarantine %s: %w", path, err)
+		}
+		return nil
+	})
+}
+
 // openDiskImage opens a disk image's disk: a UDIF image (.dmg), a sparse bundle (a folder:
 // sparse.go), a sparse image (sparse.go), or a raw disk (.cdr, .iso). Encrypted images are
 // refused: there is no way to ask for their password.
-func openDiskImage(path string) (io.ReaderAt, int64, func(), error) {
-	if fi, err := os.Stat(path); err == nil && fi.IsDir() {
+func openDiskImage(f *os.File) (io.ReaderAt, int64, func(), error) {
+	path := f.Name()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	if info.IsDir() {
 		d, err := openSparseBundle(path)
 		if err != nil {
 			return nil, 0, nil, fmt.Errorf("%s: %w", path, err)
 		}
 		return d, d.Size(), func() { d.Close() }, nil
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, 0, nil, err
-	}
-	info, err := f.Stat()
-	if err != nil {
-		f.Close()
-		return nil, 0, nil, err
 	}
 	size := info.Size()
 	head, tail := make([]byte, 8), make([]byte, 8)
@@ -124,26 +157,23 @@ func openDiskImage(path string) (io.ReaderAt, int64, func(), error) {
 		f.ReadAt(tail, size-8)
 	}
 	if string(head) == "encrcdsa" || string(tail) == "cdsaencr" {
-		f.Close()
 		return nil, 0, nil, fmt.Errorf("%s: encrypted disk images are not supported", filepath.Base(path))
 	}
 	if isSparseImage(f) {
 		d, err := openSparseImage(f, size)
 		if err != nil {
-			f.Close()
 			return nil, 0, nil, fmt.Errorf("%s: %w", path, err)
 		}
-		return d, d.Size(), func() { f.Close() }, nil
+		return d, d.Size(), nil, nil
 	}
 	if isUDIF(f, size) {
 		d, err := openUDIF(f, size)
 		if err != nil {
-			f.Close()
 			return nil, 0, nil, fmt.Errorf("%s: %w", path, err)
 		}
-		return d, d.Size(), func() { f.Close() }, nil
+		return d, d.Size(), nil, nil
 	}
-	return f, size, func() { f.Close() }, nil
+	return f, size, nil, nil
 }
 
 // apfsUsed gives what an APFS volume's files take when unpacked (need, as hfsUnpack.need

@@ -619,13 +619,12 @@ const char* g_fwprep = nullptr;
 
 // The exec becomes /bin/sh printing out and err, exiting with code, after posting notice
 // (notifyutil: root_exec) if there is one.
-void answer(char* exe, char*** argvp, const std::string& out, const std::string& err, int code, const char* notice) {
+char** answer(const std::string& out, const std::string& err, int code, const char* notice) {
   // sh -c SCRIPT sh OUT ERR CODE NOTICE
   const char* script =
       "[ -n \"$4\" ] && /usr/bin/notifyutil -p \"$4\" >/dev/null 2>&1; "
       "printf '%s' \"$1\"; printf '%s' \"$2\" >&2; exit \"$3\"";
-  snprintf(exe, path::kMax, "/bin/sh");
-  *argvp = make_argv({"sh", "-c", script, "sh", out, err, std::to_string(code), notice ? notice : ""});
+  return make_argv({"sh", "-c", script, "sh", out, err, std::to_string(code), notice ? notice : ""});
 }
 
 // hdiutil info: the images attached, as hdiutil lists them (text, or -plist).
@@ -672,9 +671,8 @@ std::string info(bool plist) {
   return out;
 }
 
-[[gnu::noinline]] bool exec_hook(char* exe, char*** argvp) {
+[[gnu::noinline]] bool plan_exec(const char* exe, const char* const* argv, ExecRequest& request) {
   if (!d::g_macos_ssv || strcmp(exe, "/usr/bin/hdiutil") != 0) return false;
-  char** argv = *argvp;
   if (!argv[0] || !argv[1]) return false;
   std::string verb = argv[1];
   bool attaching = verb == "attach" || verb == "mount";
@@ -682,7 +680,8 @@ std::string info(bool plist) {
   if (verb == "info") {
     bool plist = false;
     for (int i = 2; argv[i]; ++i) plist |= strcmp(argv[i], "-plist") == 0;
-    answer(exe, argvp, info(plist), "", 0, nullptr);
+    request.verb = argv[1];
+    request.plist = plist;
     return true;
   }
   if (!attaching && !detaching) return false;
@@ -711,6 +710,13 @@ std::string info(bool plist) {
   }
   if (!target) return false;
 
+  request = {argv[1], target, mount_point, mount_root, attaching, plist, quiet, browse, force};
+  return true;
+}
+
+[[gnu::noinline]] char** run_exec(const ExecRequest& request) {
+  auto [verb, target, mount_point, mount_root, attaching, plist, quiet, browse, force] = request;
+  if (strcmp(verb, "info") == 0) return answer(info(plist), "", 0, nullptr);
   std::string out, err;
   int code = 0;
   const char* notice = nullptr;
@@ -761,10 +767,11 @@ std::string info(bool plist) {
       int count = trap::list_volumes(vols.data(), kMaxListed);
       for (int i = 0; i < count; ++i)
         if (4 + (vols[i].fsid - 0x1000010) == dn) snprintf(canonical, sizeof canonical, "%s", vols[i].on);
-      if (!trap::is_volume(canonical)) return false;
-    } else if (path::resolve(target, false, host, canonical) != 0 || !trap::is_volume(canonical)) {
-      return false;
+    } else if (path::resolve(target, false, host, canonical) != 0) {
+      canonical[0] = 0;
     }
+    if (!canonical[0] || !trap::is_volume(canonical))
+      return answer("", std::string("hdiutil: ") + verb + " failed - No such volume\n", 1, nullptr);
     int n = disk_number(canonical);
     if (int e = detach(canonical, force)) {
       err = std::string("hdiutil: ") + verb + " failed - " +
@@ -775,8 +782,7 @@ std::string info(bool plist) {
       if (!quiet) out = "\"disk" + std::to_string(n) + "\" ejected.\n";
     }
   }
-  answer(exe, argvp, out, err, code, notice);
-  return true;
+  return answer(out, err, code, notice);
 }
 
 [[gnu::noinline]] void opening(const char* host_path, int linux_flags) {
@@ -796,7 +802,11 @@ std::string info(bool plist) {
   if (stat(host_path, &st) != 0 || !(S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))) return;
   const char* guest = host_path + rl;
   char on[path::kMax], msg[1024];
-  if (attach(guest, nullptr, true, on, sizeof on, msg, sizeof msg)) return;  // its own alert says
+  if (!trap::begin_open_exec()) return;
+  if (attach(guest, nullptr, true, on, sizeof on, msg, sizeof msg)) {
+    trap::end_open_exec();
+    return;  // DiskImageMounter reports the error.
+  }
   // DiskImageMounter's work is done: it becomes what tells diskarbitrationd (and so Finder)
   // of the volume, and opens it, as Finder does an image's that asks to be opened.
   const char* argv[] = {"sh", "-c",
