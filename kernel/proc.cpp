@@ -43,6 +43,7 @@
 #include "log.h"
 #include "maps_reader.h"
 #include "path.h"
+#include "sandbox.h"
 #include "shm.h"
 #include "signals.h"
 #include "threads.h"
@@ -73,16 +74,19 @@ pid_t fork_guest() {
   hostlink::wifi_before_fork();
   fileport::before_fork();
   trap::necp_before_fork();
-  gpu::before_fork();
+  // IOSurface attach acquires its local lock before the GPU RAM lock.
   iosurface::before_fork();
+  gpu::before_fork();
   vm::before_fork();
   trap::codesign_before_fork();
   trap::open_before_fork();
   kevent::before_fork();
+  sandbox::before_fork();
   probes_before_fork();
   pid_t child = ::fork();
   const int saved_errno = errno;
   probes_after_fork();
+  sandbox::after_fork(child == 0);
   kevent::after_fork(child == 0);
   trap::open_after_fork(child == 0);
   trap::codesign_after_fork(child == 0);
@@ -92,8 +96,8 @@ pid_t fork_guest() {
     trap::reset_fd_slots_after_fork();
     path::fork_child();
   }
-  iosurface::after_fork(child == 0);
   gpu::after_fork(child == 0);
+  iosurface::after_fork(child == 0);
   trap::necp_after_fork();
   fileport::after_fork(child == 0);
   hostlink::wifi_after_fork(child == 0);
@@ -136,6 +140,7 @@ struct Proc {
   int32_t asid;                   // audit session id (default 100000, inherited)
   bool task_gone;                 // its task (port space) has been destroyed
   bool sandboxed;                 // a sandbox profile was applied to it (inherited); see set_sandboxed
+  bool sandbox_bypass;            // running executable has container-bypass entitlement (set at exec)
   bool tweak_injected;            // managed opt-in injector applied by ikernel
   uint8_t tweak_daemon;           // 1 + its entry in Table::tweak_daemons, where it was applied as to a
                                   // daemon a tweak names (by the name it was started under)
@@ -143,7 +148,9 @@ struct Proc {
   bool sigchld_posted;            // SIGCHLD for this child has been posted (once per child)
   uint32_t sig_posted[32];        // EVFILT_SIGNAL: signals posted to it, by number
   bool sig_watched;               // it has an EVFILT_SIGNAL watch (posts then wake it)
+  shm::Lock container_lock;       // per-Proc process-shared lock guarding container[]
   char container[512];            // sandbox data container path, if containerized
+  std::atomic<bool> has_container;
   char pending_container[512];    // issued to this pid, not inherited on fork or spawn
   char cwd[512];                  // process-wide virtual guest working directory (inherited)
   uint64_t coalition_id[2];       // resource (0) and jetsam (1) coalition ids (inherited)
@@ -163,8 +170,7 @@ struct Table {
   std::atomic<uint32_t> events;  // bumped on every exec, fork and exit (EVFILT_PROC)
   void* slots[8];                // shared kernel objects other modules keep (by name below)
   int32_t next_pid;
-  std::atomic<int32_t> mem_level;  // host memory pressure for every guest process (in the arena,
-                                   // so forks and other processes read pid 1's live value)
+  std::atomic<MemoryPressure> pressure;  // shared percentage and sample validity
   std::atomic<uint32_t> sb_tweak_crashes;  // consecutive startup crashes of tweak-injected SpringBoard
   std::atomic<int64_t> sb_last_exec_ns;    // steady_clock ns of last SpringBoard exec
   bool sb_culprit_exact;                   // true if sb_culprit came directly from a crash backtrace
@@ -179,6 +185,8 @@ struct Table {
   Proc procs[kMaxProcs];  // a slot stays taken until the process is reaped
 };
 
+static_assert(std::atomic<MemoryPressure>::is_always_lock_free);
+static_assert(sizeof(std::atomic<MemoryPressure>) == sizeof(std::atomic<int32_t>));
 Table* g;
 int g_self = 0;  // slot (== task) of this process
 
@@ -408,7 +416,7 @@ uint8_t tweak_daemon(const char* gpath) {
 void init_first(int32_t pid) {
   g = shm::make<Table>();
   g->next_pid = pid + 1;
-  g->mem_level = 80;  // until the first pressure look, as this level always answered
+  g->pressure.store({80, false});  // until the first pressure sample
   shared_slot("personas", 32 * 1024);
   shared_slot("audit", 16 * 1024);
   shared_slot("loopback", sizeof(shm::Lock));
@@ -814,6 +822,7 @@ void exec_image(const char* path_in, const char* invoked_path, const char* const
     if (trap::entitlement(resolved, key, value, sizeof value) && strcmp(value, "temporary-sandbox")) profile = true;
   if (trap::entitlement(resolved, "com.apple.private.security.container-required", value, sizeof value)) profile = true;
   if (profile) set_sandboxed();
+  sandbox::on_exec(resolved);
   probes_enable(only_matches(resolved));
   ThreadHost* th = current_thread();
   if (!th) th = thread_prepare();
@@ -959,7 +968,9 @@ void on_exit(int status) {
 // (widget and poster .appex processes, which launchd starts again when asked) below 12%,
 // and non-core system daemons below 6%. Core daemons (including iDroid's own installer and
 // DNS daemons), active camera capture, and foreground apps are never shed.
-int32_t memorystatus_level() { return g ? g->mem_level.load() : 80; }
+MemoryPressure memory_pressure() {
+  return g ? g->pressure.load() : MemoryPressure{80, false};
+}
 
 bool host_mem_available_bytes(uint64_t* out) {
   if (!out) return false;
@@ -1118,7 +1129,7 @@ void shed_under_pressure() {
   if (now - last < 1000000000LL) return;
   if (!last_ns.compare_exchange_strong(last, now)) return;
 
-  long total_kb = 0, avail_kb = 0, swap_total_kb = 0, swap_free_kb = 0;
+  long total_kb = 0, avail_kb = -1, swap_total_kb = 0, swap_free_kb = 0;
   int seen = 0;
   if (FILE* f = fopen("/proc/meminfo", "re")) {
     char line[128];
@@ -1130,10 +1141,12 @@ void shed_under_pressure() {
     }
     fclose(f);
   }
-  if (total_kb <= 0) return;
-  long pct = avail_kb * 100 / total_kb;
-  if (pct < 0) pct = 0;
-  if (pct > 100) pct = 100;
+  const auto pressure = memory_pressure().sample(total_kb, avail_kb);
+  if (pressure.incomplete) {
+    g->pressure.store(pressure);
+    return;
+  }
+  const long pct = pressure.level;
 
   // On Android hosts with large ZRAM (8-16 GB), kswapd compresses anonymous guest pages into
   // swap so MemAvailable stays near 18-25% even while dozens of idle widget/poster .appex
@@ -1153,7 +1166,7 @@ void shed_under_pressure() {
     }
   }
   const int budget = shed_budget(total_kb, avail_kb, swap_total_kb, swap_free_kb, early_appex);
-  g->mem_level = static_cast<int32_t>(budget && pct >= 20 ? 20 : pct);
+  g->pressure.store({static_cast<int16_t>(budget && pct >= 20 ? 20 : pct), false});
   if (!budget) return;
 
   struct Victim {
@@ -1215,7 +1228,7 @@ void shed_under_pressure() {
         shed[free_slot].at_ns = now;
       }
       logf("ikernel: jetsam: pid %d (%s, host %d) shed at memory level %d (available %ld of %ld kB)",
-           victims[i].pid, victims[i].path, victims[i].host, g->mem_level.load(), avail_kb, total_kb);
+           victims[i].pid, victims[i].path, victims[i].host, memorystatus_level(), avail_kb, total_kb);
     }
   }
 }
@@ -1577,7 +1590,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     if (spawn_sandbox) self().sandboxed = true;
     if (spawn_container[0]) {
       shm::Hold h(g->lock);
+      shm::Hold ch(self().container_lock);
       snprintf(self().container, sizeof self().container, "%s", spawn_container);
+      self().has_container.store(true, std::memory_order_release);
     }
   } else {
     if (guest_sigchld_autoreap()) reap_auto_reaped_children();
@@ -1606,8 +1621,13 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     const char* cur_cwd = path::cwd();
     snprintf(p.cwd, sizeof p.cwd, "%s", (cur_cwd && cur_cwd[0]) ? cur_cwd : "/");
     p.sandboxed = self().sandboxed || spawn_sandbox;
-    if (spawn_container[0]) snprintf(p.container, sizeof p.container, "%s", spawn_container);
-    else memcpy(p.container, self().container, sizeof p.container);
+    if (spawn_container[0]) {
+      snprintf(p.container, sizeof p.container, "%s", spawn_container);
+    } else {
+      shm::Hold ch(self().container_lock);
+      memcpy(p.container, self().container, sizeof p.container);
+    }
+    p.has_container.store(p.container[0] != '\0', std::memory_order_release);
     if (have_persona) adopt_persona(p, persona);
     self().forks++;
     shm::wake_all(&g->events);
@@ -1841,7 +1861,12 @@ trap::Sys fork() {
     const char* cur_cwd = path::cwd();
     snprintf(p.cwd, sizeof p.cwd, "%s", (cur_cwd && cur_cwd[0]) ? cur_cwd : "/");
     p.sandboxed = self().sandboxed;
-    memcpy(p.container, self().container, sizeof p.container);
+    p.sandbox_bypass = self().sandbox_bypass;
+    {
+      shm::Hold ch(self().container_lock);
+      memcpy(p.container, self().container, sizeof p.container);
+    }
+    p.has_container.store(p.container[0] != '\0', std::memory_order_release);
     p.task = slot;
     snprintf(p.path, sizeof p.path, "%s", self().path);
     p.dyld = self().dyld;
@@ -1985,18 +2010,38 @@ bool sandboxed(int32_t pid) {
   return p && p->sandboxed;
 }
 
+void set_sandbox_bypass(bool bypass) {
+  if (!g) return;
+  shm::Hold h(g->lock);
+  self().sandbox_bypass = bypass;
+}
+
+bool sandbox_bypass_of_pid(int32_t pid) {
+  if (!g) return false;
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid ? pid : self().pid);
+  return p && p->sandbox_bypass;
+}
+
 bool tweak_injected(int32_t pid) {
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
   return p && p->tweak_injected;
 }
 
-void set_container(int32_t pid, const char* path) {
+bool set_container(int32_t pid, const char* path) {
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid ? pid : self().pid);
-  if (!p) return;
-  if (path && path[0]) snprintf(p->container, sizeof p->container, "%s", path);
-  else p->container[0] = 0;
+  if (!p) return false;
+  shm::Hold ch(p->container_lock);
+  if (path && path[0]) {
+    snprintf(p->container, sizeof p->container, "%s", path);
+    p->has_container.store(true, std::memory_order_release);
+  } else {
+    p->container[0] = 0;
+    p->has_container.store(false, std::memory_order_release);
+  }
+  return true;
 }
 
 void issue_container(int32_t pid, const char* path) {
@@ -2010,14 +2055,36 @@ void consume_container(const char* path) {
   shm::Hold h(g->lock);
   Proc& p = self();
   if (!p.pending_container[0] || strcmp(path, p.pending_container)) return;
+  shm::Hold ch(p.container_lock);
   snprintf(p.container, sizeof p.container, "%s", p.pending_container);
+  p.has_container.store(p.container[0] != '\0', std::memory_order_release);
   p.pending_container[0] = 0;
 }
 
+bool has_container() { return g && self().has_container.load(std::memory_order_acquire); }
+
+bool self_container(char* out, size_t cap) {
+  if (!out || cap == 0) return false;
+  out[0] = '\0';
+  if (!g) return false;
+  Proc& p = self();
+  if (!p.has_container.load(std::memory_order_acquire)) return false;
+  shm::Hold ch(p.container_lock);
+  if (!p.container[0]) return false;
+  snprintf(out, cap, "%s", p.container);
+  return true;
+}
+
 bool container_of_pid(int32_t pid, char* out, size_t cap) {
+  if (!out || cap == 0) return false;
+  out[0] = '\0';
+  if (!g) return false;
+  if (pid == 0 || pid == self().pid) return self_container(out, cap);
   shm::Hold h(g->lock);
-  Proc* p = by_pid(pid ? pid : self().pid);
-  if (!p || !p->container[0]) return false;
+  Proc* p = by_pid(pid);
+  if (!p) return false;
+  shm::Hold ch(p->container_lock);
+  if (!p->container[0]) return false;
   snprintf(out, cap, "%s", p->container);
   return true;
 }
@@ -2586,6 +2653,10 @@ int terminate_process(int32_t gpid) {
 trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
   int32_t gpid = static_cast<int32_t>(a[0]);
   int dsig = static_cast<int>(a[1]);
+  // Signal numbers are 0..31. Anything else is refused before the target is looked at, so a
+  // missing process with a bad number is EINVAL, and no number outside the guest's range
+  // (a real-time signal, or the kernel's own suspend signal) reaches the host.
+  if (static_cast<uint32_t>(dsig) >= 32) return trap::Sys::fail(d::EINVAL_);
   int sig = darwin_signal_to_linux(dsig);
   if (gpid == -1) {
     ILOG(kMissing, "kill to all processes (-1)");

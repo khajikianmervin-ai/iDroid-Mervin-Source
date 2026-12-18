@@ -119,7 +119,18 @@ int32_t guest_pid_of_signal_safe(int32_t host_pid);  // lock-free scan safe insi
 void reap_auto_reaped_children();  // reap zombies when guest sets SIGCHLD SIG_IGN/SA_NOCLDWAIT
 bool take_child_exited();          // lock-free check-and-clear of child-exited flag for self
 // The guest's memorystatus level under host memory pressure (see proc.cpp: shed_under_pressure).
-int32_t memorystatus_level();
+// Publish the percentage and the validity of the latest poll together.
+struct MemoryPressure {
+  int16_t level;
+  bool incomplete;
+
+  MemoryPressure sample(long total_kb, long avail_kb) const {
+    if (total_kb <= 0 || avail_kb < 0 || avail_kb > total_kb) return {level, true};
+    return {static_cast<int16_t>(static_cast<__int128>(avail_kb) * 100 / total_kb), false};
+  }
+};
+MemoryPressure memory_pressure();
+inline int32_t memorystatus_level() { return memory_pressure().level; }
 bool host_mem_available_bytes(uint64_t* out);
 // True for core iOS/macOS system daemons that shed_under_pressure() must never kill.
 bool is_protected_daemon(const char* path);
@@ -264,14 +275,24 @@ bool audit_session_in_use(int32_t asid);
 // Whether a sandbox profile has been applied to a process (at spawn, or by itself).
 void set_sandboxed();
 bool sandboxed(int32_t pid);
+// Whether the running executable image carries a container-bypass entitlement (published at
+// exec in shared process state so remote sandbox_check queries use the running image's policy
+// even if the executable on disk is later replaced).
+void set_sandbox_bypass(bool bypass);
+bool sandbox_bypass_of_pid(int32_t pid);
 // Whether the managed opt-in ElleKit tweak injector was applied to this process by ikernel.
 bool tweak_injected(int32_t pid);
 // Once, in the first process and after init_first: reads the daemons tweaks ask to be loaded
 // into (with --tweaks; /System/Library/Caches/idroid/tweak-daemons, which fwprep writes).
 void load_tweak_daemons();
 // The sandbox data container path of a process (empty if uncontainerized).
-void set_container(int32_t pid, const char* path);
+bool set_container(int32_t pid, const char* path);
 bool container_of_pid(int32_t pid, char* out, size_t cap);
+// Directly indexed, per-Proc-locked snapshot of the calling process's own container path
+// (avoids taking the global process-table lock or scanning PIDs).
+bool self_container(char* out, size_t cap);
+// Lock-free check for whether the calling process currently has a non-empty container.
+bool has_container();
 // Per-task dyld_all_image_infos for SET_DYLD_IMAGES and TASK_DYLD_INFO.
 bool update_dyld_info(uint64_t addr, uint64_t size);
 bool dyld_info_of_pid(int32_t pid, uint64_t* addr, uint64_t* size);
