@@ -15,7 +15,7 @@ were refused at link time.
 
 Generalize ChannelWrite::OrderedAdd into ChannelWrite::FloatBlend for
 R32Float, RG32Float, and RGBA32Float whenever blending is enabled
-(without alphaToOneEnabled), the device lacks
+(unless alphaToOneEnabled affects written alpha or RGB factors), the device lacks
 FormatUsage::ColorAttachmentBlend on that format, and the active render
 path orders in-place color reads by primitive
 (rasterizationOrderColorAttachmentAccess without the feedback loop, or
@@ -35,18 +35,19 @@ Signed-off-by: eepytofu <100450669+eepytofu@users.noreply.github.com>
  crates/metal2vulkan/src/cache/mod.rs          |   4 +-
  crates/metal2vulkan/src/error/mod.rs          |   2 +-
  .../src/lower/fragment/coverage.rs            |  15 +-
- .../src/lower/stage_io/color_write.rs         | 187 ++++++++--
- .../metal2vulkan/src/pipeline/color_writes.rs | 190 ++++++++--
- .../src/pipeline/color_writes/tests.rs        | 133 ++++++-
+ .../src/lower/stage_io/color_write.rs         | 187 +++++++++---
+ .../metal2vulkan/src/pipeline/color_writes.rs | 202 ++++++++++---
+ .../src/pipeline/color_writes/tests.rs        | 113 ++++++-
  crates/metal2vulkan/src/pipeline/compile.rs   |  24 +-
  crates/metal2vulkan/src/pipeline/link.rs      |  24 +-
- .../src/pipeline/link/graphics.rs             |  74 +++-
+ .../src/pipeline/link/graphics.rs             |  79 ++++-
  .../src/pipeline/link/tests/render.rs         |  26 +-
  .../metal2vulkan/src/pipeline/lower_inputs.rs |  16 +-
  crates/metal2vulkan/src/pipeline/testing.rs   |   6 +-
- .../tests/engine_extended_range/targets.rs    | 330 ++++++++++++++++++
+ .../tests/engine_extended_range/targets.rs    | 286 ++++++++++++++++++
  .../metal2vulkan/src/tests/engine_fragment.rs |   2 +-
- 15 files changed, 910 insertions(+), 125 deletions(-)
+ crates/metal2vulkan/tests/api_signatures.tsv  |   4 +-
+ 16 files changed, 866 insertions(+), 126 deletions(-)
 
 diff --git a/crates/metal2vulkan/src/cache/codec.rs b/crates/metal2vulkan/src/cache/codec.rs
 index 342831c7592b2fccccd41695590bf7ff36074b90..44367bb22457bc1bdb80f192aa4de0bbc6ccb925 100644
@@ -340,7 +341,7 @@ index daa818ac6169e66585a0da0308be6a0be1f906b1..1e997461b2c2bc6f9574a0551d5d3b46
 +    }
 +}
 diff --git a/crates/metal2vulkan/src/pipeline/color_writes.rs b/crates/metal2vulkan/src/pipeline/color_writes.rs
-index 7df8faaa6a70c6e68c04f4198e0c3025f154d130..3c965fe6f32a94709f8249a7df5c52de549e575e 100644
+index 7df8faaa6a70c6e68c04f4198e0c3025f154d130..2c649ec373e063ccb0d038e04b07c7d26b4e4a13 100644
 --- a/crates/metal2vulkan/src/pipeline/color_writes.rs
 +++ b/crates/metal2vulkan/src/pipeline/color_writes.rs
 @@ -82,7 +82,7 @@ use crate::pipeline::sym::PushField;
@@ -352,7 +353,7 @@ index 7df8faaa6a70c6e68c04f4198e0c3025f154d130..3c965fe6f32a94709f8249a7df5c52de
      p: &DeviceProfile,
  ) -> BTreeMap<u32, [Option<ChannelWrite>; 4]> {
      written
-@@ -104,11 +104,15 @@ pub(crate) fn color_writes(
+@@ -104,11 +104,28 @@ pub(crate) fn color_writes(
  pub(crate) fn takes_metal_rule(
      attachment: u32,
      colors: &[Option<ColorAttachmentDescriptor>],
@@ -368,10 +369,23 @@ index 7df8faaa6a70c6e68c04f4198e0c3025f154d130..3c965fe6f32a94709f8249a7df5c52de
 +            .flatten()
 +            .any(|r| *r != ChannelWrite::Device && !r.is_float_blend())
 +    })
++}
++
++pub(crate) fn float_blends(
++    attachment: u32,
++    colors: &[Option<ColorAttachmentDescriptor>],
++    modes: (bool, bool),
++    p: &DeviceProfile,
++) -> bool {
++    colors
++        .get(attachment as usize)
++        .copied()
++        .flatten()
++        .is_some_and(|c| float_shader_blend(attachment, &c, modes, p).is_some())
  }
  
  /// Each channel's rule of Metal's for a fragment function's output to attachment `attachment`
-@@ -119,33 +123,12 @@ pub(crate) fn takes_metal_rule(
+@@ -119,33 +136,12 @@ pub(crate) fn takes_metal_rule(
  fn metal_rules(
      attachment: u32,
      colors: &[Option<ColorAttachmentDescriptor>],
@@ -408,10 +422,10 @@ index 7df8faaa6a70c6e68c04f4198e0c3025f154d130..3c965fe6f32a94709f8249a7df5c52de
      }
      if word_color(attachment, &c, alpha_to_coverage, p).is_some() {
          return None;
-@@ -164,9 +147,129 @@ fn metal_rules(
- /// device's conversion stores such a channel, and the function writes it as computed. A unorm,
- /// snorm or sRGB channel's rule, a small float's, a half-float channel's at Metal's default
- /// rounding, and one rounded after a blend of other factors all give the same words.
+@@ -158,6 +154,125 @@ fn metal_rules(
+     }
+ }
+ 
 +/// Shader-emulated per-channel rules for `R32Float`, `RG32Float`, and `RGBA32Float` when blending
 +/// is enabled without `COLOR_ATTACHMENT_BLEND` and in-place color reads are primitive-ordered.
 +fn float_shader_blend(
@@ -423,7 +437,7 @@ index 7df8faaa6a70c6e68c04f4198e0c3025f154d130..3c965fe6f32a94709f8249a7df5c52de
 +    use crate::device::{FormatUsage, VkFeature as VF};
 +    use metal::{BlendFactor as F, BlendOperation as O, ColorWriteMask as M, PixelFormat as P};
 +
-+    if !c.blending_enabled || alpha_to_one || attachment >= crate::pipeline::IN_PLACE_COLORS {
++    if !c.blending_enabled || attachment >= crate::pipeline::IN_PLACE_COLORS {
 +        return None;
 +    }
 +    let (vk_fmt, format_mask, has_alpha) = match c.pixel_format {
@@ -436,17 +450,14 @@ index 7df8faaa6a70c6e68c04f4198e0c3025f154d130..3c965fe6f32a94709f8249a7df5c52de
 +    let ordered = feats.contains(&VF::ShaderTileImageColorReadAccess)
 +        || (feats.contains(&VF::RasterizationOrderColorAttachmentAccess)
 +            && !feats.contains(&VF::AttachmentFeedbackLoopLayout));
-+    let raw_mask = if c.write_mask.contains(M::UNSPECIALIZED) {
-+        M::ALL
-+    } else {
-+        c.write_mask
-+    };
-+    let mask = raw_mask & format_mask;
-+    // Alpha-to-coverage samples attachment 0's alpha before blending.
++    let unspec = c.write_mask.contains(M::UNSPECIALIZED);
++    let mask = (if unspec { M::ALL } else { c.write_mask }) & format_mask;
++    // Alpha-to-coverage samples attachment 0's alpha before blending, and alpha-to-one replaces
++    // source alpha with 1 before blending (and overwrites a shader-blended alpha output).
 +    if !ordered
 +        || mask.is_empty()
 +        || p.supports_format(vk_fmt, FormatUsage::ColorAttachmentBlend)
-+        || (attachment == 0 && alpha_to_coverage && has_alpha && mask.contains(M::ALPHA))
++        || (mask.contains(M::ALPHA) && (alpha_to_one || (attachment == 0 && alpha_to_coverage)))
 +    {
 +        return None;
 +    }
@@ -475,20 +486,21 @@ index 7df8faaa6a70c6e68c04f4198e0c3025f154d130..3c965fe6f32a94709f8249a7df5c52de
 +            O::Add | O::Subtract | O::ReverseSubtract | O::Min | O::Max
 +        )
 +    };
-+    if ![c.rgb_blend_operation, c.alpha_blend_operation]
-+        .into_iter()
-+        .all(valid_op)
-+        || ![
-+            c.source_rgb_blend_factor,
-+            c.destination_rgb_blend_factor,
-+            c.source_alpha_blend_factor,
-+            c.destination_alpha_blend_factor,
-+        ]
-+        .into_iter()
-+        .all(valid_f)
-+    {
++    let facs = [
++        c.source_rgb_blend_factor,
++        c.destination_rgb_blend_factor,
++        c.source_alpha_blend_factor,
++        c.destination_alpha_blend_factor,
++    ];
++    let ops = [c.rgb_blend_operation, c.alpha_blend_operation];
++    if !ops.into_iter().all(valid_op) || !facs.into_iter().all(valid_f) {
 +        return None;
 +    }
++    let src_a = [
++        F::SourceAlpha,
++        F::OneMinusSourceAlpha,
++        F::SourceAlphaSaturated,
++    ];
 +    let rule = |source, destination, operation| {
 +        Some(ChannelWrite::FloatBlend {
 +            source,
@@ -505,6 +517,7 @@ index 7df8faaa6a70c6e68c04f4198e0c3025f154d130..3c965fe6f32a94709f8249a7df5c52de
 +        );
 +        match op {
 +            O::Min | O::Max => rule(F::One, F::One, op),
++            _ if alpha_to_one && (src_a.contains(&sr) || src_a.contains(&dr)) => return None,
 +            _ if alpha_f(sr).is_some() && alpha_f(dr).is_some() => rule(sr, dr, op),
 +            _ => return None,
 +        }
@@ -532,6 +545,11 @@ index 7df8faaa6a70c6e68c04f4198e0c3025f154d130..3c965fe6f32a94709f8249a7df5c52de
 +    ])
 +}
 +
+ /// `rule` as far as it changes the fragment function's words (`lower::stage_io::color_write`):
+ /// the rule itself for a channel the function rounds to nearest even
+ /// ([`ChannelWrite::FloatNearestEven`]), and [`ChannelWrite::Device`] for every other rule. The
+@@ -166,7 +281,7 @@ fn metal_rules(
+ /// rounding, and one rounded after a blend of other factors all give the same words.
  fn words(rule: ChannelWrite) -> ChannelWrite {
      match rule {
 -        ChannelWrite::FloatNearestEven { .. } | ChannelWrite::OrderedAdd => rule,
@@ -539,7 +557,7 @@ index 7df8faaa6a70c6e68c04f4198e0c3025f154d130..3c965fe6f32a94709f8249a7df5c52de
          _ => ChannelWrite::Device,
      }
  }
-@@ -200,7 +303,7 @@ pub(crate) fn lane_write(rule: ChannelWrite, half: bool) -> LaneWrite {
+@@ -200,7 +315,7 @@ pub(crate) fn lane_write(rule: ChannelWrite, half: bool) -> LaneWrite {
              mantissa: 10..,
              signed: true,
          } if half => LaneWrite::Exact,
@@ -548,7 +566,7 @@ index 7df8faaa6a70c6e68c04f4198e0c3025f154d130..3c965fe6f32a94709f8249a7df5c52de
          ChannelWrite::FloatNearestEven { .. } => LaneWrite::Rounded,
          ChannelWrite::BlendedNearestEven { .. } => LaneWrite::Blended,
          _ => LaneWrite::Device,
-@@ -224,7 +327,7 @@ pub(crate) fn lane_write(rule: ChannelWrite, half: bool) -> LaneWrite {
+@@ -224,7 +339,7 @@ pub(crate) fn lane_write(rule: ChannelWrite, half: bool) -> LaneWrite {
  pub(crate) fn conversion_notes(
      fragment: Option<&FunctionArtifact>,
      colors: &[Option<ColorAttachmentDescriptor>],
@@ -557,7 +575,7 @@ index 7df8faaa6a70c6e68c04f4198e0c3025f154d130..3c965fe6f32a94709f8249a7df5c52de
      p: &DeviceProfile,
  ) -> Vec<PrecisionNote> {
      let mut notes = BTreeSet::new();
-@@ -281,7 +384,16 @@ pub(crate) fn pipeline_writes(
+@@ -281,7 +396,16 @@ pub(crate) fn pipeline_writes(
              .and_then(|i| colors.get(i))
              .and_then(Option::as_ref)
      };
@@ -575,7 +593,7 @@ index 7df8faaa6a70c6e68c04f4198e0c3025f154d130..3c965fe6f32a94709f8249a7df5c52de
      if a.interface.io.half_blend_colors.iter().any(blended) {
          insert(&mut notes, PrecisionNote::HalfOutputPrecision);
      }
-@@ -390,7 +502,7 @@ fn nearest_even(
+@@ -390,7 +514,7 @@ fn nearest_even(
  pub(crate) fn check(
      fragment: Option<&FunctionArtifact>,
      colors: &[Option<ColorAttachmentDescriptor>],
@@ -584,7 +602,7 @@ index 7df8faaa6a70c6e68c04f4198e0c3025f154d130..3c965fe6f32a94709f8249a7df5c52de
      p: &DeviceProfile,
  ) -> Result<(), Error> {
      let Some(fragment) = fragment else {
-@@ -400,8 +512,12 @@ pub(crate) fn check(
+@@ -400,8 +524,12 @@ pub(crate) fn check(
      let unattached = io.unattached_colors.iter().all(|&c| {
          colors.get(c as usize).copied().flatten().is_none() && !(alpha_to_coverage && c == 0)
      });
@@ -599,7 +617,7 @@ index 7df8faaa6a70c6e68c04f4198e0c3025f154d130..3c965fe6f32a94709f8249a7df5c52de
          && wanted_extended_unorm(fragment, colors, p) == io.extended_unorm_colors
          && wanted_word_colors(fragment, colors, alpha_to_coverage, p) == io.word_colors
          && wanted_rotated(fragment, colors, p) == io.rotated_colors
-@@ -909,7 +1025,7 @@ pub(crate) fn wanted_extended_range(
+@@ -909,7 +1037,7 @@ pub(crate) fn wanted_extended_range(
  pub(crate) fn wanted(
      fragment: &FunctionArtifact,
      colors: &[Option<ColorAttachmentDescriptor>],
@@ -608,7 +626,7 @@ index 7df8faaa6a70c6e68c04f4198e0c3025f154d130..3c965fe6f32a94709f8249a7df5c52de
      p: &DeviceProfile,
  ) -> BTreeMap<u32, [Option<ChannelWrite>; 4]> {
      color_writes(written(fragment), colors, rounding, p)
-@@ -939,7 +1055,7 @@ fn written(fragment: &FunctionArtifact) -> impl Iterator<Item = u32> + '_ {
+@@ -939,7 +1067,7 @@ fn written(fragment: &FunctionArtifact) -> impl Iterator<Item = u32> + '_ {
  fn writes_hold(
      fragment: &FunctionArtifact,
      colors: &[Option<ColorAttachmentDescriptor>],
@@ -618,7 +636,7 @@ index 7df8faaa6a70c6e68c04f4198e0c3025f154d130..3c965fe6f32a94709f8249a7df5c52de
  ) -> bool {
      wanted(fragment, colors, rounding, p) == fragment.interface.io.color_writes
 diff --git a/crates/metal2vulkan/src/pipeline/color_writes/tests.rs b/crates/metal2vulkan/src/pipeline/color_writes/tests.rs
-index de5f5972f9242eec496ad56bf47be72039d1313e..15a0e85286fdaa3aacd6643804902b7ac895efab 100644
+index de5f5972f9242eec496ad56bf47be72039d1313e..efa4720ac0409642a77359e235d460cff4ab4481 100644
 --- a/crates/metal2vulkan/src/pipeline/color_writes/tests.rs
 +++ b/crates/metal2vulkan/src/pipeline/color_writes/tests.rs
 @@ -39,7 +39,7 @@ fn a_blended_32_bit_float_channel_is_the_devices() {
@@ -648,16 +666,21 @@ index de5f5972f9242eec496ad56bf47be72039d1313e..15a0e85286fdaa3aacd6643804902b7a
          let sweep = |pf| {
              [None, Some(false), Some(true)].map(|blend| {
                  let colors = [Some(attachment(pf, blend))];
-@@ -106,3 +106,130 @@ fn a_blend_sweep_of_a_rule_the_device_converts_compiles_under_one_map() {
+@@ -106,3 +106,110 @@ fn a_blend_sweep_of_a_rule_the_device_converts_compiles_under_one_map() {
      }
      assert!(converted > 0, "no committed profile converts on the device");
  }
 +
 +#[test]
 +fn float_32_bit_attachments_use_shader_blend_without_native_blend_support() {
-+    use crate::device::{Device, VkExtension as E, VkFeature as VF};
++    use crate::device::{
++        Device,
++        VkExtension::{ExtRasterizationOrderAttachmentAccess as ERo, ExtShaderTileImage as ETi},
++        VkFeature as VF,
++    };
 +    use crate::metal::{BlendFactor as F, BlendOperation as O, ColorWriteMask as M};
 +    use crate::vk::{Format as VkF, FormatFeatureFlags2 as FF};
++    use PixelFormat::{R32Float as R32, RG32Float as RG32, RGBA32Float as RGBA32};
 +
 +    let (ro, ti, fl) = (
 +        VF::RasterizationOrderColorAttachmentAccess,
@@ -665,10 +688,8 @@ index de5f5972f9242eec496ad56bf47be72039d1313e..15a0e85286fdaa3aacd6643804902b7a
 +        VF::AttachmentFeedbackLoopLayout,
 +    );
 +    let mut base = crate::pipeline::testing::description("lavapipe").unwrap();
-+    base.extensions.extend([
-+        E::ExtRasterizationOrderAttachmentAccess,
-+        E::ExtShaderTileImage,
-+    ]);
++    base.extensions.extend([ERo, ETi]);
++    let (v1, v2) = (VkF::R32_SFLOAT, VkF::R32G32_SFLOAT);
 +    let dev = |native: bool, add: &[VF]| {
 +        let mut d = base.clone();
 +        for f in [fl, ro, ti] {
@@ -676,26 +697,17 @@ index de5f5972f9242eec496ad56bf47be72039d1313e..15a0e85286fdaa3aacd6643804902b7a
 +        }
 +        d.features.extend(add.iter().copied());
 +        let bit = FF::COLOR_ATTACHMENT_BLEND.as_raw();
-+        for fmt in [
-+            VkF::R32_SFLOAT,
-+            VkF::R32G32_SFLOAT,
-+            VkF::R32G32B32A32_SFLOAT,
-+        ] {
++        for fmt in [v1, v2, VkF::R32G32B32A32_SFLOAT] {
 +            let f = &mut d.formats.formats.get_mut(&fmt).unwrap().optimal_tiling;
-+            *f = FF::from_raw(if native {
-+                f.as_raw() | bit
-+            } else {
-+                f.as_raw() & !bit
-+            });
++            *f = FF::from_raw((f.as_raw() & !bit) | (bit * u64::from(native)));
 +        }
 +        Device::from_queries(d).unwrap()
 +    };
-+    let (mali, native) = (dev(false, &[ro]), dev(true, &[ro]));
++    let (mali, tile, native) = (dev(false, &[ro]), dev(false, &[ti]), dev(true, &[ro]));
++    let (no_ord, fb_loop) = (dev(false, &[]), dev(false, &[ro, fl]));
++    let tz = TextureWriteRoundingMode::TowardZero;
 +    let cw = |c: ColorAttachmentDescriptor, (a2c, a2o): (bool, bool), d: &Device| {
-+        let rnd = (a2c, a2o, TextureWriteRoundingMode::TowardZero);
-+        color_writes([0], &[Some(c)], rnd, d.profile())
-+            .remove(&0)
-+            .unwrap()
++        color_writes([0], &[Some(c)], (a2c, a2o, tz), d.profile())[&0]
 +    };
 +    let dw = Some(ChannelWrite::Device);
 +    let fb = |source, destination, operation, has_alpha| {
@@ -706,78 +718,64 @@ index de5f5972f9242eec496ad56bf47be72039d1313e..15a0e85286fdaa3aacd6643804902b7a
 +            has_alpha,
 +        })
 +    };
-+    let mut rg = ColorAttachmentDescriptor::new(PixelFormat::RG32Float);
-+    rg.blending_enabled = true;
-+    rg.destination_rgb_blend_factor = F::OneMinusSourceAlpha;
-+    let rg_w = fb(F::One, F::OneMinusSourceAlpha, O::Add, false);
-+    assert_eq!(cw(rg, (false, false), &mali), [rg_w, rg_w, None, None]);
-+    assert_eq!(
-+        cw(rg, (false, false), &dev(false, &[ti])),
-+        [rg_w, rg_w, None, None]
-+    );
-+    for d in [&native, &dev(false, &[]), &dev(false, &[ro, fl])] {
-+        assert_eq!(cw(rg, (false, false), d), [dw, dw, None, None]);
-+    }
-+    assert_eq!(cw(rg, (false, true), &mali), [dw, dw, None, None]);
-+    for unspec in [M::UNSPECIALIZED, M::UNSPECIALIZED | M::RED] {
-+        let mut rg_u = rg;
-+        rg_u.write_mask = unspec;
-+        assert_eq!(cw(rg_u, (false, false), &mali), [rg_w, rg_w, None, None]);
-+    }
-+    let mut rg_uo = rg;
-+    rg_uo.source_rgb_blend_factor = F::Unspecialized;
-+    rg_uo.rgb_blend_operation = O::Unspecialized;
-+    assert_eq!(cw(rg_uo, (false, false), &mali), [rg_w, rg_w, None, None]);
-+    let mut rg_g = rg;
-+    rg_g.write_mask = M::GREEN;
-+    assert_eq!(cw(rg_g, (false, false), &mali), [None, rg_w, None, None]);
-+    let mut r32 = rg;
-+    r32.pixel_format = PixelFormat::R32Float;
-+    assert_eq!(cw(r32, (false, false), &mali), [rg_w, None, None, None]);
-+    let mut rgba = ColorAttachmentDescriptor::new(PixelFormat::RGBA32Float);
-+    rgba.blending_enabled = true;
-+    rgba.source_rgb_blend_factor = F::SourceAlpha;
-+    rgba.destination_rgb_blend_factor = F::DestinationAlpha;
-+    rgba.rgb_blend_operation = O::ReverseSubtract;
++    let att = |pf, mask, sr, dr, op| {
++        let mut c = ColorAttachmentDescriptor::new(pf);
++        (c.blending_enabled, c.write_mask) = (true, mask);
++        (c.source_rgb_blend_factor, c.destination_rgb_blend_factor) = (sr, dr);
++        c.rgb_blend_operation = op;
++        c
++    };
++    let (one, sa, omsa) = (F::One, F::SourceAlpha, F::OneMinusSourceAlpha);
++    let (u0, u1) = (M::UNSPECIALIZED, M::UNSPECIALIZED | M::RED);
++    let rgb = M::RED | M::GREEN | M::BLUE;
++    let (ff, ft, tf) = ((false, false), (false, true), (true, false));
++    let (r1, r2) = (|x| [x, None, None, None], |x| [x, x, None, None]);
++    let r3 = |x| [x, x, x, None];
++    let rg = att(RG32, M::ALL, one, omsa, O::Add);
++    let (rg_w, rg_d) = (fb(one, omsa, O::Add, false), r2(dw));
++    let (add_w, add_a) = (fb(one, one, O::Add, false), fb(one, one, O::Add, true));
++    let mut rgba = att(RGBA32, M::ALL, sa, F::DestinationAlpha, O::ReverseSubtract);
 +    rgba.source_alpha_blend_factor = F::SourceColor;
 +    rgba.destination_alpha_blend_factor = F::SourceAlphaSaturated;
-+    let (rgb_w, a_w) = (
-+        fb(
-+            F::SourceAlpha,
-+            F::DestinationAlpha,
-+            O::ReverseSubtract,
-+            true,
-+        ),
-+        fb(F::SourceAlpha, F::One, O::Add, true),
-+    );
-+    assert_eq!(cw(rgba, (false, false), &mali), [rgb_w, rgb_w, rgb_w, a_w]);
-+    for flags in [
-+        (false, false, &native),
-+        (true, false, &mali),
-+        (false, true, &mali),
-+    ] {
-+        assert_eq!(cw(rgba, (flags.0, flags.1), flags.2), [dw; 4]);
++    let rgb_w = fb(sa, F::DestinationAlpha, O::ReverseSubtract, true);
++    let a_w = fb(sa, one, O::Add, true);
++    let (mut rgba_u0, mut rgba_u1, mut rgba_rgb) = (rgba, rgba, rgba);
++    (rgba_u0.write_mask, rgba_u1.write_mask, rgba_rgb.write_mask) = (u0, u1, rgb);
++    let chk = |c, m, w| assert_eq!(cw(c, m, &mali), w);
++    let (rg_fb, g_fb) = (r2(rg_w), [None, rg_w, None, None]);
++    let rgba_fb = [rgb_w, rgb_w, rgb_w, a_w];
++    chk(rg, ff, rg_fb);
++    assert_eq!(cw(rg, ff, &tile), rg_fb);
++    chk(rg, tf, rg_fb);
++    for d in [&native, &no_ord, &fb_loop] {
++        assert_eq!(cw(rg, ff, d), rg_d);
 +    }
-+    assert_eq!(cw(rg, (true, false), &mali), [rg_w, rg_w, None, None]);
-+    for unspec in [M::UNSPECIALIZED, M::UNSPECIALIZED | M::RED] {
-+        let mut u = rgba;
-+        u.write_mask = unspec;
-+        assert_eq!(cw(u, (false, false), &mali), [rgb_w, rgb_w, rgb_w, a_w]);
-+    }
-+    rgba.write_mask = M::RED | M::GREEN | M::BLUE;
-+    assert_eq!(cw(rgba, (true, false), &mali), [rgb_w, rgb_w, rgb_w, None]);
-+    for bf in [F::BlendColor, F::OneMinusSource1Color] {
-+        let mut bad = rg;
-+        bad.source_rgb_blend_factor = bf;
-+        assert_eq!(cw(bad, (false, false), &mali), [dw, dw, None, None]);
-+    }
++    chk(rg, ft, rg_d);
++    chk(att(R32, M::RED, one, one, O::Add), ft, r1(add_w));
++    chk(att(RG32, M::ALL, one, one, O::Add), ft, r2(add_w));
++    chk(att(RG32, u0, one, omsa, O::Add), ff, rg_fb);
++    chk(att(RG32, u1, one, omsa, O::Add), ff, rg_fb);
++    let rg_un = att(RG32, M::ALL, F::Unspecialized, omsa, O::Unspecialized);
++    chk(rg_un, ff, rg_fb);
++    chk(att(RG32, M::GREEN, one, omsa, O::Add), ff, g_fb);
++    chk(att(R32, M::ALL, one, omsa, O::Add), ff, r1(rg_w));
++    chk(att(R32, M::ALL, one, omsa, O::Add), ft, r1(dw));
++    chk(rgba, ff, rgba_fb);
++    assert_eq!(cw(rgba, ff, &native), [dw; 4]);
++    chk(rgba, tf, [dw; 4]);
++    chk(rgba, ft, [dw; 4]);
++    chk(rgba_u0, ff, rgba_fb);
++    chk(rgba_u1, ff, rgba_fb);
++    chk(rgba_rgb, tf, r3(rgb_w));
++    chk(att(RGBA32, M::ALL, one, one, O::Add), ft, [dw; 4]);
++    chk(att(RGBA32, rgb, one, one, O::Add), ft, r3(add_a));
++    chk(att(RG32, M::ALL, F::BlendColor, omsa, O::Add), ff, rg_d);
++    let s1c = F::OneMinusSource1Color;
++    chk(att(RG32, M::ALL, s1c, omsa, O::Add), ff, rg_d);
 +    let mut s4 = [None; 8];
 +    s4[4] = Some(rg);
-+    let rnd = (false, false, TextureWriteRoundingMode::TowardZero);
-+    assert_eq!(
-+        color_writes([4], &s4, rnd, mali.profile()).remove(&4),
-+        Some([dw, dw, None, None])
-+    );
++    let w4 = color_writes([4], &s4, (false, false, tz), mali.profile())[&4];
++    assert_eq!(w4, rg_d);
 +}
 diff --git a/crates/metal2vulkan/src/pipeline/compile.rs b/crates/metal2vulkan/src/pipeline/compile.rs
 index cb4e90ae5a1a2ceac41bdd3120954d3475fa28c0..957841d03ca1af654e2880a88e6e6b22f831d367 100644
@@ -888,10 +886,10 @@ index 9c4bafa2a55256f1ba01b57495163c66ad2f35a8..dc5d7c2d109b9142679a7ba14fd28f03
  
  /// The color attachments fragment stage `fs` writes (`GraphicsState::color_outputs`), bit `n`
 diff --git a/crates/metal2vulkan/src/pipeline/link/graphics.rs b/crates/metal2vulkan/src/pipeline/link/graphics.rs
-index d0d5e65b058ac6054ac7f1111df807dd96548543..7a8448ec25e9cea477f750f5d4ef871fe94583c1 100644
+index d0d5e65b058ac6054ac7f1111df807dd96548543..06e560a2f4580415687fdaaad1190ead6cb6b026 100644
 --- a/crates/metal2vulkan/src/pipeline/link/graphics.rs
 +++ b/crates/metal2vulkan/src/pipeline/link/graphics.rs
-@@ -525,20 +525,37 @@ pub fn graphics_state(
+@@ -525,20 +525,42 @@ pub fn graphics_state(
                                  && color_writes::takes_metal_rule(
                                      color,
                                      &r.color_attachments,
@@ -907,8 +905,13 @@ index d0d5e65b058ac6054ac7f1111df807dd96548543..7a8448ec25e9cea477f750f5d4ef871f
 -                        .is_some_and(|rules| {
 -                            rules[0]
 -                                == Some(crate::pipeline::lower_inputs::ChannelWrite::OrderedAdd)
-+                    let float_blend = !r.alpha_to_one
-+                        && written.contains(&(index as u32))
++                    let float_blend = written.contains(&(index as u32))
++                        && color_writes::float_blends(
++                            index as u32,
++                            &r.color_attachments,
++                            (r.alpha_to_coverage, r.alpha_to_one),
++                            p,
++                        )
 +                        && fs.is_some_and(|f| {
 +                            use crate::device::requirements::VkFeature as VF;
 +                            let color = index as u32;
@@ -936,7 +939,7 @@ index d0d5e65b058ac6054ac7f1111df807dd96548543..7a8448ec25e9cea477f750f5d4ef871f
                      // An extended-range attachment no first output writes (every attachment of a
                      // pipeline without a fragment function) is left as it is, as Metal leaves an
                      // unwritten attachment (the module docs), so its blend changes nothing: it
-@@ -554,7 +571,7 @@ pub fn graphics_state(
+@@ -554,7 +576,7 @@ pub fn graphics_state(
                      // alpha, the mask's alpha bit in red, and Metal's alpha blend in red.
                      let alpha_red = metal::format::alpha_in_red(a.pixel_format, p);
                      let rotated = metal::format::rotated_channels(a.pixel_format) || alpha_red;
@@ -945,7 +948,7 @@ index d0d5e65b058ac6054ac7f1111df807dd96548543..7a8448ec25e9cea477f750f5d4ef871f
                      // A blend into a two-plane YCbCr `_sRGB` twin a pass renders is not measured
                      // (`metal::format::ycbcr_renders`): whether Metal's tile blends the texels'
                      // linear values or their encoding.
-@@ -564,10 +581,6 @@ pub fn graphics_state(
+@@ -564,10 +586,6 @@ pub fn graphics_state(
                      if blended && srgb_twin {
                          return Err(Unsupported::not_implemented(Feature::Format).into());
                      }
@@ -956,7 +959,7 @@ index d0d5e65b058ac6054ac7f1111df807dd96548543..7a8448ec25e9cea477f750f5d4ef871f
                      let descriptor_mask = color_write_mask(a.write_mask)?;
                      let descriptor_mask = match (alpha_red, rotated) {
                          (true, _) => rotated_mask(descriptor_mask) & vk::ColorComponentFlags::R,
-@@ -577,7 +590,7 @@ pub fn graphics_state(
+@@ -577,7 +595,7 @@ pub fn graphics_state(
                      // An extended-range attachment holds its raw texels, whose components the
                      // function writes whole (`extended_write_mask`). An unwritten attachment's mask
                      // is empty whatever the descriptor's.
@@ -965,7 +968,7 @@ index d0d5e65b058ac6054ac7f1111df807dd96548543..7a8448ec25e9cea477f750f5d4ef871f
                          _ if !written_here => vk::ColorComponentFlags::empty(),
                          // A mask of some of the codes one word holds, which the function would
                          // merge into the word over an ordered read of the attachment: not built.
-@@ -613,6 +626,30 @@ pub fn graphics_state(
+@@ -613,6 +631,30 @@ pub fn graphics_state(
                              Some(RotatedBlend::Synthesized(..)) | None => None,
                          },
                      };
@@ -996,7 +999,7 @@ index d0d5e65b058ac6054ac7f1111df807dd96548543..7a8448ec25e9cea477f750f5d4ef871f
                      let mapping = vk_format(a.pixel_format, &usages, p)?;
                      // The format holds Metal's alpha in red for these usages exactly where the
                      // function wrote it there (`alpha_in_red`, of the attachment usage alone).
-@@ -638,7 +675,12 @@ pub fn graphics_state(
+@@ -638,7 +680,12 @@ pub fn graphics_state(
      // subset withholds is dropped, not refused: after the descriptor checks, which read the blend
      // Metal was given.
      for s in color_attachments.iter_mut().flatten() {
@@ -1010,7 +1013,7 @@ index d0d5e65b058ac6054ac7f1111df807dd96548543..7a8448ec25e9cea477f750f5d4ef871f
              s.blend = None;
          }
      }
-@@ -684,7 +726,9 @@ pub fn graphics_state(
+@@ -684,7 +731,9 @@ pub fn graphics_state(
      // for one sample (see the module docs): a stage compiled for the other kind declares an image
      // of the wrong sample count.
      if let Some(fs) = fs {
@@ -1138,25 +1141,45 @@ index 2bc6c96fa07ac6e0a6c2c89709fed347160c4a26..f841411bbbcd8f72eb375b964d7f25a5
      );
      inputs.extended_range_colors = crate::pipeline::color_writes::extended_range_colors(
 diff --git a/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs b/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
-index 85035e4d6641593d79547552c620a37005e751f6..bfd2abdc4289206a1b574e4f2d03ab4df1388935 100644
+index 85035e4d6641593d79547552c620a37005e751f6..92c7352a0d33afdb9f20e565d0420c1a49eb597b 100644
 --- a/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
 +++ b/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
-@@ -1856,3 +1856,333 @@ fn tile_image_source_in_reads_both_planes_without_subpass_descriptors() {
+@@ -1806,6 +1806,16 @@ fn ordered_r32_add_reads_the_input_only_without_native_blend() {
+         assert_eq!(!f.interface.in_place_colors.is_empty(), !native);
+         let words = relocate(&f, &linked.table).unwrap();
+         check_words_valid(&words, &f.requirements, p).unwrap();
++        let mut a2o = r.clone();
++        a2o.alpha_to_one = true;
++        let mut a2o_in = fragment_inputs(&a2o, p);
++        a2o_in.input_attachments = inputs.input_attachments;
++        let f2 = compile_with(&bc, "rt6_fill_rgba32float", p, &a2o_in).unwrap();
++        let l2 = link(&[&v, &f2], &render(&a2o), p).unwrap();
++        let g2 = l2.graphics.as_ref().unwrap();
++        let b2 = g2.color_attachments[0].unwrap().blend.is_some();
++        assert_eq!((g2.alpha_to_one, b2), (true, native));
++        check_words_valid(&relocate(&f2, &l2.table).unwrap(), &f2.requirements, p).unwrap();
+     }
+ }
+ 
+@@ -1856,3 +1866,279 @@ fn tile_image_source_in_reads_both_planes_without_subpass_descriptors() {
      inputs.input_attachments.remove(&2);
      assert!(compile_with(&bc, "rt6_fill_rgba16float", p, &inputs).is_err());
  }
 +
 +#[test]
 +fn float_32_bit_targets_compile_and_link_shader_blend_without_native_blend() {
-+    use crate::device::{Device, DeviceProfile, VkExtension as E, VkFeature as VF};
++    use crate::device::{
++        Device, DeviceProfile,
++        VkExtension::{ExtRasterizationOrderAttachmentAccess as ERo, ExtShaderTileImage as ETi},
++        VkFeature as VF,
++    };
 +    use crate::error::{DescriptorError, MetalAnswer};
 +    use crate::library::FunctionArtifact;
 +    use crate::metal::{BlendFactor as F, BlendOperation as O, ColorWriteMask as M};
 +    use crate::pipeline::color_writes::{input_attachments as in_atts, pipeline_writes};
-+    use crate::pipeline::graphics::ColorAttachmentState;
-+    use crate::pipeline::link::{LinkTable, Linked};
++    use crate::pipeline::link::LinkTable;
 +    use crate::pipeline::stage_io::{CoverageLoop, CoverageLoopRefusal};
-+    use crate::pipeline::sym::{PushField as PF, ResourceKind as RK};
++    use crate::pipeline::sym::{PushField as PF, ResourceKind::InputAttachment as InAtt};
 +    use crate::spv::{GlslStd450Op as GOp, Op};
 +    use vk::{Format as VkF, FormatFeatureFlags2 as FF};
 +    use {PixelFormat as P, RuntimeInput as RI};
@@ -1166,18 +1189,11 @@ index 85035e4d6641593d79547552c620a37005e751f6..bfd2abdc4289206a1b574e4f2d03ab4d
 +        VF::RasterizationOrderColorAttachmentAccess,
 +        VF::ShaderTileImageColorReadAccess,
 +    );
-+    let (v_rg, v_r, v_rgba) = (
-+        VkF::R32G32_SFLOAT,
-+        VkF::R32_SFLOAT,
-+        VkF::R32G32B32A32_SFLOAT,
-+    );
++    let (v_rg, v_r) = (VkF::R32G32_SFLOAT, VkF::R32_SFLOAT);
++    let v_rgba = VkF::R32G32B32A32_SFLOAT;
 +    let (f32_, f16_) = ("rt6_fill_rgba32float", "rt6_fill_rgba16float");
-+    let (one, sa, omsa, da) = (
-+        F::One,
-+        F::SourceAlpha,
-+        F::OneMinusSourceAlpha,
-+        F::DestinationAlpha,
-+    );
++    let (one, sa, omsa) = (F::One, F::SourceAlpha, F::OneMinusSourceAlpha);
++    let da = F::DestinationAlpha;
 +    let cases = [
 +        (P::RG32Float, v_rg, f32_, one, omsa, O::Add),
 +        (P::R32Float, v_r, f16_, sa, omsa, O::Add),
@@ -1186,10 +1202,7 @@ index 85035e4d6641593d79547552c620a37005e751f6..bfd2abdc4289206a1b574e4f2d03ab4d
 +    let mut base = crate::pipeline::testing::description("lavapipe").unwrap();
 +    base.features.remove(&VF::AttachmentFeedbackLoopLayout);
 +    base.features.insert(VF::AlphaToOne);
-+    base.extensions.extend([
-+        E::ExtRasterizationOrderAttachmentAccess,
-+        E::ExtShaderTileImage,
-+    ]);
++    base.extensions.extend([ERo, ETi]);
 +    let make_dev = |tile: bool, native: bool, dual: bool| {
 +        let mut d = base.clone();
 +        for f in [ro, ti] {
@@ -1202,79 +1215,63 @@ index 85035e4d6641593d79547552c620a37005e751f6..bfd2abdc4289206a1b574e4f2d03ab4d
 +        let bit = FF::COLOR_ATTACHMENT_BLEND.as_raw();
 +        for fmt in [v_rg, v_r, v_rgba] {
 +            let f = &mut d.formats.formats.get_mut(&fmt).unwrap().optimal_tiling;
-+            *f = FF::from_raw(if native {
-+                f.as_raw() | bit
-+            } else {
-+                f.as_raw() & !bit
-+            });
++            *f = FF::from_raw((f.as_raw() & !bit) | (bit * u64::from(native)));
 +        }
 +        Device::from_queries(d).unwrap()
 +    };
-+    fn lnk(
-+        st: &[&FunctionArtifact],
-+        r: &RenderLinkInputs,
-+        p: &DeviceProfile,
-+    ) -> Result<Linked, Error> {
-+        link(st, &render(r), p)
-+    }
-+    fn att0(
-+        st: &[&FunctionArtifact],
-+        r: &RenderLinkInputs,
-+        p: &DeviceProfile,
-+    ) -> ColorAttachmentState {
++    let pipe = |pf, mask, sr, dr, op| {
++        let mut r = pipeline_of(pf, mask, true);
++        let c = r.color_attachments[0].as_mut().unwrap();
++        (c.source_rgb_blend_factor, c.destination_rgb_blend_factor) = (sr, dr);
++        c.rgb_blend_operation = op;
++        r
++    };
++    let lnk =
++        |st: &[&FunctionArtifact], r: &RenderLinkInputs, p: &DeviceProfile| link(st, &render(r), p);
++    let att0 = |st: &[&FunctionArtifact], r: &RenderLinkInputs, p: &DeviceProfile| {
 +        lnk(st, r, p).unwrap().graphics.unwrap().color_attachments[0].unwrap()
-+    }
-+    fn check_ok(f: &FunctionArtifact, t: &LinkTable, p: &DeviceProfile) {
++    };
++    let check_ok = |f: &FunctionArtifact, t: &LinkTable, p: &DeviceProfile| {
 +        check_words_valid(&relocate(f, t).unwrap(), &f.requirements, p).unwrap();
++    };
++    fn assert_unsup<T>(res: Result<T, Error>) {
++        assert!(matches!(res, Err(Error::Unsupported(_))));
 +    }
++    let need_ord = Error::NeedsInput(RI::OrderedColorInput);
 +    for (tile, native) in [(false, false), (false, true), (true, false), (true, true)] {
 +        let dev = make_dev(tile, native, true);
 +        let p = dev.profile();
 +        let v = compile(&bc, "rt6_fill_vertex", p).unwrap();
++        let sh = !native;
 +        for &(pf, vk_fmt, frag, sr, dr, op) in &cases {
-+            let mut r = pipeline_of(pf, M::ALL, true);
++            let mut r = pipe(pf, M::ALL, sr, dr, op);
 +            let c = r.color_attachments[0].as_mut().unwrap();
-+            c.source_rgb_blend_factor = sr;
-+            c.destination_rgb_blend_factor = dr;
-+            c.rgb_blend_operation = op;
 +            c.source_alpha_blend_factor = F::SourceColor;
 +            c.destination_alpha_blend_factor = F::SourceAlphaSaturated;
 +            let mut inp = fragment_inputs(&r, p);
 +            inp.tile_image_attachments = tile;
-+            if !native {
-+                assert!(matches!(
-+                    compile_with(&bc, frag, p, &inp),
-+                    Err(Error::NeedsInput(RI::OrderedColorInput))
-+                ));
++            if sh {
++                assert_eq!(compile_with(&bc, frag, p, &inp).unwrap_err(), need_ord);
 +            }
 +            inp.input_attachments = in_atts(&r.color_attachments, false, p);
-+            if tile && !native {
++            if tile && sh {
 +                inp.tile_image_attachments = false;
-+                assert!(matches!(
-+                    compile_with(&bc, frag, p, &inp),
-+                    Err(Error::Unsupported(_))
-+                ));
++                assert_unsup(compile_with(&bc, frag, p, &inp));
 +                inp.tile_image_attachments = true;
 +            }
 +            let f = compile_with(&bc, frag, p, &inp).unwrap();
 +            let io = &f.interface;
-+            assert!(!io
++            assert!(io
 +                .push
 +                .fields
 +                .iter()
-+                .any(|x| matches!(x.field, PF::FetchedColor { .. })));
-+            let in0 = io
-+                .descriptors
-+                .iter()
-+                .any(|x| x.slot.kind == RK::InputAttachment(0));
++                .all(|x| !matches!(x.field, PF::FetchedColor { .. })));
++            let in0 = io.descriptors.iter().any(|x| x.slot.kind == InAtt(0));
++            assert_eq!((in0, io.in_place_colors.contains(&0)), (sh && !tile, sh));
++            let want_ft = [sh && !tile, sh && tile];
 +            assert_eq!(
-+                (in0, io.in_place_colors.contains(&0)),
-+                (!native && !tile, !native)
-+            );
-+            let req = &f.requirements.features;
-+            assert_eq!(
-+                (req.contains(&ro), req.contains(&ti)),
-+                (!native && !tile, !native && tile)
++                [ro, ti].map(|k| f.requirements.features.contains(&k)),
++                want_ft
 +            );
 +            let linked = lnk(&[&v, &f], &r, p).unwrap();
 +            let att = linked.graphics.as_ref().unwrap().color_attachments[0].unwrap();
@@ -1282,7 +1279,6 @@ index 85035e4d6641593d79547552c620a37005e751f6..bfd2abdc4289206a1b574e4f2d03ab4d
 +            check_ok(&f, &linked.table, p);
 +        }
 +    }
-+
 +    let tile_dev = make_dev(true, false, true);
 +    let tp = tile_dev.profile();
 +    let tv = compile(&bc, "rt6_fill_vertex", tp).unwrap();
@@ -1304,10 +1300,7 @@ index 85035e4d6641593d79547552c620a37005e751f6..bfd2abdc4289206a1b574e4f2d03ab4d
 +        (O::Max, one, GOp::NMax as u32),
 +        (O::Add, F::SourceAlphaSaturated, GOp::NMin as u32),
 +    ] {
-+        let mut r = pipeline_of(P::RGBA32Float, M::UNSPECIALIZED, true);
-+        let c = r.color_attachments[0].as_mut().unwrap();
-+        c.rgb_blend_operation = op;
-+        c.source_rgb_blend_factor = fac;
++        let r = pipe(P::RGBA32Float, M::UNSPECIALIZED, fac, one, op);
 +        let mut inp = fragment_inputs(&r, tp);
 +        inp.tile_image_attachments = true;
 +        inp.input_attachments = in_atts(&r.color_attachments, false, tp);
@@ -1319,50 +1312,46 @@ index 85035e4d6641593d79547552c620a37005e751f6..bfd2abdc4289206a1b574e4f2d03ab4d
 +        assert!(ops.contains(&want_op) && !ops.contains(&(GOp::FMin as u32)));
 +        assert!(!ops.contains(&(GOp::FMax as u32)));
 +    }
-+
-+    let mut r_a2o = pipeline_of(P::RG32Float, M::ALL, true);
-+    r_a2o.alpha_to_one = true;
-+    let f_a2o = compile_with(&bc, f32_, tp, &fragment_inputs(&r_a2o, tp)).unwrap();
-+    assert!(!f_a2o.interface.in_place_colors.contains(&0));
-+    assert!(matches!(
-+        lnk(&[&tv, &f_a2o], &r_a2o, tp),
-+        Err(Error::Unsupported(_))
-+    ));
-+
++    for pf in [P::R32Float, P::RG32Float] {
++        let mut r_ok = pipe(pf, M::ALL, one, one, O::Add);
++        r_ok.alpha_to_one = true;
++        let mut inp_ok = fragment_inputs(&r_ok, tp);
++        inp_ok.tile_image_attachments = true;
++        inp_ok.input_attachments = in_atts(&r_ok.color_attachments, false, tp);
++        let f_ok = compile_with(&bc, f32_, tp, &inp_ok).unwrap();
++        assert!(f_ok.interface.in_place_colors.contains(&0));
++        let l_ok = lnk(&[&tv, &f_ok], &r_ok, tp).unwrap();
++        let g_ok = l_ok.graphics.as_ref().unwrap();
++        assert!(g_ok.alpha_to_one && g_ok.color_attachments[0].unwrap().blend.is_none());
++        check_ok(&f_ok, &l_ok.table, tp);
++    }
++    for (pf, dr) in [(P::RG32Float, omsa), (P::RGBA32Float, one)] {
++        let mut r_a2o = pipe(pf, M::ALL, one, dr, O::Add);
++        r_a2o.alpha_to_one = true;
++        let f_a2o = compile_with(&bc, f32_, tp, &fragment_inputs(&r_a2o, tp)).unwrap();
++        assert!(!f_a2o.interface.in_place_colors.contains(&0));
++        assert_unsup(lnk(&[&tv, &f_a2o], &r_a2o, tp));
++    }
 +    let ro_dev = make_dev(false, false, true);
-+    let mut r_rep = pipeline_of(P::RG32Float, M::ALL, false);
-+    r_rep.color_attachments[0]
-+        .as_mut()
-+        .unwrap()
-+        .blending_enabled = true;
++    let r_rep = pipe(P::RG32Float, M::ALL, one, F::Zero, O::Add);
 +    let mut inp_rep = fragment_inputs(&r_rep, ro_dev.profile());
 +    inp_rep.input_attachments = in_atts(&r_rep.color_attachments, false, ro_dev.profile());
 +    let f_rep = compile_with(&bc, f32_, ro_dev.profile(), &inp_rep).unwrap();
-+    assert!(matches!(
-+        lnk(&[&tv, &f_rep], &r_rep, tp),
-+        Err(Error::Unsupported(_))
-+    ));
-+
++    assert_unsup(lnk(&[&tv, &f_rep], &r_rep, tp));
 +    for mask in [M::NONE, M::BLUE] {
-+        let mut r = pipeline_of(P::RG32Float, mask, true);
-+        r.color_attachments[0]
-+            .as_mut()
-+            .unwrap()
-+            .destination_rgb_blend_factor = omsa;
++        let r = pipe(P::RG32Float, mask, one, omsa, O::Add);
 +        let f = compile_with(&bc, f32_, tp, &fragment_inputs(&r, tp)).unwrap();
 +        assert!(!f.interface.in_place_colors.contains(&0));
 +        let att = att0(&[&tv, &f], &r, tp);
 +        assert!(att.write_mask.is_empty() && att.blend.is_none());
 +    }
 +    let nat = make_dev(true, true, true);
++    let b_flag = vk::ColorComponentFlags::B;
 +    for (bl, p_chk) in [(false, tp), (true, nat.profile())] {
 +        let r_b = pipeline_of(P::RG32Float, M::BLUE, bl);
 +        let f_b = compile_with(&bc, f32_, p_chk, &fragment_inputs(&r_b, p_chk)).unwrap();
 +        let a = att0(&[&tv, &f_b], &r_b, p_chk);
-+        assert_eq!(
-+            (a.write_mask, a.blend.is_some()),
-+            (vk::ColorComponentFlags::B, bl)
-+        );
++        assert_eq!((a.write_mask, a.blend.is_some()), (b_flag, bl));
 +    }
 +    let mut r_unw = pipeline_of(P::RG32Float, M::ALL, true);
 +    r_unw.depth_format = Some(P::Depth32Float);
@@ -1372,27 +1361,15 @@ index 85035e4d6641593d79547552c620a37005e751f6..bfd2abdc4289206a1b574e4f2d03ab4d
 +    r_disc.rasterization_enabled = false;
 +    assert!(att0(&[&tv], &r_disc, tp).blend.is_none());
 +    let no_dual = make_dev(true, false, false);
-+    let mut r_dual = pipeline_of(P::RG32Float, M::NONE, true);
-+    r_dual.color_attachments[0]
-+        .as_mut()
-+        .unwrap()
-+        .source_rgb_blend_factor = F::Source1Color;
-+    assert!(matches!(
-+        lnk(&[&tv], &r_dual, no_dual.profile()),
-+        Err(Error::Unsupported(_))
-+    ));
++    let r_dual = pipe(P::RG32Float, M::NONE, F::Source1Color, one, O::Add);
++    assert_unsup(lnk(&[&tv], &r_dual, no_dual.profile()));
 +    let f_plain = compile(&bc, f32_, tp).unwrap();
 +    let bad_c0 = Error::InvalidDescriptor(DescriptorError::ColorAttachment {
 +        index: 0,
 +        metal: MetalAnswer::NilWithError,
 +    });
 +    assert_eq!(lnk(&[&tv, &f_plain], &r_dual, tp).unwrap_err(), bad_c0);
-+
-+    let mut r_rgba = pipeline_of(P::RGBA32Float, M::ALL, true);
-+    r_rgba.color_attachments[0]
-+        .as_mut()
-+        .unwrap()
-+        .destination_rgb_blend_factor = omsa;
++    let r_rgba = pipe(P::RGBA32Float, M::ALL, one, omsa, O::Add);
 +    let mut inp_rgba = fragment_inputs(&r_rgba, tp);
 +    inp_rgba.tile_image_attachments = true;
 +    inp_rgba.input_attachments = in_atts(&r_rgba.color_attachments, false, tp);
@@ -1404,30 +1381,21 @@ index 85035e4d6641593d79547552c620a37005e751f6..bfd2abdc4289206a1b574e4f2d03ab4d
 +        let f_u32 = compile_with(&bc, "rt6_fill_rgba32uint", tp, &inp_u32).unwrap();
 +        tp.check(&f_u32.requirements).unwrap();
 +    }
-+
 +    let f_half_c = compile_with(&bc, f16_, tp, &inp_rgba).unwrap();
-+    let g_half = lnk(&[&tv, &f_half_c], &r_rgba, tp)
-+        .unwrap()
-+        .graphics
-+        .unwrap();
-+    assert!(g_half.color_attachments[0].unwrap().blend.is_none());
++    let g_half = lnk(&[&tv, &f_half_c], &r_rgba, tp).unwrap().graphics;
++    let mut c_half = g_half.unwrap().color_attachments;
++    assert!(c_half[0].unwrap().blend.is_none());
 +    let mut f_half = (*f_half_c).clone();
 +    f_half.interface.io.half_blend_colors = vec![0];
 +    let hp = crate::pipeline::artifact::PrecisionNote::HalfOutputPrecision;
-+    assert!(pipeline_writes(&f_half, &g_half.color_attachments, false)
-+        .0
-+        .contains(&hp));
-+    let mut empty_atts = g_half.color_attachments;
-+    empty_atts[0].as_mut().unwrap().write_mask = vk::ColorComponentFlags::empty();
-+    assert!(!pipeline_writes(&f_half, &empty_atts, false).0.contains(&hp));
-+
++    assert!(pipeline_writes(&f_half, &c_half, false).0.contains(&hp));
++    c_half[0].as_mut().unwrap().write_mask = vk::ColorComponentFlags::empty();
++    assert!(!pipeline_writes(&f_half, &c_half, false).0.contains(&hp));
 +    let f_1x = compile_with(&bc, f32_, tp, &inp_rgba).unwrap();
 +    let mut r_4x = r_rgba.clone();
 +    r_4x.raster_sample_count = 4;
-+    assert_eq!(
-+        lnk(&[&tv, &f_1x], &r_4x, tp).unwrap_err(),
-+        Error::NeedsInput(RI::Multisampled)
-+    );
++    let need_ms = Error::NeedsInput(RI::Multisampled);
++    assert_eq!(lnk(&[&tv, &f_1x], &r_4x, tp).unwrap_err(), need_ms);
 +    let mut inp_4x = inp_rgba;
 +    inp_4x.multisampled = true;
 +    let f_4x = compile_with(&bc, f32_, tp, &inp_4x).unwrap();
@@ -1457,10 +1425,8 @@ index 85035e4d6641593d79547552c620a37005e751f6..bfd2abdc4289206a1b574e4f2d03ab4d
 +    let cov_bc = crate::pipeline::testing::llvm_assemble_text(COV_F4).unwrap();
 +    let f_cov = compile_with(&cov_bc, "cov_f4", tp, &inp_4x).unwrap();
 +    let cl_att = CoverageLoopRefusal::Attachments;
-+    assert_eq!(
-+        f_cov.interface.io.coverage_loop,
-+        CoverageLoop::Refused(cl_att)
-+    );
++    let ref_att = CoverageLoop::Refused(cl_att);
++    assert_eq!(f_cov.interface.io.coverage_loop, ref_att);
 +    assert_eq!(lnk(&[&tv, &f_cov], &r_4x, tp).unwrap_err(), cl_att.error());
 +    let mut r_c01 = pipeline_of(P::RGBA8Unorm, M::ALL, false);
 +    r_c01.raster_sample_count = 4;
@@ -1488,3 +1454,28 @@ index 2ee0721c1e952017679ee89235cbdf079c3f404e..6a95ca977be21037e28a096c9cc96aa6
          p,
      );
      inputs.extended_range_colors =
+diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
+index 0d92116a6da2d342401641a9c0847c7f4dfd6e43..8951acb7a2db638c217ff8c2ccb9c0185548e82e 100644
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -9329,6 +9329,8 @@ variant	metal2vulkan-runtime::YCbCrPlanesGap::Swizzle	Swizzle
+ variant	metal2vulkan-runtime::YCbCrPlanesGap::View	View
+ variant	metal2vulkan-runtime::YCbCrRange::Full	Full
+ variant	metal2vulkan-runtime::YCbCrRange::Video	Video
++variant	metal2vulkan-runtime::floor::DriverBug::DeclaredSharedHeapCoherence	DeclaredSharedHeapCoherence
++variant	metal2vulkan-runtime::floor::DriverBug::OptimalColorAfbc	OptimalColorAfbc
+ variant	metal2vulkan-runtime::floor::DriverBug::PipelineLibraries	PipelineLibraries
+ variant	metal2vulkan-runtime::floor::Missing::Extension	Extension(&'static CStr)
+ variant	metal2vulkan-runtime::floor::Missing::Feature	Feature { structure: &'static str, member: String }
+@@ -10434,10 +10436,10 @@ variant	metal2vulkan::pipeline::BufferKind::IntersectionFunctionTable	Intersecti
+ variant	metal2vulkan::pipeline::BufferKind::VisibleFunctionTable	VisibleFunctionTable
+ variant	metal2vulkan::pipeline::ChannelWrite::BlendedNearestEven	BlendedNearestEven { mantissa: u8, signed: bool }
+ variant	metal2vulkan::pipeline::ChannelWrite::Device	Device
++variant	metal2vulkan::pipeline::ChannelWrite::FloatBlend	FloatBlend { source: metal::BlendFactor, destination: metal::BlendFactor, operation: metal::BlendOperation, has_alpha: bool }
+ variant	metal2vulkan::pipeline::ChannelWrite::FloatNearestEven	FloatNearestEven { mantissa: u8, signed: bool }
+ variant	metal2vulkan::pipeline::ChannelWrite::FloatTowardZero	FloatTowardZero { mantissa: u8, signed: bool }
+ variant	metal2vulkan::pipeline::ChannelWrite::HalfUnorm	HalfUnorm { bits: u8 }
+-variant	metal2vulkan::pipeline::ChannelWrite::OrderedAdd	OrderedAdd
+ variant	metal2vulkan::pipeline::ChannelWrite::Snorm	Snorm { bits: u8, blended: bool }
+ variant	metal2vulkan::pipeline::ChannelWrite::Srgb	Srgb
+ variant	metal2vulkan::pipeline::ChannelWrite::Unorm	Unorm { bits: u8 }
