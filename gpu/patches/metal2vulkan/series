@@ -74,4 +74,5 @@ Runtime-sleep-on-the-submission-s-SYNC_FD-while-even.patch
 Runtime-narrow-shared_range-of-buffer-backed-texture.patch
 Runtime-lay-textures-over-host-memory-in-place-via-D.patch
 Fall-back-to-shader-blend-for-32-bit-float-targets-w.patch
+Runtime-return-empty-units-after-racing-placements.patch
 Runtime-allow-swizzled-render-target-textures.patch

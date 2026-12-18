@@ -1,0 +1,261 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bywanfeng <242951496+bywanfeng@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 16:29:39 +0000
+Subject: [PATCH] Runtime: return empty units after racing placements
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Adapt bywanfeng's placement fix to the current pool. A successful retry can leave an appended unit with no release callback. Detach just that unit before unlocking and return it to the pool after unlocking. The pool now owns the reserve.
+
+Exercise eight racing takes and a failed take against the runtime pool with synthetic memory. Preserve the separate long placement path.
+
+iDroid: 2b897dccfe5af893fa195988e0144a45b961978a (FengQiuFQ/MapleDroid-Next#32)
+Port Next #184 unused racing-placement cleanup without copying #40/#104. Preserve the original long-versus-unit serves predicate and free-list path. Both original concurrency and failure-propagation fixtures are retained. Pass counters/pool explicitly to allow those controlled tests.
+
+No local build or regression execution. Historical source evidence is
+reported separately; current-head checks are left to upstream CI.
+
+Upstream-Status: Pending
+Signed-off-by: bywanfeng <242951496+bywanfeng@users.noreply.github.com>
+Signed-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>
+---
+ crates/metal2vulkan-runtime/src/places.rs | 155 +++++++++++++++++-----
+ 1 file changed, 122 insertions(+), 33 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/places.rs b/crates/metal2vulkan-runtime/src/places.rs
+index c7543d8afed8826dfcf50b8f2dc3a22ee84c40fb..0af5da5d7303eb3c7308b74537bf6fb1d4ad7bc3 100644
+--- a/crates/metal2vulkan-runtime/src/places.rs
++++ b/crates/metal2vulkan-runtime/src/places.rs
+@@ -19,10 +19,10 @@
+ //! block. Writes through it in other blocks touch no page of a texture block's: blocks start and
+ //! end on the pool's granule, at least the device's `bufferImageGranularity`.
+ 
+-use crate::counters::{Gauge, Site};
++use crate::counters::{Counters, Gauge, Site};
+ use crate::device::{lock, Core};
+ use crate::error::{Error, Limit};
+-use crate::memory::{BlockId, Memory, MemoryClass, SPARSE};
++use crate::memory::{BlockId, Memory, MemoryClass, Pool, SPARSE};
+ use std::sync::Mutex;
+ 
+ /// The length of the blocks a set takes for places no longer than it.
+@@ -51,22 +51,21 @@
+     }
+ 
+     /// Takes or frees a place of `len` bytes (`taken`), moving the sparse gauges with it.
+-    fn count(&mut self, core: &Core, len: u64, taken: bool) {
++    fn count(&mut self, counters: &Counters, len: u64, taken: bool) {
+         let was = self.sparse();
+         match taken {
+             true => {
+                 self.live += 1;
+                 self.placed += len;
+-                core.counters.rise_by(Gauge::TextureBlockBytes, len);
++                counters.rise_by(Gauge::TextureBlockBytes, len);
+             }
+             false => {
+                 self.live -= 1;
+                 self.placed -= len;
+-                core.counters.fall_by(Gauge::TextureBlockBytes, len);
++                counters.fall_by(Gauge::TextureBlockBytes, len);
+             }
+         }
+-        count_unit(core, len, taken);
+-        let counters = &core.counters;
++        count_unit(counters, len, taken);
+         match (was, self.sparse()) {
+             (false, true) => {
+                 counters.rise(Gauge::TextureBlockSparseBlocks);
+@@ -84,10 +83,10 @@
+ /// Moves [`Gauges::private_unit_used_bytes`](crate::Gauges::private_unit_used_bytes) with a place
+ /// of `len` bytes taken or freed (`taken`), where it lies in a block of the block length, which
+ /// fills a unit of the pool: a place no longer than that length.
+-fn count_unit(core: &Core, len: u64, taken: bool) {
++fn count_unit(counters: &Counters, len: u64, taken: bool) {
+     match (len <= BLOCK_LEN, taken) {
+-        (true, true) => core.counters.rise_by(Gauge::PrivateUnitUsedBytes, len),
+-        (true, false) => core.counters.fall_by(Gauge::PrivateUnitUsedBytes, len),
++        (true, true) => counters.rise_by(Gauge::PrivateUnitUsedBytes, len),
++        (true, false) => counters.fall_by(Gauge::PrivateUnitUsedBytes, len),
+         (false, _) => {}
+     }
+ }
+@@ -126,6 +125,38 @@
+         core: &Core,
+         len: u64,
+         align: u64,
++    ) -> Result<(Place, Memory), Error> {
++        let take = || {
++            let taken =
++                core.take_memory(MemoryClass::Private, len.max(BLOCK_LEN), Site::TextureBlock);
++            let memory = match taken {
++                Ok(memory) => memory,
++                // Its spill, which would hold no place, refused by the consumer's host-memory
++                // limit: no place, as for a block that spilled.
++                Err(Error::Limit(Limit::HostMemory { .. })) => {
++                    return Err(Error::out_of_device_memory());
++                }
++                Err(error) => return Err(error),
++            };
++            // A block that spilled out of device-local memory holds no place: textures then take
++            // memory of their own, and a Managed buffer's device copy a Private block of its own.
++            if memory.spilled() {
++                core.pool.give_back(memory);
++                return Err(Error::out_of_device_memory());
++            }
++            Ok(memory)
++        };
++        self.place_unit(&core.counters, &core.pool, len, align, take)
++    }
++
++    /// Take a block outside the lock, then retry first fit before keeping it.
++    fn place_unit(
++        &self,
++        counters: &Counters,
++        pool: &Pool,
++        len: u64,
++        align: u64,
++        take: impl Fn() -> Result<Memory, Error>,
+     ) -> Result<(Place, Memory), Error> {
+         // A place no longer than the block length goes in a block of that length; a longer one
+         // only in an empty block, the one taken for it, whose bytes past it then stay free.
+@@ -134,40 +165,34 @@
+             false => block.live == 0,
+         };
+         let mut blocks = lock(&self.blocks);
++        let mut added = None;
+         loop {
+             for block in blocks.iter_mut().filter(|block| serves(block)) {
+                 // The image's alignment holds in the allocation the block is a range of.
+                 if let Some(offset) = block.free.take_from(len, align, block.memory.base()) {
+-                    block.count(core, len, true);
++                    block.count(counters, len, true);
+                     let place = Place {
+                         block: block.memory.id,
+                         offset,
+                         len,
+                     };
+-                    return Ok((place, block.memory));
++                    let memory = block.memory;
++                    // The append and retry share this lock. The unused last block has no
++                    // place whose later release would return it to the pool.
++                    if added.is_some_and(|id| id != memory.id) {
++                        let unused = blocks.pop().expect("the appended block");
++                        drop(blocks);
++                        counters.fall_by(Gauge::TextureBlockHeldBytes, unused.memory.len);
++                        pool.give_back(unused.memory);
++                    }
++                    return Ok((place, memory));
+                 }
+             }
+             drop(blocks);
+-            let taken =
+-                core.take_memory(MemoryClass::Private, len.max(BLOCK_LEN), Site::TextureBlock);
+-            let memory = match taken {
+-                Ok(memory) => memory,
+-                // Its spill, which would hold no place, refused by the consumer's host-memory
+-                // limit: no place, as for a block that spilled.
+-                Err(Error::Limit(Limit::HostMemory { .. })) => {
+-                    return Err(Error::out_of_device_memory());
+-                }
+-                Err(error) => return Err(error),
+-            };
+-            // A block that spilled out of device-local memory holds no place: textures then take
+-            // memory of their own, and a Managed buffer's device copy a Private block of its own.
+-            if memory.spilled() {
+-                core.pool.give_back(memory);
+-                return Err(Error::out_of_device_memory());
+-            }
++            let memory = take()?;
+             blocks = lock(&self.blocks);
+-            core.counters
+-                .rise_by(Gauge::TextureBlockHeldBytes, memory.len);
++            counters.rise_by(Gauge::TextureBlockHeldBytes, memory.len);
++            added = Some(memory.id);
+             blocks.push(PlaceBlock {
+                 memory,
+                 free: Ranges::new(memory.len),
+@@ -182,12 +207,12 @@
+         let mut blocks = lock(&self.blocks);
+         let Some(index) = (blocks.iter()).position(|block| block.memory.id == place.block) else {
+             core.counters.fall_by(Gauge::TextureBlockBytes, place.len);
+-            count_unit(core, place.len, false);
++            count_unit(&core.counters, place.len, false);
+             return;
+         };
+         let block = &mut blocks[index];
+         block.free.give(place.offset, place.len);
+-        block.count(core, place.len, false);
++        block.count(&core.counters, place.len, false);
+         if block.live == 0 {
+             let emptied = blocks.remove(index);
+             drop(blocks);
+@@ -289,3 +314,67 @@
+         &self.free
+     }
+ }
++
++/// The first of eight racing takes supplies all eight places. There is no release
++/// for the other seven units, so they must already be available to the pool.
++#[cfg(any(m2v_gpu, m2v_cpu_icd))]
++#[test]
++fn racing_places_return_unused_units() {
++    use std::sync::Barrier;
++
++    const IMAGE: u64 = 1 << 20;
++    let class = MemoryClass::Private;
++    let places = Places::new();
++    let counters = Counters::new();
++    let pool = Pool::new(None, Counters::new(), 1, 16);
++    pool.stock_for_test(class, 8);
++    let gate = Barrier::new(8);
++    let place = || {
++        let (place, memory) = places
++            .place_unit(&counters, &pool, IMAGE, 4096, || {
++                let block = pool.land_for_test(class, BLOCK_LEN).unwrap();
++                gate.wait();
++                Ok(block)
++            })
++            .unwrap();
++        (place.offset, memory.id)
++    };
++    let mut live = std::thread::scope(|scope| {
++        let handles: Vec<_> = (0..8).map(|_| scope.spawn(place)).collect();
++        handles.into_iter().map(|h| h.join().unwrap()).collect::<Vec<_>>()
++    });
++    live.sort_unstable();
++    for (i, &(offset, id)) in live.iter().enumerate() {
++        assert_eq!((offset, id), (i as u64 * IMAGE, live[0].1));
++    }
++    assert_eq!(counters.gauges().texture_block_held_bytes, BLOCK_LEN);
++    assert_eq!(counters.gauges().texture_block_bytes, 8 * IMAGE);
++    assert_eq!(places.blocks(), 1);
++    let returned: Vec<_> = (0..7)
++        .map(|_| pool.land_for_test(class, BLOCK_LEN).unwrap())
++        .collect();
++    assert!(pool.land_for_test(class, BLOCK_LEN).is_none());
++    for block in returned {
++        pool.give_back(block);
++    }
++}
++
++/// A failed take remains a failure even if a concurrent placement supplied room.
++#[cfg(any(m2v_gpu, m2v_cpu_icd))]
++#[test]
++fn a_failed_take_still_fails_after_a_concurrent_placement() {
++    let places = Places::new();
++    let counters = Counters::new();
++    let pool = Pool::new(None, Counters::new(), 1, 16);
++    pool.stock_for_test(MemoryClass::Private, 1);
++    let refused = places.place_unit(&counters, &pool, 4096, 4096, || {
++        let (at, _) = places.place_unit(&counters, &pool, 4096, 4096, || {
++            Ok(pool.land_for_test(MemoryClass::Private, BLOCK_LEN).unwrap())
++        })?;
++        assert_eq!(at.offset, 0);
++        Err(Error::Quiesced)
++    });
++    assert!(matches!(refused, Err(Error::Quiesced)));
++    assert_eq!(counters.gauges().texture_block_held_bytes, BLOCK_LEN);
++    assert_eq!(counters.gauges().texture_block_bytes, 4096);
++}
