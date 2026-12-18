@@ -21,6 +21,9 @@ enum class Log : uint32_t {
 };
 
 extern uint32_t g_log_mask;
+// Syncs g_fast_log_trap (read by entry.S) after g_log_mask or probe/poke state changes.
+void log_sync_fast();
+void log_set_probes_active(bool active);
 // --only PROG,PROG: the detailed kinds (trap, enter, vm, path) only in these programs.
 extern char g_log_only[256];
 uint32_t g_log_full_mask();

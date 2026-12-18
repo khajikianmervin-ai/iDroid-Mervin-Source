@@ -29,6 +29,8 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
+
+extern "C" __attribute__((visibility("hidden"))) int32_t g_fast_self_pid = 0;
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -43,6 +45,7 @@
 #include "loader.h"
 #include "log.h"
 #include "maps_reader.h"
+#include "memobj.h"
 #include "path.h"
 #include "sandbox.h"
 #include "shm.h"
@@ -564,6 +567,7 @@ void init_first(int32_t pid) {
   p.coalition_id[1] = 2;
   p.start_abstime = commpage::absolute_time();
   g_self = 0;
+  g_fast_self_pid = p.pid;
 }
 
 int32_t self_pid() { return self().pid; }
@@ -2222,6 +2226,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   if (!setexec) {
     g_self = pslot;
     claim_reservation_or_exit(pslot, pid);
+    g_fast_self_pid = g->procs[pslot].pid;
     ipc::become_task(slot);
     threads::reset_after_fork();
     g_ending.store(0, std::memory_order_relaxed);  // (another thread of the parent's may have begun to end it)
@@ -2245,11 +2250,13 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     int type, fd;
     memcpy(&type, act, 4);
     memcpy(&fd, act + 4, 4);
-    if (type >= 0 && type <= 3 && (fileport::is_endpoint(fd) || is_image_fd(fd))) continue;
+    if (type >= 0 && type <= 3 &&
+        (fileport::is_endpoint(fd) || is_image_fd(fd) || memobj::is_internal_fd(fd)))
+      continue;
     if (type == 2) {
       int nfd;
       memcpy(&nfd, act + 8, 4);
-      if (fileport::is_endpoint(nfd) || is_image_fd(nfd)) continue;
+      if (fileport::is_endpoint(nfd) || is_image_fd(nfd) || memobj::is_internal_fd(nfd)) continue;
       if (nfd >= 0 && nfd < 1024) keep[nfd] = true;
     } else if (fd >= 0 && fd < 1024 && type != 1) keep[fd] = true;
     // POSIX_SPAWN_SETEXEC keeps this process's kevent state (no reset_after_fork): drop
@@ -2404,6 +2411,7 @@ trap::Sys fork() {
   }
   g_self = pslot;
   claim_reservation_or_exit(pslot, pid);
+  g_fast_self_pid = g->procs[pslot].pid;
   ipc::become_task(slot);
   threads::reset_after_fork();
   g_ending.store(0, std::memory_order_relaxed);  // (another thread of the parent's may have begun to end it)

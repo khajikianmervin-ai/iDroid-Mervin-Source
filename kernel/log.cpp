@@ -11,6 +11,8 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+extern "C" __attribute__((visibility("hidden"))) uint8_t g_fast_log_trap = 0;
+
 namespace idroid {
 
 // Silent by default (pass --log missing,trap,... to enable): unbuffered kMissing writes
@@ -20,8 +22,20 @@ uint32_t g_log_mask = 0;
 char g_log_only[256];
 namespace {
 uint32_t g_full = 0;
+bool g_probes_active = false;
 }
 uint32_t g_log_full_mask() { return g_full; }
+
+void log_sync_fast() {
+  constexpr uint32_t kTrapMask = static_cast<uint32_t>(Log::kTrap) | static_cast<uint32_t>(Log::kEnter) |
+                                 static_cast<uint32_t>(Log::kCaller);
+  g_fast_log_trap = ((g_log_mask & kTrapMask) || g_probes_active) ? 1 : 0;
+}
+
+void log_set_probes_active(bool active) {
+  g_probes_active = active;
+  log_sync_fast();
+}
 
 void log_program(const char* base) {
   if (!g_log_only[0]) return;
@@ -38,6 +52,7 @@ void log_program(const char* base) {
     p += len + (e ? 1 : 0);
   }
   g_log_mask = match ? g_full : (g_full & ~kDetail);
+  log_sync_fast();
 }
 
 void log_init() {

@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "entry_maps.h"
+#include "fileport.h"
 #include "ipc.h"
 #include "isa_compat.h"
 #include "lock.h"
@@ -1105,6 +1106,23 @@ void init() { ensure_table(); }
 
 namespace {
 
+// Cached host PID to avoid getpid() on every host_region() probe. Reset in reset_lock_after_fork().
+std::atomic<pid_t> g_maps_pid{0};
+
+int procmap_query_fd() {
+  int fd = g_maps_fd.load(std::memory_order_acquire);
+  if (fd >= 0) return fd;
+  int raw = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+  if (raw < 0) return -1;
+  int hi = fcntl(raw, F_DUPFD_CLOEXEC, fileport::kPrivate);
+  close(raw);
+  if (hi < 0) return -1;
+  int expected = -1;
+  if (g_maps_fd.compare_exchange_strong(expected, hi, std::memory_order_acq_rel)) return hi;
+  close(hi);
+  return expected;
+}
+
 // Point-queries an open `/proc/*/maps` fd via PROCMAP_QUERY for the first non-PROT_NONE VMA in
 // [glo, ghi) ending above `start`. Sets `*need_snapshot = true` if the VMA has sub-page boundaries
 // or immediately follows a sub-page-split VMA of the same file (so the caller falls through to
@@ -1216,11 +1234,13 @@ bool host_region(uint64_t at, Region* out) {
   const uint64_t glo = vm::kGuestLo;
   const uint64_t ghi = vm::guest_hi();
   const uint64_t gen = g_maps_gen.load(std::memory_order_acquire);
-  const pid_t pid = getpid();
+  pid_t pid = g_maps_pid.load(std::memory_order_relaxed);
+  if (__builtin_expect(pid == 0, 0)) {
+    pid = getpid();
+    g_maps_pid.store(pid, std::memory_order_relaxed);
+  }
 
   if (snap.gen != gen || snap.pid != pid || snap.ghi != ghi) {
-    const int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return false;
     if (procmap_query_enabled().load(std::memory_order_relaxed)) {
       if (snap.single_gen == gen && snap.pid == pid && snap.ghi == ghi) {
         ++snap.single_probes;
@@ -1232,15 +1252,19 @@ bool host_region(uint64_t at, Region* out) {
         snap.single_probes = 1;
       }
       if (snap.single_probes <= 4) {
-        bool found = false, need_snapshot = false;
-        const uint64_t start = at > glo ? at : glo;
-        if (try_procmap_point(fd, start, glo, ghi, out, &found, &need_snapshot) && !need_snapshot) {
-          close(fd);
-          if (found) out->prot = logical_prot(out->lo, out->prot);
-          return found;
+        const int qfd = procmap_query_fd();
+        if (qfd >= 0) {
+          bool found = false, need_snapshot = false;
+          const uint64_t start = at > glo ? at : glo;
+          if (try_procmap_point(qfd, start, glo, ghi, out, &found, &need_snapshot) && !need_snapshot) {
+            if (found) out->prot = logical_prot(out->lo, out->prot);
+            return found;
+          }
         }
       }
     }
+    const int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
     const bool ok = read_maps_snapshot(fd, glo, ghi, &snap.regs);
     close(fd);
     if (!ok) {
@@ -1436,7 +1460,6 @@ void forget_region(uint64_t addr, uint64_t len) { g_regions.forget(addr, addr + 
 
 void on_unmap(uint64_t addr, uint64_t len) {
   if (!len) return;
-  bump_maps_gen();
   g_regions.forget(addr, addr + len);
   isa_compat::forget(addr, len);
   uint64_t u0 = addr, u1 = addr + len;
@@ -1514,7 +1537,6 @@ void on_unmap(uint64_t addr, uint64_t len) {
 
 void on_protect(uint64_t addr, uint64_t len, int new_prot) {
   if (!len) return;
-  bump_maps_gen();
   g_regions.forget(addr, addr + len);  // (the host may yet refuse it: its map answers from now on)
   // write_code restores RX. Stop rewriting as soon as a mapping requests
   // any other protection, even if there are no CoW mappings to update.
@@ -1584,6 +1606,8 @@ void reset_local() {
 }
 
 void reset_lock_after_fork() {
+  if (int old = g_maps_fd.exchange(-1, std::memory_order_acq_rel); old >= 0) close(old);
+  g_maps_pid.store(0, std::memory_order_relaxed);
   isa_compat::reset_after_fork();
   g_regions.reset(true);
   g_copy_busy.clear(std::memory_order_relaxed);

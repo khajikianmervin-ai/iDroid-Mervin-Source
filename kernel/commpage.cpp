@@ -125,9 +125,10 @@ void quiescent_tick() {
     asm volatile("mrs %0, cntvct_el0" : "=r"(v));
     return v;
   };
+  static const uint64_t kStepTicks = host_rate / quiescent::kStepHz;
   auto& counter = *reinterpret_cast<std::atomic<uint64_t>*>(g_shared->page + kQuiescentCounter);
   quiescent::Claim step;
-  if (quiescent::claim(counter, g_shared->pace, now(), host_rate, &step))
+  if (quiescent::claim(counter, g_shared->pace, now(), host_rate, &step, kStepTicks))
     quiescent::publish(counter, g_shared->pace, step, cntvct);
 }
 

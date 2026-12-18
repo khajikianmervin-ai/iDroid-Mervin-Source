@@ -4,6 +4,7 @@
 // resolved here, component by component, so that absolute link targets stay inside the
 // root (the firmware has many: /var -> private/var, /System/Cryptexes/OS -> ...).
 #pragma once
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -91,6 +92,16 @@ inline bool has_nofollow_prefix(const char* guest) {
 }
 
 void set_root(const char* host_root);
+// Initializes the cross-process path resolution cache generation counter in shared memory.
+void init_cache(std::atomic<uint64_t>* shared_gen);
+// Maps a root-scoped shared generation page beside root() (<root>/../.ikernel-fsgen) so
+// independent ikernel runs sharing the same root (e.g. --scratch beside a booted system)
+// invalidate both directory and xattr caches across runs. Falls back to fallback_fs /
+// fallback_xattr when the parent directory is unavailable.
+void init_root_cache(std::atomic<uint64_t>* fallback_fs, std::atomic<uint64_t>* fallback_xattr,
+                     std::atomic<uint64_t>** xattr_out);
+// Invalidates all cached parent-directory resolutions across every guest process.
+void invalidate_cache();
 const char* root();
 size_t root_len();
 
@@ -140,6 +151,11 @@ int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out
 // whether it did.
 int resolve_stat(const char* guest, bool follow_last, char* host_out, struct stat* st_out,
                  bool* have_st, const char* base_guest = nullptr);
+// Fast parent-directory lookup without lstat on the leaf: returns true and populates host_out
+// when the parent directory is cached in the per-thread directory cache and the resolved path
+// is not under /dev/. Callers using this for open(2) MUST pass O_NOFOLLOW and fall back to
+// resolve() on ELOOP/ENOENT/ENOTDIR.
+bool fast_open_candidate(const char* guest, char* host_out);
 
 // Resolved host paths. After link fails, return the Linux errno or zero for
 // a shared WebKit cache body (NetworkCache on iOS, WebKitCache on macOS).

@@ -87,6 +87,8 @@ pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t g_cond = PTHREAD_COND_INITIALIZER;
 uint32_t g_changes = 0;  // changed() calls (under g_lock)
 uint32_t g_host_changes = 0;  // those of pictures the GPU's host shows itself (under g_lock)
+uint32_t g_clients = 0;  // connected panel clients (under g_lock)
+uint32_t g_host_picture_clients = 0;  // clients with host_shown == true (under g_lock)
 std::atomic<bool (*)(Picture*)> g_scanout_lock{nullptr};
 std::atomic<void (*)()> g_scanout_unlock{nullptr};
 bool g_power = true;
@@ -199,7 +201,16 @@ void* touch_main(void* arg) {
       memcpy(&in.x, &w[1], 4);
     } else if (magic == kNoPicturesMagic) {
       pthread_mutex_lock(&g_lock);
-      client->host_shown = w[0] == 0;
+      const bool want = w[0] == 0;
+      if (want != client->host_shown) {
+        client->host_shown = want;
+        if (want) {
+          ++g_host_picture_clients;
+          pthread_cond_broadcast(&g_cond);
+        } else if (g_host_picture_clients > 0) {
+          --g_host_picture_clients;
+        }
+      }
       pthread_mutex_unlock(&g_lock);
       continue;
     } else if (magic == kCursorOptInMagic) {
@@ -308,6 +319,8 @@ void* serve_client(void* arg) {
   PanelClient client{static_cast<int>(reinterpret_cast<intptr_t>(arg))};
   const int fd = client.fd;
   pthread_mutex_lock(&g_lock);
+  ++g_clients;
+  ++g_host_picture_clients;
   uint32_t seen = g_changes - 1;  // the picture as it is counts as a change
   uint32_t seen_host = g_host_changes;
   pthread_mutex_unlock(&g_lock);
@@ -316,6 +329,10 @@ void* serve_client(void* arg) {
   if (err != 0) {
     // 只有输入线程会报告对端断开。创建失败后不能等待它或 join 未初始化的句柄。
     logf("ikernel: panel link: cannot start input reader: errno %d", err);
+    pthread_mutex_lock(&g_lock);
+    if (g_clients > 0) --g_clients;
+    if (client.host_shown && g_host_picture_clients > 0) --g_host_picture_clients;
+    pthread_mutex_unlock(&g_lock);
     close(fd);
     return nullptr;
   }
@@ -429,6 +446,10 @@ void* serve_client(void* arg) {
   }
   shutdown(fd, SHUT_RDWR);
   pthread_join(reader, nullptr);
+  pthread_mutex_lock(&g_lock);
+  if (g_clients > 0) --g_clients;
+  if (client.host_shown && g_host_picture_clients > 0) --g_host_picture_clients;
+  pthread_mutex_unlock(&g_lock);
   close(fd);
   return nullptr;
 }
@@ -1732,7 +1753,8 @@ void changed(bool shown_by_host) {
   pthread_mutex_lock(&g_lock);
   ++g_changes;
   if (shown_by_host) ++g_host_changes;
-  pthread_cond_broadcast(&g_cond);
+  const bool wake = shown_by_host ? (g_host_picture_clients > 0) : (g_clients > 0);
+  if (wake) pthread_cond_broadcast(&g_cond);
   pthread_mutex_unlock(&g_lock);
 }
 

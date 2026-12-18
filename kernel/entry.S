@@ -17,6 +17,7 @@
 
 #define TH_MAGIC    0
 #define TH_X18      8
+#define TH_HOST_TID 40
 #define TH_TPIDR    48
 #define TH_TMP15        64
 #define TH_TMP16        72
@@ -118,15 +119,103 @@ idroid_enter_guest_state:
     .globl idroid_fast_svc_entry
     .type idroid_fast_svc_entry, %function
 idroid_fast_svc_entry:
-    // Zero-context-save fast path for mach_absolute_time (-3) and mach_continuous_time (-4).
-    // Preserves NZCV, TPIDR_EL0, SP, Q0..Q31, and all GPRs except x0 (result) and x17
-    // (trampoline scratch).
-    ldr  w16, [x17, #TH_TMP16]
+    // Zero-context-save fast paths for high-frequency side-effect-free calls:
+    //   Mach: mach_absolute_time (-3), mach_continuous_time (-4),
+    //         task_self_trap (-28), host_self_trap (-29)
+    //   BSD:  getpid (20), kdebug_trace_string/64/trace (178/179/180),
+    //         thread_selfid (372)
+    // Preserves TPIDR_EL0, SP, Q0..Q31, and all GPRs except return reg(s) and x17
+    // (and NZCV on the slow path and on Mach traps).
+    ldr  x16, [x17, #TH_TMP16]
+    // Check 32-bit ARM time traps first (libsystem_kernel loads w16 = -3/-4).
     add  w15, w16, #3
     cbz  w15, .Lfast_time
     add  w15, w16, #4
     cbz  w15, .Lfast_time
+    // Bail to slow path if trap/enter logging is active.
+    adrp x15, g_fast_log_trap
+    ldrb w15, [x15, :lo12:g_fast_log_trap]
+    cbnz w15, .Lfast_svc_slow
+    // Split BSD syscalls (>= 0) from Mach traps (< 0) without clobbering NZCV.
+    tbz  x16, #63, .Lfast_check_bsd
+    // Check Mach constant traps (-28 task_self, -29 host_self).
+    add  x15, x16, #28
+    cbz  x15, .Lfast_task_self
+    add  x15, x16, #29
+    cbz  x15, .Lfast_host_self
     b    .Lfast_svc_slow
+
+.Lfast_check_bsd:
+    // Check BSD fast syscalls (non-flag-setting so NZCV stays untouched on slow path).
+    sub  x15, x16, #180                 // 180: kdebug_trace
+    cbz  x15, .Lfast_bsd_zero
+    sub  x15, x16, #179                 // 179: kdebug_trace64
+    cbz  x15, .Lfast_bsd_zero
+    sub  x15, x16, #178                 // 178: kdebug_trace_string
+    cbz  x15, .Lfast_bsd_zero
+    sub  x15, x16, #20                  // 20: getpid
+    cbz  x15, .Lfast_getpid
+    sub  x15, x16, #372                 // 372: thread_selfid
+    cbz  x15, .Lfast_thread_selfid
+    b    .Lfast_svc_slow
+
+.Lfast_task_self:
+    mov  w15, #0x103                    // ipc::kTaskName
+    b    .Lfast_mach_ret
+.Lfast_host_self:
+    mov  w15, #0x203                    // ipc::kHostName
+.Lfast_mach_ret:
+    ldr  w16, [x17, #TH_SUSPEND]
+    cbnz w16, .Lfast_svc_slow
+    adrp x16, g_need_reap_children
+    ldrb w16, [x16, :lo12:g_need_reap_children]
+    cbnz w16, .Lfast_svc_slow
+    adrp x16, g_sigchld_autoreap
+    ldrb w16, [x16, :lo12:g_sigchld_autoreap]
+    cbnz w16, .Lfast_svc_slow
+    ldr  w16, [x17, #TH_PENDING_SIGS]
+    cbnz w16, .Lfast_svc_slow
+    adrp x16, g_pending_guest_sigs
+    ldr  w16, [x16, :lo12:g_pending_guest_sigs]
+    cbnz w16, .Lfast_svc_slow
+    mov  x0, x15
+    ldr  x15, [x17, #TH_TMP15]
+    ldr  x16, [x17, #TH_TMP16]
+    ldr  x17, [x17, #TH_FAST_MC + MC_PC]
+    br   x17
+
+.Lfast_bsd_zero:
+    mov  x15, #0
+    b    .Lfast_bsd_ret
+.Lfast_getpid:
+    adrp x15, g_fast_self_pid
+    ldr  w15, [x15, :lo12:g_fast_self_pid]
+    cbz  w15, .Lfast_svc_slow
+    b    .Lfast_bsd_ret
+.Lfast_thread_selfid:
+    ldr  w15, [x17, #TH_HOST_TID]
+    cbz  w15, .Lfast_svc_slow
+.Lfast_bsd_ret:
+    ldr  w16, [x17, #TH_SUSPEND]
+    cbnz w16, .Lfast_svc_slow
+    adrp x16, g_need_reap_children
+    ldrb w16, [x16, :lo12:g_need_reap_children]
+    cbnz w16, .Lfast_svc_slow
+    adrp x16, g_sigchld_autoreap
+    ldrb w16, [x16, :lo12:g_sigchld_autoreap]
+    cbnz w16, .Lfast_svc_slow
+    ldr  w16, [x17, #TH_PENDING_SIGS]
+    cbnz w16, .Lfast_svc_slow
+    adrp x16, g_pending_guest_sigs
+    ldr  w16, [x16, :lo12:g_pending_guest_sigs]
+    cbnz w16, .Lfast_svc_slow
+    mov  x0, x15
+    mov  x1, #0
+    cmn  xzr, xzr                       // adds xzr, xzr, xzr: clear Carry flag (BSD success) in 1 cycle
+    ldr  x15, [x17, #TH_TMP15]
+    ldr  x16, [x17, #TH_TMP16]
+    ldr  x17, [x17, #TH_FAST_MC + MC_PC]
+    br   x17
 
 .Lfast_time:
     // Bail to the slow path (preserving guest x0 and NZCV) if thread suspend, child

@@ -37,27 +37,27 @@ struct Block {  // header in front of every allocation
   Block* next;    // free list link
 };
 
-struct alignas(64) SizeClass {
+struct alignas(128) SizeClass {
   Lock lock;
   Block* head;
 };
 
 struct Header {
-  Lock lock;
+  alignas(128) Lock lock;
   uint64_t bump;  // offset of the first unused byte
-  SizeClass classes[kClasses];
   Block* free_large;
+  uint64_t unpunched_large_bytes;
+  SizeClass classes[kClasses];
 };
 
 Header* g_hdr;
 uint8_t* g_base;
 size_t g_page;
 
-int class_of(size_t n) {
-  size_t c = 32;
-  for (int i = 0; i < kClasses; ++i, c <<= 1)
-    if (n <= c) return i;
-  return -1;
+inline int class_of(size_t n) {
+  if (n <= 32) return 0;
+  const int b = 64 - __builtin_clzl(n - 1) - 5;
+  return b < kClasses ? b : -1;
 }
 
 }  // namespace
@@ -320,6 +320,11 @@ void futex_wake_one(std::atomic<uint32_t>* w) {
   syscall(SYS_futex, w, FUTEX_WAKE, 1, nullptr, nullptr, 0);
 }
 
+void futex_wake_n(std::atomic<uint32_t>* w, int count) {
+  if (count <= 0) return;
+  syscall(SYS_futex, w, FUTEX_WAKE, count, nullptr, nullptr, 0);
+}
+
 void futex_wake_all(std::atomic<uint32_t>* w) {
   syscall(SYS_futex, w, FUTEX_WAKE, INT_MAX, nullptr, nullptr, 0);
 }
@@ -432,6 +437,7 @@ void* alloc_impl(size_t n, bool zero_fill) {
       if ((b->size & ~kPunchedBit) == size) {
         *prev = b->next;
         punched = (b->size & kPunchedBit) != 0;
+        if (!punched && g_hdr->unpunched_large_bytes >= size) g_hdr->unpunched_large_bytes -= size;
         break;
       }
     }
@@ -479,24 +485,38 @@ void zero(void* p, size_t len) {
 void free(void* p) {
   if (!p) return;
   Block* b = static_cast<Block*>(p) - 1;
-  int c = class_of(b->size);
-  const bool small = c >= 0 && (32ull << c) == b->size;
-  // Give a large block's pages back to the memfd (before the lock: it is still the
-  // caller's alone); the block stays reusable without re-faulting zeroed pages.
-  bool punched = false;
-  if (!small && b->size > g_page) {
-    punched = madvise(reinterpret_cast<uint8_t*>(b) + g_page, b->size - g_page, MADV_REMOVE) == 0;
-  }
+  const uint64_t bsize = b->size & ~kPunchedBit;
+  int c = class_of(bsize);
+  const bool small = c >= 0 && (32ull << c) == bsize;
   if (small) {
     Hold h(g_hdr->classes[c].lock);
     b->next = g_hdr->classes[c].head;
     g_hdr->classes[c].head = b;
-  } else {
-    Hold h(g_hdr->lock);
-    if (punched) b->size |= kPunchedBit;
-    b->next = g_hdr->free_large;
-    g_hdr->free_large = b;
+    return;
   }
+  // Retain up to 8 MiB of freed large blocks unpunched so repeated large Mach OOL/shared
+  // allocations reuse hot pages without triggering broadcast MADV_REMOVE TLB shootdowns.
+  constexpr uint64_t kMaxUnpunchedLarge = 8ull << 20;
+  bool keep_hot = false;
+  if (bsize <= (2ull << 20)) {
+    Hold h(g_hdr->lock);
+    if (g_hdr->unpunched_large_bytes + bsize <= kMaxUnpunchedLarge) {
+      b->size = bsize;
+      b->next = g_hdr->free_large;
+      g_hdr->free_large = b;
+      g_hdr->unpunched_large_bytes += bsize;
+      keep_hot = true;
+    }
+  }
+  if (keep_hot) return;
+  // Give a large block's pages back to the memfd (before the lock: it is still the
+  // caller's alone); the block stays reusable without re-faulting zeroed pages.
+  const bool punched =
+      bsize > g_page && madvise(reinterpret_cast<uint8_t*>(b) + g_page, bsize - g_page, MADV_REMOVE) == 0;
+  b->size = bsize | (punched ? kPunchedBit : 0);
+  Hold h(g_hdr->lock);
+  b->next = g_hdr->free_large;
+  g_hdr->free_large = b;
 }
 
 }  // namespace idroid::shm

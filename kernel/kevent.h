@@ -22,6 +22,8 @@ bool watch_network(int fd);
 void watch_processes();
 // Wake timer_main if running (without starting helper threads).
 void wake_timers();
+// Last timer slack (ns) applied by timer_main before sleeping (0 before first timed wait).
+unsigned long timer_sleep_slack_ns();
 // A new stream socket: its read and write filters stay quiet until socket_ready (a connect,
 // connectx or listen through any descriptor for it) or socket_connecting. Argument
 // validation failures before connect leave it waiting. A child starts with none.

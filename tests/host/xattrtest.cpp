@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 
 #include "../../kernel/darwin.h"
 #include "../../kernel/path.h"
@@ -311,6 +312,45 @@ int main() {
   check(darwin::get_guest_crtime(early, -1, true, &sec, &nsec) && sec == 1500000000 && nsec == 5,
         "an earlier modification time of a file with no creation time recorded");
   unlink(early);
+
+  // Cross-thread metadata mutation within the same filesystem ctime tick must invalidate the
+  // reader thread's xattr cache immediately.
+  {
+    char mt[512];
+    snprintf(mt, sizeof mt, "%s/mt_xattr", dir);
+    int fd = open(mt, O_CREAT | O_RDWR, 0644);
+    check(fd >= 0, "cross-thread xattr cache: create file");
+    if (fd >= 0) {
+      close(fd);
+      struct stat st0{};
+      check(stat(mt, &st0) == 0, "cross-thread xattr cache: initial stat");
+      struct stat s_before = st0;
+      uint32_t fl0 = 0;
+      darwin::timespec_ cr0{};
+      bool has_cr0 = false;
+      darwin::apply_guest_mode(s_before, mt, -1, true, true, true, &fl0, &cr0, &has_cr0);
+
+      // Mutate mode, owner, flags, and crtime from a second thread immediately.
+      std::thread writer([&] {
+        (void)darwin::set_guest_mode(mt, -1, 0440);
+        (void)darwin::set_owner(mt, -1, 501, 501);
+        (void)darwin::set_guest_flags(mt, -1, 0x20);
+        (void)darwin::set_guest_crtime(mt, -1, 1700001234, 567);
+      });
+      writer.join();
+
+      // Re-query with the exact pre-mutation st_ctim to simulate a same-tick Linux update.
+      struct stat s_after = st0;
+      uint32_t fl1 = 0;
+      darwin::timespec_ cr1{};
+      bool has_cr1 = false;
+      darwin::apply_guest_mode(s_after, mt, -1, true, true, true, &fl1, &cr1, &has_cr1);
+      check((s_after.st_mode & 07777) == 0440 && s_after.st_uid == 501 && s_after.st_gid == 501 &&
+                fl1 == 0x20 && has_cr1 && cr1.sec == 1700001234 && cr1.nsec == 567,
+            "cross-thread same-tick xattr mutation invalidates reader cache");
+      unlink(mt);
+    }
+  }
 
   unlink(app);
   unlink(datafile);

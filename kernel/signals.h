@@ -70,6 +70,7 @@ struct ThreadHost {
   std::atomic<uint32_t>* location_wait;
 };
 static_assert(__builtin_offsetof(ThreadHost, host_x18) == 8);
+static_assert(__builtin_offsetof(ThreadHost, host_tid) == 40);
 static_assert(__builtin_offsetof(ThreadHost, host_tpidr) == 48);
 static_assert(__builtin_offsetof(ThreadHost, tmp_x15) == 64);
 static_assert(__builtin_offsetof(ThreadHost, tmp_x16) == 72);
@@ -185,7 +186,11 @@ void poke_add(uint64_t addr, uint32_t insn);
 void probes_enable(bool on);
 bool probes_configured();
 extern uint32_t g_probe_after;
-void probe_tick();  // every trap: arms the probes at the program's 2000th
+extern bool g_probes_active;
+void probe_tick_slow();
+inline void probe_tick() {  // every trap: arms the probes at the program's 2000th
+  if (__builtin_expect(g_probes_active, 0)) probe_tick_slow();
+}
 void install_seccomp();
 
 }  // namespace idroid

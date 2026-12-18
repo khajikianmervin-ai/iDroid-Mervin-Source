@@ -515,13 +515,24 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   if (dir_only && !S_ISDIR(st.st_mode)) return Sys::fail(d::ENOTDIR_);
   bool need_owner = (common & (0x8000u | 0x10000u)) != 0;
   bool need_mode = (common & 0x20000u) != 0;
-  if (pin.fd >= 0 && !S_ISLNK(st.st_mode) && (need_owner || need_mode)) {
-    // O_PATH cannot use fgetxattr. Keep owner and mode on this same inode.
+  bool need_flags = (common & 0x40000u) != 0 && !(d::g_macos_ssv && (common & 0x100000u));
+  bool need_crtime = (common & 0x200u) != 0 && (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode));
+  uint32_t guest_flags = 0;
+  d::timespec_ guest_crtime{};
+  bool has_guest_crtime = false;
+  if (pin.fd >= 0 && !S_ISLNK(st.st_mode) && (need_owner || need_mode || need_flags || need_crtime)) {
+    // O_PATH cannot use fgetxattr. Keep owner, mode, flags, and crtime on this same inode.
     char proc[32];
     path::format_proc_self_fd(proc, sizeof proc, fd);
-    d::apply_guest_mode(st, proc, -1, true, need_owner, need_mode);
+    d::apply_guest_mode(st, proc, -1, true, need_owner, need_mode,
+                        need_flags ? &guest_flags : nullptr,
+                        need_crtime ? &guest_crtime : nullptr,
+                        need_crtime ? &has_guest_crtime : nullptr);
   } else {
-    d::apply_guest_mode(st, host_path, fd, !nofollow, need_owner, need_mode);
+    d::apply_guest_mode(st, host_path, fd, !nofollow, need_owner, need_mode,
+                        need_flags ? &guest_flags : nullptr,
+                        need_crtime ? &guest_crtime : nullptr,
+                        need_crtime ? &has_guest_crtime : nullptr);
   }
   bool returned = common & 0x80000000u;
   const uint32_t kCmnKnown = 0x7FFFFFFFu, kDirKnown = 0x3F, kFileKnown = 0x37FF & ~0x800u;
@@ -579,7 +590,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
     AttrHold hold(st);
     if (int e = document_flags(fd, &flags, &document)) return Sys::fail(e);
   } else if (rc & 0x40000) {
-    flags = d::get_guest_flags(fd >= 0 ? nullptr : host_path, fd, !nofollow);
+    flags = guest_flags;
   }
   // Translate the root ID only after taking locks on the real inode.
   bool vol_root = strcmp(guest_path, mnt.on) == 0 || (!guest_path[0] && !mnt.on[1]);
@@ -621,12 +632,12 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
       case 0x80: o.put64(parent_ino); break;
       case 0x100: o.put32(0); break;
       case 0x200: {  // CRTIME: the recorded one (setattrlist), else the change time
-        int64_t v[2];
-        // Only regular files and directories keep one (darwin.h set_guest_crtime).
-        if ((S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) &&
-            d::get_guest_crtime(host_path, fd, !nofollow, &v[0], &v[1]))
+        if (has_guest_crtime) {
+          int64_t v[2] = {guest_crtime.sec, guest_crtime.nsec};
           o.put(v, 16);
-        else ts(st.st_ctim);
+        } else {
+          ts(st.st_ctim);
+        }
         break;
       }
       case 0x400: ts(st.st_mtim); break;
@@ -1690,6 +1701,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
       uint32_t want = static_cast<uint32_t>(a[isat ? 2 : 1]) & 07777;
       if (mkdir(hp, want | 0700) != 0) { *out = Sys::fail(d::err(errno)); return true; }
+      path::invalidate_cache();
       if ((want & 0700) != 0700) d::set_guest_mode(hp, -1, want);
       d::set_owner(hp, -1, proc::cred().euid, proc::cred().egid, true, true);
       *out = Sys::ok();
@@ -1717,6 +1729,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (lstat(hp2, &st) == 0) { *out = Sys::fail(d::EEXIST_); return true; }
       // Only root keeps the source's owners; anyone else owns the copy.
       e = clone_tree(hp, hp2, (fl & 2) || proc::cred().euid != 0);
+      if (e == 0) path::invalidate_cache();
       ILOG(kLoad, "clonefile %s -> %s flags %#x: %d", hp, hp2, fl, e);
       *out = e ? Sys::fail(e) : Sys::ok();
       return true;
@@ -1727,7 +1740,11 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
       if ((e = d::app_bundle_denies(hp, proc::cred().euid, proc::cred().egid, true))) { *out = Sys::fail(e); return true; }
       ILOG(kLoad, "rmdir %s by pid %d", hp, proc::self_pid());
-      *out = host(rmdir(hp));
+      {
+        int r = rmdir(hp);
+        if (r == 0) path::invalidate_cache();
+        *out = host(r);
+      }
       return true;
     case B_unlink: case B_unlinkat: {
       bool isat = n == B_unlinkat;
@@ -1738,6 +1755,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       bool rmd = isat && (a[2] & (d::AT_REMOVEDIR_ | d::AT_REMOVEDIR_DATALESS_));
       if (rmd) ILOG(kLoad, "rmdir %s by pid %d", hp, proc::self_pid());
       *out = rmd ? host(rmdir(hp)) : unlink_file(hp);
+      if (out->err == 0) path::invalidate_cache();
       return true;
     }
     case B_rename: case B_renameat: case B_renameatx_np: {
@@ -1759,6 +1777,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       unsigned lf = (fl & 0x2 ? 2u : 0u) | (fl & 0x4 ? 1u : 0u);
       if (fl & ~(0x6u | 0x10u)) ILOG(kMissing, "renameatx_np flags %#x", fl);
       *out = rename_files(hp, hp2, lf);
+      if (out->err == 0) path::invalidate_cache();
       return true;
     }
     case B_symlink: case B_symlinkat: {
@@ -1767,7 +1786,9 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if ((e = at(fd, lp, false, hp))) { *out = Sys::fail(e); return true; }
       if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
       if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
-      *out = host(symlink(gstr(target), hp));
+      int r = symlink(gstr(target), hp);
+      if (r == 0) path::invalidate_cache();
+      *out = host(r);
       return true;
     }
     case B_link: case B_linkat: {
@@ -1780,8 +1801,10 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       }
       if (d::is_macos_sealed_host_path(hp2)) { *out = Sys::fail(d::EROFS_); return true; }
       if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EXDEV_); return true; }
-      if (link(hp, hp2) == 0) *out = Sys::ok();
-      else {
+      if (link(hp, hp2) == 0) {
+        path::invalidate_cache();
+        *out = Sys::ok();
+      } else {
         e = path::link_fallback(hp, hp2, errno);
         *out = e ? Sys::fail(d::err(e)) : Sys::ok();
       }
@@ -2341,6 +2364,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         r = (a[5] & 1) ? lsetxattr(hp, nm, gp<void>(a[2]), a[3], flags)
                        : setxattr(hp, nm, gp<void>(a[2]), a[3], flags);
       }
+      if (r == 0) d::invalidate_xattr_cache();
       if (r < 0 && errno == ENODATA) *out = Sys::fail(d::ENOATTR_);
       else if (r < 0 && !flags && (errno == ENOTSUP || errno == EOPNOTSUPP)) *out = Sys::ok();
       else *out = host(r);
@@ -2360,6 +2384,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
         r = (a[2] & 1) ? lremovexattr(hp, nm) : removexattr(hp, nm);
       }
+      if (r == 0) d::invalidate_xattr_cache();
       if (r < 0 && (errno == ENODATA || errno == ENOTSUP || errno == EOPNOTSUPP)) { *out = Sys::fail(d::ENOATTR_); return true; }
       *out = host(r);
       return true;

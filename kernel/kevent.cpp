@@ -11,6 +11,7 @@
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -197,16 +198,22 @@ int g_kq_end;
 // Open-addressed map from workloop id (wl_id != 0) to kq index + 1 (0 = empty, -1 = tombstone).
 auto& g_wl_hash = g_t->wl_hash;
 int g_wl_tombstones;
-Lock g_lock;
+alignas(128) Lock g_lock;
 int g_workq_kq = -1;
 
-// Collects futex wakes under g_lock and flushes them after g_lock is released so woken
-// threads don't immediately contend on g_lock.
+// Collects futex wakes and workqueue/workloop requests under g_lock and flushes them after
+// g_lock is released so woken threads never immediately contend on g_lock (and pthread_create
+// / vm::map_anon for new workers never run while holding kevent::g_lock).
 struct KevWakeBatch {
   static constexpr int kMax = 32;
+  static constexpr int kMaxWl = 16;
   struct Item { std::atomic<uint32_t>* addr; bool all; };
+  struct WlReq { uint64_t id; int32_t qos; };
   Item items[kMax];
   int n = 0;
+  WlReq wl_reqs[kMaxWl];
+  int n_wl = 0;
+  bool kevent_req[2] = {false, false};
   void push(std::atomic<uint32_t>* w, bool all) {
     for (int i = 0; i < n; ++i) {
       if (items[i].addr == w) {
@@ -217,10 +224,24 @@ struct KevWakeBatch {
     if (n < kMax) items[n++] = {w, all};
     else futex_call(w, FUTEX_WAKE_PRIVATE, all ? INT_MAX : 1);
   }
+  void push_wl(uint64_t id, int32_t qos) {
+    for (int i = 0; i < n_wl; ++i) {
+      if (wl_reqs[i].id == id) return;
+    }
+    if (n_wl < kMaxWl) wl_reqs[n_wl++] = {id, qos};
+    else threads::workloop_request(id, qos);
+  }
+  void push_kevent(bool manager) { kevent_req[manager ? 1 : 0] = true; }
+  bool has_pending() const { return n > 0 || n_wl > 0 || kevent_req[0] || kevent_req[1]; }
   void flush() {
     for (int i = 0; i < n; ++i)
       futex_call(items[i].addr, FUTEX_WAKE_PRIVATE, items[i].all ? INT_MAX : 1);
     n = 0;
+    for (int i = 0; i < n_wl; ++i)
+      threads::workloop_request(wl_reqs[i].id, wl_reqs[i].qos);
+    n_wl = 0;
+    if (kevent_req[0]) { kevent_req[0] = false; threads::kevent_request(false); }
+    if (kevent_req[1]) { kevent_req[1] = false; threads::kevent_request(true); }
   }
 };
 thread_local KevWakeBatch* g_kev_wakes = nullptr;
@@ -230,10 +251,20 @@ inline void queue_wake(std::atomic<uint32_t>* w, bool all) {
   else futex_call(w, FUTEX_WAKE_PRIVATE, all ? INT_MAX : 1);
 }
 
+inline void queue_wl_request(uint64_t id, int32_t qos) {
+  if (g_kev_wakes) g_kev_wakes->push_wl(id, qos);
+  else threads::workloop_request(id, qos);
+}
+
+inline void queue_kevent_request(bool manager) {
+  if (g_kev_wakes) g_kev_wakes->push_kevent(manager);
+  else threads::kevent_request(manager);
+}
+
 inline void temp_unlock() {
   KevWakeBatch* b = g_kev_wakes;
   g_lock.unlock();
-  if (b && b->n > 0) b->flush();
+  if (b && b->has_pending()) b->flush();
 }
 
 struct KevHold {
@@ -392,12 +423,12 @@ void activate(int i) {
     arm_wl_watchdog();
     if (!q.servicing && !q.requested && !q.owner) {
       q.requested = true;
-      threads::workloop_request(q.wl_id, q.wl_qos);
+      queue_wl_request(q.wl_id, q.wl_qos);
     }
   } else if (q.workq) {
     // An in-flight Mach lookup owns this knote. The collector checks for
     // remaining work after clearing busy, including this activation.
-    if (!k.busy) threads::kevent_request(is_manager(k.kev.qos));
+    if (!k.busy) queue_kevent_request(is_manager(k.kev.qos));
   } else {
     signal_kq(k.kq);
   }
@@ -731,27 +762,29 @@ uint32_t wl_lock_owner(int kq) {
 // workloop is still active or pending so timer_main can sleep indefinitely once idle.
 uint8_t g_wl_stall[kMaxKqs];
 bool wl_watchdog_locked() {
-  // The first deliverable knote of each kqueue, in one pass over the knotes.
-  static int32_t ready[kMaxKqs];
-  for (int q = 0; q < g_kq_end; ++q) ready[q] = -1;
-  for (int i = 0; i < g_knote_end; ++i) {
-    Knote& n = g_knotes[i];
-    if (n.used && n.enabled && n.active && !n.busy && n.kq >= 0 && n.kq < g_kq_end && ready[n.kq] < 0) ready[n.kq] = i;
-  }
   bool any_active = false;
   for (int q = 0; q < g_kq_end; ++q) {
     Kq& k = g_kqs[q];
     if (!k.used || !k.wl_id) { g_wl_stall[q] = 0; continue; }
-    if (ready[q] >= 0 || k.requested || k.servicing || k.owner || g_wl_stall[q] > 0) any_active = true;
-    bool stalled = ready[q] >= 0 && !k.requested && !k.servicing && !k.owner && !wl_lock_owner(q);
+    int ready_idx = -1;
+    for (uint16_t cur = k.knote_head; cur; cur = g_knotes[cur - 1].kq_next) {
+      int i = cur - 1;
+      Knote& n = g_knotes[i];
+      if (n.used && n.enabled && n.active && !n.busy) {
+        ready_idx = i;
+        break;
+      }
+    }
+    if (ready_idx >= 0 || k.requested || k.servicing || k.owner || g_wl_stall[q] > 0) any_active = true;
+    bool stalled = ready_idx >= 0 && !k.requested && !k.servicing && !k.owner && !wl_lock_owner(q);
     if (!stalled) { g_wl_stall[q] = 0; continue; }
     if (++g_wl_stall[q] < 2) continue;
     g_wl_stall[q] = 0;
-    Knote& n = g_knotes[ready[q]];
+    Knote& n = g_knotes[ready_idx];
     logf("ikernel: workloop %#llx stalled (pid %d): knote %d ident %#llx filter %d, owner %#x: thread requested",
-         (unsigned long long)k.wl_id, proc::self_pid(), ready[q], (unsigned long long)n.kev.ident, n.kev.filter, k.owner);
+         (unsigned long long)k.wl_id, proc::self_pid(), ready_idx, (unsigned long long)n.kev.ident, n.kev.filter, k.owner);
     k.requested = true;
-    threads::workloop_request(k.wl_id, k.wl_qos);
+    queue_wl_request(k.wl_id, k.wl_qos);
   }
   return any_active;
 }
@@ -763,13 +796,21 @@ void advance_periods(Knote& k, uint64_t now) {
   k.deadline += missed * k.interval;
 }
 
+// Darwin sys/event.h: NOTE_LEEWAY = 0x10, NOTE_CRITICAL = 0x20.
+constexpr uint32_t kNoteCritical = 0x20u;
+std::atomic<unsigned long> g_timer_sleep_slack{0};
+
 void* timer_main(void*) {
   uint64_t watchdog_at = 0;
   uint64_t network_at = 0;
+  long init_slack = prctl(PR_GET_TIMERSLACK, 0, 0, 0, 0);
+  const unsigned long base_slack = init_slack > 0 ? static_cast<unsigned long>(init_slack) : 50'000ul;
+  unsigned long cur_slack = base_slack;
   while (true) {
     uint32_t seq = g_timer_seq.load(std::memory_order_acquire);
     uint64_t next = UINT64_MAX;
     bool has_guest_timer = false;
+    bool next_critical = false;
     bool run_necp = false;
     {
       KevHold h;
@@ -794,7 +835,13 @@ void* timer_main(void*) {
         }
         if (k.deadline) {
           has_guest_timer = true;
-          if (k.deadline < next) next = k.deadline;
+          const bool critical = (k.kev.fflags & kNoteCritical) != 0;
+          if (k.deadline < next) {
+            next = k.deadline;
+            next_critical = critical;
+          } else if (k.deadline == next && critical) {
+            next_critical = true;
+          }
         }
       }
       if (g_wl_watch_armed) {
@@ -807,7 +854,10 @@ void* timer_main(void*) {
             watchdog_at = 0;
           }
         }
-        if (g_wl_watch_armed && watchdog_at < next) next = watchdog_at;
+        if (g_wl_watch_armed && watchdog_at < next) {
+          next = watchdog_at;
+          next_critical = false;
+        }
       } else {
         watchdog_at = 0;
       }
@@ -818,7 +868,10 @@ void* timer_main(void*) {
           run_necp = true;
           network_at = now + 3 * sec;
         }
-        if (network_at < next) next = network_at;
+        if (network_at < next) {
+          next = network_at;
+          next_critical = false;
+        }
       } else {
         network_at = 0;
       }
@@ -843,10 +896,25 @@ void* timer_main(void*) {
       uint64_t now = commpage::absolute_time();
       uint64_t ns = next > now ? abs_to_ns(next - now) : 0;
       if (has_guest_timer && ns > 1000000000ull) ns = 1000000000ull;
+      // Coalesce long-horizon non-critical daemon timers while keeping baseline precision for
+      // <100 ms timers and any NOTE_CRITICAL (DISPATCH_TIMER_STRICT) timer.
+      const unsigned long want_slack =
+          (next_critical || ns < 100'000'000ull) ? base_slack
+          : (ns >= 1'000'000'000ull)             ? 10'000'000ul
+                                                 : 2'000'000ul;
+      if (want_slack != cur_slack && prctl(PR_SET_TIMERSLACK, want_slack, 0, 0, 0) == 0) {
+        cur_slack = want_slack;
+      }
+      g_timer_sleep_slack.store(cur_slack, std::memory_order_release);
       ts = {static_cast<time_t>(ns / 1000000000), static_cast<long>(ns % 1000000000)};
       tp = &ts;
     }
     futex_call(&g_timer_seq, FUTEX_WAIT_PRIVATE, static_cast<int>(seq), tp);
+    // Restore baseline slack before dispatching expired timers so any newly spawned
+    // guest worker thread inherits the process baseline rather than coalescing slack.
+    if (cur_slack != base_slack && prctl(PR_SET_TIMERSLACK, base_slack, 0, 0, 0) == 0) {
+      cur_slack = base_slack;
+    }
   }
   return nullptr;
 }
@@ -988,6 +1056,7 @@ void timer_set(Knote& k) {
     if (want_ns > 1000000000ull) want_ns = 1000000000ull;
     const uint64_t want_mono = saturating_add(now_mono, want_ns);
     if (!g_threads_started || k.deadline < g_timer_next_deadline ||
+        ((k.kev.fflags & kNoteCritical) && k.deadline <= g_timer_next_deadline) ||
         g_timer_next_deadline <= now_abs || want_mono < g_timer_wake_mono_ns ||
         g_timer_wake_mono_ns <= now_mono) {
       g_timer_next_deadline = k.deadline;
@@ -1780,7 +1849,7 @@ int apply_workloop(int kq, const Kev& c) {
       Knote& k = g_knotes[cur - 1];
       if (k.enabled && k.active) {
         q.requested = true;
-        threads::workloop_request(q.wl_id, q.wl_qos);
+        queue_wl_request(q.wl_id, q.wl_qos);
         break;
       }
     }
@@ -1946,7 +2015,7 @@ int workloop_collect(uint64_t id, uint64_t changes, int nchanges, uint64_t list,
       Knote& k = g_knotes[cur - 1];
       if (k.enabled && k.active) {
         q.requested = true;
-        threads::workloop_request(q.wl_id, q.wl_qos);
+        queue_wl_request(q.wl_id, q.wl_qos);
         break;
       }
     }
@@ -2245,6 +2314,10 @@ void reset_after_exec() {
 }
 
 void wake_timers() { kick_timers(); }
+
+unsigned long timer_sleep_slack_ns() {
+  return g_timer_sleep_slack.load(std::memory_order_acquire);
+}
 
 void watch_processes() {
   const int32_t pid = proc::self_pid();

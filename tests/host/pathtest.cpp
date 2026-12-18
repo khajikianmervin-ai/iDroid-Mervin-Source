@@ -13,6 +13,7 @@
 #include <cstring>
 #include <string>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -446,6 +447,85 @@ int main() {
     } else {
       printf("ok path::strip_root root-boundary check\n");
     }
+  }
+
+  // Cached parent resolution must preserve the parent's symlink traversal count across the
+  // 32-link ELOOP limit on both cold and warm lookups.
+  {
+    std::atomic<uint64_t> gen{1};
+    path::init_cache(&gen);
+    char d[path::kMax], s[path::kMax], t[path::kMax];
+    at("/eloop", d); mkdir(d, 0755);
+    at("/eloop/real", d); mkdir(d, 0755);
+    at("/eloop/real/target", d); if (FILE* f = fopen(d, "w")) fclose(f);
+    // 20-hop parent chain: /eloop/p20 -> p19 -> ... -> p1 -> real.
+    at("/eloop/p1", s); symlink("real", s);
+    for (int i = 2; i <= 20; ++i) {
+      snprintf(s, sizeof s, "%s/eloop/p%d", root, i);
+      snprintf(t, sizeof t, "p%d", i - 1);
+      symlink(t, s);
+    }
+    // Leaf chain inside real: l1 -> target, l2 -> l1, ..., l13 -> l12.
+    at("/eloop/real/l1", s); symlink("target", s);
+    for (int i = 2; i <= 13; ++i) {
+      snprintf(s, sizeof s, "%s/eloop/real/l%d", root, i);
+      snprintf(t, sizeof t, "l%d", i - 1);
+      symlink(t, s);
+    }
+    // Cold lookup at 32 total hops (20 parent + 12 leaf) succeeds and caches parent /eloop/p20.
+    at("/eloop/real/target", want);
+    expect("/eloop/p20/l12", 0, want);
+    // Warm lookup at 32 hops still succeeds, and 33 hops (20 + 13) still fails with ELOOP.
+    expect("/eloop/p20/l12", 0, want);
+    expect("/eloop/p20/l13", darwin::ELOOP_);
+    // Clean up.
+    for (int i = 1; i <= 13; ++i) { snprintf(s, sizeof s, "%s/eloop/real/l%d", root, i); unlink(s); }
+    for (int i = 1; i <= 20; ++i) { snprintf(s, sizeof s, "%s/eloop/p%d", root, i); unlink(s); }
+    at("/eloop/real/target", d); unlink(d);
+    at("/eloop/real", d); rmdir(d);
+    at("/eloop", d); rmdir(d);
+    path::init_cache(nullptr);
+  }
+
+  // Separate runs sharing the same root (e.g. --scratch beside a booted system) must observe
+  // directory symlink replacements via the root-scoped generation page.
+  {
+    char d[path::kMax], swap_link[path::kMax], fsgen_file[path::kMax];
+    at("/swapA", d); mkdir(d, 0755);
+    at("/swapA/item", d); if (FILE* f = fopen(d, "w")) fclose(f);
+    at("/swapB", d); mkdir(d, 0755);
+    at("/swapB/item", d); if (FILE* f = fopen(d, "w")) fclose(f);
+    at("/swapdir", swap_link); symlink("swapA", swap_link);
+
+    std::atomic<uint64_t> fb_fs{1}, fb_xattr{1};
+    std::atomic<uint64_t>* xgen = nullptr;
+    path::init_root_cache(&fb_fs, &fb_xattr, &xgen);
+
+    at("/swapA/item", want);
+    expect("/swapdir/item", 0, want);
+
+    pid_t pid = fork();
+    if (pid == 0) {
+      std::atomic<uint64_t> c_fs{1}, c_xattr{1};
+      path::init_root_cache(&c_fs, &c_xattr, nullptr);
+      unlink(swap_link);
+      symlink("swapB", swap_link);
+      path::invalidate_cache();
+      _exit(0);
+    }
+    int status = 0;
+    waitpid(pid, &status, 0);
+    at("/swapB/item", want);
+    expect("/swapdir/item", 0, want);
+
+    path::init_cache(nullptr);
+    unlink(swap_link);
+    at("/swapA/item", d); unlink(d);
+    at("/swapA", d); rmdir(d);
+    at("/swapB/item", d); unlink(d);
+    at("/swapB", d); rmdir(d);
+    snprintf(fsgen_file, sizeof fsgen_file, "%s/../.ikernel-fsgen", root);
+    unlink(fsgen_file);
   }
 
   // Clean up.

@@ -115,7 +115,10 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--hevc-decoder")) avc::requested |= avc::kHevc;
     else if (!strcmp(argv[i], "--vp9-decoder")) avc::requested |= avc::kVp9;
     else if (!strcmp(argv[i], "--av1-decoder")) avc::requested |= avc::kAv1;
-    else if (!strcmp(argv[i], "--log") && i + 1 < argc) g_log_mask |= parse_log(argv[++i]);
+    else if (!strcmp(argv[i], "--log") && i + 1 < argc) {
+      g_log_mask |= parse_log(argv[++i]);
+      log_sync_fast();
+    }
     else if (!strcmp(argv[i], "-e") && i + 1 < argc && nenv < 62) envs[nenv++] = argv[++i];
     else if ((!strcmp(argv[i], "--guest-env") || !strcmp(argv[i], "--system-env")) && i + 1 < argc &&
              proc::g_nguest_env < 16) {
@@ -287,6 +290,11 @@ int main(int argc, char** argv) {
   cpu_topo::init();
   shm::init();
   sandbox::init();
+  {
+    std::atomic<uint64_t>* xattr_gen = nullptr;
+    path::init_root_cache(shm::make<std::atomic<uint64_t>>(), shm::make<std::atomic<uint64_t>>(), &xattr_gen);
+    darwin::init_xattr_cache(xattr_gen);
+  }
   trap::init_status_lock();  // serialize file status flag updates across guest processes
   hostlink::init_brightness();  // before fork: guest backlight publishes into shm for the panel
   trap::init_ino_cache();  // before the first fork: shared fsgetpath/openbyid inode cache

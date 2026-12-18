@@ -22,11 +22,12 @@ struct Claim {
 };
 
 // Whether a step is due at `now`, and then the caller's alone to publish.
-inline bool claim(std::atomic<uint64_t>& counter, Pace& pace, uint64_t now, uint64_t frequency, Claim* c) {
+inline bool claim(std::atomic<uint64_t>& counter, Pace& pace, uint64_t now, uint64_t frequency, Claim* c,
+                  uint64_t step_ticks = 0) {
   uint64_t last = pace.load(std::memory_order_acquire);
   // A step begun is somebody's to finish, and nobody takes another meanwhile. Only a second later
   // is it taken over: its thread was stopped or its process has died.
-  const uint64_t wait = last & 1 ? frequency : frequency / kStepHz;
+  const uint64_t wait = last & 1 ? frequency : (step_ticks ? step_ticks : frequency / kStepHz);
   // Signed: another thread may have stepped at a later time than this one read.
   if (static_cast<int64_t>(now - (last & ~1ull)) < static_cast<int64_t>(wait)) return false;
   *c = {counter.load(std::memory_order_relaxed), now | 1};

@@ -109,6 +109,12 @@ void on_protect(uint64_t addr, uint64_t len, int new_prot);
 // concurrent mach_vm_region snapshots never retain pre-mutation or intermediate reservations.
 inline std::atomic<uint64_t> g_maps_gen{1};
 inline void bump_maps_gen() { g_maps_gen.fetch_add(1, std::memory_order_release); }
+// Persistent /proc/self/maps fd kept above fileport::kPrivate for stateless PROCMAP_QUERY ioctls.
+// Hidden from guest fd inspection and protected from guest close/dup2/posix_spawn replacement.
+inline std::atomic<int> g_maps_fd{-1};
+inline bool is_internal_fd(int fd) {
+  return fd >= 0 && fd == g_maps_fd.load(std::memory_order_acquire);
+}
 void reset_local();
 void reset_lock_after_fork();
 
