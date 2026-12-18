@@ -406,6 +406,12 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         super.onDetachedFromWindow();
     }
 
+    @Override
+    public void onWindowFocusChanged(boolean hasWindowFocus) {
+        super.onWindowFocusChanged(hasWindowFocus);
+        if (hasWindowFocus && requestedHz > 0) refreshRateOnFocus();
+    }
+
     /** What the screen says while there is no picture. */
     void setStatus(String line, String detail) {
         status = line;
@@ -1741,32 +1747,60 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         applyRate(effectiveHz(saver));
     }
 
+    private static Display.Mode bestModeForRate(Display display, int hz) {
+        Display.Mode now = display.getMode(), best = null;
+        if (now == null) return null;
+        for (Display.Mode m : display.getSupportedModes()) {
+            if (m.getPhysicalWidth() != now.getPhysicalWidth() || m.getPhysicalHeight() != now.getPhysicalHeight())
+                continue;
+            boolean enough = m.getRefreshRate() > hz - 1, bestEnough = best != null && best.getRefreshRate() > hz - 1;
+            if (best == null || (enough && !bestEnough)
+                    || (enough == bestEnough && (enough ? m.getRefreshRate() < best.getRefreshRate()
+                                                        : m.getRefreshRate() > best.getRefreshRate())))
+                best = m;
+        }
+        return best;
+    }
+
+    private static boolean rateDroppedBelowTarget(Display display, Display.Mode best) {
+        if (display == null || best == null) return false;
+        Display.Mode now = display.getMode();
+        return display.getRefreshRate() < best.getRefreshRate() - 1f
+                || (now != null && now.getModeId() != best.getModeId());
+    }
+
+    private void applyWindowMode(Display display, int hz, boolean forceIfBelow) {
+        if (display == null || !(getContext() instanceof Activity)) return;
+        Display.Mode best = bestModeForRate(display, hz);
+        if (best == null) return;
+        Window window = ((Activity) getContext()).getWindow();
+        WindowManager.LayoutParams attrs = window.getAttributes();
+        float rate = best.getRefreshRate();
+        boolean dropped = forceIfBelow && rateDroppedBelowTarget(display, best);
+        if (!dropped && attrs.preferredDisplayModeId == best.getModeId()
+                && attrs.preferredRefreshRate == rate) return;
+        attrs.preferredDisplayModeId = best.getModeId();
+        attrs.preferredRefreshRate = rate;
+        window.setAttributes(attrs);
+    }
+
     /** Asks for `hz`: the layer's rate at once, the window's mode on the main thread. */
     private void applyRate(int hz) {
         if (hz <= 0) return;
-        DisplayLink.frameRate(this, hz);
-        post(() -> {
-            Display display = getDisplay();
-            if (display == null || !(getContext() instanceof Activity)) return;
-            Display.Mode now = display.getMode(), best = null;
-            for (Display.Mode m : display.getSupportedModes()) {
-                if (m.getPhysicalWidth() != now.getPhysicalWidth() || m.getPhysicalHeight() != now.getPhysicalHeight())
-                    continue;
-                boolean enough = m.getRefreshRate() > hz - 1, bestEnough = best != null && best.getRefreshRate() > hz - 1;
-                if (best == null || (enough && !bestEnough)
-                        || (enough == bestEnough && (enough ? m.getRefreshRate() < best.getRefreshRate()
-                                                            : m.getRefreshRate() > best.getRefreshRate())))
-                    best = m;
-            }
-            if (best == null) return;
-            Window window = ((Activity) getContext()).getWindow();
-            WindowManager.LayoutParams attrs = window.getAttributes();
-            float rate = best.getRefreshRate();
-            if (attrs.preferredDisplayModeId == best.getModeId() && attrs.preferredRefreshRate == rate) return;
-            attrs.preferredDisplayModeId = best.getModeId();
-            attrs.preferredRefreshRate = rate;
-            window.setAttributes(attrs);
-        });
+        DisplayLink.frameRate(this, hz, false);
+        post(() -> applyWindowMode(getDisplay(), hz, false));
+    }
+
+    /** Re-submits layer and window rate hints on focus gain if the live display rate dropped. */
+    private void refreshRateOnFocus() {
+        boolean saver = saverOnNow();
+        saverOn = saver;
+        int hz = effectiveHz(saver);
+        if (hz <= 0) return;
+        Display display = getDisplay();
+        boolean dropped = display != null && rateDroppedBelowTarget(display, bestModeForRate(display, hz));
+        DisplayLink.frameRate(this, hz, dropped);
+        applyWindowMode(display, hz, true);
     }
 
     // A disconnect can race the reader's postDelayed, or the view can detach before

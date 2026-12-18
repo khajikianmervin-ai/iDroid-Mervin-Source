@@ -1113,7 +1113,8 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setPacing(JNIEnv* env, 
 }
 
 // How many pictures a second the host sends at most.
-JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setFrameRate(JNIEnv* env, jclass cls, jfloat hz) {
+JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setFrameRate(JNIEnv* env, jclass cls, jfloat hz,
+                                                                      jboolean force) {
   (void)env;
   (void)cls;
   pthread_mutex_lock(&g_lock);
@@ -1121,6 +1122,7 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setFrameRate(JNIEnv* en
   // Only recorded here: the listener applies a changed target before the next frame it
   // reports (g_hint_applied_ns), so the session's calls stay on that one thread.
   if (hz > 10.0f) g_hint_target_ns = (int64_t)(1000000000.0 / hz);
+  if (force) g_rate_set = 0;
   if (g_layer && g_rate != g_rate_set) {
     ASurfaceTransaction* t = ASurfaceTransaction_create();
     set_rate(t);
