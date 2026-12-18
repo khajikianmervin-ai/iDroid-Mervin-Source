@@ -98,6 +98,10 @@ const Mount kMacMounts[] = {
 // process, after the fixed ones in the mount table.
 constexpr int kMaxVolumes = 8;
 struct Volume {
+  // Slot zero is the ejector. The others cover opens, including a blocked
+  // O_SHLOCK and the interval before a new executable is mapped.
+  int32_t access_tid[65];
+  uint64_t generation;
   bool used;
   bool pending;  // reserved by an attach still moving its folder in: read-only, not yet listed
   char on[diskimage::kMountPointMax], from[diskimage::kSourceMax], name[256];  // mount point, f_mntfromname, the volume's own name
@@ -124,6 +128,7 @@ struct Volumes {
   // one more while one makes and fills or deletes its folder, never fewer for one killed in
   // the middle. While there are any, a descriptor's file is looked at too (is_read_only_fd).
   std::atomic<int> hidden;
+  uint64_t next_generation;
   Volume v[kMaxVolumes];
 };
 Volumes* g_volumes = nullptr;
@@ -1415,6 +1420,7 @@ int add_volume(const char* on, const char* from, const char* name, uint32_t flag
       Volume& v = g_volumes->v[i];
       if (v.used) continue;
       v = {};
+      v.generation = ++g_volumes->next_generation;
       snprintf(v.on, sizeof v.on, "%s", on);
       snprintf(v.from, sizeof v.from, "%s", from);
       snprintf(v.name, sizeof v.name, "%s", name);
@@ -1561,6 +1567,54 @@ bool volume_of_image(uint64_t image_dev, uint64_t image_ino, char* on, size_t ca
     return true;
   }
   return false;
+}
+
+VolumeAccess::VolumeAccess(const char* host_path, Kind kind) {
+  if (!g_volumes || !under_volumes(host_path)) return;
+  const char* guest = host_path + path::root_len();
+  if (guest[-1] == '/') --guest;
+  shm::Hold h(g_volumes->lock);
+  for (int i = 0; i < kMaxVolumes; ++i) {
+    Volume& v = g_volumes->v[i];
+    if (!v.used) continue;
+    size_t len = strlen(v.on);
+    if (strncmp(guest, v.on, len) || (guest[len] && guest[len] != '/')) continue;
+    // A killed thread cannot release its reservation. Reclaim only confirmed
+    // deaths, never a /proc error. Check readers only on eject or saturation.
+    auto live = [](int32_t& tid) {
+      uint64_t start;
+      if (tid && process_start(tid, &start) == 0) tid = 0;
+      return tid != 0;
+    };
+    allowed_ = false;
+    if (live(v.access_tid[0])) return;
+    int slot = 0;
+    if (kind == Kind::Eject) {
+      for (auto& tid : v.access_tid)
+        if (live(tid)) return;
+    } else {
+      const int end = static_cast<int>(std::size(v.access_tid));
+      for (slot = 1; slot < end && v.access_tid[slot]; ++slot) {}
+      if (slot == end) {
+        for (slot = 1; slot < end && live(v.access_tid[slot]); ++slot) {}
+        if (slot == end) return;
+      }
+    }
+    v.access_tid[slot] = gettid();
+    volume_ = i;
+    slot_ = slot;
+    generation_ = v.generation;
+    allowed_ = true;
+    return;
+  }
+}
+
+VolumeAccess::~VolumeAccess() {
+  if (volume_ < 0) return;
+  shm::Hold h(g_volumes->lock);
+  Volume& v = g_volumes->v[volume_];
+  // A forced eject may already have reused this mount slot.
+  if (v.used && v.generation == generation_) v.access_tid[slot_] = 0;
 }
 
 bool is_volume(const char* on) {

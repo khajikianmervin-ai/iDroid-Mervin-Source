@@ -205,7 +205,8 @@ type extractOptions struct {
 	afterWrite func(path string) error // once per inode, before making other names
 	// meta: the files' and folders' extended attributes and modification times too, and the
 	// guest's mode where the host's differs (disk images: hfs.go).
-	meta bool
+	meta       bool
+	quarantine []byte
 }
 
 // metaReader is what meta needs of the volume (go-apfs-meta.patch).
@@ -401,6 +402,9 @@ func (e *extractor) mkdir(r volumeReader, id uint64, path string, empty bool) er
 		return err
 	}
 	if e.meta {
+		if err := markDownload(path, e.quarantine); err != nil {
+			return err
+		}
 		e.applyMeta(r, id, path, f.Mode, true)
 	}
 	if err != nil || mode&extractMask != 0 || e.meta {
@@ -432,7 +436,10 @@ func (e *extractor) unpack(r volumeReader, buf []byte, job fileJob) error {
 		return fmt.Errorf("%s: %w", job.rel, first.err)
 	}
 	if job.path != first.path {
-		return linkOrCopy(first.path, job.path)
+		if err := linkOrCopy(first.path, job.path); err != nil {
+			return err
+		}
+		return markDownload(job.path, e.quarantine)
 	}
 	return nil
 }
@@ -496,6 +503,9 @@ func (e *extractor) file(r volumeReader, buf []byte, id uint64, path string) err
 		return err
 	}
 	if e.meta {
+		if err := markDownload(path, e.quarantine); err != nil {
+			return err
+		}
 		e.applyMeta(r, id, path, f.Mode, false)
 		t := time.Unix(0, f.ModTime)
 		os.Chtimes(path, t, t)
@@ -519,6 +529,9 @@ func (e *extractor) applyMeta(r volumeReader, id uint64, path string, m fs.FileM
 	if mr, ok := r.(metaReader); ok {
 		if list, err := mr.Xattrs(id, hfsMaxAttr); err == nil {
 			for _, x := range list {
+				if e.quarantine != nil && x.Name == "com.apple.quarantine" {
+					continue
+				}
 				err := unix.Setxattr(path, "user."+x.Name, x.Value, 0)
 				if err == unix.E2BIG || err == unix.ENOSPC || err == unix.ERANGE {
 					e.dropped.Add(1)

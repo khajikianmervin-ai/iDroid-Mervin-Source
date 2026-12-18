@@ -336,10 +336,9 @@ bool in_use(const char* host) {
   // the app's user, and no other process has the volume's files.
   std::vector<int32_t> pids(proc::kMaxProcs);
   int count = proc::host_pids(pids.data(), proc::kMaxProcs);
-  pid_t self = getpid();
   for (int i = 0; i < count; ++i) {
     long pid = pids[i];
-    if (pid <= 0 || pid == self) continue;
+    if (pid <= 0) continue;
     char dir[64];
     snprintf(dir, sizeof dir, "/proc/%ld/fd", pid);
     bool busy = false;
@@ -562,7 +561,10 @@ const char* g_fwprep = nullptr;
     return d::EINVAL_;
   }
   // Busy, as a mounted volume is: its files would go from under the programs using them.
-  if (!force && in_use(host)) {
+  // The list lock serializes ejects but not guest opens. Close admission
+  // before taking the process snapshot, and reopen on every failed eject.
+  trap::VolumeAccess eject(force ? nullptr : host, trap::VolumeAccess::Kind::Eject);
+  if (!force && (!eject || in_use(host))) {
     unlock_list(list);
     logf("ikernel: disk image volume %s busy: not detached", on);
     return d::EBUSY_;

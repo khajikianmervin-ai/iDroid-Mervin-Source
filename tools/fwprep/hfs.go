@@ -74,10 +74,7 @@ func dmgCmd(args []string) error {
 		if err != nil {
 			return fmt.Errorf("%s: %w", args[0], err)
 		}
-		if err := v.extract(dest); err != nil {
-			return err
-		}
-		if err := quarantineVolume(dest, q); err != nil {
+		if err := v.extract(dest, q); err != nil {
 			return err
 		}
 		bs := int64(v.blockSize)
@@ -97,10 +94,11 @@ func dmgCmd(args []string) error {
 	if err := checkSpace(dest, need); err != nil {
 		return err
 	}
-	if err := extract(img, "", dest, extractOptions{meta: true}, nil); err != nil {
+	if err := extract(img, "", dest, extractOptions{meta: true, quarantine: q}, nil); err != nil {
 		return err
 	}
-	if err := quarantineVolume(dest, q); err != nil {
+	// The APFS walker creates entries below the staging root, not the root itself.
+	if err := markDownload(dest, q); err != nil {
 		return err
 	}
 	name := strings.TrimSuffix(filepath.Base(args[0]), filepath.Ext(args[0]))
@@ -114,24 +112,15 @@ func dmgCmd(args []string) error {
 	return nil
 }
 
-// Mark the private staging tree before ikernel publishes it. Do not follow
-// links such as /Applications, or allow an image attribute to override the download.
-func quarantineVolume(dest string, q []byte) error {
-	if q == nil {
-		return nil
-	}
-	return filepath.WalkDir(dest, func(path string, entry os.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if !entry.IsDir() && !entry.Type().IsRegular() {
-			return nil
-		}
+// Reserve space for the source quarantine before optional image attributes.
+// Called on regular files and directories only, never on links to other trees.
+func markDownload(path string, q []byte) error {
+	if q != nil {
 		if err := unix.Lsetxattr(path, quarantineAttr, q, 0); err != nil {
 			return fmt.Errorf("quarantine %s: %w", path, err)
 		}
-		return nil
-	})
+	}
+	return nil
 }
 
 // openDiskImage opens a disk image's disk: a UDIF image (.dmg), a sparse bundle (a folder:
@@ -632,12 +621,13 @@ func findAttr(list []*hfsAttr, name string) *hfsAttr {
 
 // hfsUnpack is one extraction's state.
 type hfsUnpack struct {
-	v        *hfsVolume
-	attrs    map[uint32][]*hfsAttr
-	children map[uint32][]*hfsEntry
-	inodes   map[uint32]*hfsEntry // file hard links' files ("iNodeN"), by N
-	dirs     map[uint32]*hfsEntry // folder hard links' folders ("dir_N"), by N
-	dropped  atomic.Int64         // attributes the host had no room for
+	quarantine []byte
+	v          *hfsVolume
+	attrs      map[uint32][]*hfsAttr
+	children   map[uint32][]*hfsEntry
+	inodes     map[uint32]*hfsEntry // file hard links' files ("iNodeN"), by N
+	dirs       map[uint32]*hfsEntry // folder hard links' folders ("dir_N"), by N
+	dropped    atomic.Int64         // attributes the host had no room for
 }
 
 // compressed is whether e is a file compressed by HFS+ (and so whose resource fork and
@@ -720,9 +710,9 @@ func checkSpace(dest string, need int64) error {
 	return nil
 }
 
-func (v *hfsVolume) extract(dest string) error {
+func (v *hfsVolume) extract(dest string, q []byte) error {
 	be := binary.BigEndian
-	u := &hfsUnpack{v: v, children: map[uint32][]*hfsEntry{}, inodes: map[uint32]*hfsEntry{},
+	u := &hfsUnpack{v: v, quarantine: q, children: map[uint32][]*hfsEntry{}, inodes: map[uint32]*hfsEntry{},
 		dirs: map[uint32]*hfsEntry{}}
 	byID := map[uint32]*hfsEntry{}
 	err := hfsWalkLeaves(v.catalog, func(key, data []byte) error {
@@ -920,13 +910,22 @@ func (v *hfsVolume) extract(dest string) error {
 		if err := linkOrCopy(linked[l.e.special], l.path); err != nil {
 			return err
 		}
+		if err := markDownload(l.path, q); err != nil {
+			return err
+		}
 	}
 	// Folders last, deepest first: their modes and times once their contents are in.
 	for i := len(dirs) - 1; i >= 0; i-- {
-		u.finish(dirs[i].e, dirs[i].path)
+		if err := u.finish(dirs[i].e, dirs[i].path); err != nil {
+			return err
+		}
 	}
 	if root := byID[hfsRootID]; root != nil {
-		u.finish(root, dest)
+		if err := u.finish(root, dest); err != nil {
+			return err
+		}
+	} else if err := markDownload(dest, q); err != nil {
+		return err
 	}
 	if n := u.dropped.Load(); n > 0 {
 		fmt.Fprintf(os.Stderr, "fwprep: %d extended attributes (resource forks) too large for this file system left out\n", n)
@@ -961,13 +960,15 @@ func (u *hfsUnpack) writeFile(e *hfsEntry, path string) error {
 	if err != nil {
 		return fmt.Errorf("%s: %w", path, err)
 	}
-	u.finish(e, path)
-	return nil
+	return u.finish(e, path)
 }
 
 // setAttr sets a guest extended attribute (ikernel's user.NAME), counting the ones the host
 // file system has no room for.
 func (u *hfsUnpack) setAttr(path, name string, value []byte) {
+	if u.quarantine != nil && name == "com.apple.quarantine" {
+		return
+	}
 	err := unix.Setxattr(path, "user."+name, value, 0)
 	if err == unix.E2BIG || err == unix.ENOSPC || err == unix.ERANGE {
 		u.dropped.Add(1)
@@ -975,7 +976,10 @@ func (u *hfsUnpack) setAttr(path, name string, value []byte) {
 }
 
 // finish gives a file or folder its extended attributes, mode and modification time.
-func (u *hfsUnpack) finish(e *hfsEntry, path string) {
+func (u *hfsUnpack) finish(e *hfsEntry, path string) error {
+	if err := markDownload(path, u.quarantine); err != nil {
+		return err
+	}
 	folder := e.folder
 	mode := uint32(e.mode) & 0o7777
 	if e.mode&0o170000 == 0 {
@@ -1023,6 +1027,7 @@ func (u *hfsUnpack) finish(e *hfsEntry, path string) {
 		t := hfsTime(e.mtime)
 		os.Chtimes(path, t, t)
 	}
+	return nil
 }
 
 // finderInfo is com.apple.FinderInfo as HFS+ gives it (XNU hfs_xattr.c,

@@ -177,6 +177,24 @@ bool under_volumes(const char* host_path);
 int pin_volume_path(const char* host_path, char* out, size_t cap, int* err);
 // The mount point of the volume attached from the image file (dev, ino), if there is one.
 bool volume_of_image(uint64_t image_dev, uint64_t image_ino, char* on, size_t cap);
+// A non-forced eject owns the volume exclusively from before its busy scan
+// through removal. Readers register only until their fd or mapping is visible.
+// No shared lock is held across a potentially blocking open, flock or /proc walk.
+class VolumeAccess {
+ public:
+  enum class Kind { Open, Eject };
+  explicit VolumeAccess(const char* host_path, Kind kind = Kind::Open);
+  ~VolumeAccess();
+  explicit operator bool() const { return allowed_; }
+  VolumeAccess(const VolumeAccess&) = delete;
+  VolumeAccess& operator=(const VolumeAccess&) = delete;
+
+ private:
+  int volume_ = -1, slot_ = -1;
+  uint64_t generation_ = 0;
+  bool allowed_ = true;
+};
+
 bool is_volume(const char* on);
 // Whether any volume is attached; whether there may be any read-only folder of /Volumes (a
 // volume attached or reserved, or an attach's or eject's hidden folder); and whether a host

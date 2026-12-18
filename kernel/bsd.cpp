@@ -959,6 +959,8 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
   LockedOpen reservation(lock != 0);
   if (lock && !reservation.active) return Sys::fail(d::EBUSY_);
   mode_t create_mode = narrow ? (want | 0600) : want;
+  VolumeAccess opening(host_path);
+  if (!opening) return Sys::fail(d::EBUSY_);
   int fd = lock ? locked_open(th, open_name, lflags, create_mode, lock, creating, pinned)
                 : checked_write_open(open_name, lflags, create_mode, creating);
   if (fd >= 0 && download::writer(g_exe_path, host_path, lflags)) {
@@ -2414,6 +2416,11 @@ int spawn_open(const char* name, int flags, unsigned mode) {
       errno = EROFS;
       return -1;
     }
+  }
+  VolumeAccess opening(name);
+  if (!opening) {
+    errno = EBUSY;
+    return -1;
   }
   return checked_write_open(name, flags, mode, created);
 }
@@ -3923,6 +3930,12 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           return -1;
         }
         bool created = false;
+        VolumeAccess opening(host);
+        if (!opening) {
+          *err_out = d::EBUSY_;
+          *stale_out = false;
+          return -1;
+        }
         int fd = checked_write_open(host, (lflags & ~(O_CREAT | O_TRUNC)) | O_CLOEXEC, 0, created);
         if (fd < 0) {
           const int e = errno;

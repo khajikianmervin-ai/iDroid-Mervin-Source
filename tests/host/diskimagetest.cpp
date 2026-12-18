@@ -322,12 +322,32 @@ static void test_list_write_fails(const std::string& top) {
 
 // A file opened from another process while a non-forced eject waits for the list's lock keeps
 // the volume attached: the busy check is made under the lock. The eject runs in a child (in_use
-// looks at the guest's other processes); this process, in the process table, opens the file.
+// looks at the guest's processes); this process, in the process table, opens the file.
 static void test_busy_after_lock(const std::string& top) {
   std::string volumes = top + "/root/Volumes", vol = volumes + "/Busy";
   make_tree(vol);
   if (trap::add_volume("/Volumes/Busy", "idroid-dmg:Busy", "Busy", 0x1, "/Users/u/Busy.dmg", 1, 6, 1 << 20, 0) < 0)
     fatal("add_volume Busy");
+  {
+    trap::VolumeAccess reader((vol + "/readme").c_str());
+    check(reader && diskimage::detach("/Volumes/Busy", false) == darwin::EBUSY_,
+          "an open before fd publication prevents eject");
+  }
+  {
+    // Hold exactly the reservation detach uses around in_use. An opener
+    // in another process must not slip in after its /proc entry was scanned.
+    trap::VolumeAccess scan(vol.c_str(), trap::VolumeAccess::Kind::Eject);
+    if (!scan) fatal("begin busy scan");
+    pid_t opener = fork();
+    if (!opener) {
+      trap::VolumeAccess during((vol + "/readme").c_str());
+      trap::VolumeAccess other((vol + "2/readme").c_str());
+      _exit(!during && other ? 0 : 1);
+    }
+    int status = 0;
+    check(opener > 0 && waitpid(opener, &status, 0) == opener && WIFEXITED(status) && !WEXITSTATUS(status),
+          "concurrent open during busy scan refused only on the ejecting volume");
+  }
   int lock = hold_list_lock(top);
   pid_t child = fork();
   if (child == 0) {
@@ -343,6 +363,10 @@ static void test_busy_after_lock(const std::string& top) {
   check(WIFEXITED(status) && WEXITSTATUS(status) == 0, "an eject refuses a volume made busy while it waited");
   check(trap::is_volume("/Volumes/Busy") && exists(vol + "/readme"), "the busy volume stays attached");
   close(open_file);
+  {
+    trap::VolumeAccess retry((vol + "/readme").c_str());
+    check(static_cast<bool>(retry), "busy eject restores access");
+  }
   check(diskimage::detach("/Volumes/Busy", false) == 0 && !exists(vol), "once closed, it ejects");
 }
 
