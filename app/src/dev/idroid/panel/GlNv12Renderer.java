@@ -39,7 +39,7 @@ final class GlNv12Renderer {
             + "uniform mat4 uStMatrix;\n"
             + "uniform vec2 uOutSize;\n"
             + "uniform vec2 uAspectScale;\n"
-            + "uniform int uRotation;\n"
+            + "uniform mat2 uSampleMat;\n"
             + "vec3 fetchRaw(vec2 uv) {\n"
             + "  vec4 st = uStMatrix * vec4(uv.x, 1.0 - uv.y, 0.0, 1.0);\n"
             + "  return texture2D(uTex, st.xy).rgb;\n"
@@ -47,27 +47,18 @@ final class GlNv12Renderer {
             + "vec3 sampleAt(float px, float py) {\n"
             + "  vec2 p = vec2((px + 0.5) / uOutSize.x - 0.5, (py + 0.5) / uOutSize.y - 0.5);\n"
             + "  p *= uAspectScale;\n"
-            + "  vec2 s;\n"
-            + "  if (uRotation == 90) {\n"
-            + "    s = vec2(p.y, -p.x);\n"
-            + "  } else if (uRotation == 180) {\n"
-            + "    s = vec2(-p.x, -p.y);\n"
-            + "  } else if (uRotation == 270) {\n"
-            + "    s = vec2(-p.y, p.x);\n"
-            + "  } else {\n"
-            + "    s = p;\n"
-            + "  }\n"
-            + "  vec2 uv = s + 0.5;\n"
+            + "  vec2 uv = uSampleMat * p + 0.5;\n"
             + "  if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) return vec3(0.0);\n"
             + "  return fetchRaw(uv);\n"
             + "}\n"
             + "float rgbToY(vec3 c) {\n"
-            + "  return clamp(dot(c, vec3(0.299, 0.587, 0.114)), 0.0, 1.0);\n"
+            + "  float y = dot(c, vec3(0.299, 0.587, 0.114)) * (219.0 / 255.0) + (16.0 / 255.0);\n"
+            + "  return clamp(y, 16.0 / 255.0, 235.0 / 255.0);\n"
             + "}\n"
             + "vec2 rgbToUv(vec3 c) {\n"
-            + "  float u = clamp(dot(c, vec3(-0.168736, -0.331264, 0.5)) + 0.5, 0.0, 1.0);\n"
-            + "  float v = clamp(dot(c, vec3(0.5, -0.418688, -0.081312)) + 0.5, 0.0, 1.0);\n"
-            + "  return vec2(u, v);\n"
+            + "  float u = dot(c, vec3(-0.168736, -0.331264, 0.5)) * (224.0 / 255.0) + (128.0 / 255.0);\n"
+            + "  float v = dot(c, vec3(0.5, -0.418688, -0.081312)) * (224.0 / 255.0) + (128.0 / 255.0);\n"
+            + "  return clamp(vec2(u, v), 16.0 / 255.0, 240.0 / 255.0);\n"
             + "}\n"
             + "void main() {\n"
             + "  float gx = floor(gl_FragCoord.x);\n"
@@ -104,13 +95,16 @@ final class GlNv12Renderer {
     private EGLDisplay display = EGL14.EGL_NO_DISPLAY;
     private EGLContext context = EGL14.EGL_NO_CONTEXT;
     private EGLSurface surface = EGL14.EGL_NO_SURFACE;
+    private boolean eglInitialized;
     private boolean isEs3;
 
     private int fboId;
     private int fboTexId;
     private final int[] pbos = new int[2];
+    private final long[] pboTimestamps = new long[2];
     private int pboIndex;
     private boolean pboPrimed;
+    private long lastReadTimestampNs;
     private ByteBuffer syncReadBuf;
 
     private final FloatBuffer quadBuf;
@@ -121,7 +115,7 @@ final class GlNv12Renderer {
     private int oesStMatrixLoc;
     private int oesOutSizeLoc;
     private int oesAspectLoc;
-    private int oesRotLoc;
+    private int oesSampleMatLoc;
 
     private boolean released;
 
@@ -140,8 +134,8 @@ final class GlNv12Renderer {
                 .asFloatBuffer();
         quadBuf.put(QUAD_COORDS).position(0);
 
-        initEgl();
         try {
+            initEgl();
             initGl();
         } catch (RuntimeException e) {
             release();
@@ -156,8 +150,10 @@ final class GlNv12Renderer {
         }
         int[] ver = new int[2];
         if (!EGL14.eglInitialize(display, ver, 0, ver, 1)) {
+            display = EGL14.EGL_NO_DISPLAY;
             throw new RuntimeException("eglInitialize failed");
         }
+        eglInitialized = true;
         int[] es3Attribs = {
                 EGL14.EGL_RED_SIZE, 8,
                 EGL14.EGL_GREEN_SIZE, 8,
@@ -250,7 +246,7 @@ final class GlNv12Renderer {
         oesStMatrixLoc = GLES20.glGetUniformLocation(oesProgram, "uStMatrix");
         oesOutSizeLoc = GLES20.glGetUniformLocation(oesProgram, "uOutSize");
         oesAspectLoc = GLES20.glGetUniformLocation(oesProgram, "uAspectScale");
-        oesRotLoc = GLES20.glGetUniformLocation(oesProgram, "uRotation");
+        oesSampleMatLoc = GLES20.glGetUniformLocation(oesProgram, "uSampleMat");
 
         GLES20.glPixelStorei(GLES20.GL_PACK_ALIGNMENT, 4);
     }
@@ -274,18 +270,23 @@ final class GlNv12Renderer {
         GLES20.glDeleteTextures(1, new int[]{texId}, 0);
     }
 
+    long lastFrameTimestampNs() {
+        return lastReadTimestampNs;
+    }
+
     boolean renderOesToNv12(
             int oesTex,
             float[] stMatrix,
             int rawSrcW,
             int rawSrcH,
             int desiredRawRotDeg,
+            long frameTimestampNs,
             byte[] dst,
             int dstOffset,
             boolean immediate) {
         if (released || dst == null || dst.length - dstOffset < nv12Bytes) return false;
         makeCurrent();
-        int shaderRot = CameraGlTransform.computeShaderRotation(desiredRawRotDeg, stMatrix);
+        float[] sampleMat = CameraGlTransform.computeOesSampleMatrix(desiredRawRotDeg, stMatrix);
         float[] aspect = CameraGlTransform.computeOesAspectScale(
                 rawSrcW, rawSrcH, outW, outH, desiredRawRotDeg, stMatrix);
 
@@ -299,11 +300,11 @@ final class GlNv12Renderer {
         GLES20.glUniformMatrix4fv(oesStMatrixLoc, 1, false, stMatrix, 0);
         GLES20.glUniform2f(oesOutSizeLoc, outW, outH);
         GLES20.glUniform2f(oesAspectLoc, aspect[0], aspect[1]);
-        GLES20.glUniform1i(oesRotLoc, shaderRot);
+        GLES20.glUniformMatrix2fv(oesSampleMatLoc, 1, false, sampleMat, 0);
 
         drawQuad(oesPosLoc);
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0);
-        boolean ready = readFbo(dst, dstOffset, immediate);
+        boolean ready = readFbo(frameTimestampNs, dst, dstOffset, immediate);
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
         return ready;
     }
@@ -316,7 +317,7 @@ final class GlNv12Renderer {
         GLES20.glDisableVertexAttribArray(posLoc);
     }
 
-    private boolean readFbo(byte[] dst, int dstOffset, boolean immediate) {
+    private boolean readFbo(long frameTimestampNs, byte[] dst, int dstOffset, boolean immediate) {
         if (!isEs3 || pbos[0] == 0) {
             if (syncReadBuf == null) {
                 syncReadBuf = ByteBuffer.allocateDirect(nv12Bytes).order(ByteOrder.nativeOrder());
@@ -325,12 +326,14 @@ final class GlNv12Renderer {
             GLES20.glReadPixels(0, 0, fboW, fboH, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, syncReadBuf);
             syncReadBuf.position(0);
             syncReadBuf.get(dst, dstOffset, nv12Bytes);
+            lastReadTimestampNs = frameTimestampNs;
             return true;
         }
         int cur = pboIndex;
         int prev = 1 - pboIndex;
         GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, pbos[cur]);
         GLES30.glReadPixels(0, 0, fboW, fboH, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, 0);
+        pboTimestamps[cur] = frameTimestampNs;
 
         boolean ok = false;
         if (immediate) {
@@ -339,9 +342,11 @@ final class GlNv12Renderer {
             if (mapped != null) {
                 mapped.get(dst, dstOffset, nv12Bytes);
                 GLES30.glUnmapBuffer(GLES30.GL_PIXEL_PACK_BUFFER);
+                lastReadTimestampNs = pboTimestamps[cur];
                 ok = true;
             }
             pboPrimed = false;
+            pboTimestamps[0] = pboTimestamps[1] = 0L;
         } else {
             if (pboPrimed) {
                 GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, pbos[prev]);
@@ -350,6 +355,7 @@ final class GlNv12Renderer {
                 if (mapped != null) {
                     mapped.get(dst, dstOffset, nv12Bytes);
                     GLES30.glUnmapBuffer(GLES30.GL_PIXEL_PACK_BUFFER);
+                    lastReadTimestampNs = pboTimestamps[prev];
                     ok = true;
                 }
             } else {
@@ -372,9 +378,13 @@ final class GlNv12Renderer {
     void release() {
         if (released) return;
         released = true;
-        if (display != EGL14.EGL_NO_DISPLAY) {
-            if (context != EGL14.EGL_NO_CONTEXT && surface != EGL14.EGL_NO_SURFACE) {
-                EGL14.eglMakeCurrent(display, surface, surface, context);
+        pboPrimed = false;
+        pboIndex = 0;
+        pboTimestamps[0] = pboTimestamps[1] = 0L;
+        lastReadTimestampNs = 0L;
+        if (display != EGL14.EGL_NO_DISPLAY && eglInitialized) {
+            if (context != EGL14.EGL_NO_CONTEXT && surface != EGL14.EGL_NO_SURFACE
+                    && EGL14.eglMakeCurrent(display, surface, surface, context)) {
                 if (pbos[0] != 0 || pbos[1] != 0) {
                     GLES30.glDeleteBuffers(2, pbos, 0);
                     pbos[0] = pbos[1] = 0;
@@ -402,8 +412,9 @@ final class GlNv12Renderer {
                 context = EGL14.EGL_NO_CONTEXT;
             }
             EGL14.eglTerminate(display);
-            display = EGL14.EGL_NO_DISPLAY;
         }
+        eglInitialized = false;
+        display = EGL14.EGL_NO_DISPLAY;
         syncReadBuf = null;
     }
 

@@ -9,10 +9,18 @@ configured file so later upgrades can regenerate either lens. It selects JPEG
 when the guest user has not previously chosen an encoding. A first camera request prompts for
 Android camera access.
 
-The bridge sends NV12 preview and still buffers over a local socket. If Camera2
-rejects the paired streams, it uses preview frames for still capture. During a
-socket write, the bridge keeps just the most recent waiting preview. Still
-images are delivered in order.
+The bridge opens a `TEMPLATE_PREVIEW` `SurfaceTexture` stream and renders
+frames offscreen in `GlNv12Renderer` (GLES3 dual-PBO readback with GLES2
+synchronous fallback) to `1280x960` BT.601 `420v` NV12 while pairing a
+high-resolution `ImageReader` (`YUV_420_888`) stream for still capture when
+supported. If paired capture is rejected before handshake, it retries preview-only
+GL capture; if SurfaceTexture/GL initialization fails or a single-stream GL
+session is rejected, it falls back to the dual/single `ImageReader` YUV path.
+Each connection remembers its active backend and negotiated wire dimensions so
+activity resume either keeps GL or transitions cleanly to compatible YUV sizes
+without closing the guest socket. During a socket write, the bridge keeps just
+the most recent waiting preview and throttles still captures to a bounded
+buffer.
 
 The guest viewfinder skips closely spaced late frames at the preview sink,
 downstream of the recording branch. It converts NV12 to BGRA with vImage for
