@@ -663,7 +663,22 @@ int main() {
     check(!recover(kSystem, download), "Mac home is not an iOS search root");
     darwin::g_macos_ssv = true;
     save_checks(root3_s + "/Users/darwin/Downloads");
-    check(recover(kSystem, download) && !recover(kData, download), "cold Mac Downloads bookmark on the device of /");
+    check(recover(kSystem, download), "cold Mac Downloads bookmark on the device of /");
+    // Its physical identity, the Data volume's own fsid (statfs, ATTR_CMNEXT_REALFSID), names
+    // it too, cold and from the cache; a System volume file is not reached that way.
+    check(recover(kData, download), "cold Mac Downloads bookmark by the Data volume's fsid");
+    {
+      struct stat dst{};
+      char cached[512];
+      check(lstat((root3_s + download).c_str(), &dst) == 0 &&
+                trap::lookup_inode_path(kData, dst.st_ino, cached, sizeof cached) && std::string(download) == cached &&
+                trap::lookup_inode_path(kSystem, dst.st_ino, cached, sizeof cached) && std::string(download) == cached,
+            "the cache answers a firmlinked file by either fsid");
+      check(trap::identity_matches(kData, (root3_s + download).c_str()) &&
+                trap::identity_matches(kSystem, (root3_s + download).c_str()) &&
+                !trap::identity_matches(kData, (root3_s + "/System/Library").c_str()),
+            "Data's fsid matches firmlinked files only");
+    }
     // macOS joins the System and Data volumes into one tree: "/" and the firmlinked trees on
     // Data report one device, and /Users has its parent at that device's object 2, "/".
     // Finder walks up to it from the home folder; on Data's own device, object 2 would be
@@ -678,6 +693,7 @@ int main() {
           "the Data mount stays its own volume, lookalikes and system paths stay on /");
     check(recover(kSystem, editor) && recover(kSystem, std::string(editor) + "/Contents/MacOS/Editor"),
           "cold references to a Mac utility and its executable");
+    check(!recover(kData, extra), "a System volume file is not found by the Data volume's fsid");
     // Allow the root directory to open, but not its children. An interrupted
     // scan must not poison the shared index for a caller with more descriptors.
     auto limited_child = [&](bool expected) {

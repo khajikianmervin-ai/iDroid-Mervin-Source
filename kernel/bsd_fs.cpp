@@ -668,7 +668,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   const char* name = strrchr(guest_path, '/');
   name = name && name[1] ? name + 1 : guest_path;
   Mount mnt = mount_of(guest_path);
-  const int32_t devid = identity_mount(guest_path).fsid;
+  const int32_t devid = firmlink_mount(guest_path) ? kMacMounts[0].fsid : mnt.fsid;  // one mount snapshot
   bool sealed_sys = strcmp(mnt.on, "/") == 0 && d::is_macos_sealed_guest_path(guest_path);
   if (sealed_sys) mnt.flags |= 0x1u | 0x40000000u;  // MNT_RDONLY | MNT_SNAPSHOT
   uint32_t flags = 0, document = 0;
@@ -1847,7 +1847,7 @@ bool find_inode_at(const char* host_dir, const char* guest_dir, int32_t fsid, ui
   // and the same number names another file on another volume. A mount met below a root is
   // another volume's, and neither what is found in it nor what is kept from it may be named
   // with this fsid.
-  if (volume_dev(host_dir) != fsid) return false;
+  if (!identity_matches(fsid, host_dir)) return false;
   DIR* d = opendir(host_dir);
   if (!d) return false;
   bool found = false;
@@ -1875,10 +1875,10 @@ bool find_inode_at(const char* host_dir, const char* guest_dir, int32_t fsid, ui
       memcpy(g + gbase, de->d_name, nlen + 1);
       struct stat st;
       if (lstat(h, &st) != 0) continue;
-      if (static_cast<uint64_t>(st.st_ino) == ino && volume_dev(h) == fsid) {
+      if (static_cast<uint64_t>(st.st_ino) == ino && identity_matches(fsid, h)) {
         // A single miss can visit thousands of entries and evict cached paths,
         // including the rest of a bookmark's path. Keep only the hit.
-        record_inode_path(fsid, st.st_ino, g);
+        record_inode_path(volume_dev(h), st.st_ino, g);  // under the device it reports
         const size_t out_len = gbase + nlen;
         if (out_len > 0 && out_len < cap) {
           memcpy(out, g, out_len + 1);
@@ -1957,8 +1957,8 @@ bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap, const ch
     char h[path::kMax];
     if (path::resolve(r, true, h) != 0) return false;
     struct stat st;
-    if (lstat(h, &st) == 0 && volume_dev(h) == fsid && static_cast<uint64_t>(st.st_ino) == ino) {
-      record_inode_path(fsid, st.st_ino, r);
+    if (lstat(h, &st) == 0 && identity_matches(fsid, h) && static_cast<uint64_t>(st.st_ino) == ino) {
+      record_inode_path(volume_dev(h), st.st_ino, r);
       int n = snprintf(out, cap, "%s", r);
       return n > 0 && static_cast<size_t>(n) < cap;
     }
@@ -1970,12 +1970,12 @@ bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap, const ch
     // fwprep provisions this home on the Mac. Do not walk ~/Library or
     // /System recursively just to recover a bookmark after a restart.
     for (const char* r : {"/Users/darwin/Downloads", "/Users/darwin/Documents", "/Users/darwin/Desktop"}) {
-      if (identity_mount(r).fsid != fsid) continue;
+      if (identity_mount(r).fsid != firmlink_alias(fsid)) continue;
       int budget = 1024;
       if (try_root(r, 3, &budget, nullptr, 0)) return true;
     }
     for (const char* r : {"/Applications", "/System/Applications", "/System/Applications/Utilities"}) {
-      if (identity_mount(r).fsid != fsid) continue;
+      if (identity_mount(r).fsid != firmlink_alias(fsid)) continue;
       int budget = 2048;
       if (try_root(r, 0, &budget, nullptr, 0, Walk::Apps)) return true;
     }
@@ -2081,7 +2081,11 @@ bool lookup_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap) {
       return false;
     }
   }
-  return lookup_local_inode_path(fsid, ino, out, cap);
+  if (lookup_local_inode_path(fsid, ino, out, cap)) return true;
+  // The Data volume's own fsid names a firmlinked file too: its entry is under the device of
+  // "/", which it reports (identity_mount).
+  const int32_t alias = firmlink_alias(fsid);
+  return alias != fsid && lookup_inode_path(alias, ino, out, cap) && firmlink_mount(out);
 }
 
 bool volume_root(const char* guest) {
@@ -2103,6 +2107,19 @@ int32_t volume_dev(const char* host_path, bool* at_root) {
   }
   if (strncmp(host_path, "/dev", 4) == 0 && (host_path[4] == '/' || !host_path[4])) return mount_of("/dev").fsid;
   return -1;
+}
+
+int32_t firmlink_alias(int32_t fsid) {
+  return d::g_macos_ssv && fsid == kMacData.fsid ? kMacMounts[0].fsid : fsid;
+}
+
+bool identity_matches(int32_t fsid, const char* host_path) {
+  const int32_t dev = volume_dev(host_path);
+  if (dev == fsid) return true;
+  if (firmlink_alias(fsid) == fsid || dev != firmlink_alias(fsid)) return false;
+  const size_t rl = path::root_len();
+  if (strncmp(host_path, path::root(), rl) != 0 || host_path[rl] != '/') return false;
+  return firmlink_mount(host_path + rl) != nullptr;
 }
 
 int32_t volume_dev(int fd) {

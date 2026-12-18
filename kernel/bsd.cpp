@@ -3919,7 +3919,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           struct stat st;
           int rc = (lflags & O_NOFOLLOW) ? lstat(host, &st) : stat(host, &st);
           if (rc != 0) return errno == ENOENT || errno == ENOTDIR;
-          return static_cast<uint64_t>(st.st_ino) != ino || volume_dev(host) != fsid;
+          return static_cast<uint64_t>(st.st_ino) != ino || !identity_matches(fsid, host);
         };
         const bool want_write =
             (lflags & O_ACCMODE) != O_RDONLY || (lflags & (O_CREAT | O_TRUNC | O_APPEND)) != 0;
@@ -3953,7 +3953,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         // come from a call that answers with one of this kernel's own (stat's st_dev,
         // getattrlist's ATTR_CMN_FSID, statfs's f_fsid).
         struct stat got;
-        if (fstat(fd, &got) != 0 || volume_dev(host) != fsid ||
+        if (fstat(fd, &got) != 0 || (root ? volume_dev(host) != fsid : !identity_matches(fsid, host)) ||
             (root ? !S_ISDIR(got.st_mode) || !fd_guest_path(fd, local) || strcmp(local, root) != 0
                   : static_cast<uint64_t>(got.st_ino) != ino)) {
           close(fd);
@@ -4003,7 +4003,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         char hp[path::kMax];
         struct stat st;
         return path::resolve(candidate, false, hp) == 0 && lstat(hp, &st) == 0 &&
-               volume_dev(hp) == dev && static_cast<uint64_t>(st.st_ino) == a[3];
+               identity_matches(dev, hp) && static_cast<uint64_t>(st.st_ino) == a[3];
       };
       char cached[path::kMax], local[path::kMax];
       // APFS object 2 names the mount itself. Don't walk its contents.
