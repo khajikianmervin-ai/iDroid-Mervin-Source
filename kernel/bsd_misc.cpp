@@ -798,10 +798,17 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = Sys::ok();
       return true;
     }
-    case B_getrusage:
-      if (a[1]) memset(gp<uint8_t>(a[1]), 0, 144);
+    case B_getrusage: {
+      // RUSAGE_SELF (0) and RUSAGE_CHILDREN (-1), as Linux numbers them: a guest process is a
+      // host process, and its guest children are its host children, reaped by its wait4.
+      const int who = static_cast<int>(a[0]);
+      if (who != RUSAGE_SELF && who != RUSAGE_CHILDREN) { *out = Sys::fail(d::EINVAL_); return true; }
+      struct rusage ru;
+      if (getrusage(who, &ru) != 0) { *out = Sys::fail(d::err(errno)); return true; }
+      if (a[1]) d::rusage_from_linux(ru, gp<uint8_t>(a[1]));
       *out = Sys::ok();
       return true;
+    }
     case B_setrlimit:
       *out = Sys::ok();
       return true;

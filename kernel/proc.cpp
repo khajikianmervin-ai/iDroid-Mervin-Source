@@ -3071,7 +3071,9 @@ namespace {
 // wait4 and SIGCHLD autoreap share selection and ownership. A wildcard host
 // wait could consume a failed spawn's status before its caller sees the error.
 // Keep the lock across each nonblocking wait so a recycled PID cannot match.
-trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread) {
+// ru, when given, gets the reaped child's resource usage (wait4's rusage).
+trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread,
+                     struct rusage* ru = nullptr) {
   // A silent host death (e.g. SIGTERM) can leave both the observer and
   // a wildcard waiter asleep. Keep active waits shorter than the idle scan.
   constexpr int64_t kPollNs = 50000000;
@@ -3126,7 +3128,7 @@ trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread)
           }
         }
         do {
-          host = waitpid(p.host_pid, &st, WNOHANG | (options & WUNTRACED));
+          host = ::wait4(p.host_pid, &st, WNOHANG | (options & WUNTRACED), ru);
           if (host < 0 && errno == EINTR && guest_signal_has_pending(thread))
             return trap::Sys::fail(d::EINTR_);
         } while (host < 0 && errno == EINTR);
@@ -3214,11 +3216,12 @@ trap::Sys wait4(trap::Ctx& c, const uint64_t* a) {
   int options = static_cast<int>(a[2]) & (WNOHANG | WUNTRACED);
   for (;;) {
     int st = 0;
-    auto result = wait_child(gpid, options, st, c.th);
+    struct rusage ru{};
+    auto result = wait_child(gpid, options, st, c.th, &ru);
     if (result.err || !result.v0) return result;
     if (autoreap && (WIFEXITED(st) || WIFSIGNALED(st))) continue;
     if (a[1]) memcpy(reinterpret_cast<void*>(a[1]), &st, 4);
-    if (a[3]) memset(reinterpret_cast<void*>(a[3]), 0, 144);
+    if (a[3]) d::rusage_from_linux(ru, reinterpret_cast<void*>(a[3]));
     return result;
   }
 }
