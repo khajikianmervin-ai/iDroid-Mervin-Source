@@ -157,7 +157,11 @@ final class PanelLink {
             }
         }
         if (refresh) sensors.refreshOrientation();
-        sendInput(true, nanos, packet(trackpad ? TRACKPAD : TOUCH).putInt(finger).putInt(phase).putFloat(x).putFloat(y));
+        synchronized (queueLock) {
+            if (!running || socket == null) return;
+            outbox.enqueueTouch(nanos, trackpad ? TRACKPAD : TOUCH, finger, phase, x, y);
+            queueLock.notify();
+        }
     }
 
     /** An Apple Pencil stylus pose and sample (hostlink.h), taken at `nanos` of the monotonic clock. */
@@ -302,9 +306,11 @@ final class PanelLink {
     private void readLoop() {
         ByteBuffer cursorPixels = null;
         byte[] header = new byte[16];
+        int attempt = 0;
         while (running) {
             boolean notified = false;
             try (HostSocket s = HostSocket.connect(path)) {
+                attempt = 0;
                 synchronized (this) {  // a new server has no time for the touches yet
                     if (!running) break;
                     synchronized (queueLock) {
@@ -380,7 +386,7 @@ final class PanelLink {
                 if (notified) listener.onConnection(this, false);
             }
             try {
-                Thread.sleep(500);
+                Thread.sleep(BootWait.retryDelayMs(attempt++, 500));
             } catch (InterruptedException e) {
                 return;
             }

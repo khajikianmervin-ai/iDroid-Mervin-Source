@@ -75,9 +75,18 @@ void necp_reset(NecpReset how);
 // The value of an entitlement in a program's code signature (codesign.cpp): false when it
 // is absent or false; otherwise out gets its first string, or "true".
 bool entitlement(const char* guest_path, const char* key, char* out, size_t cap);
+void codesign_before_fork();
+void codesign_after_fork(bool child);
 
 // Shared lock for file status flag changes, initialized before the first fork.
 void init_status_lock();
+int spawn_open(const char* name, int flags, unsigned mode);
+Sys checked_truncate(const char* name, int64_t length);
+bool is_open_receiver(int fd);
+bool begin_open_exec();
+void end_open_exec();
+void open_before_fork();
+void open_after_fork(bool child);
 
 // Serialize close and replacement against file range operations.
 void reset_fd_slots_after_fork();
@@ -87,6 +96,8 @@ int replace_guest_slot(int from, int to, int flags);
 // Shared (fsid, inode) -> guest path cache in shm (bsd_fs.cpp), used by fsgetpath /
 // openbyid_np to resolve file-reference URLs and bookmarks across processes.
 void init_ino_cache();
+// Generate kern.bootsessionuuid once before the first fork so every guest process shares it.
+void init_boot_session_uuid();
 void record_inode_path(int32_t fsid, uint64_t ino, const char* guest_path, bool listed = false);
 void note_inode_path(int32_t fsid, uint64_t ino, const char* guest_path);
 bool lookup_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap);
@@ -113,6 +124,10 @@ AuditIdentity audit_identity_of_pid(int32_t pid);
 // descriptor together, an id or a mode of -1 leaving it alone, ACLs not kept; the superuser
 // moves the owner and the owner moves the group to one of its own. 0 or an errno.
 int fchmod_extended(int fd, uint32_t uid, uint32_t gid, int32_t mode);
+
+// POSIX named semaphores (bsd_fs.cpp).
+Sys named_sem_open(const char* name, int oflag, uint32_t value);
+Sys named_sem_unlink(const char* name);
 
 const char* bsd_name(int num);
 const char* mach_name(int num);

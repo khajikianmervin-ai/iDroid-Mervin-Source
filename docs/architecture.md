@@ -223,7 +223,10 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   `net.idroid.location` only to a program signed with `dev.idroid.location.read`:
   `idroid-location` (`guest/location`), which hands it to `locationd` as its simulated
   location (CoreLocation's `CLSimulationManager`) and switches Location Services on once per
-  root. Apps then ask `locationd`, which answers as the user allowed each of them.
+  root. While a GPS accessory is connected, `idroid-location` stops its simulation so
+  `locationd` can use the receiver. It resumes from the latest Android fix two seconds after
+  the last receiver disconnects, allowing a short reconnect. Apps still ask `locationd`,
+  which answers as the user allowed each of them.
 - **Audio (`AudioLink.java`).** Plays speaker audio from the audio link through an Android
   `AudioTrack` while the app is on screen. iOS controls its own volume with the volume keys,
   and Android's media volume scales on top.
@@ -332,7 +335,8 @@ and malformed names. A standalone guest does not run the system daemons.
   the shell serves it on `127.0.0.1:27042` (`--panel-port`) for `tools/panel.py`; the app
   passes `--panel-port 0`, as a TCP port on the loopback interface is open to every program
   on the phone (#1521) and may be taken by another (#114). Frames (when the picture
-  changes, at most 30 FPS on the CPU path), panel power state and the motion sensors' rates
+  changes, at most 60 FPS on the CPU path, bounded by the configured display refresh rate),
+  panel power state and the motion sensors' rates
   go out; touches, button events and sensor samples come in. Serves multiple clients
   simultaneously.
 - **Audio link.** A second socket: `--audio-socket` (`files/audio.sock`), or TCP on the
@@ -367,6 +371,9 @@ and malformed names. A standalone guest does not run the system daemons.
 | `guest/camera/` | Camera2 capture provider for the D27 guest (`scripts/build-camera.sh`) |
 | `guest/clipboard/` | on-demand plain-text clipboard helper between Android and iOS |
 | `guest/location/` | location daemon: the host's fixes to `locationd` as a simulated location (`scripts/build-location.sh`) |
+| `guest/maps/` | Maps widget snapshot adapter: MapKit draws in-process so Home Screen widgets are not a black surface (`scripts/build-installer.sh`) |
+| `guest/panel/` | Core Motion plugin that publishes Android sensor samples to iOS (`idroid-sensors.dylib`, `scripts/build-installer.sh`) |
+| `guest/share/` | IPA share sheet, Install app, and read-only Android folder in Files (`scripts/build-installer.sh`) |
 | `gpu/` | hardware rendering: `gpu-host`, patches to `reims-vgpu` and `metal2vulkan`, Metal bundle compat stubs, device records, tests & perf scripts ([gpu/README.md](../gpu/README.md)) |
 | `app/` | the Android app (`dev.idroid.panel`, plain Java + JNI) |
 | `scripts/` | build, run, boot, demo, test, and symbolication scripts; `device.sh` defines `IDROID_TARGET` (`shell`, `app` or `local`) |

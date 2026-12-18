@@ -27,6 +27,8 @@
 #include "../../kernel/trap.h"
 
 namespace idroid {
+// signals.cpp's: no thread here is being ended by thread_terminate.
+bool thread_ending() { return false; }
 
 ThreadHost* current_thread() { return nullptr; }
 
@@ -199,7 +201,7 @@ int main() {
   ch.flags = 0x49;  // EV_ADD | EV_DISABLE | EV_RECEIPT
   ch.data = 5;      // 5 ms
   auto added_timer = kevent::kevent(ctx, 369, args);
-  check(!added_timer.err && added_timer.v0 == 1 && out.flags == 0x4000 && !out.data, "disabled timer added");
+  check(!added_timer.err && added_timer.v0 == 1 && out.flags == (ch.flags | 0x4000) && !out.data, "disabled timer added");
   sleep_ms(100);
   const uint64_t parked = total_other_thread_vcs();
   sleep_ms(200);
@@ -213,7 +215,7 @@ int main() {
   args[2] = 1;
   ch.flags = 0x42;  // EV_DELETE | EV_RECEIPT
   auto deleted_timer = kevent::kevent(ctx, 369, args);
-  check(!deleted_timer.err && deleted_timer.v0 == 1 && out.flags == 0x4000 && !out.data, "timer deleted");
+  check(!deleted_timer.err && deleted_timer.v0 == 1 && out.flags == (ch.flags | 0x4000) && !out.data, "timer deleted");
 
   // 3. Verify normal workloop dispatch arms the watchdog and disarms once the workloop drains.
   KeventQos wl{};
@@ -326,5 +328,23 @@ int main() {
   }
   close(endpoints[0]);
   close(endpoints[1]);
+  // The first invalid timer fills the one output slot. The next error
+  // must be returned by kevent_id rather than disappear behind that receipt.
+  {
+    KeventQos changes[2]{}, results[1]{};
+    for (int i = 0; i < 2; ++i) {
+      changes[i].ident = 84 + i;
+      changes[i].filter = -7;  // EVFILT_TIMER
+      changes[i].flags = 1;
+      changes[i].fflags = 3;  // NOTE_SECONDS | NOTE_USECONDS is invalid.
+    }
+    uint64_t exhausted[8] = {0x5031, reinterpret_cast<uint64_t>(changes), 2,
+                             reinterpret_cast<uint64_t>(results), 1};
+    auto rejected = kevent::kevent(ctx, 375, exhausted);
+    check(rejected.err == darwin::EINVAL_ && results[0].ident == 84 &&
+              results[0].data == darwin::EINVAL_,
+          "kevent_id reports an error after the output list fills");
+  }
+
   return failures ? 1 : 0;
 }

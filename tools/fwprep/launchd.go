@@ -3,18 +3,22 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"syscall"
 
 	"github.com/blacktop/go-plist"
 )
 
 // Bump whenever the pruning rules change so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v25\n"
+const launchdPruneVersion = "p1-2-v30\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -56,6 +60,7 @@ var launchdDisabledLabels = []string{
 	"com.apple.nanotimekitcompaniond",
 	"com.apple.watchpresenced",
 	"com.apple.visioncompaniond",
+	"com.apple.companionappd",
 
 	// Hearing accessibility (Live Listen, hearing modes of AirPods and hearing devices): heard
 	// talks to audioaccessoryd's com.apple.HearingModeService (cloudpaird, pruned below, which
@@ -87,13 +92,13 @@ var launchdDisabledLabels = []string{
 	"com.apple.facemetricsd",
 	"com.apple.nearbyd",
 	"com.apple.wirelessinsightsd",
-	"com.apple.accessoryd",
 	"com.apple.caraccessoryd",
 	"com.apple.dockaccessoryd",
 	"com.apple.nfcd",
 
 	// OTA / crash reporters / daemons that immediately brk on unsupported host features.
 	"com.apple.OTACrashCopier",
+	"com.apple.OTATaskingAgent",
 	"com.apple.mobile.softwareupdated",
 	"com.apple.DumpBasebandCrash",
 	"com.apple.terminusd",
@@ -129,6 +134,13 @@ var launchdDisabledLabels = []string{
 	"com.apple.modelcatalogd",
 	"com.apple.modelmanagerd",
 	"com.apple.visualintelligenced",
+	"com.apple.intelligenceflowd",
+	"com.apple.intelligencecontextd",
+	"com.apple.intelligenceplatformd",
+	"com.apple.intelligencetasksd",
+	"com.apple.callintelligenced",
+	"com.apple.fitnessintelligenced",
+	"com.apple.servicesintelligenced",
 	"com.apple.spotlightknowledged",
 	"com.apple.spotlightknowledged.updater",
 	"com.apple.parsecd",
@@ -143,7 +155,6 @@ var launchdDisabledLabels = []string{
 
 	// Siri / Speech / AI / MicroLocation / AppIntents.
 	"com.apple.sirittsd",
-	"com.apple.corespeechd",
 	"com.apple.ospredictiond",
 	"com.apple.milod",
 
@@ -153,7 +164,10 @@ var launchdDisabledLabels = []string{
 	"com.apple.telephonyutilities.callservicesd",
 	"com.apple.callverificationd",
 	"com.apple.voicemail.vmd",
+	"com.apple.safetyalertsd",
+	"com.apple.sosd",
 	"com.apple.imagent",
+	"com.apple.communicationtrustd",
 	"com.apple.transparencyd",
 	"com.apple.StatusKitAgent",
 	"com.apple.sociallayerd",
@@ -166,6 +180,11 @@ var launchdDisabledLabels = []string{
 	"com.apple.devicecheckd",
 	"com.apple.amsengagementd",
 	"com.apple.watchlistd",
+	"com.apple.sportsd",
+	"com.apple.itunescloudd",
+	"com.apple.icloudmailagent",
+	"com.apple.atc",
+	"com.apple.biomesyncd",
 	"com.apple.videosubscriptionsd",
 	"com.apple.gamed",
 	"com.apple.gamepolicyd",
@@ -173,10 +192,12 @@ var launchdDisabledLabels = []string{
 	"com.apple.seserviced",
 	"com.apple.frauddefensed",
 
-	// Routine / Maps Push / Health.
+	// Routine / Maps Push / Health / BLE Beaconing / Crowdsourcing.
 	"com.apple.routined",
 	"com.apple.Maps.mapspushd",
 	"com.apple.healthd",
+	"com.apple.findmy.findmybeaconingd",
+	"com.apple.pipelined",
 
 	// Screen Time / Family Controls / MDM / Device Configuration.
 	"com.apple.ScreenTimeSettingsAgent",
@@ -205,6 +226,10 @@ var launchdDisabledLabels = []string{
 	"com.apple.centaurid",
 	"com.apple.networkserviceproxy",
 	"com.apple.symptomsd",
+	"com.apple.symptomsd-diag",
+	"com.apple.symptomsd-darwin",
+	"com.apple.symptomsd.distributed",
+	"com.apple.symptomsd.helper",
 	"com.apple.pfd",
 	"com.apple.mediaanalysisd",
 
@@ -212,6 +237,10 @@ var launchdDisabledLabels = []string{
 	"com.apple.AccessibilityUIServer",
 	"com.apple.accessibility.axassetsd",
 	"com.apple.corespotlightservice",
+	// Aborts immediately with ENODEV (FileIndexerDaemon.swift:638) after probing unsupported
+	// APFS/HFS volume fsctls and EndpointSecurity, crash-looping 20+ times during boot once
+	// searchd / spotlight.IndexAgent are available on demand.
+	"com.apple.fileindexerd",
 	"com.apple.siriappintentsd",
 	"com.apple.remoteappintentsd",
 	"com.apple.contacts.postersyncd",
@@ -274,6 +303,7 @@ var accountServiceLabels = []string{
 //	com.apple.liveactivitiesd: Live Activities (ActivityKit). The Clock's timers and alarms
 //	are AlarmKit's, which alerts through a Live Activity: without it a timer that ends
 //	shows nothing, and an app's activity never shows on the Lock Screen.
+//	com.apple.corespeechd: keep the speech service available to dictation clients (#2861).
 //	com.apple.photoanalysisd: the Photos widget asks it for featured photos and memories.
 //	Without this on-demand service the widget stays on its gray placeholder.
 //	com.apple.siriactionsd, com.apple.linkd: App Intents. A Control widget's extension makes
@@ -323,7 +353,11 @@ var accountServiceLabels = []string{
 //	SetStoreUpdateService, biomed, and dasd across multiple cores. Keep
 //	com.apple.spotlight.IndexAgent here as well so older roots clear it from
 //	disabled.plist. All start strictly on demand (pruneLaunchdCache strips LaunchEvents).
+//	com.apple.accessoryd: CoreAccessories uses its transport server even for virtual
+//	connections, such as an iAP2 GPS receiver. Keep the Mach services on demand without
+//	starting any of the hardware transports at boot.
 var launchdReenabledLabels = append([]string{
+	"com.apple.accessoryd",
 	"com.apple.biomed",
 	"com.apple.searchd",
 	"com.apple.spotlight.IndexAgent",
@@ -340,6 +374,7 @@ var launchdReenabledLabels = append([]string{
 	"com.apple.sharingd",
 	"com.apple.donotdisturbd",
 	"com.apple.liveactivitiesd",
+	"com.apple.corespeechd",
 	"com.apple.photoanalysisd",
 	"com.apple.siriactionsd",
 	"com.apple.linkd",
@@ -378,6 +413,20 @@ var launchdDisabledAppExtensions = []string{}
 //	(issue #342, a Xiaomi 15 and a Galaxy S23 Ultra with the same twelve traps).
 var launchdEagerLabels = map[string]bool{
 	"com.apple.chronod": true,
+}
+
+// Daemons that keep only their firmware RunAtLoad (KeepAlive and LaunchEvents still go): the
+// owners of alerts scheduled before a reboot. A reminder or a timer set earlier fires from its
+// daemon's own store, and with the daemon on demand nothing starts it until an app asks, so
+// the alert came only once Reminders or Clock was opened (issue #740). On every root but a
+// watch, which has no Reminders or Clock of these. Not eager, and not the whole notification
+// stack: usernotificationsd and liveactivitiesd start when a client calls, as before.
+//
+//	com.apple.remindd: Reminders' due-date alerts.
+//	com.apple.mobiletimerd: the Clock's alarms and timers.
+var launchdStartupLabels = map[string]bool{
+	"com.apple.remindd":      true,
+	"com.apple.mobiletimerd": true,
 }
 
 // Core system daemons whose launchd.plist definitions stay completely untouched (eager
@@ -426,14 +475,49 @@ var launchdCoreKeepLabels = map[string]bool{
 	"dev.idroid.installd":                      true,
 }
 
+const launchdCacheSumFile = ".launchd.sha256"
+
+func launchdChecksum(raw []byte) string {
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:]) + "\n"
+}
+
+func writeLaunchdCache(cachePath string, out []byte) error {
+	if err := writeFileAtomic(cachePath, out); err != nil {
+		return fmt.Errorf("write launchd.plist: %w", err)
+	}
+	_ = writeFileAtomic(filepath.Join(filepath.Dir(cachePath), launchdCacheSumFile), []byte(launchdChecksum(out)))
+	return nil
+}
+
+// validBinaryPlist verifies that path holds a decodable bplist00 dictionary.
+// For launchd.plist, a matching SHA-256 digest in .launchd.sha256 proves the
+// file is byte-for-byte identical to the last valid cache written or verified
+// by fwprep without decoding the full plist on every boot. Any missing or
+// mismatched digest falls back to full plist decoding so partial interior
+// corruption still triggers recovery from .orig.
 func validBinaryPlist(path string) bool {
 	raw, err := os.ReadFile(path)
 	if err != nil || len(raw) < 8 || string(raw[:8]) != "bplist00" {
 		return false
 	}
+	useSum := filepath.Base(path) == "launchd.plist"
+	var sumPath, got string
+	if useSum {
+		sumPath = filepath.Join(filepath.Dir(path), launchdCacheSumFile)
+		got = launchdChecksum(raw)
+		if want, err := os.ReadFile(sumPath); err == nil && string(want) == got {
+			return true
+		}
+	}
 	var doc map[string]any
-	_, err = plist.Unmarshal(raw, &doc)
-	return err == nil
+	if _, err := plist.Unmarshal(raw, &doc); err != nil {
+		return false
+	}
+	if useSum {
+		_ = writeFileAtomic(sumPath, []byte(got))
+	}
+	return true
 }
 
 // pruneLaunchdCache rewrites /System/Library/xpc/launchd.plist (the firmware's sole job
@@ -501,8 +585,13 @@ func pruneLaunchdCache(root string) error {
 	if err != nil {
 		return fmt.Errorf("marshal launchd.plist: %w", err)
 	}
-	if err := writeFileAtomic(cachePath, out); err != nil {
-		return fmt.Errorf("write launchd.plist: %w", err)
+	if err := writeLaunchdCache(cachePath, out); err != nil {
+		return err
+	}
+	if !watch {
+		if st, err := os.Stat(cachePath); err == nil {
+			_ = writeFileAtomic(filepath.Join(xpcDir, ".launchd.own"), []byte(ownJobsStamp(root, st)))
+		}
 	}
 	return writeFileAtomic(stampPath, []byte(launchdPruneVersion))
 }
@@ -527,6 +616,7 @@ var watchOwnLabels = map[string]bool{
 // and here the guest reads the host's counter, whose rate is the host's. locationd: a watch's
 // registry has no motion sensors to serve (registry.go), and it was never run there.
 var watchDisabledLabels = []string{
+	"com.apple.accessoryd",
 	"com.apple.biomed",
 	"com.apple.searchd",
 	"com.apple.spotlight.IndexAgent",
@@ -592,7 +682,9 @@ func pruneLaunchdDocFor(doc map[string]any, watch bool) {
 				continue
 			}
 			// Keep MachServices (and all other attributes) so user-facing daemons start on demand.
-			delete(job, "RunAtLoad")
+			if watch || !launchdStartupLabels[label] {
+				delete(job, "RunAtLoad")
+			}
 			delete(job, "KeepAlive")
 			// On iOS, weatherd relies on the firmware's XPC activity and background
 			// URL session events to wake before Weather opens.
@@ -636,6 +728,20 @@ func locationJob() map[string]any {
 	}
 }
 
+// Bump whenever installerJob, locationJob, or the DNS job definition changes.
+const ownJobsStampVersion = "own-v1"
+
+func ownJobsStamp(root string, st os.FileInfo) string {
+	_, dnsErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-dns"))
+	_, locErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-location"))
+	var ino uint64
+	if sys, ok := st.Sys().(*syscall.Stat_t); ok {
+		ino = sys.Ino
+	}
+	return fmt.Sprintf("%s dns=%t loc=%t size=%d mtime=%d ino=%d\n",
+		ownJobsStampVersion, dnsErr == nil, locErr == nil, st.Size(), st.ModTime().UnixNano(), ino)
+}
+
 // ensureOwnJobs puts iDroid's daemons into /System/Library/xpc/launchd.plist where they are
 // missing or differ (`fwprep data`, and `fwprep job`, which the app runs before each boot).
 // pruneLaunchdCache puts them in too when it makes the cache again from the firmware's.
@@ -643,11 +749,21 @@ func ensureOwnJobs(root string) error {
 	if isWatch(root) {
 		return nil // iDroid's daemons are built for the phone's system
 	}
-	cachePath := filepath.Join(root, "System/Library/xpc/launchd.plist")
-	raw, err := os.ReadFile(cachePath)
+	xpcDir := filepath.Join(root, "System/Library/xpc")
+	cachePath := filepath.Join(xpcDir, "launchd.plist")
+	st, err := os.Stat(cachePath)
 	if os.IsNotExist(err) {
 		return nil
 	}
+	if err != nil {
+		return fmt.Errorf("read launchd.plist: %w", err)
+	}
+	ownStampPath := filepath.Join(xpcDir, ".launchd.own")
+	wantStamp := ownJobsStamp(root, st)
+	if b, err := os.ReadFile(ownStampPath); err == nil && string(b) == wantStamp && validBinaryPlist(cachePath) {
+		return nil
+	}
+	raw, err := os.ReadFile(cachePath)
 	if err != nil {
 		return fmt.Errorf("read launchd.plist: %w", err)
 	}
@@ -659,16 +775,19 @@ func ensureOwnJobs(root string) error {
 	if !ok {
 		return fmt.Errorf("launchd.plist has no LaunchDaemons")
 	}
-	if !ownJobs(root, lds) {
-		return nil
+	if ownJobs(root, lds) {
+		out, err := plist.Marshal(doc, plist.BinaryFormat)
+		if err != nil {
+			return fmt.Errorf("marshal launchd.plist: %w", err)
+		}
+		if err := writeLaunchdCache(cachePath, out); err != nil {
+			return err
+		}
+		if st, err = os.Stat(cachePath); err == nil {
+			wantStamp = ownJobsStamp(root, st)
+		}
 	}
-	out, err := plist.Marshal(doc, plist.BinaryFormat)
-	if err != nil {
-		return fmt.Errorf("marshal launchd.plist: %w", err)
-	}
-	if err := writeFileAtomic(cachePath, out); err != nil {
-		return fmt.Errorf("write launchd.plist: %w", err)
-	}
+	_ = writeFileAtomic(ownStampPath, []byte(wantStamp))
 	return nil
 }
 
@@ -721,6 +840,7 @@ func ownJobs(root string, lds map[string]any) bool {
 func jobCmd(args []string) error {
 	fl := flag.NewFlagSet("job", flag.ExitOnError)
 	root := fl.String("root", "", "the root")
+	packages := fl.Bool("packages", false, "register the launch daemons of the rootless bootstrap's packages")
 	fl.Parse(args)
 	if *root == "" || fl.NArg() != 0 {
 		usage()
@@ -761,14 +881,42 @@ func jobCmd(args []string) error {
 	// install. The disabled overrides first, then the cache, which is made again from .orig
 	// with iDroid's jobs in it and stamped only once written (pruneLaunchdCache does nothing
 	// where the stamp is this version): a step that fails leaves the next run to finish it.
-	if err := stageSystemApps(*root); err != nil {
-		return err
+	// A broken staged bundle must not strand the independent launchd migration.
+	// Packages' daemons go first where this boot is to have none (the setting off, a safe
+	// boot), whatever fails after this: a boot meant to be without them must not start the
+	// ones an earlier boot registered.
+	var packagesErr error
+	if !*packages {
+		if packagesErr = syncPackageJobs(*root, false); packagesErr != nil {
+			packagesErr = fmt.Errorf("the packages' launch daemons are still registered: %w", packagesErr)
+		}
 	}
-	if err := disableDaemons(filepath.Join(*root, "private/var/db/com.apple.xpc.launchd"), isWatch(*root)); err != nil {
-		return err
+	// Before what may fail and end this, too: the list of the daemons tweaks ask for is made
+	// of the tweaks there are now, and a boot must not go by the one of an earlier boot.
+	if err := syncTweakDaemons(*root, *packages && !isWatch(*root)); err != nil {
+		fmt.Fprintf(os.Stderr, "fwprep: cannot list the daemons tweaks ask for: %v\n", err)
 	}
-	if err := pruneLaunchdCache(*root); err != nil {
-		return err
+	// The packages' IOKit services too, before what may fail: a boot without packages has
+	// none, nor any of the firmware's jobs such a service brought back.
+	restored, err := syncPackageServices(*root, *packages && !isWatch(*root))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "fwprep: cannot list the packages' IOKit services: %v\n", err)
+		if !*packages {
+			packagesErr = errors.Join(packagesErr, fmt.Errorf("the packages' IOKit services are still listed: %w", err))
+		}
+	}
+	if len(restored) == 0 {
+		if err := syncRestoredJobs(*root, nil); err != nil {
+			packagesErr = errors.Join(packagesErr, fmt.Errorf("jobs a package brought back are still registered: %w", err))
+		}
+	}
+	stageErr := stageSystemApps(*root)
+	jobErr := disableDaemonsBut(filepath.Join(*root, "private/var/db/com.apple.xpc.launchd"), isWatch(*root), restored)
+	if jobErr == nil {
+		jobErr = pruneLaunchdCache(*root)
+	}
+	if stageErr != nil || jobErr != nil || packagesErr != nil {
+		return errors.Join(packagesErr, stageErr, jobErr)
 	}
 	if err := refreshCachePatches(*root); err != nil {
 		return err
@@ -782,9 +930,27 @@ func jobCmd(args []string) error {
 		if err := syncWifiService(*root, true); err != nil {
 			fmt.Fprintf(os.Stderr, "fwprep: cannot refresh Wi-Fi service: %v\n", err)
 		}
+		if err := seedAirPlayClock(*root); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot set AirPlay's network clock: %v\n", err)
+		}
 	}
 	if err := ensureOwnJobs(*root); err != nil {
 		return err
+	}
+	// Once the cache is whole and made of the firmware's again, where it had to be: the jobs
+	// packages' services bring back.
+	if len(restored) > 0 {
+		if err := syncRestoredJobs(*root, restored); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot bring back the jobs of the packages' IOKit services: %v\n", err)
+		}
+	}
+	// After the cache is whole: a package's job must not keep the system's from being made.
+	// (Taking them out was done first, and again here costs a look at the cache.)
+	if err := syncPackageJobs(*root, *packages && !isWatch(*root)); err != nil {
+		if !*packages {
+			return fmt.Errorf("the packages' launch daemons are still registered: %w", err)
+		}
+		fmt.Fprintf(os.Stderr, "fwprep: cannot register the packages' launch daemons: %v\n", err)
 	}
 	if err := saveCPUOverlay(filepath.Join(*root, "private/preboot/Cryptexes/OS", iosCacheDir)); err != nil {
 		return err
