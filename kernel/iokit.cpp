@@ -1123,6 +1123,32 @@ void configure_platform() {
       }
     }
   }
+
+  // Ensure IODeviceTree:/chosen has consistent non-zero chip/ECID/die identifiers
+  // matching USB iSerialNumber (00008110001A2B3C4D5E6F70) if missing or all zeros.
+  auto is_all_zero = [](const Value* v) {
+    if (!v || v->t != Value::kData || v->s.empty()) return true;
+    for (unsigned char c : v->s) {
+      if (c != 0) return false;
+    }
+    return true;
+  };
+  auto make_le = [](uint64_t val, size_t n) {
+    Value out;
+    out.t = Value::kData;
+    out.s.resize(n);
+    for (size_t i = 0; i < n; ++i) out.s[i] = static_cast<char>((val >> (8 * i)) & 0xff);
+    return out;
+  };
+  for (auto& n : g_nodes) {
+    if (n.name != "chosen") continue;
+    if (is_all_zero(n.props.get("chip-id")))
+      set_prop(n.props, "chip-id", make_le(0x8110u, 4));
+    if (is_all_zero(n.props.get("unique-chip-id")))
+      set_prop(n.props, "unique-chip-id", make_le(0x001A2B3C4D5E6F70ull, 8));
+    if (is_all_zero(n.props.get("die-id")))
+      set_prop(n.props, "die-id", make_le(0x001A2B3C4D5E6F70ull, 8));
+  }
 }
 
 void load() {
@@ -1168,6 +1194,148 @@ void load() {
     if (conforms(g_nodes[i], "IOPMPowerSource")) g_battery = static_cast<int>(i);
   add_network_stack();
   add_smc();
+  // Expose minimal AppleUSBDeviceMux service node so lockdownd's
+  // usb_mux_host_service_available() matches over the local usbmux bridge.
+  {
+    uint64_t top = 0;
+    for (const auto& n : g_nodes) top = std::max(top, n.id);
+    Node mux;
+    mux.name = "AppleUSBDeviceMux";
+    mux.cls = "AppleUSBDeviceMux";
+    mux.chain = {"AppleUSBDeviceMux", "IOService", "IORegistryEntry", "OSObject"};
+    mux.id = ++top;
+    mux.planes = 1;
+    mux.props.t = Value::kDict;
+    Value active;
+    active.t = Value::kBool;
+    active.b = true;
+    Value io_cls;
+    io_cls.t = Value::kString;
+    io_cls.s = "AppleUSBDeviceMux";
+    mux.props.dict = {{"IOClass", std::move(io_cls)}, {"IsActive", std::move(active)}};
+    mux.parent = 0;
+    g_nodes[0].children.push_back(static_cast<int>(g_nodes.size()));
+    g_nodes.push_back(std::move(mux));
+
+    Node udc;
+    udc.name = "IOUSBDeviceController";
+    udc.cls = "IOUSBDeviceController";
+    udc.chain = {"IOUSBDeviceController", "IOService", "IORegistryEntry", "OSObject"};
+    udc.id = ++top;
+    udc.planes = 1;
+    udc.props.t = Value::kDict;
+    auto mk_str = [](const char* s) {
+      Value v;
+      v.t = Value::kString;
+      v.s = s;
+      return v;
+    };
+    auto mk_u32 = [](uint32_t n) {
+      Value v;
+      v.t = Value::kNumber;
+      v.bits = 32;
+      v.num = n;
+      return v;
+    };
+    auto mk_desc = [&]() {
+      Value d;
+      d.t = Value::kDict;
+      d.dict = {
+          {"idVendor", mk_u32(0x05ac)},
+          {"idProduct", mk_u32(0x12a8)},
+          {"Manufacturer", mk_str("Apple Inc.")},
+          {"Product", mk_str("iPhone")},
+      };
+      return d;
+    };
+    udc.props.dict = {
+        {"IOClass", mk_str("IOUSBDeviceController")},
+        {"ConfigurationType", mk_str("PTP + Apple Mobile Device")},
+        {"DeviceDescription", mk_desc()},
+        {"DefaultDeviceDescription", mk_desc()},
+    };
+    udc.parent = 0;
+    g_nodes[0].children.push_back(static_cast<int>(g_nodes.size()));
+    g_nodes.push_back(std::move(udc));
+
+    auto mk_bool = [](bool b) {
+      Value v;
+      v.t = Value::kBool;
+      v.b = b;
+      return v;
+    };
+    const int port_idx = static_cast<int>(g_nodes.size());
+    Node port;
+    port.name = "IOPort";
+    port.cls = "IOPort";
+    port.chain = {"IOPort", "IOService", "IORegistryEntry", "OSObject"};
+    port.id = ++top;
+    port.planes = 1;
+    port.props.t = Value::kDict;
+    port.props.dict = {
+        {"IOClass", mk_str("IOPort")},
+        {"BuiltIn", mk_bool(true)},
+        {"PortType", mk_u32(2)},
+        {"ConnectionActive", mk_bool(true)},
+        {"AuthorizationRequired", mk_bool(false)},
+        {"UserAuthorizationPending", mk_bool(false)},
+    };
+    port.parent = 0;
+    g_nodes[0].children.push_back(port_idx);
+    g_nodes.push_back(std::move(port));
+
+    Node usb_ts;
+    usb_ts.name = "IOPortTransportStateUSB";
+    usb_ts.cls = "IOPortTransportStateUSB";
+    usb_ts.chain = {"IOPortTransportStateUSB", "IOPortTransportState", "IOService", "IORegistryEntry", "OSObject"};
+    usb_ts.id = ++top;
+    usb_ts.planes = 1;
+    usb_ts.props.t = Value::kDict;
+    usb_ts.props.dict = {
+        {"IOClass", mk_str("IOPortTransportStateUSB")},
+        {"Active", mk_bool(true)},
+        {"DataRole", mk_u32(1)},
+        {"TransportType", mk_u32(2)},
+        {"TransportDescription", mk_str("USB2")},
+    };
+    usb_ts.parent = port_idx;
+    g_nodes[port_idx].children.push_back(static_cast<int>(g_nodes.size()));
+    g_nodes.push_back(std::move(usb_ts));
+
+    Node udi;
+    udi.name = "IOUSBDeviceInterface";
+    udi.cls = "IOUSBDeviceInterface";
+    udi.chain = {"IOUSBDeviceInterface", "IOService", "IORegistryEntry", "OSObject"};
+    udi.id = ++top;
+    udi.planes = 1;
+    udi.props.t = Value::kDict;
+    udi.props.dict = {
+        {"IOClass", mk_str("IOUSBDeviceInterface")},
+        {"USBDeviceFunction", mk_str("PTP")},
+        {"IsActive", mk_bool(true)},
+    };
+    udi.parent = 0;
+    g_nodes[0].children.push_back(static_cast<int>(g_nodes.size()));
+    g_nodes.push_back(std::move(udi));
+
+    Node ui;
+    ui.name = "IOUSBInterface";
+    ui.cls = "IOUSBInterface";
+    ui.chain = {"IOUSBInterface", "IOService", "IORegistryEntry", "OSObject"};
+    ui.id = ++top;
+    ui.planes = 1;
+    ui.props.t = Value::kDict;
+    ui.props.dict = {
+        {"IOClass", mk_str("IOUSBInterface")},
+        {"bInterfaceClass", mk_u32(6)},
+        {"bInterfaceSubClass", mk_u32(1)},
+        {"bInterfaceProtocol", mk_u32(1)},
+        {"IsActive", mk_bool(true)},
+    };
+    ui.parent = 0;
+    g_nodes[0].children.push_back(static_cast<int>(g_nodes.size()));
+    g_nodes.push_back(std::move(ui));
+  }
   add_haptics();
   add_package_services();  // last: a class of the system's own is never a package's
   ILOG(kLoad, "IOKit registry: %zu nodes", g_nodes.size());
