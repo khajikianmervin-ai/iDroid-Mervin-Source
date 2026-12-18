@@ -27,6 +27,9 @@ checking that every address a page links to on the site is there.
 
   scripts/build-site.py [--out build/site] [--releases FILE] [--save-releases FILE]
 
+--out is a new or empty directory, or one the script made before (it leaves a file named
+.build-site there): it is cleared and filled again, and any other is refused.
+
 GH_TOKEN or GITHUB_TOKEN, where set, is sent to GitHub's API. --releases reads the releases from
 a file --save-releases wrote, to build again without asking GitHub.
 """
@@ -60,6 +63,7 @@ OG_ALT = {
 }
 HOME = {"en": "Home", "zh": "首页"}
 RELEASES = {"en": "Releases", "zh": "版本"}
+MARK = ".build-site"  # in an output directory: this script made it, and may clear it
 MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August",
           "September", "October", "November", "December")
 
@@ -454,15 +458,33 @@ def releases_index_source(rels):
 
 # ---------- the site ----------
 
+def output(arg):
+    """The output directory: a new or empty one, or one this script made (which it may clear)."""
+    given = Path(arg)
+    if given.is_symlink():
+        fail(f"--out {given} is a symbolic link")
+    out = given.resolve()
+    if out == SRC or SRC in out.parents or out in SRC.parents:
+        fail(f"--out {out} would overwrite the sources")
+    if out.exists() and (not out.is_dir() or any(out.iterdir()) and not (out / MARK).is_file()):
+        fail(f"--out {out} holds files this script did not make: give it a new or an empty directory")
+    return out
+
+
+def clear(out):
+    if out.exists():
+        shutil.rmtree(out)
+    out.mkdir(parents=True)
+    (out / MARK).write_text("Made by scripts/build-site.py, which clears this directory to build again.\n")
+
+
 def main():
     ap = argparse.ArgumentParser(description="Makes idroid.run from site/.")
     ap.add_argument("--out", default=str(ROOT / "build" / "site"))
     ap.add_argument("--releases", help="read GitHub's releases from this file instead of its API")
     ap.add_argument("--save-releases", help="write GitHub's releases to this file")
     args = ap.parse_args()
-    out = Path(args.out).resolve()
-    if out in (ROOT, SRC) or SRC in out.parents or out in SRC.parents:
-        fail(f"--out {out} would overwrite the sources")
+    out = output(args.out)
 
     raw = json.loads(Path(args.releases).read_text()) if args.releases else fetch_releases()
     if args.save_releases:
@@ -516,8 +538,7 @@ def main():
                       {lang: release_source(r, lang) for lang in langs}))
     zh_paths = {page["path"] for page, _ in pages if "zh" in page["langs"]}
 
-    if out.exists():
-        shutil.rmtree(out)
+    clear(out)
     for f in sorted(SRC.rglob("*")):
         rel = f.relative_to(SRC)
         if f.is_dir() or any(p.startswith("_") for p in rel.parts) or f.name == "index.html":

@@ -29,6 +29,7 @@ Facts to get right when describing iDroid:
 - Boots to the Home Screen in under a minute after the first boot; built-in apps such as Settings, Safari, Camera, Maps and Files open.
 - Internet access through the phone's network connection.
 - Touch, edge gestures (Home, Control Center), volume keys, sound and haptics.
+- Going back and Home: a swipe in from the left edge is iOS's back; one from the right edge (Android's Back gesture), or the Back button, goes to the Home Screen.
 - The phone's cameras, location, motion sensors and flashlight; the battery level shows in iOS's status bar.
 - Files both ways between Android and iOS, and copying text between them.
 - Installing unencrypted `.ipa` apps.

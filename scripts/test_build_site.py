@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 from pathlib import Path
+import tempfile
 import unittest
 
 spec = importlib.util.spec_from_file_location("build_site", Path(__file__).resolve().parent / "build-site.py")
@@ -40,6 +42,34 @@ class Languages(unittest.TestCase):
         out = site.zh_links(src, {"/", "/devices/"})
         self.assertEqual(out, '<a href="/zh/devices/#gpu">a</a><a href="/releases/0.6/">b</a>'
                               '<a href="https://idroid.run/">c</a>')
+
+
+class Output(unittest.TestCase):
+    def test_refuses_a_directory_it_did_not_make(self):
+        with tempfile.TemporaryDirectory() as d:
+            key = Path(d) / "debug.keystore"
+            key.write_text("key")
+            with self.assertRaises(SystemExit):
+                site.output(d)
+            self.assertTrue(key.exists())
+
+    def test_refuses_a_symbolic_link(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.symlink(d, Path(d) / "link")
+            with self.assertRaises(SystemExit):
+                site.output(str(Path(d) / "link"))
+
+    def test_clears_what_it_made(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d) / "site"
+            site.clear(site.output(str(out)))
+            (out / "old.html").write_text("old")
+            site.clear(site.output(str(out)))
+            self.assertFalse((out / "old.html").exists())
+
+    def test_refuses_the_sources(self):
+        with self.assertRaises(SystemExit):
+            site.output(str(site.SRC / "devices"))
 
 
 class Notes(unittest.TestCase):
