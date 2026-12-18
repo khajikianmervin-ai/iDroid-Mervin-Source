@@ -39,6 +39,12 @@ emulation:
   - Code from another project (under a GPL-3.0-compatible license) keeps its copyright and
     license notice, and the commit states where it came from.
 - **DCO sign-off.** Every commit must include a `Signed-off-by:` trailer (`git commit -s`).
+- **@-mention the maintainer only when needed.** Every pull request is read and reviewed,
+  and a mention does not move it ahead. Mention the maintainer only for a disagreement (e.g.
+  with the automated review or another contributor), a decision that is theirs to make, or
+  coordination across pull requests or issues, and say in that comment what is needed. Not
+  in a title, a description, or a commit message, and not to ask for a review or a merge;
+  fill in `.github/PULL_REQUEST_TEMPLATE.md` instead.
 - **Match XNU and firmware behavior.** Judge changes by what the firmware actually does.
   Behavior that differs from XNU needs a clear reason. Vendor- or device-specific switches
   on product paths need evidence that a general fix is not possible.
