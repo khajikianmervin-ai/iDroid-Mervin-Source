@@ -247,24 +247,32 @@ uint64_t start_abstime_of(int32_t pid);
 struct Cred {
   uint32_t ruid, euid, svuid, rgid, egid, svgid;
   bool sugid = false;  // issetugid(): a set-ID exec or inherited tainted process
-  // Supplementary groups, as setgroups/initgroups last set them (launchd does, from the
-  // user's directory record, before it runs a user's programs). XNU's NGROUPS is 16.
-  static constexpr uint32_t kMaxGroups = 16;
+  // XNU keeps one group list of at most NGROUPS (16) whose first entry is the effective
+  // group (cr_groups[0]); these are the rest, as setgroups/initgroups last set them
+  // (launchd does, from the user's directory record, before it runs a user's programs).
+  static constexpr uint32_t kNgroups = 16;
   uint32_t ngroups = 0;
-  uint32_t groups[kMaxGroups] = {};
+  uint32_t groups[kNgroups - 1] = {};
 };
-// Whether cr acts with group gid: its effective group or one of its supplementary groups.
-inline bool in_group(const Cred& cr, uint32_t gid) {
-  if (gid == cr.egid) return true;
-  for (uint32_t i = 0; i < cr.ngroups && i < Cred::kMaxGroups; ++i)
+// Whether gid is one of cr's supplementary groups. A permission check also takes the group
+// it acts as: the effective one, or the real one for access() without AT_EACCESS.
+inline bool in_supplementary(const Cred& cr, uint32_t gid) {
+  for (uint32_t i = 0; i < cr.ngroups && i < Cred::kNgroups - 1; ++i)
     if (cr.groups[i] == gid) return true;
   return false;
 }
+inline bool in_group(const Cred& cr, uint32_t gid) { return gid == cr.egid || in_supplementary(cr, gid); }
 // The calling thread's: the process's, unless the thread has assumed another identity
 // (settid, pthread_setugid_np), which then is what it acts as.
 Cred& cred();
 // Decide and commit under the process lock; result is the selected credential after commit.
 bool set_ids(bool gid, idroid::cred::Which which, uint32_t a, uint32_t b, Cred* result);
+// setgroups/initgroups: list[0..n) (n <= Cred::kNgroups) becomes the group list, list[0] the
+// effective group; none is [0], as on XNU. Root only (EPERM), decided and committed under the
+// lock set_ids and fork take.
+int set_groups(const uint32_t* list, uint32_t n);
+// getgroups: the group list (effective group first) into out[Cred::kNgroups]; its length.
+uint32_t group_list(uint32_t* out);
 inline constexpr uint32_t kAuthIdNone = UINT32_MAX - 100;  // Darwin KAUTH_UID_NONE / KAUTH_GID_NONE
 // settid: the calling thread takes uid/gid as its identity, or goes back to the
 // process's when uid is kAuthIdNone. Returns 0 or a Darwin errno.

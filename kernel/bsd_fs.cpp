@@ -3038,37 +3038,27 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       return true;
     }
     case B_setgroups: case B_initgroups: {
-      // (ngroups, gidset[, gmuid]): root sets the supplementary groups, which fork and exec
-      // keep. The effective group stays as it is (getgroups lists it first).
-      proc::Cred& cr = proc::cred();
-      if (cr.euid != 0) { *out = Sys::fail(d::EPERM_); return true; }
-      const uint32_t count = static_cast<uint32_t>(a[0]);
-      if (count > proc::Cred::kMaxGroups) { *out = Sys::fail(d::EINVAL_); return true; }
-      if (count && !a[1]) { *out = Sys::fail(d::EFAULT_); return true; }
-      if (count) memcpy(cr.groups, gp<uint8_t>(a[1]), count * 4);
-      cr.ngroups = count;
-      *out = Sys::ok();
+      // (ngroups, gidset[, gmuid]): XNU's setgroups1. The whole list is copied in before any
+      // of it is committed; the first entry becomes the effective group.
+      const uint64_t count = a[0];
+      if (count > proc::Cred::kNgroups) { *out = Sys::fail(d::EINVAL_); return true; }
+      uint32_t list[proc::Cred::kNgroups] = {};
+      if (count && !copy_in(list, a[1], count * 4)) { *out = Sys::fail(d::EFAULT_); return true; }
+      int err = proc::set_groups(list, static_cast<uint32_t>(count));
+      *out = err ? Sys::fail(err) : Sys::ok();
       return true;
     }
     case B_setlogin:
       *out = Sys::ok();
       return true;
     case B_getgroups: {
-      // (size, gidset): the effective group, then the supplementary ones not already listed.
-      const proc::Cred& cr = proc::cred();
-      uint32_t list[proc::Cred::kMaxGroups + 1];
-      uint32_t count = 0;
-      list[count++] = cr.egid;
-      for (uint32_t i = 0; i < cr.ngroups && i < proc::Cred::kMaxGroups; ++i) {
-        bool seen = false;
-        for (uint32_t j = 0; j < count; ++j) seen |= list[j] == cr.groups[i];
-        if (!seen) list[count++] = cr.groups[i];
-      }
-      const uint32_t size = static_cast<uint32_t>(a[0]);
+      // (size, gidset): the group list, effective group first, at most NGROUPS entries.
+      uint32_t list[proc::Cred::kNgroups];
+      const uint32_t count = proc::group_list(list);
+      const uint64_t size = a[0];
       if (size) {
         if (size < count) { *out = Sys::fail(d::EINVAL_); return true; }
-        if (!a[1]) { *out = Sys::fail(d::EFAULT_); return true; }
-        memcpy(gp<uint8_t>(a[1]), list, count * 4);
+        if (!copy_out(a[1], list, count * 4)) { *out = Sys::fail(d::EFAULT_); return true; }
       }
       *out = Sys::ok(count);
       return true;

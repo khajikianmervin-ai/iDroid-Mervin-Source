@@ -2514,6 +2514,26 @@ bool set_ids(bool gid, idroid::cred::Which which, uint32_t a, uint32_t b, Cred* 
   return true;
 }
 
+int set_groups(const uint32_t* list, uint32_t n) {
+  if (n > Cred::kNgroups) return d::EINVAL_;
+  shm::Hold h(g->lock);
+  Cred& cr = cred();
+  if (cr.euid != 0) return d::EPERM_;
+  cr.egid = n ? list[0] : 0;
+  cr.ngroups = n ? n - 1 : 0;
+  for (uint32_t i = 0; i < cr.ngroups; ++i) cr.groups[i] = list[i + 1];
+  return 0;
+}
+
+uint32_t group_list(uint32_t* out) {
+  shm::Hold h(g->lock);
+  const Cred& cr = cred();
+  uint32_t n = 0;
+  out[n++] = cr.egid;
+  for (uint32_t i = 0; i < cr.ngroups && i < Cred::kNgroups - 1; ++i) out[n++] = cr.groups[i];
+  return n;
+}
+
 bool assumed_identity() { return assumed(); }
 
 int assume_identity(uint32_t uid, uint32_t gid) {
