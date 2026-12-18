@@ -6,15 +6,15 @@
 
 --- a/reader.go
 +++ b/reader.go
-@@ -95,6 +95,7 @@
+@@ -96,6 +96,7 @@
  	root        uint64
  	extentRoot  uint64
- 	sealed      bool // the volume sets APFS_INCOMPAT_SEALED_VOLUME
+ 	sealed      bool                           // the volume sets APFS_INCOMPAT_SEALED_VOLUME
 +	name        string
+ 	sum         func([]byte) [sha256.Size]byte // a sealed tree's hash of a node
  	cache       *lru.Cache[uint64, *readerBlock]
  }
- 
-@@ -146,6 +147,8 @@
+@@ -148,6 +149,8 @@
  	Mode fs.FileMode
  	UID  uint32
  	GID  uint32
@@ -23,7 +23,7 @@
  }
  
  // OpenReader opens the container held in the first size bytes of source, using
-@@ -223,6 +226,10 @@
+@@ -225,6 +228,10 @@
  	r.rootOID = le.Uint64(volume[136:])
  	r.extentRoot = le.Uint64(volume[1032:])
  	r.sealed = le.Uint64(volume[56:])&uint64(types.APFS_INCOMPAT_SEALED_VOLUME) != 0
@@ -31,10 +31,10 @@
 +	if i := strings.IndexByte(r.name, 0); i >= 0 {
 +		r.name = r.name[:i]
 +	}
- 	r.root, err = r.mapping(r.omap, r.rootOID, r.transaction)
- 	if err != nil {
- 		return nil, err
-@@ -686,6 +693,58 @@
+ 	r.sum = sha256.Sum256
+ 	// A seal without integrity metadata has the first hash there was.
+ 	if meta := le.Uint64(volume[1024:]); r.sealed && meta != 0 {
+@@ -727,6 +734,58 @@
  		return nil, err
  	}
  	return value, nil
@@ -93,7 +93,7 @@
  }
  
  // Readlink returns the target of the symbolic link with inode number id.
-@@ -849,6 +908,7 @@
+@@ -890,6 +949,7 @@
  	}
  	file.Mode = inodeMode(inode)
  	file.UID = le.Uint32(inode[72:76])
@@ -101,7 +101,7 @@
  	file.GID = le.Uint32(inode[76:80])
  	return file, nil
  }
-@@ -1016,13 +1076,13 @@
+@@ -1057,13 +1117,13 @@
  		return nil, err
  	}
  	start := le.Uint32(table)

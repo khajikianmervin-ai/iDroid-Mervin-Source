@@ -18,6 +18,7 @@
 //	fwprep ls IMAGE.aea [PATH], extract, decrypt              looking into the images
 //	fwprep dmg IMAGE DEST                                    a disk image's volume, for the
 //	                                                         guest to mount (hfs.go)
+//	fwprep mac-apps HOME NAME.dmg                            expand Mac apps in Downloads
 //
 // Progress goes to stdout, one line at a time, for the app to show:
 //
@@ -44,6 +45,8 @@ func main() {
 		err = extractCmd(os.Args[2:])
 	case "dmg":
 		err = dmgCmd(os.Args[2:])
+	case "mac-apps":
+		err = macAppsCmd(os.Args[2:])
 	case "cache":
 		err = cacheCmd(os.Args[2:])
 	case "camera":
@@ -77,6 +80,7 @@ func usage() {
        fwprep ls IMAGE [PATH]
        fwprep extract IMAGE DEST [PATH]
        fwprep dmg IMAGE DEST
+       fwprep mac-apps HOME NAME.dmg
        fwprep decrypt IMAGE.aea OUT
        fwprep cache [-from SRC | -patch-only] [-ldar] [-nopauth] [-nolse2] DIR
        fwprep camera ROOT PROVIDER CAPABILITIES.json

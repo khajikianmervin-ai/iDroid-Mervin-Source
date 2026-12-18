@@ -712,8 +712,8 @@ static void test_pinned_open(const std::string& top) {
   int r = open(fifo.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
   for (int i = 0; i < 500 && !done.load(); ++i) usleep(10 * 1000);
   check(done.load() && pinned.load() && opened.load(), "and the FIFO opens once it has a reader");
-  if (done.load()) writer.join();
-  else writer.detach();  // reported above; its open still has the reader to finish with
+  if (!done.load()) fatal("timed out waiting for FIFO writer");
+  writer.join();
   if (r >= 0) close(r);
   check(diskimage::detach("/Volumes/Pin", true) == 0, "the volume ejects");
   unlink(fifo.c_str());

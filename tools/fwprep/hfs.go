@@ -40,6 +40,7 @@ import (
 	"time"
 	"unicode/utf16"
 
+	apfs "github.com/blacktop/go-apfs"
 	"github.com/blacktop/go-apfs/types"
 	"golang.org/x/sys/unix"
 )
@@ -300,6 +301,9 @@ type hfsFork struct {
 }
 
 func (f *hfsFork) ReadAt(p []byte, off int64) (int, error) {
+	if off < 0 {
+		return 0, io.EOF
+	}
 	bs := int64(f.v.blockSize)
 	n := 0
 	for n < len(p) {
@@ -1014,4 +1018,179 @@ func allZero(b []byte) bool {
 		}
 	}
 	return true
+}
+
+// The Downloads importer shares the volume and fork reader but validates a bounded
+// catalog and refuses partial copies of unsupported application bundles.
+var errHFS = errors.New("invalid HFS+ catalog")
+
+type appHFSVolume struct {
+	hfsVolume
+	children map[uint64][]apfs.Entry
+	files    map[uint64][]byte
+}
+
+// UDIF's block tables already delimit the partitions, including those of
+// Apple partition maps. Look for the volume header inside each one.
+func hfsCatalog(d *udif) (*appHFSVolume, error) {
+	be := binary.BigEndian
+	if len(d.ranges) > 256 {
+		return nil, errDMGFormat
+	}
+	for _, part := range d.ranges {
+		if part.length < 1536 || part.start > d.size-part.length {
+			continue
+		}
+		vol := io.NewSectionReader(d, part.start, part.length)
+		var hdr [512]byte
+		if _, err := vol.ReadAt(hdr[:], 1024); err != nil {
+			return nil, err
+		}
+		sig := string(hdr[:2])
+		if sig != "H+" && sig != "HX" {
+			continue
+		}
+		v := &appHFSVolume{hfsVolume: hfsVolume{disk: vol, blockSize: be.Uint32(hdr[40:]), total: be.Uint32(hdr[44:])},
+			children: make(map[uint64][]apfs.Entry),
+			files:    make(map[uint64][]byte)}
+		if int64(v.blockSize) < 512 || int64(v.blockSize)&(int64(v.blockSize)-1) != 0 || int64(v.total) > part.length/int64(v.blockSize) {
+			return nil, errHFS
+		}
+		catalog, err := v.fork(hdr[272:352])
+		if err != nil {
+			return nil, err
+		}
+		if err := v.readCatalog(catalog); err != nil {
+			return nil, err
+		}
+		return v, nil
+	}
+	return nil, errDMGFormat
+}
+
+// Concatenate the extents in an HFSPlusForkData. Never return part of a
+// file whose remaining extents would need the extents overflow tree.
+func (v *appHFSVolume) fork(desc []byte) (*hfsFork, error) {
+	size, blocks, extents := hfsForkData(desc)
+	if blocks > v.total || size < 0 || size > int64(blocks)*int64(v.blockSize) {
+		return nil, errHFS
+	}
+	for i, e := range extents {
+		if blocks == 0 {
+			extents = extents[:i]
+			break
+		}
+		if e.count > blocks || e.start > v.total-e.count {
+			return nil, errHFS
+		}
+		blocks -= e.count
+	}
+	if blocks != 0 {
+		return nil, fmt.Errorf("%w: overflow extents", errDMGFormat)
+	}
+	return &hfsFork{v: &v.hfsVolume, size: size, extents: extents}, nil
+}
+
+func (v *appHFSVolume) readCatalog(cat *hfsFork) error {
+	be := binary.BigEndian
+	var header [40]byte
+	if _, err := cat.ReadAt(header[:], 0); err != nil {
+		return err
+	}
+	left := be.Uint32(header[20:])
+	first, last := be.Uint32(header[24:]), be.Uint32(header[28:])
+	size, total := int64(be.Uint16(header[32:])), be.Uint32(header[36:])
+	if header[8] != 1 || size < 4096 || size > 32768 || size&(size-1) != 0 ||
+		size*int64(total) > cat.size || first == 0 || last == 0 || left > 200000 {
+		return errHFS
+	}
+	ids := make(map[uint32]bool)
+	var prev uint32
+	var scanned int64
+	for index := first; index != 0; {
+		scanned += size
+		if index >= total || scanned > 96<<20 {
+			return errHFS
+		}
+		node := make([]byte, size)
+		if _, err := cat.ReadAt(node, int64(index)*size); err != nil {
+			return err
+		}
+		n := int(be.Uint16(node[10:]))
+		next := be.Uint32(node[:])
+		if node[8] != 0xff || be.Uint32(node[4:]) != prev || n == 0 || uint32(n) > left ||
+			(index == last) != (next == 0) || 14+2*(n+1) > len(node) {
+			return errHFS
+		}
+		left -= uint32(n)
+		// A leaf ends in a backwards table of record offsets followed
+		// (in table order) by the offset of its first free byte.
+		offset := func(i int) int { return int(be.Uint16(node[len(node)-2*(i+1):])) }
+		for i := 0; i < n; i++ {
+			a, b := offset(i), offset(i+1)
+			if a < 14 || b < a+10 || b > len(node)-2*(n+1) {
+				return errHFS
+			}
+			rec := node[a:b]
+			key := int(be.Uint16(rec)) + 2
+			chars := int(be.Uint16(rec[6:]))
+			if chars > 255 || key != 8+chars*2 || key > len(rec)-2 {
+				return errHFS
+			}
+			entry := rec[key:]
+			kind := be.Uint16(entry)
+			if kind == 3 || kind == 4 { // thread (reverse index)
+				continue
+			}
+			if (kind != 1 && kind != 2) || len(entry) < 88 || (kind == 2 && len(entry) < 248) || chars == 0 {
+				return errHFS
+			}
+			parent, id := be.Uint32(rec[2:]), be.Uint32(entry[8:])
+			if id < 2 || ids[id] || (id == 2 && parent != 1) {
+				return errHFS
+			}
+			ids[id] = true
+			units := make([]uint16, chars)
+			for j := range units {
+				units[j] = be.Uint16(rec[8+2*j:])
+			}
+			item := apfs.Entry{ID: uint64(id), Name: string(utf16.Decode(units)), Type: uint16(types.DT_DIR)}
+			if kind == 2 {
+				// The high nibble of fileMode uses BSD's directory entry types.
+				item.Type = be.Uint16(entry[42:]) >> 12
+				if item.Type == 0 {
+					item.Type = uint16(types.DT_REG)
+				}
+				if item.Type == uint16(types.DT_DIR) {
+					return errHFS
+				}
+				v.files[item.ID] = entry[:248]
+			}
+			v.children[uint64(parent)] = append(v.children[uint64(parent)], item)
+		}
+		prev, index = index, next
+	}
+	if left != 0 || !ids[2] {
+		return errHFS
+	}
+	return nil
+}
+
+func (v *appHFSVolume) ReadDirID(id uint64) ([]apfs.Entry, error) {
+	return v.children[id], nil
+}
+
+func (v *appHFSVolume) open(item apfs.Entry) (appFile, error) {
+	// HFSPlusCatalogFile and HFSPlusBSDInfo. Refuse partial copies of
+	// compressed files, resource forks and hard-link records.
+	be := binary.BigEndian
+	r := v.files[item.ID]
+	if len(r) < 248 || r[41]&0x20 != 0 || be.Uint64(r[168:]) != 0 || string(r[48:56]) == "hlnkhfs+" || string(r[48:56]) == "fdrpMACS" {
+		return appFile{}, errDMGFormat
+	}
+	fork, err := v.fork(r[88:168])
+	if err != nil {
+		return appFile{}, err
+	}
+	return appFile{fork, fork.size, be.Uint16(r[42:])&0111 != 0}, nil
 }
