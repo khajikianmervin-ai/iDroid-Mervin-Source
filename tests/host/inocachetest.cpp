@@ -700,6 +700,23 @@ int main() {
       trap::record_inode_path(kSystem, kLibIno + 1, "/System/Library/not-firmlinked");
       check(!trap::lookup_local_inode_path(kData, kLibIno + 1, local, sizeof local),
             "the local fallback keeps Data's fsid to firmlinked paths");
+      // Another process moves the file within ~/Library and records the new name: a lookup by
+      // Data's fsid takes that shared entry over this process's own older one.
+      constexpr uint64_t kMovedIno = 860101;
+      const char* before = "/Users/darwin/Library/Containers/a/before.txt";
+      const char* after = "/Users/darwin/Library/Containers/b/after.txt";
+      trap::record_inode_path(kSystem, kMovedIno, before);
+      pid_t mover = fork();
+      if (mover == 0) {
+        trap::record_inode_path(kSystem, kMovedIno, after);
+        _exit(0);
+      }
+      int mover_status = 0;
+      check(mover > 0 && waitpid(mover, &mover_status, 0) == mover && WIFEXITED(mover_status) &&
+                WEXITSTATUS(mover_status) == 0,
+            "moving child exited cleanly");
+      check(trap::lookup_inode_path(kData, kMovedIno, local, sizeof local) && strcmp(local, after) == 0,
+            "a lookup by Data's fsid takes the shared moved name over the local older one");
     }
     // macOS joins the System and Data volumes into one tree: "/" and the firmlinked trees on
     // Data report one device, and /Users has its parent at that device's object 2, "/".

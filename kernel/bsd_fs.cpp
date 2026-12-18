@@ -2089,9 +2089,10 @@ bool lookup_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap) {
       return false;
     }
   }
-  if (lookup_local_inode_path(fsid, ino, out, cap)) return true;
+  if (lookup_local_exact(fsid, ino, out, cap)) return true;
   // The Data volume's own fsid names a firmlinked file too: its entry is under the device of
-  // "/", which it reports (identity_mount).
+  // "/", which it reports (identity_mount). The shared entry there comes before this process's
+  // own (the recursion checks it first): another process may have recorded a move since.
   const int32_t alias = firmlink_alias(fsid);
   return alias != fsid && lookup_inode_path(alias, ino, out, cap) && firmlink_mount(out);
 }
