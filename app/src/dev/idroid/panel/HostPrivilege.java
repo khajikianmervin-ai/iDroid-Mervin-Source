@@ -36,7 +36,8 @@ import rikka.shizuku.ShizukuBinderWrapper;
 import rikka.shizuku.SystemServiceHelper;
 
 /**
- * Three-tier optional privilege backend strictly scoped to {@link WifiLink} operations:
+ * Three-tier optional privilege backend for {@link WifiLink} operations, whose root setting also
+ * allows {@link PerfBoost}:
  * <ul>
  *   <li>{@link Tier#DIRECT_ROOT}: Direct {@code su -> app_process} {@link PrivilegeRootServer}
  *       ({@code uid=0}, zero external app dependency).</li>
