@@ -893,9 +893,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                     }
                     cutoutQuadrant = q;
                 } else {
-                    // Landscape: the island rotates to the guest's top edge (centred on the panel,
-                    // portrait pill size); the notch is a HARDWARE cutout at the camera's side edge —
-                    // it stays over the physical hole, which Android now reports on a side edge.
+                    // Landscape: both cutouts belong on the camera's side edge, which is the guest's
+                    // top edge once the phone is turned. The notch because it is a HARDWARE cutout
+                    // over the physical hole Android reports there, the island because a real one
+                    // turns with the screen. The panel's top centre, where the island used to be
+                    // put, is over the picture and away from the camera (tiann/iDroid#3283).
                     if (notch) {
                         float pw = h * NOTCH_HEIGHT_FRAC, ph = h * NOTCH_WIDTH_FRAC;  // rotated 90°
                         float cy = hole != null ? hole[1] : top + h / 2f;  // centre on the hole vertically
@@ -910,11 +912,15 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                         float pillTop = Math.max(top, Math.min(top + h - ph, cy - ph / 2f));
                         islandPill.set(sideX, pillTop, sideX + pw, pillTop + ph);
                     } else {
-                        // Island: top-centre of the panel, portrait pill size (sized off the height).
-                        float pw = h * ISLAND_WIDTH_FRAC, ph = h * ISLAND_HEIGHT_FRAC;
-                        float pillLeft = left + (w - pw) / 2f;
-                        islandPill.set(pillLeft, top + h * ISLAND_MARGIN_FRAC, pillLeft + pw,
-                                top + h * ISLAND_MARGIN_FRAC + ph);
+                        // Island: a pill turned with the guest, on the camera's edge, its length
+                        // along that edge and its thickness inward, floating the same margin from
+                        // the edge as the upright island keeps from the panel's top.
+                        float pw = h * ISLAND_HEIGHT_FRAC, ph = h * ISLAND_WIDTH_FRAC;  // rotated 90 deg
+                        float sideX = q == 1 ? left + h * ISLAND_MARGIN_FRAC
+                                : left + w - h * ISLAND_MARGIN_FRAC - pw;
+                        float cy = hole != null ? hole[1] : top + h / 2f;
+                        cy = Math.max(top + ph / 2f, Math.min(top + h - ph / 2f, cy));
+                        islandPill.set(sideX, cy - ph / 2f, sideX + pw, cy + ph / 2f);
                     }
                     cutoutQuadrant = q;
                 }
@@ -1263,7 +1269,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             }
             // The pill is in the panel's coordinates; the panel and this view share the parent's origin.
             c.translate(PanelView.this.getLeft() - getLeft(), PanelView.this.getTop() - getTop());
-            float r = pill.height() / 2f;
+            // The ends follow the pill's short side, whichever way it is turned: the island stands
+            // upright in portrait and lies along the camera's edge in landscape.
+            float r = Math.min(pill.width(), pill.height()) / 2f;
             if (cutout == CUTOUT_NOTCH) {
                 boolean landscape = (cutoutQuadrant & 1) != 0;
                 r = (landscape ? pill.width() : pill.height()) * NOTCH_CORNER;
