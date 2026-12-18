@@ -128,22 +128,15 @@ struct Value {
 
   const Value* get(const char* key) const;
 
-  // IOKit's serializer marks a floating-point CFNumber by its size, 63 bits for a double and
-  // 31 for a float, and sends its bits as they are (Flutter gives an IOSurface's width and
-  // height as doubles).
+  // IOKit tags a double with 63 and a float with 31. Both carry a double payload.
   bool is_float() const { return bits == 63 || bits == 31; }
 
   // The number's value as a double.
   double real() const {
-    if (bits == 63) {
+    if (is_float()) {
       double d;
       memcpy(&d, &num, 8);
       return d;
-    }
-    if (bits == 31) {
-      float f;
-      memcpy(&f, &num, 4);
-      return f;
     }
     return static_cast<double>(static_cast<int64_t>(num));
   }
