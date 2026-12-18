@@ -93,6 +93,7 @@ int port_destroy(int task, uint32_t name, int32_t expected_pid) {
   return port_destroy_rc;
 }
 int port_get_refs(int, uint32_t, uint32_t, uint32_t*) { return 4; }
+int port_peek(int, uint32_t, uint32_t, uint32_t, uint32_t, PortPeekReply&) { return 4; }
 int port_get_context(uint32_t, uint64_t*) { return 4; }
 int port_set_context(uint32_t, uint64_t) { return 0; }
 static int extract_calls = 0;

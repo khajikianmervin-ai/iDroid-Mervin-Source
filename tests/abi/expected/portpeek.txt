@@ -1,0 +1,12 @@
+empty: kr=5
+head: kr=0 seq=0 size=32 id=41 count=8 type=0 trailer_size=8 seq_matches=0 uid_matches=0 pid_matches=0
+next: kr=0 seq=1 size=36 id=42 count=52 type=0 trailer_size=8 seq_matches=1 uid_matches=1 pid_matches=1
+beyond queue: kr=5
+head again: kr=0 seq=0 size=32 id=41 count=12 type=0 trailer_size=8 seq_matches=1 uid_matches=0 pid_matches=0
+receive first: kr=0 id=41 size=24
+advanced head: kr=0 seq=1 size=36 id=42 count=20 type=0 trailer_size=8 seq_matches=1 uid_matches=1 pid_matches=0
+receive second: kr=0 id=42 size=28
+drained: kr=5
+port descriptor: kr=0 seq=2 size=52 id=43 count=8 type=0 trailer_size=8 seq_matches=0 uid_matches=0 pid_matches=0
+receive port descriptor: kr=0 id=43 size=40
+end: reached
