@@ -103,9 +103,26 @@ enum Op : uint32_t {
   // picture (nanoseconds, 0 where it is not known). A swap is told of once, to whoever asks
   // first; one whose picture never reached the glass, never. kIOReturnUnsupported where nothing
   // shows the host's pictures. Of no client.
+  // Optional in[1] = 1 asks for four scalars per swap (at most three swaps).
+  // Fourth: period in ns in high 32 bits and signed deadline slack in ns in low
+  // 32 bits. Zero if unavailable. Old hosts still reply with three per swap.
+  // in[1] = 2 (transit) or 3 (transit and timeline) asks for a fifth
+  // scalar. Its high 32 bits are send-to-glass ns, low 32 bits are
+  // send-to-ready ns. Missing measurements are zero.
   kShown = 16,
 };
-inline constexpr uint32_t kShownMax = 5;
+inline constexpr unsigned kTimeline = 1u, kTransit = 2u;
+inline constexpr unsigned kShownMax = (kScalars - 1) / 3;
+inline constexpr unsigned shown_stride(unsigned feedback) {
+  return (feedback & kTransit) ? 5 : (feedback & kTimeline) ? 4 : 3;
+}
+
+struct Shown {
+  uint32_t swap;
+  uint64_t glass_ns, lead_ns;
+  uint64_t budget = 0;    // timeline period and signed slack
+  uint64_t delivery = 0;  // send-to-glass and send-to-ready
+};
 
 enum class SwapResult : uint64_t {
   Separate,    // use the three individual requests
@@ -178,5 +195,22 @@ struct Reply {
   uint64_t map_size;
   uint64_t out[kScalars];
 };
+
+// Infer the returned format from the reply. Older hosts ignore the second
+// input scalar and still return up to five triples per call.
+inline int read_shown(const Reply& rp, Shown* out, int max) {
+  const uint64_t count = rp.out[0];
+  if (!count) return 0;
+  if (count > kShownMax || !rp.scalars_out || rp.scalars_out > kScalars) return -1;
+  const unsigned stride = (rp.scalars_out - 1) / count;
+  if (stride < 3 || stride > 5 || rp.scalars_out != 1 + stride * count) return -1;
+  int n = 0;
+  for (; n < max && n < static_cast<int>(count); ++n) {
+    const auto* row = &rp.out[1 + stride * n];
+    out[n] = {static_cast<uint32_t>(row[0]), row[1], row[2], stride >= 4 ? row[3] : 0,
+              stride == 5 ? row[4] : 0};
+  }
+  return n;
+}
 
 }  // namespace idroid::gpulink

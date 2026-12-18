@@ -386,6 +386,19 @@ int main() {
     check(frames.awaited() == 0 && frames.on_glass(19, &timed) == 0, "an app that is gone tells of none");
   }
 
+  {
+    FrameSwaps frames;
+    uint64_t stamp;
+    bool timed;
+    frames.sent(1, 31, true, 111);
+    frames.sent(2, 32, true, 222);
+    frames.sent(3, 33, false, 333);
+    check(frames.on_glass(2, &timed, &stamp) == 32 && timed && stamp == 222,
+          "a replaced frame cannot donate its send time");
+    check(!frames.on_glass(1, &timed, &stamp) && !stamp, "no time for a discarded frame");
+    check(frames.on_glass(3, &timed, &stamp) == 33 && !stamp, "no transit sample for an uncertain match");
+  }
+
   printf("%s\n", failures ? "FAILED" : "done");
   return failures ? 1 : 0;
 }

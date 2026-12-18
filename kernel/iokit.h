@@ -24,6 +24,7 @@ extern int g_glass_lead_us;
 // --no-frame-pace: each swap's picture is shown as soon as the screen can, not at the refresh
 // the swap asks for (kernel/frame_pace.h).
 extern bool g_frame_pace;
+extern bool g_adaptive_phase;
 
 // Answers an IOKit MIG request (ids 2800..2899) sent to the main port or to an IOKit
 // object. Returns false if the routine is not one handled here.

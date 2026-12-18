@@ -19,6 +19,8 @@
 //              acquire fence. Bit 1 says this host accepts release fences and retains frames
 //              until they are released even if the app's layer goes away. Bit 2 asks when the
 //              frame is on the glass ('IDPT'), of an app that says it tells.
+//              Bit 3 requests timeline feedback. Bit 4 requests a readiness
+//              measurement even without a timeline. Both are optional.
 //              Buffer id 0 (no buffer has it), sequence 0, flags 0: the GPU's layer hides, so
 //              the panel link's pictures under it show, until the next frame. The frame on the
 //              layer stays there and is released as before. (An app before this finds no
@@ -47,6 +49,8 @@
 //              effective rate changes so host ADPF targets follow thermal or power caps without
 //              reacting to idle LTPO dips. The host clears it on disconnect, and older hosts ignore
 //              unknown magic.
+//   timing:    'IDSL', sequence, signed slack, period, ready-to-glass interval (all ns).
+//              Optional before the matching IDPT. Period 0 means no deadline data.
 //   on glass:  'IDPT', sequence, time low, time high, lead. Answers a frame that asked (its
 //              bit 2) once the screen's compositor has shown it: when the panel lit it
 //              (CLOCK_MONOTONIC nanoseconds, the present fence's time; 0 where the screen
@@ -67,6 +71,10 @@ enum {
   kDisplayReleased = 0x4c524449,  // 'IDRL'
   kDisplayShowing = 0x48534449,   // 'IDSH'
   kDisplayRefresh = 0x52524449,   // 'IDRR'
+  // Optional before IDPT: sequence, signed deadline slack ns, period ns,
+  // time from ready to glass in ns. Zero period means no timeline. Zero
+  // ready interval means no acquire or submission measurement.
+  kDisplaySlack = 0x4c534449,       // 'IDSL'
   kDisplayOnGlass = 0x54504449,   // 'IDPT'
   kDisplayFrameTime = 0x4d544449,  // 'IDTM'
 };
@@ -75,6 +83,8 @@ enum {
   kDisplayAcquireFence = 1u << 0,
   kDisplayReleaseFences = 1u << 1,
   kDisplayGlassTime = 1u << 2,
+  kDisplayTimeline = 1u << 3,  // ask for Android deadline feedback with IDPT
+  kDisplayMeasure = 1u << 4,   // ask for buffer readiness even without a timeline
   kDisplayReleaseFence = 1u << 0,
   kDisplayShowingHidden = 1u << 0,    // of 'IDSH''s last word, as the two after it
   kDisplayTellsGlassTimes = 1u << 1,

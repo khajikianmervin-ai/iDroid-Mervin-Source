@@ -454,6 +454,22 @@ one per line, which replaces the host's `-v` for that boot.
 
 ## Frame timing
 
+For an opt-in trial on Android 13+, pass `--adaptive-phase` to ikernel. The app
+looks up the Android FrameTimeline matching the swap's target and marks the
+transaction with its vsync ID if its deadline is still ahead. It keeps the
+existing desired presentation time. Feedback goes back only for an identified
+swap. The spare time is the earlier of the Android deadline and actual latch
+less the later of transaction preparation and acquire-fence readiness. A late
+presentation cannot report positive spare time.
+
+`kernel/frame_phase.h` estimates the lead needed by recent slow frames and
+reserves headroom for their variation. It moves the guest beat gradually.
+The measured latch lead still drives the refresh selection in `FramePace`.
+Missing deadlines, mismatched refresh rates and old peers provide no samples.
+After a window without usable samples the original measured phase applies.
+Fixed lead and disabled pacing take precedence. Compare the same gesture with
+and without this option, measuring input lag and long frames separately.
+
 A frame's way from Core Animation's beat to the glass crosses two compositors, and takes
 about one refresh at 60 Hz: backboardd's render thread, the host's translation, the GPU
 (10 ms and more for a screen of blurs on a phone's GPU), the draw into the display's image,
@@ -470,18 +486,33 @@ and SurfaceFlinger. Three things keep the frames one to a refresh on that way:
   just after: two in one refresh, the first never seen, and none in the next. Each swap says
   which refresh it is for (its requested presentation time); the host sends that time ahead
   of the frame ('IDTM') and the app gives it to SurfaceFlinger as the transaction's desired
-  present time, so a picture that is early waits for its refresh. How many refreshes after
-  the one asked for a picture is shown follows what the way takes: more at once when a
-  picture is sent too late for its refresh, fewer only after seconds without that, and never
-  more than two sixtieths of a second in all (one refresh more at 60 Hz, three at 120 Hz,
-  none at 50 Hz or slower).
-  `ikernel --no-frame-pace` shows every picture as soon as it can be; `--log frames` prints
-  each swap's `frame pace:` line.
+  present time, so a picture that is early waits for its refresh. The cap remains two
+  sixtieths of a second in all (one refresh more at 60 Hz, three at 120 Hz, none at 50 Hz
+  or slower). `ikernel --no-frame-pace` shows every picture as soon as it can be.
 - **A frame's transaction is its buffer and nothing else** (`app/jni/display.c`): the
   layer's place, order and visibility and the cursor's go to SurfaceFlinger only when they
   change. That is the kind of transaction SurfaceFlinger takes while the frame's GPU work
   is still going, leaving the display to wait for its fence, so a frame has until the
   display's deadline rather than the compositor's wake-up some milliseconds before it.
+
+With pacing enabled, even without `--adaptive-phase`, the host timestamps each
+identified image just before sendmsg. The app reports the time from readiness
+to presentation ('IDSL'). Readiness is the later of transaction preparation
+and the acquire fence signal. The presentation wait cancels when the host
+subtracts this interval from send-to-presentation time. After four valid
+samples, FramePace estimates delivery cost using the lower 90th percentile
+of the last 32 samples. An old host's reply can help estimate recovery but
+never contributes to this distribution. `--log frames` prints the individual
+measurement in `frame phase:` and the rolling budget in `frame pace:`.
+
+Three missed or predicted late frames in the last six feedback records at
+the current depth add one refresh. To remove one refresh during motion,
+16 consecutive frames must have enough time to reach the earlier latch with
+at least 1/12 refresh to spare. When Android deadline data is available,
+the same margin must hold there too. A pause of four refreshes lets four
+such frames suffice. A gap of 120 refreshes or a change of guest period
+resets the estimate and depth. Only frames issued at the current depth
+contribute to these decisions.
 
 Each side says what it does, so an ikernel, a host and an app of different builds still show
 frames. The app says in 'IDSH' whether it tells glass times and keeps frames to their times. A

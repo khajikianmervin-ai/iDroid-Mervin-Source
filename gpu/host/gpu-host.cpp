@@ -711,14 +711,18 @@ class Host {
             break;
           }
           DisplayOut::Shown shown[gpulink::kShownMax];
-          const int n = display_out_->take_shown(shown, gpulink::kShownMax,
-                                                 std::min<uint64_t>(rq.scalars_in ? rq.in[0] : 0, 5000));
-          rp.scalars_out = static_cast<uint32_t>(1 + 3 * n);
+          const unsigned feedback = rq.scalars_in >= 2 ? static_cast<unsigned>(rq.in[1]) : 0;
+          const unsigned stride = gpulink::shown_stride(feedback);
+          const int n = display_out_->take_shown(shown, (gpulink::kScalars - 1) / stride,
+                                                 std::min<uint64_t>(rq.scalars_in ? rq.in[0] : 0, 5000), feedback);
+          rp.scalars_out = static_cast<uint32_t>(1 + stride * n);
           rp.out[0] = static_cast<uint64_t>(n);
           for (int k = 0; k < n; ++k) {
-            rp.out[1 + 3 * k] = shown[k].swap;
-            rp.out[2 + 3 * k] = shown[k].glass_ns;
-            rp.out[3 + 3 * k] = shown[k].lead_ns;
+            rp.out[1 + stride * k] = shown[k].swap;
+            rp.out[2 + stride * k] = shown[k].glass_ns;
+            rp.out[3 + stride * k] = shown[k].lead_ns;
+            if (stride >= 4) rp.out[4 + stride * k] = shown[k].budget;
+            if (stride == 5) rp.out[5 + stride * k] = shown[k].delivery;
           }
           break;
         }

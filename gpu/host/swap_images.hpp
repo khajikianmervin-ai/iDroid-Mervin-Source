@@ -172,8 +172,8 @@ class FrameSwaps {
   // the swap's. Returns the swap of a frame the app is taken not to tell of any more (0:
   // none), which is told of with no time, as each has to be: one with kAwaited frames after
   // it (the app shows none: its window is away).
-  uint32_t sent(uint32_t seq, uint32_t swap, bool timed) {
-    frames_[seq] = {swap, timed};
+  uint32_t sent(uint32_t seq, uint32_t swap, bool timed, uint64_t sent_ns = 0) {
+    frames_[seq] = {swap, timed, sent_ns};
     if (frames_.size() <= kAwaited) return 0;
     const uint32_t oldest = frames_.begin()->second.swap;
     frames_.erase(frames_.begin());
@@ -184,12 +184,14 @@ class FrameSwaps {
   // is awaited); `*timed`: whether the time the app gives with it is the swap's. Frames reach
   // the glass in their order: one before this that was not told of never did, and is told of
   // no more.
-  uint32_t on_glass(uint32_t seq, bool* timed) {
+  uint32_t on_glass(uint32_t seq, bool* timed, uint64_t* sent_ns = nullptr) {
+    if (sent_ns) *sent_ns = 0;
     *timed = false;
     const auto it = frames_.find(seq);
     if (it == frames_.end()) return 0;
     const uint32_t swap = it->second.swap;
     *timed = it->second.timed;
+    if (sent_ns && *timed) *sent_ns = it->second.sent_ns;
     frames_.erase(frames_.begin(), std::next(it));
     return swap;
   }
@@ -204,6 +206,7 @@ class FrameSwaps {
   struct Frame {
     uint32_t swap;
     bool timed;
+    uint64_t sent_ns;
   };
   // The app says a frame is on the glass a refresh or two after it took it: some three frames
   // wait at 120 Hz.

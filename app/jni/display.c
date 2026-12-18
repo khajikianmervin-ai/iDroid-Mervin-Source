@@ -9,6 +9,8 @@
 // is copied: not into this process, not into a bitmap.
 //
 // Java (DisplayLink) says what the layer lies on and where; a thread here serves the link.
+#include <android/choreographer.h>
+#include <android/looper.h>
 #include <android/data_space.h>
 #include <android/hardware_buffer.h>
 #include <android/log.h>
@@ -476,6 +478,84 @@ static void tell_java(jmethodID method) {
   if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
 }
 
+// A timeline belongs to the Choreographer callback only. Copy its scalar
+// values on the view looper. At most one callback is outstanding, and no
+// new callbacks are posted while the guest is idle.
+struct Slot {
+  int64_t expected, deadline;
+  AVsyncId id;
+};
+struct Timing {
+  int64_t expected, deadline, submitted, period;
+  int acquire;  // owned only if submitted != 0 and acquire >= 0
+};
+enum { kSlots = 16 };
+static struct {
+  AChoreographer* clock;
+  void (*post)(AChoreographer*, AChoreographer_vsyncCallback, void*);
+  size_t (*length)(const AChoreographerFrameCallbackData*);
+  int64_t (*expected)(const AChoreographerFrameCallbackData*, size_t);
+  int64_t (*deadline)(const AChoreographerFrameCallbackData*, size_t);
+  AVsyncId (*id)(const AChoreographerFrameCallbackData*, size_t);
+  void (*set)(ASurfaceTransaction*, AVsyncId);
+  int pending;
+  size_t count;
+  struct Slot slots[kSlots];
+} g_timeline;  // g_lock
+
+static void timeline_init(void) {
+  // The APK still runs on API 29. Timelines require API 33.
+  g_timeline.post = dlsym(RTLD_DEFAULT, "AChoreographer_postVsyncCallback");
+  g_timeline.length = dlsym(RTLD_DEFAULT, "AChoreographerFrameCallbackData_getFrameTimelinesLength");
+  g_timeline.expected = dlsym(RTLD_DEFAULT, "AChoreographerFrameCallbackData_getFrameTimelineExpectedPresentationTimeNanos");
+  g_timeline.deadline = dlsym(RTLD_DEFAULT, "AChoreographerFrameCallbackData_getFrameTimelineDeadlineNanos");
+  g_timeline.id = dlsym(RTLD_DEFAULT, "AChoreographerFrameCallbackData_getFrameTimelineVsyncId");
+  g_timeline.set = dlsym(RTLD_DEFAULT, "ASurfaceTransaction_setFrameTimeline");
+  if (g_timeline.post && g_timeline.length && g_timeline.expected && g_timeline.deadline &&
+      g_timeline.id && g_timeline.set && ALooper_forThread())
+    g_timeline.clock = AChoreographer_getInstance();
+}
+
+static void timeline_update(const AChoreographerFrameCallbackData* data, void* context) {
+  pthread_mutex_lock(&g_lock);
+  g_timeline.pending = 0;
+  g_timeline.count = 0;
+  if ((uint32_t)(uintptr_t)context == g_generation && g_layer) {
+    size_t n = g_timeline.length(data);
+    if (n > kSlots) n = kSlots;
+    for (size_t i = 0; i < n; ++i) {
+      g_timeline.slots[i] = (struct Slot){g_timeline.expected(data, i), g_timeline.deadline(data, i),
+                                          g_timeline.id(data, i)};
+    }
+    g_timeline.count = n;
+  }
+  pthread_mutex_unlock(&g_lock);
+}
+
+// The guest's target describes a refresh a quarter-period past not_before.
+// Match that refresh only. A late submit must not be pushed out one more
+// refresh just because the next deadline looks easier to meet.
+static struct Timing timeline_target(ASurfaceTransaction* t, int64_t not_before) {
+  if (!g_timeline.clock || !not_before) return (struct Timing){0};
+  if (!g_timeline.pending) {
+    g_timeline.pending = 1;
+    g_timeline.post(g_timeline.clock, timeline_update, (void*)(uintptr_t)g_generation);
+  }
+  if (g_timeline.count < 2) return (struct Timing){0};
+  const int64_t now = mono_ns();
+  for (size_t i = 0; i < g_timeline.count; ++i) {
+    const struct Slot s = g_timeline.slots[i];
+    int64_t period = i ? s.expected - g_timeline.slots[i - 1].expected
+                       : g_timeline.slots[1].expected - s.expected;
+    if (period < kDisplayRefreshPeriodMinNs || period > kDisplayRefreshPeriodMaxNs ||
+        s.expected < not_before || s.expected - not_before > 3 * period / 4 ||
+        s.deadline <= 0 || s.deadline >= s.expected || s.expected < now || s.id < 0) continue;
+    if (now < s.deadline) g_timeline.set(t, s.id);
+    return (struct Timing){s.expected, s.deadline, 0, period, -1};
+  }
+  return (struct Timing){0};
+}
+
 // When a frame is on the glass, for a host that asks (kDisplayGlassTime): the guest's display
 // tells iOS of each swap by it, and iOS keeps its beat by those times (kernel/iokit.cpp, the
 // display's frame info). A transaction's end comes with the time SurfaceFlinger took (latched)
@@ -483,6 +563,7 @@ static void tell_java(jmethodID method) {
 // own. The end comes before that refresh, and other frames' callbacks stand behind this one,
 // so a thread of its own waits for each fence.
 struct Glass {
+  struct Timing timing;
   uint32_t generation, seq;
   int64_t latch_ns;
   int fence;  // the present fence, owned; -1 where the screen gives none
@@ -528,6 +609,13 @@ static void* glass_main(void* arg) {
       if (ready > 0 && (p.revents & POLLIN)) glass_ns = fence_time(frame.fence);
       close(frame.fence);
     }
+    int64_t ready = frame.timing.submitted;
+    if (frame.timing.submitted && frame.timing.acquire >= 0) {
+      const int64_t signal = fence_time(frame.timing.acquire);
+      close(frame.timing.acquire);
+      if (!signal) ready = 0;
+      else if (signal > ready) ready = signal;
+    }
     // With no time of the panel's, the frame was shown all the same: the host says so with none.
     int64_t lead_ns = glass_ns > frame.latch_ns ? glass_ns - frame.latch_ns : 0;
     if (lead_ns > 100000000LL) lead_ns = 0;
@@ -536,6 +624,18 @@ static void* glass_main(void* arg) {
     pthread_mutex_lock(&g_client_lock);
     if (frame.generation == g_generation && g_client >= 0) {
       ssize_t sent;
+      if (ready && glass_ns > ready && glass_ns - ready <= UINT32_MAX) {
+        int64_t due = frame.timing.deadline;
+        if (frame.latch_ns < due) due = frame.latch_ns;
+        int64_t slack = frame.timing.period ? due - ready : 0;
+        if (glass_ns > frame.timing.expected + frame.timing.period / 2 && slack > 0) slack = 0;
+        if (slack >= INT32_MIN && slack <= INT32_MAX) {
+          struct DisplayPacket budget = {kDisplaySlack, frame.seq, (uint32_t)slack,
+                                         (uint32_t)frame.timing.period, (uint32_t)(glass_ns - ready)};
+          // Optional and paired by sequence. Losing it cannot lose the swap's timestamp.
+          send(g_client, &budget, sizeof budget, MSG_NOSIGNAL | MSG_DONTWAIT);
+        }
+      }
       do sent = send(g_client, &packet, sizeof packet, MSG_NOSIGNAL | MSG_DONTWAIT);
       while (sent < 0 && errno == EINTR);
       // A full socket loses this frame's time, no more: the next frame's tells the host again.
@@ -547,7 +647,7 @@ static void* glass_main(void* arg) {
 }
 
 // Takes the fence. A frame more than the thread can hold loses its time (the oldest waiting).
-static void glass_wait(uint32_t generation, uint32_t seq, int64_t latch_ns, int fence) {
+static void glass_wait(uint32_t generation, uint32_t seq, int64_t latch_ns, int fence, struct Timing timing) {
   pthread_mutex_lock(&g_glass_lock);
   if (!g_glass_started) {
     pthread_t t;
@@ -558,16 +658,19 @@ static void glass_wait(uint32_t generation, uint32_t seq, int64_t latch_ns, int 
     pthread_attr_destroy(&attr);
   }
   if (!g_glass_started) {
+    if (timing.submitted && timing.acquire >= 0) close(timing.acquire);
     pthread_mutex_unlock(&g_glass_lock);
     if (fence >= 0) close(fence);
     return;
   }
   if (g_glass_count == kGlassWaiting) {
+    struct Timing old = g_glass[g_glass_first].timing;
+    if (old.submitted && old.acquire >= 0) close(old.acquire);
     if (g_glass[g_glass_first].fence >= 0) close(g_glass[g_glass_first].fence);
     g_glass_first = (g_glass_first + 1) % kGlassWaiting;
     --g_glass_count;
   }
-  g_glass[(g_glass_first + g_glass_count++) % kGlassWaiting] = (struct Glass){generation, seq, latch_ns, fence};
+  g_glass[(g_glass_first + g_glass_count++) % kGlassWaiting] = (struct Glass){timing, generation, seq, latch_ns, fence};
   pthread_cond_signal(&g_glass_changed);
   pthread_mutex_unlock(&g_glass_lock);
 }
@@ -580,6 +683,7 @@ struct Shown {
   uint32_t replaced_seq;
   int replaced;
   uint32_t seq;
+  struct Timing timing;
   int timed;            // the host asks when frame `seq` is on the glass
   struct Layer* layer;  // held
 };
@@ -595,8 +699,11 @@ static void on_complete(void* context, ASurfaceTransactionStats* stats) {
     // and was never on the glass.
     const int64_t latch_ns = ASurfaceTransactionStats_getLatchTime(stats);
     const int fence = ASurfaceTransactionStats_getPresentFenceFd(stats);
-    if (latch_ns > 0) glass_wait(shown->generation, shown->seq, latch_ns, fence);
-    else if (fence >= 0) close(fence);
+    if (latch_ns > 0) glass_wait(shown->generation, shown->seq, latch_ns, fence, shown->timing);
+    else {
+      if (fence >= 0) close(fence);
+      if (shown->timing.submitted && shown->timing.acquire >= 0) close(shown->timing.acquire);
+    }
   }
   int notify_shown = 0;
   pthread_mutex_lock(&g_lock);
@@ -825,6 +932,14 @@ static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int 
     if (ticket) g_on_commit(t, (void*)ticket, on_commit);
     SetBufferWithRelease set = buffer_release_api();
     const int timed = (flags & kDisplayGlassTime) != 0;
+    struct Timing timing = {0};
+    if (timed && (flags & kDisplayTimeline)) timing = timeline_target(t, not_before_ns);
+    if (timed && (timing.period || (flags & kDisplayMeasure))) {
+      // Keep our own descriptor: setBuffer takes the original. Read its
+      // signal time on the present worker without blocking the listener.
+      timing.acquire = fence >= 0 ? fcntl(fence, F_DUPFD_CLOEXEC, 0) : -1;
+      if (fence < 0 || timing.acquire >= 0) timing.submitted = mono_ns();
+    }
     if (set) {
       struct FrameRelease* frame = malloc(sizeof *frame);
       *frame = (struct FrameRelease){.generation = g_generation, .seq = seq,
@@ -837,16 +952,18 @@ static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int 
         if (shown) {
           shown->generation = g_generation;
           shown->seq = seq;
+          shown->timing = timing;
           shown->timed = timed;
           shown->layer = g_layer;
           ++g_layer->holds;
           ASurfaceTransaction_setOnComplete(t, shown, on_complete);
-        }
+        } else if (timing.submitted && timing.acquire >= 0) close(timing.acquire);
       }
     } else {
       ASurfaceTransaction_setBuffer(t, g_layer->control, buffer, fence);
       struct Shown* shown = calloc(1, sizeof *shown);
       shown->generation = g_generation;
+      shown->timing = timing;
       shown->replaced = g_on_screen;
       shown->replaced_seq = g_on_screen_seq;
       shown->seq = seq;
@@ -889,6 +1006,7 @@ static void serve(int fd) {
   pthread_mutex_lock(&g_client_lock);
   g_client = fd;
   ++g_generation;
+  g_timeline.count = 0;
   g_display_sent_ns = 0;
   memset(g_frame_times, 0, sizeof g_frame_times);
   g_frame_idx = 0;
@@ -1276,10 +1394,12 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
     }
     g_rate_set = 0;  // a new layer has no rate yet
   }
+  g_timeline.count = 0;
   g_has_surface = (surface != NULL);
   pace(0, 0, 0);
   send_showing();
   if (!g_started) {
+    timeline_init();
     g_on_commit = dlsym(RTLD_DEFAULT, "ASurfaceTransaction_setOnCommit");
     g_started = 1;
     pthread_t t;

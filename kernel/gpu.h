@@ -108,16 +108,13 @@ bool present_surface(uint32_t surface, bool* copied = nullptr, uint64_t since_ns
 // A swap the screen has shown (kernel/gpu_link.h's kShown): the id its present gave, when its
 // picture was on the glass (CLOCK_MONOTONIC nanoseconds) and how long before that the screen's
 // compositor took it (0: not known).
-struct Shown {
-  uint32_t swap;
-  uint64_t glass_ns, lead_ns;
-};
+using Shown = gpulink::Shown;
 // Waits up to `timeout_ms` for swaps the screen has shown and writes up to `max` of them, oldest
 // first, on a connection of the calling thread's own (`*link`, -1 before the first call; the
 // caller closes it): how many, 0 after the wait; -1 where no host answers (there is none, or it
 // is gone), -2 where the host tells of no swap (it has no display of its own, or is from before
 // kShown).
-int shown(int* link, Shown* out, int max, uint32_t timeout_ms);
+int shown(int* link, Shown* out, int max, uint32_t timeout_ms, unsigned feedback);
 
 // The single-layer case with no outstanding release from the previous swap. `swap` and
 // `not_before_ns` as present_surface's.

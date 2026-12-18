@@ -44,6 +44,7 @@
 #include "display_gate.hpp"
 #include "display_link.h"
 #include "display_socket.hpp"
+#include "gpu_link.h"
 #include "swap_images.hpp"
 
 class DisplayOut {
@@ -104,15 +105,13 @@ class DisplayOut {
   // A swap whose frame the screen has shown: when the panel lit it (CLOCK_MONOTONIC nanoseconds;
   // 0 where the app that shows it does not tell) and how long before that the screen's
   // compositor took it (0: not known).
-  struct Shown {
-    uint32_t swap;
-    uint64_t glass_ns, lead_ns;
-  };
+  using Shown = idroid::gpulink::Shown;
 
   // Waits up to `timeout_ms` for swaps shown that no one has been told of, and gives up to `max`
   // of them, oldest first: how many.
-  int take_shown(Shown* out, int max, uint64_t timeout_ms) {
+  int take_shown(Shown* out, int max, uint64_t timeout_ms, unsigned feedback) {
     std::unique_lock<std::mutex> hold(lock_);
+    feedback_ = feedback;
     shown_changed_.wait_for(hold, std::chrono::milliseconds(timeout_ms), [&] { return !shown_.empty(); });
     int n = 0;
     for (; n < max && !shown_.empty(); ++n) {
@@ -348,6 +347,7 @@ class DisplayOut {
     // swaps are told of in their frames' order (swap_images.hpp, FrameSwaps); the time it gives
     // is the swap's only where the image is its present's for certain.
     const bool awaited = swap && tells_glass_times_;
+    uint64_t sent_ns = 0;
     // The frame's time goes ahead of it, to an app that keeps frames to their times.
     if (ok && not_before_ns && paces_frames_) {
       DisplayPacket p = {kDisplayFrameTime, seq, static_cast<uint32_t>(not_before_ns),
@@ -357,7 +357,9 @@ class DisplayOut {
     if (ok) {
       DisplayPacket p = {kDisplayFrame, static_cast<uint32_t>(id), static_cast<uint32_t>(id >> 32), seq,
                          (fence >= 0 ? kDisplayAcquireFence : 0u) |
-                             (release_fences_ ? kDisplayReleaseFences : 0u) | (awaited ? kDisplayGlassTime : 0u)};
+                             (release_fences_ ? kDisplayReleaseFences : 0u) | (awaited ? kDisplayGlassTime : 0u) |
+                             (awaited && sure && (feedback_ & idroid::gpulink::kTimeline) ? kDisplayTimeline : 0u) |
+                             (awaited && sure && (feedback_ & idroid::gpulink::kTransit) ? kDisplayMeasure : 0u)};
       iovec iov = {&p, sizeof p};
       msghdr msg = {};
       msg.msg_iov = &iov;
@@ -372,6 +374,7 @@ class DisplayOut {
         cm->cmsg_len = CMSG_LEN(sizeof(int));
         memcpy(CMSG_DATA(cm), &fence, sizeof(int));
       }
+      if (awaited && sure && (feedback_ & idroid::gpulink::kTransit)) sent_ns = mono_ns();
       ok = sendmsg(link_, &msg, MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof p);
     }
     if (!ok) {
@@ -387,7 +390,7 @@ class DisplayOut {
     // with the screen's time where the image is its present's for certain, and with none where
     // it is not. Where the app does not say, at once and with no time.
     if (awaited) {
-      if (const uint32_t unseen = frame_swaps_.sent(seq, swap, sure)) shown_locked({unseen, 0, 0});
+      if (const uint32_t unseen = frame_swaps_.sent(seq, swap, sure, sent_ns)) shown_locked({unseen, 0, 0});
     } else if (swap) {
       shown_locked({swap, 0, 0});
     }
@@ -515,11 +518,23 @@ class DisplayOut {
             image_released_.notify_one();
             ++released_;
           }
+        } else if (p.magic == kDisplaySlack) {
+          budget_seq_ = p.a;
+          ready_age_ = p.d;
+          budget_ = static_cast<uint64_t>(p.c) << 32 | p.b;
         } else if (p.magic == kDisplayOnGlass) {
+          const uint64_t budget = p.a == budget_seq_ ? budget_ : 0;
+          const uint64_t ready_age = p.a == budget_seq_ ? ready_age_ : 0;
+          ready_age_ = 0;
+          budget_ = 0;
           // The frame's swap, with the time where it is the swap's (swap_images.hpp).
           bool timed = false;
-          if (const uint32_t swap = frame_swaps_.on_glass(p.a, &timed)) {
-            if (timed) shown_locked({swap, static_cast<uint64_t>(p.c) << 32 | p.b, p.d});
+          uint64_t sent = 0;
+          if (const uint32_t swap = frame_swaps_.on_glass(p.a, &timed, &sent)) {
+            const uint64_t glass = timed ? (static_cast<uint64_t>(p.c) << 32 | p.b) : 0;
+            const uint64_t age = sent && glass > sent && glass - sent <= UINT32_MAX ? glass - sent : 0;
+            const uint64_t transit = ready_age && ready_age < age ? age - ready_age : 0;
+            if (timed) shown_locked({swap, glass, p.d, budget, (age << 32) | transit});
             else shown_locked({swap, 0, 0});
           }
         } else if (p.magic == kDisplayShowing) {
@@ -558,6 +573,7 @@ class DisplayOut {
         hidden_by_app_ = false;
         release_fences_ = false;
         display_period_ns_.store(0, std::memory_order_relaxed);
+        budget_ = ready_age_ = 0;
         tells_glass_times_ = false;
         paces_frames_ = false;
         frame_swaps_.clear();  // of this app's frames, which no one tells of now
@@ -595,6 +611,10 @@ class DisplayOut {
   bool showing_ = false;
   bool hidden_by_app_ = false;  // compatible app explicitly sent kDisplayShowing(0)
   bool release_fences_ = false;
+  unsigned feedback_ = 0;
+  uint32_t ready_age_ = 0;
+  uint32_t budget_seq_ = 0;
+  uint64_t budget_ = 0;
   bool tells_glass_times_ = false;  // the app says when a frame is on the glass ('IDPT')
   bool paces_frames_ = false;       // the app keeps a frame to the time sent ahead of it ('IDTM')
   bool retired_ = false;
