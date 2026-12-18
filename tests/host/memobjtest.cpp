@@ -1746,7 +1746,165 @@ int main() {
           "orphan gc: dead sub-range view and its unmapped backing file are reclaimed in one pass");
     ipc::port_deallocate(sweep_port);
 
-    // 14e. Unmapped error paths in make_entry(VM_COPY) and vm_copy() (tmp == MAP_FAILED)
+    auto make_named = [&](uint64_t sz, const char* what) -> uint32_t {
+      uint32_t p = 0;
+      if (memobj::make_entry(&sz, 0, PROT_READ | PROT_WRITE | kNamedCreate, 0, &p) != 0 || !p)
+        fatal("orphan gc: %s make_entry failed", what);
+      return p;
+    };
+    auto stat_entry = [&](uint64_t eid, struct stat* st) -> bool {
+      char p[path::kMax + 64];
+      snprintf(p, sizeof p, "%s/mem-%llu", path::shm_dir(), static_cast<unsigned long long>(eid));
+      return stat(p, st) == 0;
+    };
+    auto entry_gone = [&](uint64_t eid, const struct stat& before) -> bool {
+      struct stat st {};
+      return !stat_entry(eid, &st) ? errno == ENOENT
+                                   : (st.st_dev != before.st_dev || st.st_ino != before.st_ino);
+    };
+
+    // 14e. Extended root backing files (local map_entry and remote map_entry_remote)
+    //      account their grown file length for dead-byte triggers and backoff while
+    //      keeping logical Entry::size unchanged.
+    {
+      constexpr uint64_t kExtSize = 32ull << 20;
+      const uint64_t ext_va_base = 0x508000000ull;
+
+      // Local map_entry growth: 1-page entry extended to 32 MiB, written, unmapped, and dropped.
+      scan_count.store(0, std::memory_order_relaxed);
+      uint32_t ext_port = make_named(vm::kPage, "14e local ext");
+      uint64_t ext_eid = 0, ext_va = ext_va_base;
+      ipc::kobject_of(ext_port, &ext_eid);
+      check(memobj::map_entry(ext_eid, &ext_va, kExtSize, 0, 0, 0, false, PROT_READ | PROT_WRITE) == 0,
+            "orphan gc: map_entry extends 1-page root backing to 32 MiB");
+      struct stat ext_st {};
+      check(stat_entry(ext_eid, &ext_st) && static_cast<uint64_t>(ext_st.st_size) >= kExtSize,
+            "orphan gc: extended backing file grew to 32 MiB on disk");
+      uint64_t bad_view_sz = 2 * vm::kPage;
+      uint32_t bad_view_port = 0;
+      check(memobj::make_entry(&bad_view_sz, 0, PROT_READ | PROT_WRITE, ext_port, &bad_view_port) != 0 &&
+                bad_view_port == 0,
+            "orphan gc: backing growth preserves logical entry size for child views");
+      reinterpret_cast<volatile uint8_t*>(ext_va)[kExtSize - 1] = 0x5A;
+      vm::release(ext_va, kExtSize);
+      ipc::port_deallocate(ext_port);
+      check(scan_count.load(std::memory_order_relaxed) == 0,
+            "orphan gc: unmapped extended entry waits until next allocation");
+      uint32_t ext_trig_port = make_named(vm::kPage, "14e local trig");
+      check(scan_count.load(std::memory_order_relaxed) == 1 && entry_gone(ext_eid, ext_st) &&
+                count_mem_files(path::shm_dir()) == base_files + 1,
+            "orphan gc: extended local root backing triggers dead-bytes reclamation");
+      ipc::port_deallocate(ext_trig_port);
+
+      // Mapped extended backing (> 32 MiB) must back off using its grown file length,
+      // not its 1-page logical size, so follow-up allocations do not GC-storm.
+      constexpr uint64_t kExtMappedSize = 33ull << 20;
+      scan_count.store(0, std::memory_order_relaxed);
+      uint32_t mext_port = make_named(vm::kPage, "14e mapped ext");
+      uint64_t mext_eid = 0, mext_va = ext_va_base;
+      ipc::kobject_of(mext_port, &mext_eid);
+      if (memobj::map_entry(mext_eid, &mext_va, kExtMappedSize, 0, 0, 0, false, PROT_READ | PROT_WRITE) != 0)
+        fatal("orphan gc: 14e mapped extended map_entry failed");
+      ipc::port_deallocate(mext_port);
+      uint32_t mext_hold[4];
+      for (int i = 0; i < 4; ++i) mext_hold[i] = make_named(vm::kPage, "14e mapped followup");
+      check(scan_count.load(std::memory_order_relaxed) == 1,
+            "orphan gc: mapped extended root backing backs off by grown file length");
+      vm::release(mext_va, kExtMappedSize);
+      for (uint32_t p : mext_hold) ipc::port_deallocate(p);
+
+      // Remote map_entry_remote growth: 1-page entry mapped at offset (32 MiB - kPage) grows
+      // its backing file to 32 MiB and triggers dead-bytes reclamation once unmapped and dropped.
+      scan_count.store(0, std::memory_order_relaxed);
+      uint32_t rext_port = make_named(vm::kPage, "14e remote ext");
+      uint64_t rext_eid = 0, rem_va = 0;
+      ipc::kobject_of(rext_port, &rext_eid);
+      check(memobj::map_entry_remote(1, rext_eid, &rem_va, vm::kPage, 0, 0, kExtSize - vm::kPage, false,
+                                     PROT_READ | PROT_WRITE) == 0 && rem_va != 0,
+            "orphan gc: map_entry_remote extends 1-page root backing to 32 MiB");
+      check(memobj::on_remote_fault(rem_va),
+            "orphan gc: remote mapping at extended offset realizes cleanly");
+      *reinterpret_cast<volatile uint8_t*>(rem_va) = 0xA5;
+      unmap_backing(rem_va, vm::kPage);
+      ipc::port_deallocate(rext_port);
+      struct stat rext_before {};
+      check(stat_entry(rext_eid, &rext_before) && static_cast<uint64_t>(rext_before.st_size) >= kExtSize,
+            "orphan gc: remote-extended backing file grew to 32 MiB on disk");
+      uint32_t rext_trig_port = make_named(vm::kPage, "14e remote trig");
+      check(scan_count.load(std::memory_order_relaxed) == 1 && entry_gone(rext_eid, rext_before) &&
+                count_mem_files(path::shm_dir()) == base_files + 1,
+            "orphan gc: extended remote root backing triggers dead-bytes reclamation");
+      ipc::port_deallocate(rext_trig_port);
+    }
+
+    // 14f. Entries that lose their last reference while the collector scans process maps
+    //      without g->lock must not inflate the backoff baseline (bytes or entry count), so
+    //      the next allocation immediately collects them.
+    {
+      // Byte threshold: drop a live unmapped 64 MiB entry during scan #1.
+      uint32_t mid_port = make_named(64ull << 20, "14f mid 64M");
+      uint64_t mid_eid = 0;
+      ipc::kobject_of(mid_port, &mid_eid);
+      struct stat mid_before {};
+      if (!stat_entry(mid_eid, &mid_before)) fatal("orphan gc: 14f stat mid_path failed");
+      ipc::port_deallocate(make_named(32ull << 20, "14f byte kick"));
+
+      static uint32_t g_mid_drop_port = 0;
+      g_mid_drop_port = mid_port;
+      scan_count.store(0, std::memory_order_relaxed);
+      proc::g_host_pids_hook = [](int32_t* out, int cap) -> int {
+        if (scan_count.fetch_add(1, std::memory_order_relaxed) == 0 && g_mid_drop_port) {
+          uint32_t p = g_mid_drop_port;
+          g_mid_drop_port = 0;
+          ipc::port_deallocate(p);
+        }
+        if (cap <= 0) return 0;
+        out[0] = static_cast<int32_t>(getpid());
+        return 1;
+      };
+
+      uint32_t a1_port = make_named(vm::kPage, "14f byte a1");
+      check(scan_count.load(std::memory_order_relaxed) == 1 && !entry_gone(mid_eid, mid_before),
+            "orphan gc: mid-scan 64 MiB drop stays unexamined during scan 1");
+      uint32_t a2_port = make_named(vm::kPage, "14f byte a2");
+      check(scan_count.load(std::memory_order_relaxed) == 2 && entry_gone(mid_eid, mid_before) &&
+                count_mem_files(path::shm_dir()) == base_files + 2,
+            "orphan gc: mid-scan 64 MiB drop is excluded from backoff and reclaimed on next allocation");
+      ipc::port_deallocate(a1_port);
+      ipc::port_deallocate(a2_port);
+
+      // Entry-count threshold: drop 64 live unmapped 1-page entries during scan #1.
+      static uint32_t g_mid_batch[64] = {};
+      static int g_mid_batch_n = 0;
+      g_mid_batch_n = 0;
+      for (int i = 0; i < 64; ++i) g_mid_batch[g_mid_batch_n++] = make_named(vm::kPage, "14f count batch");
+      ipc::port_deallocate(make_named(32ull << 20, "14f count kick"));
+
+      scan_count.store(0, std::memory_order_relaxed);
+      proc::g_host_pids_hook = [](int32_t* out, int cap) -> int {
+        if (scan_count.fetch_add(1, std::memory_order_relaxed) == 0 && g_mid_batch_n > 0) {
+          int n = g_mid_batch_n;
+          g_mid_batch_n = 0;
+          for (int i = 0; i < n; ++i) ipc::port_deallocate(g_mid_batch[i]);
+        }
+        if (cap <= 0) return 0;
+        out[0] = static_cast<int32_t>(getpid());
+        return 1;
+      };
+
+      uint32_t c1_port = make_named(vm::kPage, "14f count c1");
+      check(scan_count.load(std::memory_order_relaxed) == 1 &&
+                count_mem_files(path::shm_dir()) == base_files + 65,
+            "orphan gc: 64 mid-scan drops stay unexamined during scan 1");
+      uint32_t c2_port = make_named(vm::kPage, "14f count c2");
+      check(scan_count.load(std::memory_order_relaxed) == 2 &&
+                count_mem_files(path::shm_dir()) == base_files + 2,
+            "orphan gc: 64 mid-scan drops are excluded from backoff and reclaimed on next allocation");
+      ipc::port_deallocate(c1_port);
+      ipc::port_deallocate(c2_port);
+    }
+
+    // 14g. Unmapped error paths in make_entry(VM_COPY) and vm_copy() (tmp == MAP_FAILED)
     //      free and unlink the backing entry immediately without leaving an orphan file.
     proc::g_host_pids_hook = nullptr;
     struct rlimit orig_as {};
@@ -1784,6 +1942,156 @@ int main() {
         vm::release(err_src, kErrLen);
         vm::release(err_dst, kErrLen);
       }
+    }
+
+    // 14h. Concurrent 64 MiB vs 32 MiB growers never shrink a larger backing extension.
+    {
+      constexpr uint64_t kLarge = 64ull << 20, kSmall = 32ull << 20;
+      struct GrowArg {
+        uint64_t eid, va, size;
+        bool remote;
+        std::atomic<int>* ready;
+        std::atomic<bool>* go;
+        int kr;
+      };
+      auto grow_fn = +[](void* raw) -> void* {
+        auto* a = static_cast<GrowArg*>(raw);
+        a->ready->fetch_add(1, std::memory_order_release);
+        while (!a->go->load(std::memory_order_acquire)) {}
+        if (a->remote) {
+          a->va = 0;
+          a->kr = memobj::map_entry_remote(1, a->eid, &a->va, vm::kPage, 0, 0,
+                                           a->size - vm::kPage, false, PROT_READ | PROT_WRITE);
+        } else {
+          uint64_t va = a->va;
+          a->kr = memobj::map_entry(a->eid, &va, a->size, 0, 0, 0, false, PROT_READ | PROT_WRITE);
+        }
+        return nullptr;
+      };
+      bool ok = true;
+      for (int iter = 0; iter < 16 && ok; ++iter) {
+        uint32_t port = make_named(vm::kPage, "14h grow");
+        uint64_t eid = 0;
+        ipc::kobject_of(port, &eid);
+        std::atomic<int> ready{0};
+        std::atomic<bool> go{false};
+        GrowArg args[4] = {
+            {eid, 0x540000000ull, kLarge, false, &ready, &go, -1},
+            {eid, 0x548000000ull, kSmall, false, &ready, &go, -1},
+            {eid, 0x54c000000ull, kSmall, false, &ready, &go, -1},
+            {eid, 0, kSmall, true, &ready, &go, -1},
+        };
+        pthread_t th[4];
+        for (int k = 0; k < 4; ++k) pthread_create(&th[k], nullptr, grow_fn, &args[k]);
+        while (ready.load(std::memory_order_acquire) < 4) {}
+        go.store(true, std::memory_order_release);
+        for (int k = 0; k < 4; ++k) {
+          pthread_join(th[k], nullptr);
+          if (args[k].kr != 0) ok = false;
+        }
+        char p[path::kMax + 64];
+        snprintf(p, sizeof p, "%s/mem-%llu", path::shm_dir(), static_cast<unsigned long long>(eid));
+        int fd = open(p, O_RDONLY | O_CLOEXEC);
+        struct stat st {};
+        const bool st_ok = fd >= 0 && fstat(fd, &st) == 0;
+        if (fd >= 0) close(fd);
+        if (!st_ok || static_cast<uint64_t>(st.st_size) != kLarge ||
+            memobj::backing_file_size(eid) != kLarge)
+          ok = false;
+        uint64_t vva = 0x554000000ull;
+        if (ok && memobj::map_entry(eid, &vva, kLarge, 0, 0, 0, false, PROT_READ | PROT_WRITE) == 0) {
+          auto* p0 = reinterpret_cast<volatile uint8_t*>(args[0].va);
+          auto* pv = reinterpret_cast<volatile uint8_t*>(vva);
+          const uint8_t tag = static_cast<uint8_t>(0x30 + iter);
+          p0[0] = tag;
+          p0[kSmall] = static_cast<uint8_t>(tag ^ 0x55);
+          p0[kLarge - 1] = static_cast<uint8_t>(tag ^ 0xff);
+          if (pv[0] != tag || pv[kSmall] != static_cast<uint8_t>(tag ^ 0x55) ||
+              pv[kLarge - 1] != static_cast<uint8_t>(tag ^ 0xff))
+            ok = false;
+          vm::release(vva, kLarge);
+        } else {
+          ok = false;
+        }
+        for (int k = 0; k < 4; ++k) {
+          if (args[k].kr != 0) continue;
+          if (args[k].remote) memobj::on_unmap(args[k].va, vm::kPage);
+          else vm::release(args[k].va, args[k].size);
+        }
+        ipc::port_deallocate(port);
+      }
+      check(ok, "orphan gc: concurrent 64 MiB vs 32 MiB growers keep 64 MiB size without SIGBUS");
+    }
+
+    // 14i. Tight drop_ref (1->0) vs add_ref_locked (0->1) / growth / free_entry stress
+    //      never lets dead_entries or dead_bytes transiently underflow.
+    {
+      constexpr uint64_t kStressBase = 16ull << 20, kStressGrow = 32ull << 20;
+      uint32_t port = make_named(kStressBase, "14i stress");
+      int32_t de0 = -1;
+      int64_t db0 = -1;
+      memobj::dead_counters(&de0, &db0);
+      check(de0 == 0 && db0 == 0, "orphan gc: 14i starts from zero dead counters");
+      uint64_t eid = 0, sva = 0x540000000ull;
+      ipc::kobject_of(port, &eid);
+      if (memobj::map_entry(eid, &sva, kStressBase, 0, 0, 0, false, PROT_READ | PROT_WRITE) != 0)
+        fatal("orphan gc: 14i map_entry failed");
+      ipc::port_deallocate(port);
+
+      struct StressCtx {
+        uint64_t eid;
+        std::atomic<bool> stop{false};
+        std::atomic<int> underflow_e{0}, underflow_b{0};
+        std::atomic<uint64_t> samples{0};
+      } ctx{eid};
+      pthread_t obs, w[4];
+      pthread_create(&obs, nullptr, +[](void* p) -> void* {
+        auto* c = static_cast<StressCtx*>(p);
+        while (!c->stop.load(std::memory_order_relaxed)) {
+          int32_t de = 0;
+          int64_t db = 0;
+          memobj::dead_counters(&de, &db);
+          if (de < 0) c->underflow_e.fetch_add(1, std::memory_order_relaxed);
+          if (db < 0) c->underflow_b.fetch_add(1, std::memory_order_relaxed);
+          c->samples.fetch_add(1, std::memory_order_relaxed);
+        }
+        return nullptr;
+      }, &ctx);
+      struct WArg { StressCtx* c; int id; };
+      WArg wa[4] = {{&ctx, 0}, {&ctx, 1}, {&ctx, 2}, {&ctx, 3}};
+      for (int k = 0; k < 4; ++k) {
+        pthread_create(&w[k], nullptr, +[](void* p) -> void* {
+          auto* a = static_cast<WArg*>(p);
+          uint64_t dummy = 0x550000000ull;
+          for (int i = 0; i < 20000; ++i) {
+            if (a->id == 0 && i == 10000) {
+              uint64_t gva = 0x548000000ull;
+              if (memobj::map_entry(a->c->eid, &gva, kStressGrow, 0, 0, 0, false, PROT_READ | PROT_WRITE) == 0)
+                vm::release(gva, kStressGrow);
+            } else if (a->id == 1 && (i % 5000) == 0) {
+              uint64_t tsz = 32ull << 20;
+              uint32_t tp = 0;
+              if (memobj::make_entry(&tsz, 0, PROT_READ | PROT_WRITE | kNamedCreate, 0, &tp) == 0 && tp)
+                ipc::port_deallocate(tp);
+            }
+            (void)memobj::map_entry(a->c->eid, &dummy, UINT64_MAX, 0, 0, 0, false, PROT_READ);
+          }
+          return nullptr;
+        }, &wa[k]);
+      }
+      for (int k = 0; k < 4; ++k) pthread_join(w[k], nullptr);
+      ctx.stop.store(true, std::memory_order_release);
+      pthread_join(obs, nullptr);
+
+      vm::release(sva, kStressBase);
+      uint32_t wp = make_named(vm::kPage, "14i flush");
+      int32_t de1 = -1;
+      int64_t db1 = -1;
+      memobj::dead_counters(&de1, &db1);
+      check(ctx.samples.load() > 0 && ctx.underflow_e.load() == 0 && ctx.underflow_b.load() == 0 &&
+                de1 == 0 && db1 == 0,
+            "orphan gc: concurrent drop_ref/add_ref_locked/grow/free never underflow or drift dead counters");
+      ipc::port_deallocate(wp);
     }
 
     ipc::port_deallocate(flush_port);
