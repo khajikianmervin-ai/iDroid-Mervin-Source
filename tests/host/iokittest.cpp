@@ -421,10 +421,8 @@ struct Val {
     return v;
   }
   static Val f32(float f) {
-    Val v;
-    v.kind = kNum;
+    Val v = f64(f);
     v.bits = 31;
-    memcpy(&v.n, &f, 4);
     return v;
   }
   static Val data(std::string x) { Val v; v.kind = kData; v.s = std::move(x); return v; }
