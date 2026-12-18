@@ -14,6 +14,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/random.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -34,6 +35,7 @@
 
 #include "commpage.h"
 #include "darwin.h"
+#include "fileport.h"
 #include "gen/trap_names.inc"
 #include "identity.h"
 #include "kevent.h"
@@ -2447,7 +2449,7 @@ Sys open_socket(int domain, int type, int protocol) {
         return Sys::ok(fd);
       }
     }
-    int fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    int fd = eventfd(0, EFD_NONBLOCK);
     if (fd >= 0) {
       set_inert_ctl(fd, false);
       meta_install_fresh(fd, false);
@@ -2457,8 +2459,8 @@ Sys open_socket(int domain, int type, int protocol) {
   if (domain == 32 && protocol == 2) {
     // Keep the other end of the inert kernel control socket outside the guest's fd range.
     int pair[2];
-    if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, pair)) return Sys::fail(d::err(errno));
-    int keep = fcntl(pair[1], F_DUPFD_CLOEXEC, 900);
+    if (socketpair(AF_UNIX, SOCK_DGRAM, 0, pair)) return Sys::fail(d::err(errno));
+    int keep = fcntl(pair[1], F_DUPFD, 900);
     close(pair[1]);
     if (keep < 0) { close(pair[0]); return Sys::fail(d::EMFILE_); }
     set_inert_ctl(pair[0], true);
@@ -3510,25 +3512,59 @@ uint32_t host_dns4_hash() {
   return h;
 }
 
-void start_route_watch() {
-  if (g_route_source >= 0) return;
+// Whether the host limit leaves room for the fileport private range. When it does not, the
+// optional inotify watcher is skipped and the kevent timer samples the route periodically.
+bool private_watch_range() {
+  struct rlimit rl{};
+  if (getrlimit(RLIMIT_NOFILE, &rl) != 0 || rl.rlim_cur == RLIM_INFINITY) return true;
+  return rl.rlim_cur > static_cast<rlim_t>(fileport::kPrivate);
+}
+
+int start_route_watch() {
+  if (g_route_source >= 0) return 0;
   std::string home = std::string(path::root()) + "/..";
   int fd = -1;
   // A retry watch can exist before a usable route snapshot. Keep the existing
   // on-read fallback for its lifetime, including later snapshot withdrawals.
   g_poll_route_reads = access((home + "/network-v4").c_str(), F_OK) != 0;
-  if (!g_poll_route_reads || access((home + "/network-dns").c_str(), F_OK) == 0) {
-    fd = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
+  if (private_watch_range() &&
+      (!g_poll_route_reads || access((home + "/network-dns").c_str(), F_OK) == 0)) {
+    fd = inotify_init1(IN_NONBLOCK);
     if (fd >= 0 && inotify_add_watch(fd, home.c_str(), IN_MOVED_TO | IN_DELETE) < 0) {
       close(fd);
       fd = -1;
     }
+    // Keep the watcher above the guest's low range so spawn/SETEXEC file actions can
+    // still redirect low descriptors; a relocation failure falls back to periodic checks.
+    if (fd >= 0 && fd < fileport::kPrivate) {
+      const int high = fcntl(fd, F_DUPFD, fileport::kPrivate);
+      if (high >= 0) {
+        close(fd);
+        fd = high;
+      } else {
+        close(fd);
+        fd = -1;
+      }
+    }
   }
-  if (kevent::watch_network(fd)) g_route_source = fd;
-  else {
-    if (fd >= 0) close(fd);
-    ILOG(kMissing, "necp: cannot watch network changes");
+  int error = kevent::watch_network(fd);
+  if (error == 0) {
+    g_route_source = fd;
+    return 0;
   }
+  if (fd >= 0) {
+    close(fd);
+    // The watcher may have taken the last protected slot epoll needed. Freeing it and
+    // retrying periodic-only monitoring starts the timer thread for route sampling.
+    const int retry = kevent::watch_network(-1);
+    if (retry == 0) {
+      g_route_source = -1;
+      return 0;
+    }
+    error = retry;
+  }
+  ILOG(kMissing, "necp: cannot watch network changes");
+  return error ? error : d::EMFILE_;
 }
 
 bool have_clients() {
@@ -3685,7 +3721,8 @@ Sys necp_action(const uint64_t* a) {
   auto& state = *owner->state;
   if (action == 1) {
     if (!size) return Sys::fail(d::EINVAL_);
-    start_route_watch();  // subscribe before sampling
+    // Let the client retry when monitoring cannot start under descriptor pressure.
+    if (int e = start_route_watch()) return Sys::fail(e);
     refresh_route();
   } else if (copy && (action == 4 || g_route_source < 0 || g_poll_route_reads)) {
     refresh_route();

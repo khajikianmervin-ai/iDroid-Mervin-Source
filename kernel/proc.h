@@ -55,7 +55,8 @@ int read_spawn_attr(uint64_t attr, uint64_t attr_size, uint8_t out[16]);
 // Returns 0 or a Darwin errno.
 int resolve_spawn_path(const char* gpath, uint64_t fa, uint64_t fa_size,
                        char* host_out, char* canonical_out,
-                       std::vector<uint8_t>* actions_out = nullptr);
+                       std::vector<uint8_t>* actions_out = nullptr,
+                       char* base_out = nullptr);
 
 // Replaces this process's guest image with `path` and enters it (dyld). The strings are
 // copied before the old image goes. Used by the first process, posix_spawn's child and

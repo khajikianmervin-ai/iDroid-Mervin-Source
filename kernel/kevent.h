@@ -16,7 +16,11 @@ trap::Sys kqueue_create();
 bool is_kqueue(int fd);
 bool is_internal_fd(int fd);
 // Register the process's NECP notification source on the existing epoll thread.
-bool watch_network(int fd);
+// Returns 0 or a Darwin errno; -1 starts periodic checks only.
+int watch_network(int fd);
+// Move the internal epoll descriptor off fd if it is the guest file-action target.
+// Returns 0 or a Darwin errno.
+int evacuate_epoll(int fd);
 // After publishing a child or registering an EVFILT_PROC, enable the local
 // process watcher. Safe before kqueue creation and while holding a table lock.
 void watch_processes();

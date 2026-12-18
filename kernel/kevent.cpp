@@ -11,6 +11,7 @@
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -29,6 +30,7 @@
 
 #include "commpage.h"
 #include "darwin.h"
+#include "fileport.h"
 #include "ipc.h"
 #include "lock.h"
 #include "log.h"
@@ -300,7 +302,7 @@ void wl_hash_insert(uint64_t id, int kq) {
   wl_hash_rebuild();
 }
 
-int g_epoll = -1;
+std::atomic<int> g_epoll{-1};
 pthread_t g_epoll_thread;
 constexpr int kSockBits = 65536;
 uint64_t g_sock_connecting[kSockBits / 64];
@@ -575,7 +577,7 @@ int register_edge(int i, int fd) {
 
 int watch_edge(int i, int replace_fd = -1) {
   Hold eh(g_edge_lock);
-  int fd = fcntl(static_cast<int>(g_knotes[i].kev.ident), F_DUPFD_CLOEXEC, kEdgeFdMin);
+  int fd = fcntl(static_cast<int>(g_knotes[i].kev.ident), F_DUPFD, kEdgeFdMin);
   if (fd < 0) return d::err(errno);
   int err = register_edge(i, fd);
   if (err) {
@@ -606,7 +608,7 @@ constexpr uint64_t kNetworkEvent = 1ull << 62;
 void* epoll_main(void*) {
   epoll_event evs[64];
   while (true) {
-    int n = epoll_wait(g_epoll, evs, 64, -1);
+    int n = epoll_wait(g_epoll.load(std::memory_order_acquire), evs, 64, -1);
     if (n < 0) continue;
     KevHold h;
     for (int i = 0; i < n; ++i) {
@@ -924,13 +926,49 @@ void* proc_main(void*) {
   return nullptr;
 }
 
-void start_threads() {
-  if (g_threads_started) return;
-  g_threads_started = true;
-  g_epoll = epoll_create1(EPOLL_CLOEXEC);
+// Prefer the fileport private range. When the host limit excludes kPrivate, use the
+// high range kevent's edge descriptors already treat as private, or the top slot when
+// even that is unattainable.
+int private_fd_floor() {
+  struct rlimit rl{};
+  if (getrlimit(RLIMIT_NOFILE, &rl) != 0 || rl.rlim_cur == RLIM_INFINITY ||
+      rl.rlim_cur > static_cast<rlim_t>(fileport::kPrivate))
+    return fileport::kPrivate;
+  if (rl.rlim_cur > static_cast<rlim_t>(kEdgeFdMin)) return kEdgeFdMin;
+  if (rl.rlim_cur > 4) return static_cast<int>(rl.rlim_cur) - 1;
+  return -1;
+}
+
+int start_threads() {
+  if (g_threads_started) return 0;
+  {
+    // The fork path locks g_edge_lock (kevent::before_fork), so a concurrent fork cannot
+    // observe both the low epoll descriptor and its private duplicate.
+    Hold eh(g_edge_lock);
+    if (g_threads_started) return 0;
+    const int floor = private_fd_floor();
+    if (floor < 0) return d::EMFILE_;
+    int fd = epoll_create1(EPOLL_CLOEXEC);
+    if (fd < 0) return d::err(errno);
+    // Keep it above the guest's low range so spawn/SETEXEC file actions can redirect low
+    // descriptors that would otherwise collide with it.
+    if (fd < floor) {
+      const int high = fcntl(fd, F_DUPFD, floor);
+      if (high < 0) {
+        const int error = d::err(errno);
+        close(fd);
+        return error;
+      }
+      close(fd);
+      fd = high;
+    }
+    g_epoll.store(fd, std::memory_order_release);
+    g_threads_started = true;
+  }
   create_host_thread(&g_epoll_thread, nullptr, epoll_main, nullptr);
   create_host_thread(&g_timer_thread, nullptr, timer_main, nullptr);
   create_host_thread(&g_proc_thread, nullptr, proc_main, nullptr);
+  return 0;
 }
 
 void kick_timers() {
@@ -2215,8 +2253,8 @@ void reset_after_fork() {
   g_queue_fds.clear();
   g_replacing.clear();
   g_workq_kq = -1;
-  if (g_epoll >= 0) close(g_epoll);
-  g_epoll = -1;
+  if (g_epoll.load(std::memory_order_acquire) >= 0)
+    close(g_epoll.exchange(-1, std::memory_order_acq_rel));
   g_threads_started = false;
   g_wl_watch_armed = false;
 }
@@ -2229,15 +2267,15 @@ void watch_processes() {
     futex_call(&g_proc_watch_pid, FUTEX_WAKE_PRIVATE, INT_MAX);
 }
 
-bool watch_network(int fd) {
+int watch_network(int fd) {
   KevHold h;
-  start_threads();
+  if (int error = start_threads()) return error;
   kick_timers();
-  if (fd < 0) return true;  // periodic checks only
+  if (fd < 0) return 0;  // periodic checks only
   epoll_event ev{};
   ev.events = EPOLLIN;
   ev.data.u64 = kNetworkEvent;
-  return epoll_ctl(g_epoll, EPOLL_CTL_ADD, fd, &ev) == 0;
+  return epoll_ctl(g_epoll.load(std::memory_order_acquire), EPOLL_CTL_ADD, fd, &ev) == 0 ? 0 : d::err(errno);
 }
 
 bool is_kqueue(int fd) {
@@ -2247,7 +2285,7 @@ bool is_kqueue(int fd) {
 
 trap::Sys kqueue_create() {
   KevHold h;
-  start_threads();
+  if (int error = start_threads()) return trap::Sys::fail(error);
   for (int pass = 0; pass < 2; ++pass) {
     if (pass == 1 && reclaim_closed_kqs() == 0) break;
     for (int i = 0; i < kMaxKqs; ++i) {
@@ -2272,12 +2310,27 @@ trap::Sys kqueue_create() {
 bool is_internal_fd(int fd) {
   if (fd < 0) return false;
   KevHold h;
-  if (fd == g_epoll) return true;
+  if (fd == g_epoll.load(std::memory_order_acquire)) return true;
   if (fd >= kEdgeFdMin) {
     for (int i = 0; i < g_knote_end; ++i)
       if (g_knotes[i].used && g_knotes[i].edge_fd == fd) return true;
   }
   return false;
+}
+
+// Move the internal epoll descriptor off `fd` when a guest file action targets it.
+// Returns 0 (including when fd is not the epoll descriptor) or a Darwin errno.
+int evacuate_epoll(int fd) {
+  if (fd < 0) return 0;
+  Hold eh(g_edge_lock);
+  if (g_epoll.load(std::memory_order_acquire) != fd) return 0;
+  const int floor = private_fd_floor();
+  if (floor < 0) return d::EMFILE_;
+  const int high = fcntl(fd, F_DUPFD, floor);
+  if (high < 0) return d::err(errno);
+  g_epoll.store(high, std::memory_order_release);
+  close(fd);
+  return 0;
 }
 
 // kevent(kq, changelist, nchanges, eventlist, nevents, timeout)
@@ -2348,7 +2401,7 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
   bool done_now = false;
   {
     KevHold h;
-    start_threads();
+    if (int error = start_threads()) return trap::Sys::fail(error);
     if (flags & (KEVENT_FLAG_WORKQ | KEVENT_FLAG_WORKQ_MANAGER)) kq = workq_kq();
     else kq = kq_from_fd(static_cast<int>(a[0]));
     if (kq < 0) return trap::Sys::fail(d::EBADF_);

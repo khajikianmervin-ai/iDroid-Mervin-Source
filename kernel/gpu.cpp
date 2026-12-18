@@ -202,8 +202,9 @@ std::vector<int> g_plain;      // idle
 std::vector<int> g_plain_all;  // includes sockets being connected or waiting for a reply
 
 // The surface RAM's file here: -1 before the first ask, -2 where the host has none.
+// Published atomically because guest flag syscalls inspect it without taking g_ram_lock.
 std::mutex g_ram_lock;
-int g_ram_fd = -1;
+std::atomic<int> g_ram_fd{-1};
 uint64_t g_ram_size = 0;
 dev_t g_ram_dev;
 ino_t g_ram_ino;
@@ -271,7 +272,7 @@ bool connect_host(int fd) {
 }
 
 int dial() {
-  int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+  int fd = socket(AF_UNIX, SOCK_SEQPACKET, 0);
   if (fd >= 0 && !connect_host(fd)) {
     ::close(fd);
     return -1;
@@ -325,7 +326,10 @@ bool exchange(int fd, const gpulink::Request& rq, const void* struct_in, gpulink
     if (rp.struct_out_size) bytes.assign(recv_buf + sizeof rp, recv_buf + n);
     else bytes.clear();
   }
-  if (ok && passed) *passed = got;
+  if (ok && passed) {
+    if (got >= 0) fcntl(got, F_SETFD, 0);  // kernel-internal GPU file, not a guest descriptor
+    *passed = got;
+  }
   else if (got >= 0) ::close(got);
   return ok;
 }
@@ -462,7 +466,7 @@ int take_plain() {
       return fd;
     }
     // fork 必须看到所有已创建的连接，包括正在连接或等回复的。收发期间不持锁。
-    fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    fd = socket(AF_UNIX, SOCK_SEQPACKET, 0);
     if (fd < 0) return -1;
     // A low fd can serve this call but cannot be cached across spawn's CLOEXEC_DEFAULT.
     fd = prefer_private(fd);
@@ -987,11 +991,11 @@ bool surface_ram(int* fd, uint64_t* size) {
   if (g_host.empty()) return false;
   std::lock_guard<std::mutex> hold(g_ram_lock);
   if (g_ram_fd >= 0 && g_ram_fd < fileport::kPrivate && !owns_low_ram_fd()) {
-    g_ram_fd = -1;
+    g_ram_fd.store(-1, std::memory_order_relaxed);
     g_ram_size = 0;
   }
   if (g_ram_fd == -1) {
-    g_ram_fd = -2;
+    g_ram_fd.store(-2, std::memory_order_relaxed);
     const int link = dial();
     if (link >= 0) {
       gpulink::Request rq{};
@@ -1007,24 +1011,33 @@ bool surface_ram(int* fd, uint64_t* size) {
           if (fstat(backing, &st) < 0) {
             ::close(backing);
             ::close(link);
-            g_ram_fd = -1;
+            g_ram_fd.store(-1, std::memory_order_relaxed);
             return false;
           }
           g_ram_dev = st.st_dev;
           g_ram_ino = st.st_ino;
         }
         g_ram_size = rp.out[0];
-        g_ram_fd = backing;
+        g_ram_fd.store(backing, std::memory_order_release);
       } else if (file >= 0) {
         ::close(file);
       }
       ::close(link);
     }
   }
-  if (g_ram_fd < 0) return false;
-  *fd = g_ram_fd;
+  const int cached = g_ram_fd.load(std::memory_order_acquire);
+  if (cached < 0) return false;
+  *fd = cached;
   *size = g_ram_size;
   return true;
+}
+
+bool is_internal_fd(int fd) {
+  if (fd < 0) return false;
+  if (fd == g_ram_fd.load(std::memory_order_acquire)) return true;
+  // g_plain_all holds every clientless socket, idle (also in g_plain) or in flight.
+  std::lock_guard<std::mutex> hold(g_plain_lock);
+  return std::find(g_plain_all.begin(), g_plain_all.end(), fd) != g_plain_all.end();
 }
 
 void surface_lock(uint32_t id, bool read_only) { any_call(gpulink::kSurfaceLock, {id, read_only ? 1u : 0u}); }
