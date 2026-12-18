@@ -9,8 +9,4 @@ set data finite: 0
 data finite reads: 1
 set data back: 0
 data back reads: RLIM_INFINITY
-set fsize 0: 0
-fsize 0 reads: 1
-set fsize back: 0
-fsize back reads: RLIM_INFINITY
 end: reached

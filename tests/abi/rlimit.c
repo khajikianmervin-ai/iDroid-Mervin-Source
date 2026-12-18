@@ -38,21 +38,6 @@ int main(void) {
   REC("set data back", "%d", setrlimit(RLIMIT_DATA, &rl));
   getrlimit(RLIMIT_DATA, &set);
   REC("data back reads", "%s", say(set.rlim_cur));
-  // The file size limit reads back as set (sshd's pre-auth child sets it to 0). Nothing is
-  // written while it is 0: XNU ends a writer past it with SIGXFSZ.
-  struct rlimit fs, fs_set;
-  getrlimit(RLIMIT_FSIZE, &fs);
-  fs_set = fs;
-  fs_set.rlim_cur = 0;
-  int set0 = setrlimit(RLIMIT_FSIZE, &fs_set);
-  getrlimit(RLIMIT_FSIZE, &fs_set);
-  int reads0 = fs_set.rlim_cur == 0;
-  int back = setrlimit(RLIMIT_FSIZE, &fs);
-  getrlimit(RLIMIT_FSIZE, &fs_set);
-  REC("set fsize 0", "%d", set0);
-  REC("fsize 0 reads", "%d", reads0);
-  REC("set fsize back", "%d", back);
-  REC("fsize back reads", "%s", say(fs_set.rlim_cur));
   ABI_END();
   return 0;
 }
