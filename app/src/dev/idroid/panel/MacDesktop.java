@@ -211,6 +211,7 @@ final class MacDesktop {
     static final class Config {
         boolean enabled;
         boolean setupDone;
+        boolean forceLandscapeOnPhone;
         boolean forwardAudio = true;
         boolean turnScreenOff = true;
         boolean naturalScroll;

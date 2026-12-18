@@ -232,8 +232,20 @@ jobs:
             app/src/dev/idroid/panel/PrivilegeBinderProvider.java \
             app/src/dev/idroid/panel/PrivilegeRootServer.java \
             app/src/dev/idroid/panel/HostPrivilege.java \
-            tests/android/HostPrivilegeTest.java
+            app/src/dev/idroid/panel/MacLandscapeCommandPolicy.java \
+            app/src/dev/idroid/panel/MacLandscapeBindingState.java \
+            app/src/dev/idroid/panel/MacLandscapePolicy.java \
+            app/src/dev/idroid/panel/MacLandscapeUserServiceConfig.java \
+            tests/android/HostPrivilegeTest.java \
+            tests/android/MacLandscapeCommandPolicyTest.java \
+            tests/android/MacLandscapePolicyTest.java \
+            tests/android/MacLandscapeUserServiceBindingStateTest.java \
+            tests/android/MacLandscapeUserServiceConfigTest.java
           java -cp "$PRIV_CP" dev.idroid.panel.HostPrivilegeTest
+          java -cp "$PRIV_CP" dev.idroid.panel.MacLandscapeCommandPolicyTest
+          java -cp "$PRIV_CP" dev.idroid.panel.MacLandscapePolicyTest
+          java -cp "$PRIV_CP" dev.idroid.panel.MacLandscapeUserServiceBindingStateTest
+          java -cp "$PRIV_CP" dev.idroid.panel.MacLandscapeUserServiceConfigTest
 
   build-ikernel:
     needs: plan

@@ -70,6 +70,7 @@ public final class MainActivity extends Activity {
             android.view.Display d = currentDisplay();
             if (d != null && d.getDisplayId() != displayId) return;
             syncDisplayRefreshRate(d);
+            if (mac) syncMacLandscape();
             if (!mac && !watch) {
                 int state = displayRotationState(d);
                 if (state == -1 || state != lastDisplayRotationState) {
@@ -195,6 +196,8 @@ public final class MainActivity extends Activity {
     private int lastDensityDpi;
     private MacControls macControls;
     private MacExternalDisplay macExternal;
+    private MacLandscapeEnforcer macLandscape;
+    private String lastMacLandscapeContext;
     private final ReturnKey returnKey = new ReturnKey();
     private Thread bootWatch;  // the boot's end, if this app process started it (watchBoot)
     private int bootWatched = -1;  // the boot that watcher belongs to: a new boot gets its own
@@ -229,6 +232,7 @@ public final class MainActivity extends Activity {
                 (available, active, label) -> {
                     if (macControls != null) macControls.setExternalDisplay(available, active, label);
                     syncDisplayRefreshRate();
+                    syncMacLandscape();
                 },
                 event -> macControls != null && macControls.handleKeyEvent(event),
                 this::scheduleKeyRelease);
@@ -248,10 +252,79 @@ public final class MainActivity extends Activity {
         if (!mac) return;
         int displayId = MacExternalDisplay.activityDisplayId(this);
         MacExternalDisplay.setLaunchDisplayId(displayId);
-        setRequestedOrientation(displayId == android.view.Display.DEFAULT_DISPLAY
-                ? android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                : android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
         if (macExternal != null) macExternal.onActivityDisplayChanged();
+    }
+
+    private static final class MacLandscapeDecision {
+        final boolean lock;
+        final int displayId;
+        final int rotation;
+        final String diagnostic;
+
+        MacLandscapeDecision(boolean apply, int id, int targetRotation, String details) {
+            lock = apply;
+            displayId = id;
+            rotation = targetRotation;
+            diagnostic = details;
+        }
+    }
+
+    private MacLandscapeDecision evaluateMacLandscape() {
+        Device current = Device.current(this);
+        boolean guestMac = mac && current == Device.MAC;
+        boolean enabled = MacDesktopPrefs.load(this).forceLandscapeOnPhone;
+        boolean activityResumed = resumed;
+        boolean focused = hasWindowFocus();
+        boolean activityUsable = !isFinishing() && !isDestroyed();
+        boolean pip = isInPictureInPictureMode();
+        boolean externalActive = macExternal != null && macExternal.activeDisplay() != null;
+        boolean interactive = powerManager == null || powerManager.isInteractive();
+        android.app.KeyguardManager keyguard = getSystemService(android.app.KeyguardManager.class);
+        boolean locked = keyguard != null && keyguard.isKeyguardLocked();
+        int activityDisplayId = MacExternalDisplay.activityDisplayId(this);
+        MacLandscapeDisplaySelector.Selection selection = MacLandscapeDisplaySelector
+                .selectForActivity(this, activityDisplayId);
+        android.view.Display display = selection.targetDisplay;
+        boolean displayValid = display != null && display.isValid();
+        android.view.Display.Mode mode = displayValid ? display.getMode() : null;
+        int physicalWidth = mode != null ? mode.getPhysicalWidth() : 0;
+        int physicalHeight = mode != null ? mode.getPhysicalHeight() : 0;
+        int currentRotation = displayValid ? display.getRotation() : -1;
+        int targetRotation = displayValid ? MacLandscapeEnforcer.landscapeRotation(display) : -1;
+        String reason = "eligible";
+        if (!guestMac) reason = "not_mac_guest";
+        else if (!enabled) reason = "switch_off";
+        else if (!activityResumed) reason = "activity_not_resumed";
+        else if (!focused) reason = "window_not_focused";
+        else if (!activityUsable) reason = "activity_finishing_or_destroyed";
+        else if (pip) reason = "picture_in_picture";
+        else if (externalActive) reason = "external_presentation_active";
+        else if (!interactive) reason = "screen_not_interactive";
+        else if (locked) reason = "keyguard_locked";
+        else if (!"eligible".equals(selection.reason)) reason = selection.reason;
+        else if (!displayValid) reason = "cover_display_unavailable";
+        else if (targetRotation < 0) reason = "landscape_rotation_unknown";
+        boolean apply = "eligible".equals(reason);
+        int targetDisplayId = apply ? display.getDisplayId() : android.view.Display.INVALID_DISPLAY;
+        String diagnostic = "guest=" + current + " macActivity=" + mac
+                + " switch=" + enabled + " resumed=" + activityResumed + " focus=" + focused
+                + " activityUsable=" + activityUsable + " pip=" + pip
+                + " externalPresentation=" + externalActive + " interactive=" + interactive
+                + " keyguardLocked=" + locked + " activityDisplay=" + activityDisplayId
+                + " targetDisplay=" + targetDisplayId + " targetMode=" + physicalWidth + "x" + physicalHeight
+                + " currentRotation=" + currentRotation + " targetRotation=" + targetRotation
+                + " gate=" + reason + " displayInventory=" + selection.inventory;
+        return new MacLandscapeDecision(apply, targetDisplayId, apply ? targetRotation : -1, diagnostic);
+    }
+
+    private void syncMacLandscape() {
+        if (macLandscape == null) return;
+        MacLandscapeDecision decision = evaluateMacLandscape();
+        if (!decision.diagnostic.equals(lastMacLandscapeContext)) {
+            lastMacLandscapeContext = decision.diagnostic;
+            android.util.Log.i("iDroid", "mac-rotation trigger: " + decision.diagnostic);
+        }
+        macLandscape.reconcile(decision.lock, decision.displayId, decision.rotation, decision.diagnostic);
     }
 
     private void rebuildMacControls() {
@@ -341,6 +414,11 @@ public final class MainActivity extends Activity {
         Device device = Device.current(this);
         watch = device == Device.WATCH;
         mac = device == Device.MAC;
+        // Also recover a persisted rotation snapshot after an abrupt process death or guest switch.
+        macLandscape = new MacLandscapeEnforcer(this, diagnostic ->
+                android.widget.Toast.makeText(this,
+                        getString(R.string.mac_desktop_force_landscape_shizuku_error, diagnostic),
+                        android.widget.Toast.LENGTH_LONG).show());
         lastDensityDpi = getResources().getConfiguration().densityDpi;
         if (mac) {
             syncMacDisplay();
@@ -848,6 +926,7 @@ public final class MainActivity extends Activity {
         if (link != null) link.refreshDisplayRotation();
         if (motionLink != null) motionLink.refreshDisplay(this);
         syncMacDisplay();
+        syncMacLandscape();
         if (newConfig.densityDpi != lastDensityDpi) {
             lastDensityDpi = newConfig.densityDpi;
             if (panel != null) panel.onDensityChanged();
@@ -890,6 +969,7 @@ public final class MainActivity extends Activity {
         refreshPowerState();
         syncMacDisplay();
         syncDisplayRefreshRate();
+        syncMacLandscape();
         if (quickActions != null) quickActions.setActive(!isInPictureInPictureMode());
         if (mic != null) mic.focus(hasWindowFocus() && !isInPictureInPictureMode());
         if (mac && panel != null) panel.reloadMacPrefs();
@@ -913,6 +993,8 @@ public final class MainActivity extends Activity {
     @Override
     protected void onPause() {
         resumed = false;
+        syncMacDisplay();
+        syncMacLandscape();
         returnKey.cancel();
         volumeKeys.cancel();
         if (bootHelp != null) bootHelp.hide();
@@ -955,6 +1037,10 @@ public final class MainActivity extends Activity {
             volumeKeys.cancel();
             if (macControls != null) scheduleKeyRelease();
             if (decor != null) decor.removeCallbacks(reapplyImmersive);
+        }
+        if (mac) {
+            syncMacDisplay();
+            syncMacLandscape();
         }
     }
 
@@ -1014,6 +1100,7 @@ public final class MainActivity extends Activity {
             if (orientationLock != null) orientationLock.onBootObserved(current, previous != current);
             startLink.start(PanelLink.socketPath(app));
             startSound.start(app, AudioLink.socketPath(app));
+            if (mac) runOnUiThread(this::syncMacLandscape);
             if (homeReady != null) {
                 // A new boot has now removed the previous marker. onStop retires the link
                 // before stopping these watches; check it under the same lock as stop().
@@ -1040,6 +1127,7 @@ public final class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(ringerMode, ringer, android.content.Context.RECEIVER_NOT_EXPORTED);
         else registerReceiver(ringerMode, ringer);
         if (macExternal != null) macExternal.start();
+        if (mac) syncMacLandscape();
         if (Device.current(this) == Device.PHONE) motionLink = MotionLink.start(this);
         if (Device.current(this).ios()) LocationLink.start(this);  // while iDroid is in front (where the permission is granted)
         // What iOS puts in On My iPhone > Send to Android, in Download/iOS.
@@ -1263,6 +1351,8 @@ public final class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 29) unregisterThermalListener();
         lastDisplayRotationState = -1;
         if (orientationLock != null) orientationLock.stop();
+        if (macLandscape != null) macLandscape.reconcile(false,
+                android.view.Display.INVALID_DISPLAY, -1, "activity_stopped");
         if (camera != null) camera.pause();
         if (haptics != null) { haptics.close(); haptics = null; }
         volumeHandler.removeCallbacks(volumePoll);
@@ -1290,6 +1380,7 @@ public final class MainActivity extends Activity {
         self.clear();
         if (Kernel.onEnd == end) Kernel.onEnd = null;
         if (camera != null) { camera.close(); camera = null; }
+        if (macLandscape != null) macLandscape.close();
         if (mac && isFinishing()) MacExternalDisplay.setLaunchDisplayId(android.view.Display.DEFAULT_DISPLAY);
         super.onDestroy();
     }

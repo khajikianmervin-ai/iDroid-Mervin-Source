@@ -78,6 +78,18 @@ public final class SettingsActivity extends Activity {
     private LinearLayout body;
     private ScrollView scroll;
     private TextView updateDetail, logsDetail, desktopDetail, macTouchDetail;
+    private TextView shizukuStatusView;
+    private final Handler shizukuStatusHandler = new Handler(Looper.getMainLooper());
+    private boolean shizukuStatusRefreshing;
+    private final Runnable shizukuStatusRefresh = new Runnable() {
+        @Override public void run() {
+            if (page == Page.MAC_DESKTOP && shizukuStatusView != null
+                    && !isFinishing() && !isDestroyed()) {
+                shizukuStatusView.setText(MacLandscapeDiagnostics.statusPanel(SettingsActivity.this));
+            }
+            if (shizukuStatusRefreshing) shizukuStatusHandler.postDelayed(this, 1000);
+        }
+    };
     private final BootDiagnostics diagnostics = new BootDiagnostics();
     private Dialogs.Modal crashes;
     private static final int REQUEST_LAN = 37;
@@ -124,6 +136,9 @@ public final class SettingsActivity extends Activity {
 
     @Override protected void onStart() {
         super.onStart();
+        shizukuStatusRefreshing = true;
+        shizukuStatusHandler.removeCallbacks(shizukuStatusRefresh);
+        shizukuStatusHandler.post(shizukuStatusRefresh);
         diagnostics.resume();
         HostPrivilege.addListener(privilegeListener);
         if (Device.current(this) == Device.MAC) {
@@ -160,10 +175,14 @@ public final class SettingsActivity extends Activity {
         }
         if (lanDetail != null) lanDetail.setText(lanSummary());
         if (locationDetail != null) locationDetail.setText(locationSummary());
+        if (page == Page.MAC_DESKTOP && shizukuStatusView != null)
+            shizukuStatusView.setText(MacLandscapeDiagnostics.statusPanel(this));
         resumedOnce = true;
     }
 
     @Override protected void onStop() {
+        shizukuStatusRefreshing = false;
+        shizukuStatusHandler.removeCallbacks(shizukuStatusRefresh);
         HostPrivilege.removeListener(privilegeListener);
         diagnostics.pause();
         if (displayManager != null) displayManager.unregisterDisplayListener(desktopDisplayListener);
@@ -386,6 +405,7 @@ public final class SettingsActivity extends Activity {
         if (back != null) back.setVisibility(page == Page.MAIN ? View.INVISIBLE : View.VISIBLE);
         locationDetail = lanDetail = null;
         updateDetail = logsDetail = desktopDetail = macTouchDetail = null;
+        shizukuStatusView = null;
         padZoomShown = null;
         switch (page) {
             case MAIN: main(); break;
@@ -2405,6 +2425,14 @@ public final class SettingsActivity extends Activity {
                     MacDesktopPrefs.save(this, cfg);
                     button.post(this::render);
                 });
+        ui.switchRow(opts, getString(R.string.mac_desktop_force_landscape),
+                getString(cfg.forceLandscapeOnPhone ? R.string.mac_desktop_force_landscape_on
+                        : R.string.mac_desktop_force_landscape_off),
+                cfg.forceLandscapeOnPhone, (button, checked) -> {
+                    cfg.forceLandscapeOnPhone = checked;
+                    MacDesktopPrefs.save(this, cfg);
+                    button.post(this::render);
+                });
         row(opts, getString(R.string.mac_desktop_resolution),
                 presetDetail(cfg, dm[0], dm[1], dm[2]), v -> chooseDesktopPreset(cfg));
         row(opts, getString(R.string.mac_desktop_mode),
@@ -2464,6 +2492,29 @@ public final class SettingsActivity extends Activity {
                     });
         }
         ui.footer(opts, getString(R.string.mac_desktop_footer));
+        LinearLayout shizukuCard = group(getString(R.string.mac_desktop_shizuku_diag_heading));
+        LinearLayout shizukuBody = new LinearLayout(this);
+        shizukuBody.setOrientation(LinearLayout.VERTICAL);
+        shizukuBody.setPadding(dp(16), dp(12), dp(16), dp(16));
+        shizukuCard.addView(shizukuBody);
+        ui.label(shizukuBody,
+                getString(R.string.mac_desktop_shizuku_diag_status,
+                        MacLandscapeDiagnostics.permissionStatus(this)),
+                13, GREY);
+        shizukuStatusView = ui.label(shizukuBody,
+                MacLandscapeDiagnostics.statusPanel(this), 13, GREY);
+        shizukuStatusView.setLineSpacing(dp(2), 1f);
+        shizukuStatusView.setTextIsSelectable(true);
+        cardButton(shizukuBody, getString(R.string.mac_desktop_shizuku_request),
+                v -> {
+                    MacLandscapeDiagnostics.requestPermissionFromUser(this);
+                    if (shizukuStatusView != null)
+                        shizukuStatusView.setText(MacLandscapeDiagnostics.statusPanel(this));
+                });
+        cardButton(shizukuBody, getString(R.string.mac_desktop_shizuku_export), v -> {
+            MacLandscapeDiagnostics.record(this, "user tapped export Shizuku diagnostics");
+            shareLogs();
+        });
     }
 
     /** Secondary button placed inside a card (#1C1C1E): use black background so it stands out. */
