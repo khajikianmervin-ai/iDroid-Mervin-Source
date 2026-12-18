@@ -770,7 +770,8 @@
 
   // ---------- boot ----------
   var svgText = null, run = 0;
-  var svgReady = window.fetch ? fetch("/idroid-boot.svg").then(function (r) { return r.ok ? r.text() : null; }).catch(function () { return null; }) : Promise.resolve(null);
+  var BOOT_SVG = "/idroid-boot.svg";  // by absolute path: the page is also /zh/
+  var svgReady = window.fetch ? fetch(BOOT_SVG).then(function (r) { return r.ok ? r.text() : null; }).catch(function () { return null; }) : Promise.resolve(null);
   svgReady.then(function (t) { svgText = t; });
   function boot() {
     var mine = ++run;
@@ -796,7 +797,7 @@
         })();
       } else {
         // Without an inline SVG the picture runs at its own pace; it is cut off at BOOT.
-        if (!s) artEl.innerHTML = '<img src="idroid-boot.svg?' + mine + '" alt="">';
+        if (!s) artEl.innerHTML = '<img src="' + BOOT_SVG + '?' + mine + '" alt="">';
         setTimeout(function () { ready(mine, true); }, BOOT);
       }
     });
