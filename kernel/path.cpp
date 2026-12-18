@@ -220,8 +220,7 @@ void init_cache(std::atomic<uint64_t>* shared_gen) {
   if (g_fs_gen) bump_nonzero(*g_fs_gen);
 }
 
-void init_root_cache(std::atomic<uint64_t>* fallback_fs, std::atomic<uint64_t>* fallback_xattr,
-                     std::atomic<uint64_t>** xattr_out) {
+void init_root_cache(std::atomic<uint64_t>** xattr_out) {
   SharedFsGens* mapped = nullptr;
   if (g_root_len > 1) {
     char p[kMax + 32];
@@ -252,9 +251,10 @@ void init_root_cache(std::atomic<uint64_t>* fallback_fs, std::atomic<uint64_t>* 
     if (xattr_out) *xattr_out = &mapped->xattr_gen;
     return;
   }
-  init_cache(fallback_fs);
-  if (fallback_xattr) bump_nonzero(*fallback_xattr);
-  if (xattr_out) *xattr_out = fallback_xattr;
+  // Without a root-wide shared generation page, disable mutable directory/xattr caching so
+  // independent runs sharing the same root (e.g. --scratch) cannot observe stale entries.
+  g_fs_gen = nullptr;
+  if (xattr_out) *xattr_out = nullptr;
 }
 
 void invalidate_cache() {

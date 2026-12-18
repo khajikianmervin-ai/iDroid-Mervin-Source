@@ -3042,6 +3042,12 @@ int main(int argc, char** argv) {
   // Single-receiver wakeups must not strand queued messages when multiple timers expire in one
   // scan or when a MACH_RCV_LARGE receiver declines an oversized message while another waits.
   {
+    auto mono_ms = []() -> int64_t {
+      struct timespec ts{};
+      clock_gettime(CLOCK_MONOTONIC, &ts);
+      return static_cast<int64_t>(ts.tv_sec) * 1000 + ts.tv_nsec / 1000000;
+    };
+
     uint32_t pset = ipc::port_allocate(3 /*PORT_SET*/);
     uint32_t t1 = ipc::mk_timer_create();
     uint32_t t2 = ipc::mk_timer_create();
@@ -3054,6 +3060,7 @@ int main(int argc, char** argv) {
       uint32_t options;
       uint32_t cap;
       uint64_t kr = UINT64_MAX;
+      int64_t done_ms = 0;
     };
     auto rcv_fn = [](void* p) -> void* {
       auto* a = static_cast<RcvArg*>(p);
@@ -3064,13 +3071,17 @@ int main(int argc, char** argv) {
       ma.buf = reinterpret_cast<uint64_t>(buf);
       ma.rcv_size = a->cap;
       ma.rcv_name = a->name;
-      ma.timeout_ms = 2000;
+      ma.timeout_ms = 5000;
       a->kr = ipc::mach_msg(ctx, ma);
+      struct timespec ts{};
+      clock_gettime(CLOCK_MONOTONIC, &ts);
+      a->done_ms = static_cast<int64_t>(ts.tv_sec) * 1000 + ts.tv_nsec / 1000000;
       return nullptr;
     };
 
     // Two receivers sleeping on the same port set; arm both timers for the exact same deadline
-    // so timer_main enqueues both inside one IpcHold. Both receivers must wake and receive.
+    // so timer_main enqueues both inside one IpcHold. Both receivers must wake well before the
+    // 5-second receive timeout (proving neither missed a wakeup and rode the timeout loop).
     RcvArg r1{pset, 2 | 0x100, 256}, r2{pset, 2 | 0x100, 256};
     pthread_t th1{}, th2{};
     check(pthread_create(&th1, nullptr, rcv_fn, &r1) == 0 && pthread_create(&th2, nullptr, rcv_fn, &r2) == 0,
@@ -3079,29 +3090,34 @@ int main(int argc, char** argv) {
     const uint64_t base = g_test_abs_time.load(std::memory_order_acquire) + 1'000'000;
     const uint64_t expire = base + 500'000;  // ~20 ms in ticks at 24 MHz
     g_test_abs_time.store(base, std::memory_order_release);
+    const int64_t t_arm = mono_ms();
     check(ipc::mk_timer_arm(t1, expire) == 0 && ipc::mk_timer_arm(t2, expire) == 0,
           "multi-wake: arm both timers at the same deadline");
     poll(nullptr, 0, 20);
     g_test_abs_time.store(expire + 1, std::memory_order_release);
-    // Re-arm a harmless nudge if timer_main is still sleeping on the earlier wait, or wait for
-    // the 20 ms wait to expire naturally.
     pthread_join(th1, nullptr);
     pthread_join(th2, nullptr);
-    check(r1.kr == 0 && r2.kr == 0, "multi-wake: both receivers wake on simultaneous timer expirations");
+    check(r1.kr == 0 && r2.kr == 0 && (r1.done_ms - t_arm) < 1000 && (r2.done_ms - t_arm) < 1000,
+          "multi-wake: both receivers wake promptly on simultaneous timer expirations");
     ipc::port_destroy(ipc::current_task(), t1);
     ipc::port_destroy(ipc::current_task(), t2);
     ipc::port_destroy(ipc::current_task(), pset);
 
-    // MACH_RCV_LARGE leaves the message queued and must wake another waiting receiver.
+    // MACH_RCV_LARGE leaves the message queued and must immediately wake another waiting receiver.
+    // Start the small MACH_RCV_LARGE receiver first so it queues at the head of the futex wait
+    // queue, declines with MACH_RCV_TOO_LARGE, and hands off to the large receiver well before
+    // the 5-second receive timeout.
     uint32_t lp = ipc::port_allocate(1);
     check(lp != 0, "multi-wake: allocate port for MACH_RCV_LARGE handoff");
     RcvArg small_r{lp, 2 | 0x4 | 0x100, 24};   // MACH_RCV_LARGE, too small for 64-byte payload
     RcvArg big_r{lp, 2 | 0x100, 256};
     pthread_t sth{}, bth{};
-    check(pthread_create(&sth, nullptr, rcv_fn, &small_r) == 0 &&
-              pthread_create(&bth, nullptr, rcv_fn, &big_r) == 0,
-          "multi-wake: start small (MACH_RCV_LARGE) and large receivers");
-    poll(nullptr, 0, 30);
+    check(pthread_create(&sth, nullptr, rcv_fn, &small_r) == 0,
+          "multi-wake: start small (MACH_RCV_LARGE) receiver first");
+    poll(nullptr, 0, 40);
+    check(pthread_create(&bth, nullptr, rcv_fn, &big_r) == 0,
+          "multi-wake: start large receiver second");
+    poll(nullptr, 0, 40);
     uint8_t payload[64] = {};
     uint32_t hdr[6] = {20 /*MAKE_SEND*/, sizeof payload, lp, 0, 0, 0x4242};
     memcpy(payload, hdr, 24);
@@ -3113,12 +3129,13 @@ int main(int argc, char** argv) {
     sa.bits = hdr[0];
     sa.remote = lp;
     sa.id = 0x4242;
+    const int64_t t_send = mono_ms();
     check(ipc::mach_msg(ctx, sa) == 0, "multi-wake: send 64-byte message");
     pthread_join(sth, nullptr);
     pthread_join(bth, nullptr);
-    check(big_r.kr == 0 && (small_r.kr == 0x10004004u /*MACH_RCV_TOO_LARGE*/ ||
-                            small_r.kr == 0x10004003u /*MACH_RCV_TIMED_OUT*/),
-          "multi-wake: MACH_RCV_LARGE does not strand message from eligible receiver");
+    check(small_r.kr == 0x10004004u /*MACH_RCV_TOO_LARGE*/ && big_r.kr == 0 &&
+              (small_r.done_ms - t_send) < 1000 && (big_r.done_ms - t_send) < 1000,
+          "multi-wake: MACH_RCV_LARGE returns TOO_LARGE and hands off promptly to eligible receiver");
     ipc::port_destroy(ipc::current_task(), lp);
   }
 

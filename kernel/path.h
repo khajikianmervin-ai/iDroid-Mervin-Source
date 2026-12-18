@@ -96,10 +96,9 @@ void set_root(const char* host_root);
 void init_cache(std::atomic<uint64_t>* shared_gen);
 // Maps a root-scoped shared generation page beside root() (<root>/../.ikernel-fsgen) so
 // independent ikernel runs sharing the same root (e.g. --scratch beside a booted system)
-// invalidate both directory and xattr caches across runs. Falls back to fallback_fs /
-// fallback_xattr when the parent directory is unavailable.
-void init_root_cache(std::atomic<uint64_t>* fallback_fs, std::atomic<uint64_t>* fallback_xattr,
-                     std::atomic<uint64_t>** xattr_out);
+// invalidate both directory and xattr caches across runs. Disables mutable directory/xattr
+// caching (sets g_fs_gen and *xattr_out to nullptr) if a root-wide page cannot be mapped.
+void init_root_cache(std::atomic<uint64_t>** xattr_out = nullptr);
 // Invalidates all cached parent-directory resolutions across every guest process.
 void invalidate_cache();
 const char* root();

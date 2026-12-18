@@ -152,7 +152,7 @@ std::atomic<uint64_t> g_local_xattr_gen{1};
 std::atomic<uint64_t>* g_xattr_gen = &g_local_xattr_gen;
 
 inline uint64_t xattr_gen_load() {
-  return g_xattr_gen->load(std::memory_order_acquire);
+  return g_xattr_gen ? g_xattr_gen->load(std::memory_order_acquire) : 0;
 }
 
 inline size_t xattr_slot(uint64_t dev, uint64_t ino) {
@@ -163,10 +163,11 @@ inline size_t xattr_slot(uint64_t dev, uint64_t ino) {
 }  // namespace
 
 void init_xattr_cache(std::atomic<uint64_t>* shared_gen) {
-  g_xattr_gen = shared_gen ? shared_gen : &g_local_xattr_gen;
+  g_xattr_gen = shared_gen;
 }
 
 void invalidate_xattr_cache() {
+  if (!g_xattr_gen) return;
   uint64_t n = g_xattr_gen->fetch_add(1, std::memory_order_acq_rel) + 1;
   if (n == 0) g_xattr_gen->fetch_add(1, std::memory_order_acq_rel);
 }
@@ -683,11 +684,12 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
     return;
   }
   // Use the per-thread (dev, ino, ctime, shared_gen) cache when we know sealed-volume policy
-  // cannot apply (all iOS guests, or macOS guests with host_path already checked above).
-  if (!g_macos_ssv || host_path != nullptr) {
+  // cannot apply (all iOS guests, or macOS guests with host_path already checked above) and a
+  // shared invalidation counter is installed.
+  if ((!g_macos_ssv || host_path != nullptr) && g_xattr_gen != nullptr) {
     const uint64_t gen = xattr_gen_load();
     XattrMetaEntry& ent = t_xattr_cache[xattr_slot(st.st_dev, st.st_ino)];
-    const bool hit = ent.valid && ent.gen == gen && ent.dev == st.st_dev && ent.ino == st.st_ino &&
+    const bool hit = gen != 0 && ent.valid && ent.gen == gen && ent.dev == st.st_dev && ent.ino == st.st_ino &&
                      ent.ctim_sec == st.st_ctim.tv_sec && ent.ctim_nsec == st.st_ctim.tv_nsec;
     XattrMetaEntry cur{};
     if (hit) {
@@ -698,21 +700,53 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
       cur.ctim_sec = st.st_ctim.tv_sec;
       cur.ctim_nsec = st.st_ctim.tv_nsec;
 
-      // Single listxattr probe: when a file carries no user.idroid.* xattrs (>95% of files),
-      // this avoids all four getxattr syscalls (owner, mode, flags, crtime) on a cache miss.
+      // For path-based misses, pin the inode with O_PATH and verify (dev, ino, ctim) against `st`
+      // so a concurrent rename/exchange cannot store another file's xattrs under `st.st_ino`.
+      int pin = -1;
+      bool can_cache = gen != 0;
       char proc[32];
       bool use_proc = false;
+      const char* probe_path = host_path;
+      int probe_fd = fd;
+      bool probe_follow = follow;
+      if (fd < 0 && host_path != nullptr) {
+        pin = open(host_path, O_PATH | O_CLOEXEC | (follow ? 0 : O_NOFOLLOW));
+        if (pin >= 0) {
+          struct ::stat pst{};
+          if (fstat(pin, &pst) == 0 && pst.st_dev == st.st_dev && pst.st_ino == st.st_ino &&
+              pst.st_ctim.tv_sec == st.st_ctim.tv_sec && pst.st_ctim.tv_nsec == st.st_ctim.tv_nsec) {
+            path::format_proc_self_fd(proc, sizeof proc, pin);
+            probe_path = proc;
+            probe_fd = -1;
+            probe_follow = true;
+            use_proc = true;
+          } else {
+            // Concurrent rename/mutation changed the inode or ctime behind host_path; do not cache.
+            can_cache = false;
+            close(pin);
+            pin = -1;
+          }
+        } else {
+          can_cache = false;
+        }
+      }
+
+      // Single listxattr probe: when a file carries no user.idroid.* xattrs (>95% of files),
+      // this avoids all four getxattr syscalls (owner, mode, flags, crtime) on a cache miss.
       char list[2048];
       ssize_t ln;
-      if (fd >= 0) {
-        ln = flistxattr(fd, list, sizeof list);
+      if (probe_fd >= 0) {
+        ln = flistxattr(probe_fd, list, sizeof list);
         if (ln < 0 && errno == EBADF) {
-          path::format_proc_self_fd(proc, sizeof proc, fd);
+          path::format_proc_self_fd(proc, sizeof proc, probe_fd);
           ln = listxattr(proc, list, sizeof list);
+          probe_path = proc;
+          probe_fd = -1;
+          probe_follow = true;
           use_proc = true;
         }
       } else {
-        ln = follow ? listxattr(host_path, list, sizeof list) : llistxattr(host_path, list, sizeof list);
+        ln = probe_follow ? listxattr(probe_path, list, sizeof list) : llistxattr(probe_path, list, sizeof list);
       }
 
       bool check_owner = false, check_mode = false, check_flags = false, check_crtime = false;
@@ -733,11 +767,8 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
       }
 
       auto read_attr = [&](const char* attr, void* dst, size_t len) -> ssize_t {
-        if (fd >= 0) {
-          if (use_proc) return getxattr(proc, attr, dst, len);
-          return fgetxattr(fd, attr, dst, len);
-        }
-        return follow ? getxattr(host_path, attr, dst, len) : lgetxattr(host_path, attr, dst, len);
+        if (probe_fd >= 0) return fgetxattr(probe_fd, attr, dst, len);
+        return probe_follow ? getxattr(probe_path, attr, dst, len) : lgetxattr(probe_path, attr, dst, len);
       };
 
       if (check_owner) {
@@ -756,7 +787,7 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
         }
       }
       if (check_flags) {
-        cur.flags = get_guest_flags(use_proc ? proc : host_path, use_proc ? -1 : fd, follow);
+        cur.flags = get_guest_flags(use_proc ? proc : probe_path, use_proc ? -1 : probe_fd, probe_follow);
       }
       if (check_crtime) {
         int64_t crt[2];
@@ -766,8 +797,10 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
           cur.bitflags |= 8u;
         }
       }
-      // Only commit to the cache if no concurrent metadata write happened during probing.
-      if (xattr_gen_load() == gen) {
+      if (pin >= 0) close(pin);
+      // Only commit to the cache if the inode stayed pinned/matched and no concurrent metadata
+      // write or namespace mutation invalidated the generation during probing.
+      if (can_cache && xattr_gen_load() == gen) {
         cur.valid = 1;
         cur.gen = gen;
         ent = cur;

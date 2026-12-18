@@ -1167,6 +1167,7 @@ Sys do_mmap(const uint64_t* a) {
   int64_t off = static_cast<int64_t>(a[5]);
   if (len == 0) return Sys::fail(d::EINVAL_);
   bool anon = flags & d::MAP_ANON_;
+  if (!anon && memobj::is_internal_fd(fd)) return Sys::fail(d::EBADF_);
   if (flags & d::MAP_FIXED_) {
     if ((addr & (vm::kPage - 1)) || !vm::range_in_guest(addr, len)) return Sys::fail(d::EINVAL_);
     vm::note_ro_cache_write(addr, len);
@@ -2482,12 +2483,30 @@ void reset_fd_slots_after_fork() {
 }
 
 int close_guest_slot(int fd) {
+  if (fd == kLogFd || fileport::is_endpoint(fd) || proc::is_image_fd(fd) ||
+      memobj::is_internal_fd(fd)) {
+    errno = EBADF;
+    return -1;
+  }
   Hold guard(fd_slot(fd));
+  if (memobj::is_internal_fd(fd)) {
+    errno = EBADF;
+    return -1;
+  }
   return change_fd(fd, [&] { return close(fd); });
 }
 
 int replace_guest_slot(int from, int to, int flags) {
+  if (to == kLogFd || fileport::is_endpoint(to) || proc::is_image_fd(to) ||
+      memobj::is_internal_fd(to) || memobj::is_internal_fd(from)) {
+    errno = EBADF;
+    return -1;
+  }
   Hold guard(fd_slot(to));
+  if (memobj::is_internal_fd(to)) {
+    errno = EBADF;
+    return -1;
+  }
   return change_fd(to, [&] { return flags ? dup3(from, to, flags) : dup2(from, to); });
 }
 
@@ -2686,7 +2705,18 @@ static Sys transfer(int fd, bool write, Sys result, uint64_t darwin_peer = 0, ui
 static bool takes_fd(int n) {
   switch (n) {
     case B_read: case B_read_nocancel: case B_readv: case B_readv_nocancel:
+    case B_pread: case B_pread_nocancel: case B_preadv: case B_preadv_nocancel:
     case B_write: case B_write_nocancel: case B_writev: case B_writev_nocancel:
+    case B_pwrite: case B_pwrite_nocancel: case B_pwritev: case B_pwritev_nocancel:
+    case B_lseek: case B_ftruncate: case B_fsync: case B_fsync_nocancel:
+    case B_fchmod: case B_fchmod_extended: case B_fchown: case B_fchflags:
+    case B_ffsctl: case B_futimes: case B_fchdir: case B_getdirentries64:
+    case B_fstatfs64: case B_fgetattrlist: case B_fsetattrlist:
+    case B_fgetxattr: case B_fsetxattr: case B_flistxattr: case B_fremovexattr:
+    case B_openat: case B_openat_nocancel: case B_openat_dprotected_np:
+    case B_fstatat64: case B_unlinkat: case B_faccessat: case B_fchmodat:
+    case B_fchownat: case B_mkdirat: case B_readlinkat:
+    case B_getattrlistat: case B_setattrlistat: case B_sem_close:
     case B_recvmsg: case B_recvmsg_nocancel: case B_recvmsg_x:
     case B_recvfrom: case B_recvfrom_nocancel: case B_shutdown:
     case B_sendmsg: case B_sendmsg_nocancel: case B_sendmsg_x:

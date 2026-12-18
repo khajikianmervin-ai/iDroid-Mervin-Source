@@ -1742,7 +1742,10 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       ILOG(kLoad, "rmdir %s by pid %d", hp, proc::self_pid());
       {
         int r = rmdir(hp);
-        if (r == 0) path::invalidate_cache();
+        if (r == 0) {
+          path::invalidate_cache();
+          d::invalidate_xattr_cache();
+        }
         *out = host(r);
       }
       return true;
@@ -1755,7 +1758,10 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       bool rmd = isat && (a[2] & (d::AT_REMOVEDIR_ | d::AT_REMOVEDIR_DATALESS_));
       if (rmd) ILOG(kLoad, "rmdir %s by pid %d", hp, proc::self_pid());
       *out = rmd ? host(rmdir(hp)) : unlink_file(hp);
-      if (out->err == 0) path::invalidate_cache();
+      if (out->err == 0) {
+        path::invalidate_cache();
+        d::invalidate_xattr_cache();
+      }
       return true;
     }
     case B_rename: case B_renameat: case B_renameatx_np: {
@@ -1777,7 +1783,10 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       unsigned lf = (fl & 0x2 ? 2u : 0u) | (fl & 0x4 ? 1u : 0u);
       if (fl & ~(0x6u | 0x10u)) ILOG(kMissing, "renameatx_np flags %#x", fl);
       *out = rename_files(hp, hp2, lf);
-      if (out->err == 0) path::invalidate_cache();
+      if (out->err == 0) {
+        path::invalidate_cache();
+        d::invalidate_xattr_cache();
+      }
       return true;
     }
     case B_symlink: case B_symlinkat: {

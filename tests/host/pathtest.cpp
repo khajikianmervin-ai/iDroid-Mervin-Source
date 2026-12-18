@@ -488,44 +488,81 @@ int main() {
   }
 
   // Separate runs sharing the same root (e.g. --scratch beside a booted system) must observe
-  // directory symlink replacements via the root-scoped generation page.
+  // directory symlink replacements via the root-scoped generation page, and disable mutable
+  // caching when that page cannot be mapped. Keep root and .ikernel-fsgen inside a private
+  // temporary parent so cleanup never touches anything in TMPDIR outside our test directory.
   {
-    char d[path::kMax], swap_link[path::kMax], fsgen_file[path::kMax];
-    at("/swapA", d); mkdir(d, 0755);
-    at("/swapA/item", d); if (FILE* f = fopen(d, "w")) fclose(f);
-    at("/swapB", d); mkdir(d, 0755);
-    at("/swapB/item", d); if (FILE* f = fopen(d, "w")) fclose(f);
-    at("/swapdir", swap_link); symlink("swapA", swap_link);
+    char priv_parent[path::kMax], priv_root[path::kMax], d[path::kMax], swap_link[path::kMax],
+        fsgen_file[path::kMax];
+    snprintf(priv_parent, sizeof priv_parent, "%s/pathtest-rootcache.XXXXXX", tmp);
+    if (!mkdtemp(priv_parent)) {
+      fprintf(stderr, "FAIL mkdtemp private parent\n");
+      ++failures;
+    } else {
+      snprintf(priv_root, sizeof priv_root, "%s/root", priv_parent);
+      mkdir(priv_root, 0755);
+      snprintf(d, sizeof d, "%s/swapA", priv_root); mkdir(d, 0755);
+      snprintf(d, sizeof d, "%s/swapA/item", priv_root); if (FILE* f = fopen(d, "w")) fclose(f);
+      snprintf(d, sizeof d, "%s/swapB", priv_root); mkdir(d, 0755);
+      snprintf(d, sizeof d, "%s/swapB/item", priv_root); if (FILE* f = fopen(d, "w")) fclose(f);
+      snprintf(swap_link, sizeof swap_link, "%s/swapdir", priv_root);
+      symlink("swapA", swap_link);
 
-    std::atomic<uint64_t> fb_fs{1}, fb_xattr{1};
-    std::atomic<uint64_t>* xgen = nullptr;
-    path::init_root_cache(&fb_fs, &fb_xattr, &xgen);
+      path::set_root(priv_root);
+      std::atomic<uint64_t>* xgen = nullptr;
+      path::init_root_cache(&xgen);
+      if (!xgen) {
+        fprintf(stderr, "FAIL init_root_cache did not map root generation page\n");
+        ++failures;
+      }
 
-    at("/swapA/item", want);
-    expect("/swapdir/item", 0, want);
+      snprintf(want, sizeof want, "%s/swapA/item", priv_root);
+      expect("/swapdir/item", 0, want);
 
-    pid_t pid = fork();
-    if (pid == 0) {
-      std::atomic<uint64_t> c_fs{1}, c_xattr{1};
-      path::init_root_cache(&c_fs, &c_xattr, nullptr);
+      pid_t pid = fork();
+      if (pid == 0) {
+        path::init_root_cache(nullptr);
+        unlink(swap_link);
+        symlink("swapB", swap_link);
+        path::invalidate_cache();
+        _exit(0);
+      }
+      int status = 0;
+      waitpid(pid, &status, 0);
+      snprintf(want, sizeof want, "%s/swapB/item", priv_root);
+      expect("/swapdir/item", 0, want);
+
+      // Mapping-failure path: replace .ikernel-fsgen with a symlink (rejected by O_NOFOLLOW)
+      // and verify init_root_cache disables mutable caching so a separate process's swap
+      // without shared invalidation is still observed immediately.
+      snprintf(fsgen_file, sizeof fsgen_file, "%s/.ikernel-fsgen", priv_parent);
+      unlink(fsgen_file);
+      symlink("nowhere", fsgen_file);
+      xgen = reinterpret_cast<std::atomic<uint64_t>*>(1);
+      path::init_root_cache(&xgen);
+      if (xgen != nullptr) {
+        fprintf(stderr, "FAIL init_root_cache did not disable caching on mapping failure\n");
+        ++failures;
+      } else {
+        printf("ok init_root_cache disables mutable caching on mapping failure\n");
+      }
+      expect("/swapdir/item", 0, want);
       unlink(swap_link);
-      symlink("swapB", swap_link);
-      path::invalidate_cache();
-      _exit(0);
-    }
-    int status = 0;
-    waitpid(pid, &status, 0);
-    at("/swapB/item", want);
-    expect("/swapdir/item", 0, want);
+      symlink("swapA", swap_link);
+      snprintf(want, sizeof want, "%s/swapA/item", priv_root);
+      expect("/swapdir/item", 0, want);
 
-    path::init_cache(nullptr);
-    unlink(swap_link);
-    at("/swapA/item", d); unlink(d);
-    at("/swapA", d); rmdir(d);
-    at("/swapB/item", d); unlink(d);
-    at("/swapB", d); rmdir(d);
-    snprintf(fsgen_file, sizeof fsgen_file, "%s/../.ikernel-fsgen", root);
-    unlink(fsgen_file);
+      path::set_root(root);
+      path::init_cache(nullptr);
+      unlink(fsgen_file);
+      unlink(swap_link);
+      snprintf(d, sizeof d, "%s/swapA/item", priv_root); unlink(d);
+      snprintf(d, sizeof d, "%s/swapA", priv_root); rmdir(d);
+      snprintf(d, sizeof d, "%s/swapB/item", priv_root); unlink(d);
+      snprintf(d, sizeof d, "%s/swapB", priv_root); rmdir(d);
+      rmdir(priv_root);
+      rmdir(priv_parent);
+    }
   }
 
   // Clean up.

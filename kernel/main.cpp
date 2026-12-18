@@ -292,7 +292,7 @@ int main(int argc, char** argv) {
   sandbox::init();
   {
     std::atomic<uint64_t>* xattr_gen = nullptr;
-    path::init_root_cache(shm::make<std::atomic<uint64_t>>(), shm::make<std::atomic<uint64_t>>(), &xattr_gen);
+    path::init_root_cache(&xattr_gen);
     darwin::init_xattr_cache(xattr_gen);
   }
   trap::init_status_lock();  // serialize file status flag updates across guest processes

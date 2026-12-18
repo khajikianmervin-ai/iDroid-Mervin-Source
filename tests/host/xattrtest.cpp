@@ -352,6 +352,50 @@ int main() {
     }
   }
 
+  // Path-based cache fill must not cache another inode's metadata when a directory rename/swap
+  // changes the inode behind host_path between the caller's stat() and apply_guest_mode().
+  {
+    char dA[512], dB[512], fA[512], fB[512];
+    snprintf(dA, sizeof dA, "%s/swapA", dir);
+    snprintf(dB, sizeof dB, "%s/swapB", dir);
+    snprintf(fA, sizeof fA, "%s/file", dA);
+    snprintf(fB, sizeof fB, "%s/file", dB);
+    mkdir(dA, 0755);
+    mkdir(dB, 0755);
+    int fdA = open(fA, O_CREAT | O_RDWR, 0644);
+    int fdB = open(fB, O_CREAT | O_RDWR, 0644);
+    if (fdA >= 0) close(fdA);
+    if (fdB >= 0) close(fdB);
+    (void)darwin::set_owner(fA, -1, 0, 0);
+    (void)darwin::set_guest_mode(fA, -1, 0644);
+    (void)darwin::set_owner(fB, -1, 501, 501);
+    (void)darwin::set_guest_mode(fB, -1, 0400);
+
+    // Stat fA (captures inode A), then swap directories A <-> B before calling apply_guest_mode
+    // with the old stat(fA) and path fA (which now resolves to inode B).
+    struct stat stA{};
+    check(stat(fA, &stA) == 0, "dir-swap cache test: stat fA");
+    char dTmp[512];
+    snprintf(dTmp, sizeof dTmp, "%s/swapTmp", dir);
+    check(rename(dA, dTmp) == 0 && rename(dB, dA) == 0 && rename(dTmp, dB) == 0,
+          "dir-swap cache test: swap directories A and B");
+    struct stat stale_call = stA;
+    darwin::apply_guest_mode(stale_call, fA, -1);
+
+    // Now look up the original inode A (now at fB) and verify it was NOT poisoned with B's
+    // owner/mode (501 / 0400) in the xattr cache.
+    struct stat checkA{};
+    check(stat(fB, &checkA) == 0, "dir-swap cache test: stat original inode A at fB");
+    darwin::apply_guest_mode(checkA, fB, -1);
+    check(checkA.st_uid == 0 && checkA.st_gid == 0 && (checkA.st_mode & 07777) == 0644,
+          "concurrent dir swap does not poison original inode's xattr cache");
+
+    unlink(fA);
+    unlink(fB);
+    rmdir(dA);
+    rmdir(dB);
+  }
+
   unlink(app);
   unlink(datafile);
   unlink(sealed);

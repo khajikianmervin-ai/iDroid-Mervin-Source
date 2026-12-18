@@ -358,25 +358,25 @@ int main() {
     const long base_slack_raw = prctl(PR_GET_TIMERSLACK, 0, 0, 0, 0);
     const unsigned long base_slack = base_slack_raw > 0 ? static_cast<unsigned long>(base_slack_raw) : 50'000ul;
 
-    // Arm a 350 ms timer with NOTE_LEEWAY (0x10) only: must coalesce to >= 2 ms slack.
+    // Arm a 500 ms timer with NOTE_LEEWAY (0x10) only: must coalesce to >= 2 ms slack.
     Kevent64 t_leeway{};
     t_leeway.ident = 0x901;
     t_leeway.filter = -7;        // EVFILT_TIMER
     t_leeway.flags = 0x11;       // EV_ADD | EV_ONESHOT
     t_leeway.fflags = 0x10;      // NOTE_LEEWAY (not NOTE_CRITICAL)
-    t_leeway.data = 350;         // 350 ms
+    t_leeway.data = 500;         // 500 ms
     uint64_t t_args[8] = {kq, reinterpret_cast<uint64_t>(&t_leeway), 1, 0, 0, 0, 0, 0};
     check(kevent::kevent(ctx, 369, t_args).err == 0, "NOTE_LEEWAY timer added");
     sleep_ms(40);
     check(kevent::timer_sleep_slack_ns() >= 2'000'000ul, "NOTE_LEEWAY (0x10) timer uses coalescing slack");
 
-    // Arm a 280 ms timer with NOTE_CRITICAL (0x20): must keep baseline slack (< 2 ms).
+    // Arm a 430 ms timer with NOTE_CRITICAL (0x20): must keep baseline slack (< 2 ms).
     Kevent64 t_crit{};
     t_crit.ident = 0x902;
     t_crit.filter = -7;
     t_crit.flags = 0x11;
     t_crit.fflags = 0x20;        // NOTE_CRITICAL
-    t_crit.data = 280;
+    t_crit.data = 430;
     t_args[1] = reinterpret_cast<uint64_t>(&t_crit);
     check(kevent::kevent(ctx, 369, t_args).err == 0, "NOTE_CRITICAL timer added");
     sleep_ms(40);
@@ -384,7 +384,7 @@ int main() {
     check(slack_crit > 0 && slack_crit <= base_slack, "NOTE_CRITICAL (0x20) timer preserves baseline slack");
 
     // Delete both relative timers, then arm two NOTE_ABSOLUTE|NOTE_MACHTIME timers with the exact
-    // same deadline (150 ms from now, earlier than the deleted 280 ms wake so timer_main wakes
+    // same deadline (300 ms from now, earlier than the deleted 430 ms wake so timer_main wakes
     // immediately): first non-critical (NOTE_LEEWAY), second NOTE_CRITICAL. The tied deadline
     // must preserve critical status and keep baseline slack.
     t_leeway.flags = 0x2;  // EV_DELETE
@@ -394,7 +394,7 @@ int main() {
     t_args[1] = reinterpret_cast<uint64_t>(&t_crit);
     kevent::kevent(ctx, 369, t_args);
 
-    const uint64_t tied_deadline = commpage::absolute_time() + 3'600'000ull;  // +150 ms at 24 MHz
+    const uint64_t tied_deadline = commpage::absolute_time() + 7'200'000ull;  // +300 ms at 24 MHz
     t_leeway.flags = 0x11;
     t_leeway.fflags = 0x108 | 0x10;  // NOTE_ABSOLUTE | NOTE_MACHTIME | NOTE_LEEWAY
     t_leeway.data = static_cast<int64_t>(tied_deadline);
@@ -412,6 +412,36 @@ int main() {
     unsigned long slack_tied = kevent::timer_sleep_slack_ns();
     check(slack_tied > 0 && slack_tied <= base_slack,
           "tied earliest deadline with NOTE_CRITICAL preserves baseline slack");
+
+    t_leeway.flags = 0x2;
+    t_args[1] = reinterpret_cast<uint64_t>(&t_leeway);
+    kevent::kevent(ctx, 369, t_args);
+    t_crit.flags = 0x2;
+    t_args[1] = reinterpret_cast<uint64_t>(&t_crit);
+    kevent::kevent(ctx, 369, t_args);
+
+    // Nearby unequal deadlines: normal timer at +180 ms (earlier than the deleted 300 ms wake),
+    // followed by a NOTE_CRITICAL timer at +181 ms (strictly later, inside the 2 ms slack window).
+    // timer_set() must wake timer_main and drop slack to baseline so the critical timer is not delayed.
+    const uint64_t near_norm = commpage::absolute_time() + 4'320'000ull;       // +180 ms at 24 MHz
+    const uint64_t near_crit = near_norm + 24'000ull;                          // +181 ms (+1 ms later)
+    t_leeway.flags = 0x11;
+    t_leeway.fflags = 0x108;  // NOTE_ABSOLUTE | NOTE_MACHTIME
+    t_leeway.data = static_cast<int64_t>(near_norm);
+    t_args[1] = reinterpret_cast<uint64_t>(&t_leeway);
+    check(kevent::kevent(ctx, 369, t_args).err == 0, "nearby normal timer added");
+    sleep_ms(20);
+    check(kevent::timer_sleep_slack_ns() >= 2'000'000ul, "nearby normal timer starts with coalescing slack");
+
+    t_crit.flags = 0x11;
+    t_crit.fflags = 0x108 | 0x20;  // NOTE_ABSOLUTE | NOTE_MACHTIME | NOTE_CRITICAL
+    t_crit.data = static_cast<int64_t>(near_crit);
+    t_args[1] = reinterpret_cast<uint64_t>(&t_crit);
+    check(kevent::kevent(ctx, 369, t_args).err == 0, "nearby later NOTE_CRITICAL timer added");
+    sleep_ms(20);
+    unsigned long slack_near = kevent::timer_sleep_slack_ns();
+    check(slack_near > 0 && slack_near <= base_slack,
+          "nearby later NOTE_CRITICAL timer within slack window drops to baseline slack");
 
     t_leeway.flags = 0x2;
     t_args[1] = reinterpret_cast<uint64_t>(&t_leeway);
