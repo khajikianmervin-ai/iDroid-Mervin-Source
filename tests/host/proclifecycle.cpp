@@ -17,6 +17,7 @@
 
 // No guest signal-entry wrapper is needed by these native host threads.
 namespace idroid {
+bool thread_ending() { return false; }
 ThreadHost* current_thread() { return nullptr; }
 namespace threads {
 void kevent_request(bool) {}
