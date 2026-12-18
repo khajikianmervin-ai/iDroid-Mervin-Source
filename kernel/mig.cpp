@@ -1241,6 +1241,8 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
     case gen::MIG_mach_vm_remap:
     case gen::MIG_vm_remap_new:
     case gen::MIG_mach_vm_remap_new: {
+      // XNU MIG interface: osfmk/mach/vm_map.defs (3832) / osfmk/mach/mach_vm.defs (4821),
+      // flags mask VM_FLAGS_USER_REMAP from osfmk/mach/vm_statistics.h.
       // [src_task port] target_address, size, mask, flags, src_address, copy,
       // [cur_protection, max_protection,] inheritance
       // -> target_address, cur_protection, max_protection

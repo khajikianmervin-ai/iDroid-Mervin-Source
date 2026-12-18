@@ -2310,12 +2310,28 @@ int validate_remap_range_and_prot(uint64_t size, uint64_t src, bool copy, bool p
     req_max = *max;
     if ((req_cur & ~7) || (req_max & ~7) || (req_cur & ~req_max)) return 4;
     if ((req_max & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC)) return 2;
-    for (uint64_t p = start; p < start + len;) {
+    const uint64_t end = start + len;
+    for (uint64_t p = start; p < end;) {
       MapInfo seg;
       if (!map_info(p, &seg)) return 1;
-      int seg_prot = logical_prot(p, seg.prot);
-      if (copy ? !(seg_prot & PROT_READ) : (seg_prot & req_cur) != req_cur) return 2;
-      p = seg.hi;
+      const uint64_t seg_end = std::min(seg.hi, end);
+      if (seg.prot == PROT_NONE) {
+        // Free guest addresses appear as PROT_NONE inside the host reservation: reject holes
+        // with KERN_INVALID_ADDRESS before checking requested protections.
+        for (uint64_t pg = p; pg < seg_end; pg += vm::kPage) {
+          if (vm::is_free(pg, vm::kPage)) return 1;
+        }
+      }
+      int uprot = 0;
+      if (uniform_logical_prot(p, seg_end, seg.prot, &uprot)) {
+        if (copy ? !(uprot & PROT_READ) : (uprot & req_cur) != req_cur) return 2;
+      } else {
+        for (uint64_t pg = p; pg < seg_end; pg += vm::kPage) {
+          const int pprot = logical_prot(pg, seg.prot);
+          if (copy ? !(pprot & PROT_READ) : (pprot & req_cur) != req_cur) return 2;
+        }
+      }
+      p = seg_end;
     }
   }
   *start_out = start;
@@ -2343,13 +2359,25 @@ int remap(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, uint6
   mi.prot = logical_prot(start, mi.prot);
   const int dst_prot = prot_inout ? req_cur : mi.prot;
   uint64_t addr = *addr_io;
+  // Stage source bytes before vm::map_anon(..., VM_FLAGS_OVERWRITE) unmaps an overlapping range.
+  void* staged = MAP_FAILED;
+  if (copy && !(flags & 1 /*VM_FLAGS_ANYWHERE*/) && (flags & 0x4000 /*VM_FLAGS_OVERWRITE*/) &&
+      vm::range_in_guest(addr, len) && !(addr & (vm::kPage - 1)) && !(addr & mask) &&
+      addr < start + len && addr + len > start) {
+    staged = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (staged == MAP_FAILED) return 3;  // KERN_NO_SPACE
+    safe_copy_from_guest(staged, start, len, -1);
+  }
   int kr = vm::map_anon(&addr, len, mask, flags, PROT_NONE);
-  if (kr) return kr;
+  if (kr) {
+    if (staged != MAP_FAILED) munmap(staged, len);
+    return kr;
+  }
   bool whole = start + len <= mi.hi;
   bool done = false;
   const bool shared = !copy && share_range(start, len, addr, &mi);
   if (shared) {
-    if (prot_inout && dst_prot != mi.prot) {
+    if (prot_inout) {
       if (mprotect(reinterpret_cast<void*>(addr), len, dst_prot) != 0) {
         vm::release(addr, len);
         return 2;  // KERN_PROTECTION_FAILURE
@@ -2357,7 +2385,7 @@ int remap(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, uint6
       bump_maps_gen(addr, addr + len);
     }
     done = true;
-  } else if (whole && mi.path[0] == '/' && !(copy && mi.shared)) {
+  } else if (staged == MAP_FAILED && whole && mi.path[0] == '/' && !(copy && mi.shared)) {
     // File-backed (shared cache, a memory entry): map the same file pages, shared for a
     // memory entry without copy, private otherwise; code stays executable.
     // Note: on Linux, MAP_PRIVATE shares clean page-cache pages with MAP_SHARED writers, so
@@ -2387,10 +2415,17 @@ int remap(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, uint6
                     (unsigned long long)src);
     if (mmap(reinterpret_cast<void*>(addr), len, PROT_READ | PROT_WRITE,
              MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
+      if (staged != MAP_FAILED) munmap(staged, len);
       vm::release(addr, len);
       return 3;  // KERN_NO_SPACE
     }
-    safe_copy_from_guest(reinterpret_cast<void*>(addr), start, len, -1);
+    if (staged != MAP_FAILED) {
+      memcpy(reinterpret_cast<void*>(addr), staged, len);
+      munmap(staged, len);
+      staged = MAP_FAILED;
+    } else {
+      safe_copy_from_guest(reinterpret_cast<void*>(addr), start, len, -1);
+    }
     if (mprotect(reinterpret_cast<void*>(addr), len, dst_prot) != 0) {
       vm::release(addr, len);
       return 2;  // KERN_PROTECTION_FAILURE
@@ -2427,7 +2462,7 @@ void task_gone(int task) {
 }
 
 int map_entry_remote(int target_task, uint64_t index, uint64_t* addr_io, uint64_t size, uint64_t mask,
-                     uint32_t flags, uint64_t offset, bool copy, int cur_prot) {
+                     uint32_t flags, uint64_t offset, bool copy, int cur_prot, bool explicit_prot) {
   ensure_table();
   if (ipc::pid_of_task(target_task) < 0) return 4;
   Entry e{};
@@ -2455,7 +2490,8 @@ int map_entry_remote(int target_task, uint64_t index, uint64_t* addr_io, uint64_
     port_gone(static_cast<uint64_t>(file_id));
     return 4;
   }
-  const int eff_prot = cur_prot ? (cur_prot & 7) : (PROT_READ | PROT_WRITE);
+  const int eff_prot =
+      (explicit_prot || cur_prot) ? (cur_prot & 7) : (PROT_READ | PROT_WRITE);
   if (!copy && !imm && (eff_prot & PROT_EXEC)) {
     int pfd = fd_for(file_id, /*rdonly=*/!(eff_prot & PROT_WRITE));
     if (pfd < 0) {
@@ -2559,7 +2595,8 @@ int remap_remote(int target_task, uint64_t* addr_io, uint64_t size, uint64_t mas
     return 4;
   }
   uint64_t addr = *addr_io;
-  kr = map_entry_remote(target_task, idx, &addr, len, mask, flags, 0, copy, dst_prot);
+  kr = map_entry_remote(target_task, idx, &addr, len, mask, flags, 0, copy, dst_prot,
+                        /*explicit_prot=*/prot_inout);
   // Release our temporary port (map_entry_remote retained idx for the pending slot).
   ipc::port_deallocate(mport);
   if (kr) return kr;
@@ -2610,11 +2647,11 @@ bool on_remote_fault(uint64_t fault_addr) {
       uint64_t offset = rm.offset;
       int prot = rm.prot;
       bool ok = realize_remote_map(eid, m0, len, offset, prot, rm.copy, rm.immutable);
-      if (ok) record_completed_mapping(m0, m1, PROT_READ);
+      if (ok && prot != PROT_NONE) record_completed_mapping(m0, m1, PROT_READ);
       // Release the pending slot's reference now that the live VMA (or failure) owns the outcome.
       rm.state.store(0, std::memory_order_release);
       port_gone(static_cast<uint64_t>(eid));
-      return ok;
+      return ok && prot != PROT_NONE;
     }
     if (!waited) break;
   }

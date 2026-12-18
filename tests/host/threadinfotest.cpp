@@ -184,7 +184,10 @@ void note_exit(int) {}
 namespace memobj {
 int make_entry(uint64_t*, uint64_t, uint32_t, uint32_t, uint32_t*) { return 4; }
 int map_entry(uint64_t, uint64_t*, uint64_t, uint64_t, uint32_t, uint64_t, bool, int) { return 4; }
-int map_entry_remote(int, uint64_t, uint64_t*, uint64_t, uint64_t, uint32_t, uint64_t, bool, int) { return 4; }
+int map_entry_remote(int, uint64_t, uint64_t*, uint64_t, uint64_t, uint32_t, uint64_t, bool, int,
+                     bool) {
+  return 4;
+}
 static int remap_calls = 0;
 static int remap_remote_calls = 0;
 static int remap_last_target = -1;
@@ -992,7 +995,8 @@ int main() {
       munmap(reinterpret_cast<void*>(gbase), 0x4000);
     }
 
-    // 8. MIG_mach_vm_remap_new (4821) and MIG_vm_remap_new (3832) wire layout and validation.
+    // 8. MIG_mach_vm_remap_new (4821) and MIG_vm_remap_new (3832) wire layout and validation
+    // (XNU osfmk/mach/mach_vm.defs, vm_map.defs, vm_statistics.h VM_FLAGS_USER_REMAP).
     {
       auto call_remap_new = [](mig::Kobj kind, uint64_t kdata, int32_t kpid, uint32_t id,
                                uint32_t bits, uint32_t dcnt, uint32_t extra_bytes,

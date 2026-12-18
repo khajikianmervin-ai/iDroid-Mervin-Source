@@ -38,7 +38,8 @@ int map_entry(uint64_t index, uint64_t* addr, uint64_t size, uint64_t mask, uint
               uint64_t offset, bool copy, int cur_prot);
 // Cross-task mach_vm_map / mach_vm_remap into another guest task (mapped lazily on first access).
 int map_entry_remote(int target_task, uint64_t index, uint64_t* addr, uint64_t size, uint64_t mask,
-                     uint32_t flags, uint64_t offset, bool copy, int cur_prot);
+                     uint32_t flags, uint64_t offset, bool copy, int cur_prot,
+                     bool explicit_prot = false);
 int remap_remote(int target_task, uint64_t* addr, uint64_t size, uint64_t mask, uint32_t flags,
                  uint64_t src, bool copy, int* cur, int* max, bool prot_inout = false);
 // Async-signal-safe SIGSEGV hook for lazily realizing cross-task mappings.

@@ -272,6 +272,40 @@ uint64_t mapped_bytes() {
   return (used > kNestingPages ? used - kNestingPages : 0) * kPage;
 }
 
+uint64_t find_free_run_locked(uint64_t from, uint64_t to, uint64_t n, uint64_t step) {
+  constexpr uint64_t kBasePage = kGuestLo / kPage;
+  auto align_up = [step](uint64_t x) -> uint64_t {
+    if (step == 1) return x;
+    uint64_t rem = (kBasePage + x) & (step - 1);
+    return rem ? x + (step - rem) : x;
+  };
+  uint64_t p = align_up(from);
+  while (p <= to && n <= to - p) {
+    uint64_t w = p >> 6;
+    uint64_t bit = p & 63;
+    uint64_t rem = g_bits[w] >> bit;
+    if (rem == (~0ull >> bit)) {
+      uint64_t next_p = (w + 1) << 6;
+      while (next_p <= to && n <= to - next_p && g_bits[next_p >> 6] == ~0ull) next_p += 64;
+      p = align_up(next_p);
+      continue;
+    }
+    if (rem & 1) {
+      uint64_t next_p = p + static_cast<uint64_t>(__builtin_ctzll(~rem));
+      p = align_up(next_p);
+      continue;
+    }
+    uint64_t hit = first_used_in_range(p, n);
+    if (hit == UINT64_MAX) {
+      set_range(p, n, true);
+      return kGuestLo + p * kPage;
+    }
+    uint64_t next_p = hit + 1;
+    p = align_up(next_p);
+  }
+  return UINT64_MAX;
+}
+
 uint64_t allocate(uint64_t len, uint64_t hint, uint64_t align) {
   if (len == 0 || len > UINT64_MAX - (kPage - 1)) return 0;
   uint64_t n = round_up(len) / kPage;
@@ -280,39 +314,9 @@ uint64_t allocate(uint64_t len, uint64_t hint, uint64_t align) {
   if (align < kPage) align = kPage;
   if ((align & (align - 1)) != 0 || align >= g_guest_hi) return 0;
   uint64_t step = align / kPage;
-  constexpr uint64_t kBasePage = kGuestLo / kPage;
-  auto align_up = [step](uint64_t x) -> uint64_t {
-    if (step == 1) return x;
-    uint64_t rem = (kBasePage + x) & (step - 1);
-    return rem ? x + (step - rem) : x;
-  };
   Guard g;
   auto search = [&](uint64_t from, uint64_t to) -> uint64_t {
-    uint64_t p = align_up(from);
-    while (p <= to && n <= to - p) {
-      uint64_t w = p >> 6;
-      uint64_t bit = p & 63;
-      uint64_t rem = g_bits[w] >> bit;
-      if (rem == (~0ull >> bit)) {
-        uint64_t next_p = (w + 1) << 6;
-        while (next_p <= to && n <= to - next_p && g_bits[next_p >> 6] == ~0ull) next_p += 64;
-        p = align_up(next_p);
-        continue;
-      }
-      if (rem & 1) {
-        uint64_t next_p = p + static_cast<uint64_t>(__builtin_ctzll(~rem));
-        p = align_up(next_p);
-        continue;
-      }
-      uint64_t hit = first_used_in_range(p, n);
-      if (hit == UINT64_MAX) {
-        set_range(p, n, true);
-        return kGuestLo + p * kPage;
-      }
-      uint64_t next_p = hit + 1;
-      p = align_up(next_p);
-    }
-    return UINT64_MAX;
+    return find_free_run_locked(from, to, n, step);
   };
   uint64_t h = hint < kGuestLo ? 0 : (round_down(hint) - kGuestLo) / kPage;
   if (h > top) h = top;
@@ -385,39 +389,9 @@ uint64_t allocate_in_ranges(uint64_t len, uint64_t align, uint64_t r1_lo, uint64
   if (align < kPage) align = kPage;
   if ((align & (align - 1)) != 0 || align >= g_guest_hi) return 0;
   uint64_t step = align / kPage;
-  constexpr uint64_t kBasePage = kGuestLo / kPage;
-  auto align_up = [step](uint64_t x) -> uint64_t {
-    if (step == 1) return x;
-    uint64_t rem = (kBasePage + x) & (step - 1);
-    return rem ? x + (step - rem) : x;
-  };
   Guard g;
   auto search = [&](uint64_t from, uint64_t to) -> uint64_t {
-    uint64_t p = align_up(from);
-    while (p <= to && n <= to - p) {
-      uint64_t w = p >> 6;
-      uint64_t bit = p & 63;
-      uint64_t rem = g_bits[w] >> bit;
-      if (rem == (~0ull >> bit)) {
-        uint64_t next_p = (w + 1) << 6;
-        while (next_p <= to && n <= to - next_p && g_bits[next_p >> 6] == ~0ull) next_p += 64;
-        p = align_up(next_p);
-        continue;
-      }
-      if (rem & 1) {
-        uint64_t next_p = p + static_cast<uint64_t>(__builtin_ctzll(~rem));
-        p = align_up(next_p);
-        continue;
-      }
-      uint64_t hit = first_used_in_range(p, n);
-      if (hit == UINT64_MAX) {
-        set_range(p, n, true);
-        return kGuestLo + p * kPage;
-      }
-      uint64_t next_p = hit + 1;
-      p = align_up(next_p);
-    }
-    return UINT64_MAX;
+    return find_free_run_locked(from, to, n, step);
   };
   auto search_subrange = [&](uint64_t rlo, uint64_t rhi, uint64_t hint, uint64_t* cur) -> uint64_t {
     uint64_t lo_p = rlo <= kGuestLo ? 0 : (round_up(rlo) - kGuestLo) / kPage;
