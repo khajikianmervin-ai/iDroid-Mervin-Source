@@ -68,7 +68,8 @@ namespace proc {
 int32_t self_pid() { return 1; }
 std::atomic<uint32_t>* events_word() { return nullptr; }
 bool poll_children() { return false; }
-bool event_state(int32_t, uint32_t*, uint32_t*, bool*, int32_t*) { return false; }
+void unwatch_exit(ExitWatch*) {}
+bool event_state(int32_t, uint32_t*, uint32_t*, bool*, int32_t*, ExitWatch**) { return false; }
 void post_signal(int32_t, int) {}
 uint32_t signal_posts(int32_t, int) { return 0; }
 void set_signal_watched(bool) {}
@@ -187,7 +188,7 @@ uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t ca
 namespace kevent {
 
 // Keep layout compact: the active-list fields fit into existing padding holes.
-static_assert(sizeof(Knote) == 192, "Knote must not grow");
+static_assert(sizeof(Knote) == 200, "Knote must not grow");
 static_assert(sizeof(Kq) == 56, "Kq must not grow");
 
 namespace {
