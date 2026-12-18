@@ -919,6 +919,18 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                     cutoutQuadrant = q;
                 }
             }
+            // A panel larger than the window (a zoom, a split screen, picture in picture) has part
+            // of it off-screen, and the cutout above was clamped to the panel: bring it back into
+            // what of the panel shows, so the overlay is never drawn outside the window
+            // (tiann/iDroid#3002).
+            if (!islandPill.isEmpty()) {
+                float visLeft = Math.max(0f, left), visTop = Math.max(0f, top);
+                float visRight = Math.min(width, left + w), visBottom = Math.min(height, top + h);
+                if (islandPill.left < visLeft) islandPill.offset(visLeft - islandPill.left, 0);
+                if (islandPill.top < visTop) islandPill.offset(0, visTop - islandPill.top);
+                if (islandPill.right > visRight) islandPill.offset(visRight - islandPill.right, 0);
+                if (islandPill.bottom > visBottom) islandPill.offset(0, visBottom - islandPill.bottom);
+            }
             l = Math.round(left);
             t = Math.round(top);
             r = Math.round(left + w);
