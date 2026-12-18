@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Arlia=20=C3=89toile?=
+ <70079806+Arlia-Etoile@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 10:47:36 +0000
+Subject: [PATCH] Runtime: order every Mali own-inputs pipeline, with no
+ in-pass barrier
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+On ARM's proprietary driver, give every pipeline made against an
+ordered own-inputs subpass the rasterization-order blend flag, not only
+those whose fragment function reads an input attachment. No draw is
+then unflagged, so a read in place needs no by-region barrier after
+it, and the first read of a rendering instance needs none either: the
+load operation of each sample happens-before any command of the
+subpass that accesses it, and every earlier draw's writes are in
+rasterization order.
+
+On Mali each such barrier inside the rendering drains the tile's
+fragment work, and Core Animation pays one before every material or
+blur layer. On a Pixel 8 (Mali-G715) in Control Center, fragment
+front-end starvation fell from 64% to 6% and the composite pass from
+1.46 ms to 0.79 ms. Flagging non-reading pipelines cost nothing
+measurable there, Mercury's wallpaper included; Qualcomm's driver
+serializes them (#1613), so the gating stays for every other driver.
+M2V_RASTER_ORDER_READERS_ONLY (any value) restores it on Mali.
+
+Upstream-Status: Pending
+Signed-off-by: Arlia Étoile <70079806+Arlia-Etoile@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/device.rs         | 12 ++++++++++++
+ crates/metal2vulkan-runtime/src/render.rs         |  6 ++++--
+ crates/metal2vulkan-runtime/src/render_encoder.rs | 13 ++++++++++---
+ 3 files changed, 26 insertions(+), 5 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index e7b7610b3e31e67009d38ce9afc969ccd5c09c2a..5793dcb7184d3d518ec43dab4ee0e97e5f4f6f6a 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -326,6 +326,15 @@ pub(crate) struct Core {
+     /// Whether the own inputs form orders its colour reads in primitive order
+     /// ([`floor::Capabilities::raster_order`]).
+     pub(crate) raster_order: bool,
++    /// [`raster_order`](Self::raster_order) on ARM's proprietary Mali driver: every pipeline made
++    /// against an ordered subpass takes the rasterization-order blend flag, not only those that
++    /// read input attachments, so no read in place needs a by-region barrier inside the rendering
++    /// (`crate::render`, `RenderEncoder::in_place_ordered`). On Mali such a barrier drains the
++    /// tile's fragment work, and Core Animation pays one before each material or blur layer; the
++    /// flag costs Mali's fine meshes nothing measurable (iOS's Mercury wallpaper), where
++    /// Qualcomm's driver serializes them (#1613), so it stays off there.
++    /// `M2V_RASTER_ORDER_READERS_ONLY` (any value) turns it off.
++    pub(crate) raster_order_all: bool,
+     /// `core.shader_clip_distance` enabled on this device: required for the render encoder's
+     /// depth-range folding twin (`render_encoder.rs`).
+     pub(crate) shader_clip_distance: bool,
+@@ -1292,6 +1301,9 @@ impl Device {
+             tile_image_color_read: capabilities.tile_image_color_read,
+             unified_layouts: capabilities.unified_layouts,
+             raster_order: capabilities.raster_order,
++            raster_order_all: capabilities.raster_order
++                && vulkan12.driver_id == vk::DriverId::ARM_PROPRIETARY
++                && std::env::var_os("M2V_RASTER_ORDER_READERS_ONLY").is_none(),
+             shader_clip_distance: capabilities.features.core.shader_clip_distance == vk::TRUE,
+             multi_viewport: capabilities.features.core.multi_viewport == vk::TRUE,
+             render_passes,
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 161f3a5443778af5df35e6ae741e94bfe7245fe3..2ae63e35594000a51b974206918431cc003cadca 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -3648,8 +3648,10 @@ impl RenderCompiled {
+                 // the subpass's flag needs no pipeline's (the subpass "supports pipelines created
+                 // with" it); and the second scope of the flag's dependency is the input attachment
+                 // reads of its own pipeline's fragments, so a pipeline that reads none gains
+-                // nothing by it.
+-                if pass.ordered && reads_inputs {
++                // nothing by it. Where the device asks for it on every pipeline of an ordered
++                // subpass (`Core::raster_order_all`, Mali), the encoder records no in-pass barrier
++                // before a read in place.
++                if pass.ordered && (reads_inputs || self.core.raster_order_all) {
+                     blend = blend.flags(
+                         vk::PipelineColorBlendStateCreateFlags::RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXT,
+                     );
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 4b78950d8c49965f4a37be56d55d7f9a2d3b01b8..5fbaa00097c38d0874c573c0cbe4bf369de3d5b2 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -3251,7 +3251,12 @@ impl RenderCommandEncoder {
+         // input read. Rasterization order covers the later input reads in this subpass, except
+         // after draws whose pipeline carries no rasterization-order flag (a fragment function
+         // that reads no input attachment): their writes need a by-region barrier first.
+-        self.pixel_owed = self.in_place_first_pending
++        // Where every pipeline of the ordered subpass takes the rasterization-order flag
++        // (`Core::raster_order_all`), the first read needs no barrier either: the load operation
++        // of each sample happens-before any command of the subpass that accesses it (Load
++        // Operations), and every earlier draw's writes are in rasterization order.
++        let first = self.in_place_first_pending && !self.core.raster_order_all;
++        self.pixel_owed = first
+             // Qualcomm's two-subpass path also needs the by-region barrier between reads.
+             || (self.pixel_owed && (!self.core.raster_order || self.core.adreno_two_subpasses))
+             || (self.in_place_unflagged && self.core.raster_order);
+@@ -5136,8 +5141,10 @@ impl RenderCommandEncoder {
+         }
+         (self.drew, self.pass_drew, self.drew_here) = (true, true, true);
+         // A pipeline that reads no input attachment takes no rasterization-order flag
+-        // (`crate::render`); a later read of what it wrote pays the in-pass barrier.
+-        self.in_place_unflagged |= own_inputs && !inputs;
++        // (`crate::render`) unless every pipeline of an ordered subpass takes it
++        // (`Core::raster_order_all`); a later read of what an unflagged one wrote pays the
++        // in-pass barrier.
++        self.in_place_unflagged |= own_inputs && !inputs && !self.core.raster_order_all;
+         self.fetch_tail = separate_fetches && !split_piece;
+         let (bind, first) =
+             building.bind_graphics(&self.core, pipeline, (strides, self.core.feedback_loop));
