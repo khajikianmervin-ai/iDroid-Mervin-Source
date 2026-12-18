@@ -1179,7 +1179,7 @@ Sys do_mmap(const uint64_t* a) {
     vm::note_ro_cache_write(addr, len);
   } else if (!(addr && !(addr & (vm::kPage - 1)) && vm::is_free(addr, len))) {
     bool heap = anon && vm::is_heap_tag(static_cast<uint32_t>(fd) >> 24);
-    addr = vm::allocate(len, heap ? vm::kHeapRangeLo : (addr ? addr : vm::kAllocHint));
+    addr = vm::allocate(len, heap ? vm::kHeapRangeLo : (addr ? addr : vm::kAllocHint), vm::kPage, heap);
     if (!addr) return Sys::fail(d::ENOMEM_);
   }
   // JavaScriptCore remaps MAP_JIT pages into a writable alias. A private
