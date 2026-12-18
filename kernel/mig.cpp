@@ -56,8 +56,9 @@ const char* routine_name(uint32_t id) {
 
 template <typename T>
 T arg(const Request& rq, uint32_t off) {  // offset into the inline data (after NDR)
-  T v;
-  memcpy(&v, rq.data + off, sizeof v);
+  T v{};
+  // A request too short for the field reads as zero: never a byte past what was sent.
+  if (off <= rq.data_size && rq.data_size - off >= sizeof v) memcpy(&v, rq.data + off, sizeof v);
   return v;
 }
 
