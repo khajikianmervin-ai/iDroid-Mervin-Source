@@ -116,6 +116,7 @@ HOST_TESTS="
   workqueue_pending
   sandboxtest
   keventactivetest
+  qosnicetest
 "
 
 have_prebuilt_tests() {
@@ -272,6 +273,7 @@ if [ -x "$CXX" ]; then
   link_test workqueue_pending tests/host/workqueue_pending.cpp
   link_test sandboxtest    tests/host/sandboxtest.cpp
   link_test keventactivetest tests/host/keventactivetest.cpp
+  link_test qosnicetest    tests/host/qosnicetest.cpp
   wait_pool
   rm -rf "$OBJ"
 elif [ "$1" = build ] || [ "$TARGET" != local ]; then
@@ -596,6 +598,10 @@ if [ "$TARGET" = local ] && [ ! -x build/host/keventactivetest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -static -pthread \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
     tests/host/keventactivetest.cpp -o build/host/keventactivetest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/qosnicetest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/qosnicetest.cpp -o build/host/qosnicetest
 fi
 # Exercise the native Linux workqueue and its guest upcall, with no firmware.
 if [ "$TARGET" = local ] && [ ! -x build/host/workqtest ]; then
