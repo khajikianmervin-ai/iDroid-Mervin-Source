@@ -3420,15 +3420,46 @@ int32_t ppid_of(int32_t pid) {
   return p ? p->ppid : -1;
 }
 
+namespace {
+// One process's Info (the table lock held).
+void info_of(const Proc& p, Info* out) {
+  out->pid = p.pid;
+  memcpy(out->comm, p.comm, sizeof out->comm);
+  out->ppid = p.ppid;
+  out->pgid = p.pgid ? p.pgid : kProcessGroup;  // as pgid_of
+  out->cred = p.cred;
+  out->exited = p.exited;
+}
+}  // namespace
+
 bool info_of_pid(int32_t pid, Info* out) {
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
   if (!p) return false;
-  memcpy(out->comm, p->comm, sizeof out->comm);
-  out->ppid = p->ppid;
-  out->cred = p->cred;
-  out->exited = p->exited;
+  info_of(*p, out);
   return true;
+}
+
+int procs_matching(int type, uint32_t arg, Info* out, int cap) {
+  shm::Hold h(g->lock);
+  int n = 0;
+  for (const auto& p : g->procs) {
+    // A process not yet started has no host process; one that exited is listed (SZOMB)
+    // until its parent reaps it, as on XNU, and gone from the table then.
+    if (!p.used || p.host_pid <= 0 || n == cap) continue;
+    Info i;
+    info_of(p, &i);
+    bool ok = false;
+    switch (type) {
+      case 1: ok = true; break;                                   // all
+      case 2: ok = static_cast<uint32_t>(i.pgid) == arg; break;   // a process group
+      case 4: ok = i.cred.euid == arg; break;                     // an effective uid
+      case 5: ok = i.cred.ruid == arg; break;                     // a real uid
+      default: break;
+    }
+    if (ok) out[n++] = i;
+  }
+  return n;
 }
 
 // Task role of each PRIO_DARWIN_ROLE_* value, as XNU maps them.

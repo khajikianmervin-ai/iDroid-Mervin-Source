@@ -317,15 +317,22 @@ bool cred_of_pid(int32_t pid, Cred* out);
 // RUSAGE_CHILDREN: the usage of the guest children this process's wait4 collected (Linux
 // layout). ikernel's own helper processes are not among them.
 void children_usage(struct rusage* out);
-// What sysctl's KERN_PROC_PID reports of a process, read at once (false: no such process).
+// What sysctl's KERN_PROC reports of a process, read at once (false: no such process).
 // An exited one stays in the table until its parent reaps it.
 struct Info {
+  int32_t pid;
   char comm[17];  // the executable's name (p_comm)
   int32_t ppid;
+  int32_t pgid;
   Cred cred;
   bool exited;
 };
 bool info_of_pid(int32_t pid, Info* out);
+// KERN_PROC's list: each process that matches a selection (filter_pids' types: 1 all, 2 a
+// process group, 4 an effective uid, 5 a real uid), unreaped ones included, selected and read
+// under one hold of the table lock, so what is given is what was selected. Returns how many
+// (at most cap).
+int procs_matching(int type, uint32_t arg, Info* out, int cap);
 // A process's task role, set by RunningBoard (PRIO_DARWIN_ROLE) and read by task_policy_get.
 trap::Sys set_darwin_role(int32_t pid, int32_t darwin_role);
 trap::Sys get_darwin_role(int32_t pid);
