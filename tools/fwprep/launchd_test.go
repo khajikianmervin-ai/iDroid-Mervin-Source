@@ -167,9 +167,9 @@ func TestDNSJob(t *testing.T) {
 // and rapportd. v23 kept lskdd. v24 still pruned weatherd's background events.
 // v25 disabled accessoryd. v26 still pruned the RunAtLoad of remindd and mobiletimerd (#740).
 // v27 kept com.apple.fileindexerd, which crash-loops on ENODEV during boot.
-// v29 still removed corespeechd and disabled its Mach services.
+// v29 still removed corespeechd and disabled its Mach services. v30 still disabled gamepolicyd.
 func TestJobRepruneOldRoot(t *testing.T) {
-	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", "p1-2-v16\n", "p1-2-v17\n", "p1-2-v18\n", "p1-2-v19\n", "p1-2-v20\n", "p1-2-v21\n", "p1-2-v22\n", "p1-2-v23\n", "p1-2-v24\n", "p1-2-v25\n", "p1-2-v26\n", "p1-2-v27\n", "p1-2-v29\n", ""} {
+	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", "p1-2-v16\n", "p1-2-v17\n", "p1-2-v18\n", "p1-2-v19\n", "p1-2-v20\n", "p1-2-v21\n", "p1-2-v22\n", "p1-2-v23\n", "p1-2-v24\n", "p1-2-v25\n", "p1-2-v26\n", "p1-2-v27\n", "p1-2-v29\n", "p1-2-v30\n", ""} {
 		name := strings.TrimSpace(stamp)
 		if name == "" {
 			name = "unstamped"
@@ -297,6 +297,10 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 			"RunAtLoad": true, "KeepAlive": true, "LaunchEvents": map[string]any{}}
 		overrides[label] = true
 	}
+	const policyKey = "/System/Library/LaunchDaemons/com.apple.gamepolicyd.plist"
+	policy := map[string]any{"Label": "com.apple.gamepolicyd", "MachServices": map[string]any{"com.example.policy": true}}
+	original[policyKey] = policy
+	overrides["com.apple.gamepolicyd"] = true
 	alertDaemons := []string{"com.apple.remindd", "com.apple.mobiletimerd"}
 	for _, label := range alertDaemons {
 		original[jobKey(label)] = map[string]any{
@@ -377,6 +381,9 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 	}
 	jobs := doc["LaunchDaemons"].(map[string]any)
 	job, ok := jobs[chronodKey].(map[string]any)
+	if !reflect.DeepEqual(jobs[policyKey], policy) {
+		t.Errorf("gamepolicyd job = %#v, want its Mach services restored", jobs[policyKey])
+	}
 	if !ok || job["RunAtLoad"] != true || job["MachServices"] == nil {
 		t.Errorf("chronod job = %#v, want its RunAtLoad kept and its Mach service", job)
 	}
@@ -429,6 +436,9 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 		if _, ok := disabled[label]; ok {
 			t.Errorf("%s still in disabled.plist", label)
 		}
+	}
+	if _, ok := disabled["com.apple.gamepolicyd"]; ok {
+		t.Error("gamepolicyd still in disabled.plist")
 	}
 	if disabled[fairplay] != true {
 		t.Error("fairplayd.A2 not in disabled.plist")
