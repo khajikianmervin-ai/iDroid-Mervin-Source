@@ -72,3 +72,4 @@ BGR10_XR-blends-needing-dual-source-fall-back-to-sha.patch
 Runtime-narrow-shared_range-of-buffer-backed-texture.patch
 Runtime-lay-textures-over-host-memory-in-place-via-D.patch
 Fall-back-to-shader-blend-for-32-bit-float-targets-w.patch
+View-one-layer-of-a-1D-texture-array-as-a-1D-texture.patch
