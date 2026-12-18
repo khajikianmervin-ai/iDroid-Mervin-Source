@@ -67,10 +67,11 @@ function contextId(pull) {
     return hash([pull.base_ref, pull.title, pull.body]).slice(0, 16);
 }
 
-// Hashes file headers, hunk section headers, surrounding context lines, and changed lines
-// from a standard unified=3 diff (ignoring index blob SHAs and hunk line numbers) so pure
-// rebases and commit-message amends hash identically while moved edits do not collide.
-// Returns null for binary diffs so binary replacements are never falsely deduplicated.
+// Hashes file headers, full hunk headers (including line positions), surrounding context
+// lines, and changed lines from a standard unified=3 diff (ignoring index blob SHAs) so
+// commit-message amends and rebases on unrelated base changes hash identically, while moved
+// edits—even between identical surrounding blocks—never collide. Returns null for binary
+// diffs so binary replacements are never falsely deduplicated.
 function diffDigest(diff) {
     const kept = [];
     let inHunks = false;
@@ -82,16 +83,15 @@ function diffDigest(diff) {
             if (line.startsWith('Binary files ') || line.startsWith('GIT binary patch')) return null;
             if (line.startsWith('@@ ')) {
                 inHunks = true;
-                kept.push(line.replace(/^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/, '@@'));
+                kept.push(line);
             } else if (line.startsWith('index ') || line.startsWith('similarity index ')
                 || line.startsWith('dissimilarity index ')) {
                 continue;
             } else if (line.length > 0) {
                 kept.push(line);
             }
-        } else if (line.startsWith('@@ ')) {
-            kept.push(line.replace(/^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/, '@@'));
-        } else if (line.startsWith(' ') || line.startsWith('+') || line.startsWith('-') || line.startsWith('\\')) {
+        } else if (line.startsWith('@@ ') || line.startsWith(' ') || line.startsWith('+')
+            || line.startsWith('-') || line.startsWith('\\')) {
             kept.push(line);
         }
     }

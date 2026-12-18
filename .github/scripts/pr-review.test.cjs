@@ -783,52 +783,33 @@ test('legacy review without verdict is context, not a duplicate', async t => {
     assert.equal((await h.prepare()).mode, 'follow_up_commits');
 });
 
-test('diffDigest ignores hunk line offsets and index blob SHAs, distinguishes moved edits, and disables dedup for binary diffs', () => {
-    const baseDiff = `diff --git a/app/Foo.java b/app/Foo.java
+test('diffDigest ignores index blob SHAs, distinguishes moves between identical blocks, and disables dedup for binary diffs', () => {
+    const baseDiff = `diff --git a/app/AndroidManifest.xml b/app/AndroidManifest.xml
 index 1111111..2222222 100644
---- a/app/Foo.java
-+++ b/app/Foo.java
-@@ -10,5 +10,6 @@ void funcA() {
- contextBefore();
--old();
-+new();
-+++ literal plus line
- contextAfter();
+--- a/app/AndroidManifest.xml
++++ b/app/AndroidManifest.xml
+@@ -126,5 +126,6 @@
+                 <data android:mimeType="application/octet-stream" />
+                 <data android:mimeType="application/zip" />
++                <data android:mimeType="application/x-ipa" />
+                 <data android:mimeType="*/*" />
+             </intent-filter>
 `;
-    const rebasedDiff = `diff --git a/app/Foo.java b/app/Foo.java
-index 9999999..aaaaaaa 100644
---- a/app/Foo.java
-+++ b/app/Foo.java
-@@ -42,5 +45,6 @@ void funcA() {
- contextBefore();
--old();
-+new();
-+++ literal plus line
- contextAfter();
-`;
-    const movedEdit = `diff --git a/app/Foo.java b/app/Foo.java
-index 3333333..4444444 100644
---- a/app/Foo.java
-+++ b/app/Foo.java
-@@ -80,5 +80,6 @@ void funcB() {
- otherBefore();
--old();
-+new();
-+++ literal plus line
- otherAfter();
-`;
-    const modified = rebasedDiff.replace('+new();', '+newer();');
+    const amendedDiff = baseDiff.replace('index 1111111..2222222', 'index 9999999..aaaaaaa');
+    // Identical 3-line context and edit moved to another identical block (e.g. SEND -> VIEW).
+    const movedBetweenIdenticalBlocks = baseDiff.replace('@@ -126,5 +126,6 @@', '@@ -138,5 +138,6 @@');
+    const modified = baseDiff.replace('application/x-ipa', 'application/x-ios');
     const binaryDiff = `diff --git a/app/res/icon.png b/app/res/icon.png
 index 1111111..2222222 100644
 Binary files a/app/res/icon.png and b/app/res/icon.png differ
 `;
-    assert.equal(diffDigest(baseDiff), diffDigest(rebasedDiff));
-    assert.notEqual(diffDigest(baseDiff), diffDigest(movedEdit));
+    assert.equal(diffDigest(baseDiff), diffDigest(amendedDiff));
+    assert.notEqual(diffDigest(baseDiff), diffDigest(movedBetweenIdenticalBlocks));
     assert.notEqual(diffDigest(baseDiff), diffDigest(modified));
     assert.equal(diffDigest(binaryDiff), null);
 });
 
-test('readContextDiff returns unified=3 context lines that stay invariant across pure rebases', t => {
+test('readContextDiff returns unified=3 context lines invariant across unrelated rebases and sensitive to line shifts', t => {
     const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'idroid-review-ctx-diff-'));
     t.after(() => fs.rmSync(temporary, { recursive: true, force: true }));
     const git = (...args) => execFileSync('git', args, { cwd: temporary, encoding: 'utf8' });
@@ -850,22 +831,36 @@ test('readContextDiff returns unified=3 context lines that stay invariant across
     const diff1 = readContextDiff({ pull: { base_sha: base, head_sha: head1 } }, temporary);
     assert.match(diff1, /\n line 14\n-line 15\n\+line 15 changed\n line 16\n/);
 
-    // Advance base with an unrelated edit far above the PR hunk, then rebase the PR onto it.
+    // Rebase onto a base commit that only touches an unrelated file -> same diffDigest.
+    git('checkout', '--quiet', '--detach', base);
+    fs.writeFileSync(path.join(temporary, 'other.txt'), 'unrelated base change\n');
+    git('add', '.');
+    commit('unrelated base move');
+    const baseUnrelated = git('rev-parse', 'HEAD').trim();
+
+    fs.writeFileSync(path.join(temporary, 'file.txt'), `${edited.join('\n')}\n`);
+    git('add', '.');
+    commit('pr rebased');
+    const head2 = git('rev-parse', 'HEAD').trim();
+    const diff2 = readContextDiff({ pull: { base_sha: baseUnrelated, head_sha: head2 } }, temporary);
+    assert.equal(diffDigest(diff1), diffDigest(diff2));
+
+    // Base inserts lines above the PR hunk -> hunk line offsets change, so diffDigest changes conservatively.
     git('checkout', '--quiet', '--detach', base);
     const shifted = ['top 1', 'top 2', 'top 3', ...lines];
     fs.writeFileSync(path.join(temporary, 'file.txt'), `${shifted.join('\n')}\n`);
     git('add', '.');
-    commit('base moved');
-    const newBase = git('rev-parse', 'HEAD').trim();
+    commit('base shifted file');
+    const baseShifted = git('rev-parse', 'HEAD').trim();
 
-    const rebased = [...shifted];
-    rebased[17] = 'line 15 changed';
-    fs.writeFileSync(path.join(temporary, 'file.txt'), `${rebased.join('\n')}\n`);
+    const rebasedShifted = [...shifted];
+    rebasedShifted[17] = 'line 15 changed';
+    fs.writeFileSync(path.join(temporary, 'file.txt'), `${rebasedShifted.join('\n')}\n`);
     git('add', '.');
-    commit('pr rebased');
-    const head2 = git('rev-parse', 'HEAD').trim();
-    const diff2 = readContextDiff({ pull: { base_sha: newBase, head_sha: head2 } }, temporary);
-    assert.equal(diffDigest(diff1), diffDigest(diff2));
+    commit('pr shifted');
+    const head3 = git('rev-parse', 'HEAD').trim();
+    const diff3 = readContextDiff({ pull: { base_sha: baseShifted, head_sha: head3 } }, temporary);
+    assert.notEqual(diffDigest(diff1), diffDigest(diff3));
 });
 
 test('parseReviewMeta reads embedded metadata and falls back to legacy EN/ZH markdown', async t => {
@@ -926,12 +921,11 @@ index 1111111..2222222 100644
     })];
     assert.equal((await h.prepare()).skipped, true);
 
-    // Pure rebase (new head SHA, shifted hunk line numbers, same surrounding context) skips.
+    // Pure rebase on unrelated base changes (new head SHA, same hunk positions) skips.
     h.state.reviews = [review({ body: passBody, commit_id: HEAD })];
     h.state.pull.head.sha = 'c'.repeat(40);
     h.state.pullDiff = contextualDiff
-        .replace('index 1111111..2222222', 'index 1234567..89abcde')
-        .replace('@@ -243,3 +244,3 @@', '@@ -300,3 +301,3 @@');
+        .replace('index 1111111..2222222', 'index 1234567..89abcde');
     const rebaseSkip = await h.prepare();
     assert.equal(rebaseSkip.skipped, true);
     assert.match(rebaseSkip.reason, /identical diff/);
@@ -941,10 +935,8 @@ index 1111111..2222222 100644
     assert.deepEqual(disc.prs, []);
     assert.match(disc.skipped[0].reason, /identical diff/);
 
-    // Moving the exact same edit into a different surrounding context triggers a follow-up review.
-    h.state.pullDiff = contextualDiff
-        .replace('function rankA()', 'function rankB()')
-        .replace(' context();', ' otherContext();');
+    // Moving the exact same edit to an identical block at a different hunk position triggers review.
+    h.state.pullDiff = contextualDiff.replace('@@ -243,3 +244,3 @@', '@@ -300,3 +301,3 @@');
     const moved = await h.prepare();
     assert.equal(moved.mode, 'follow_up_commits');
     assert.equal(h.state.outputs.should_review, 'true');
