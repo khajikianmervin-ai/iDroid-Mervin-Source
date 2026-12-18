@@ -11,6 +11,7 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Matrix;
 import android.graphics.Paint;
+import android.graphics.Path;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.net.Uri;
@@ -239,7 +240,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
      * part of its frame drawing, so it stays whatever the guest or the GPU layer draws. Island: a
      * Dynamic-Island pill. Notch: iPhone 14's notch, hung from the panel's top edge. Portrait only.
      * Sizes are fractions of the panel's width; the centre follows the camera hole when the window
-     * reports one in its top band (see punchHole()), else the middle of the panel.
+     * reports one in its top band (see punchHole()). Island prefers the cutout path's geometric
+     * centre so OEM bounding boxes skewed by markers such as {@code @left} do not pull the pill
+     * off the physical hole; notch keeps the bounding-rect centre. Else the middle of the panel.
      */
     static final String NOTCH_STYLE = "notch_style";  // "off", "island" or "notch"
     static final int CUTOUT_OFF = 0, CUTOUT_ISLAND = 1, CUTOUT_NOTCH = 2;
@@ -748,21 +751,30 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     /**
      * The centre of the camera hole in this view's coordinates, when the window reports a cutout
-     * in its top eighth; null otherwise (no cutout, or before the window has insets).
+     * in its top eighth; null otherwise (no cutout, or before the window has insets). Island uses
+     * the cutout path when available; notch and other styles keep the bounding rect.
      */
     private float[] punchHole() {
         // layoutScreen runs on the panel-link reader thread too, where getRootWindowInsets is not
         // safe to query repeatedly; use the hole the UI thread last cached, refreshing only on it.
         if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
-            float[] found = findPunchHole();
+            float[] found = findPunchHole(cutout == CUTOUT_ISLAND);
             cachedHole = found;
             return found;
         }
         return cachedHole;
     }
 
-    /** The camera hole in view coordinates {centerX, centerY, width, height}, null if none. */
-    private float[] findPunchHole() {
+    /**
+     * The camera hole in view coordinates {centerX, centerY, width, height}, null if none.
+     *
+     * @param preferPath when true (Dynamic Island), centre on {@link android.view.DisplayCutout#getCutoutPath()}
+     *        when the path centre and the OEM bounding-rect centre disagree. Some devices (e.g.
+     *        Nothing Phone (3a) / A059) tag a centred hole with {@code @left}, so
+     *        {@link android.view.DisplayCutout#getBoundingRects()} is left-skewed while the path
+     *        still describes the physical camera. Notch keeps the bounding-rect centre unchanged.
+     */
+    private float[] findPunchHole(boolean preferPath) {
         if (Build.VERSION.SDK_INT < 28) return null;
         android.view.WindowInsets insets = getRootWindowInsets();
         android.view.DisplayCutout dc = insets != null ? insets.getDisplayCutout() : null;
@@ -770,16 +782,37 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         int windowH = getRootView().getHeight(), windowW = getRootView().getWidth();
         int[] at = new int[2];
         getLocationInWindow(at);
+        float[] fromBounds = null;
         for (Rect r : dc.getBoundingRects()) {
             // Accept the cutout on whichever edge Android reports it: top band in portrait, a side
             // band in landscape (the phone turned), or the bottom band upside-down.
-            boolean inTop = r.centerY() < windowH / 8f;
-            boolean inBottom = r.centerY() > windowH * 7 / 8f;
-            boolean inSide = r.centerX() < windowW / 8f || r.centerX() > windowW * 7 / 8f;
-            if (inTop || inBottom || inSide)
-                return new float[] {r.centerX() - at[0], r.centerY() - at[1], r.width(), r.height()};
+            if (!cutoutOnEdge(r.centerX(), r.centerY(), windowW, windowH)) continue;
+            fromBounds = new float[] {r.centerX() - at[0], r.centerY() - at[1], r.width(), r.height()};
+            break;
         }
-        return null;
+        if (!preferPath || Build.VERSION.SDK_INT < 31) return fromBounds;
+        Path path = dc.getCutoutPath();
+        if (path == null || path.isEmpty()) return fromBounds;
+        RectF pb = new RectF();
+        path.computeBounds(pb, true /* exact */);
+        if (pb.isEmpty()) return fromBounds;
+        if (!cutoutOnEdge(pb.centerX(), pb.centerY(), windowW, windowH)) return fromBounds;
+        float[] fromPath = new float[] {
+                pb.centerX() - at[0], pb.centerY() - at[1], pb.width(), pb.height()};
+        // Prefer the path only when the bounding box is clearly skewed off the hole (otherwise
+        // keep the historical bounding-rect centre so well-behaved devices are unchanged).
+        if (fromBounds == null) return fromPath;
+        float skew = Math.hypot(fromPath[0] - fromBounds[0], fromPath[1] - fromBounds[1]);
+        float holeSize = Math.max(1f, Math.min(fromPath[2], fromPath[3]));
+        return skew > holeSize * 0.25f ? fromPath : fromBounds;
+    }
+
+    /** Whether a cutout centre lies on a short or long edge band of the window. */
+    private static boolean cutoutOnEdge(float cx, float cy, int windowW, int windowH) {
+        boolean inTop = cy < windowH / 8f;
+        boolean inBottom = cy > windowH * 7 / 8f;
+        boolean inSide = cx < windowW / 8f || cx > windowW * 7 / 8f;
+        return inTop || inBottom || inSide;
     }
 
     /** The panel's rectangle, centered in the view. */
