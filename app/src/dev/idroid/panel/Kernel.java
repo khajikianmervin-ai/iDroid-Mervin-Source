@@ -177,8 +177,11 @@ final class Kernel {
                 return launchFailed(c, boot, "Invalid phone display option", e);
             }
         } else if (device == Device.MAC) {
-            int[] geom = Device.macPanelGeometry(c);
-            macPanelSpec = MacDesktop.panelSpec(geom);
+            // fwprep job (in GuestFiles.install) writes the macOS display override from
+            // mac-panel, so record the effective geometry, including any valid --panel
+            // override in ikernel.args, before guestPrep runs.
+            macPanelSpec = effectiveMacPanelSpec(c, extra);
+            saveMacPanelSpec(c, macPanelSpec);
         }
         // Guest file staging, fwprep helpers, and locale sync touch different paths from gpu-host
         // startup; overlap them on a worker thread and join before reading camera/Sileo state.
@@ -570,6 +573,20 @@ final class Kernel {
         if (Device.current(c) != Device.MAC || !hasFirmware(c)) return;
         switchTo(c, Device.MAC);
         boot(c);
+    }
+
+    /**
+     * The macOS panel specification the next boot will actually use: the desktop's
+     * geometry after any valid --panel in ikernel.args. Shared with SettingsActivity so
+     * the restart prompt compares against the geometry Kernel records.
+     */
+    static String effectiveMacPanelSpec(Context c) {
+        java.util.List<String> extra = lines(new File(Device.MAC.home(c), "ikernel.args"));
+        return effectiveMacPanelSpec(c, BootStats.withoutPhonePackageFlags(extra));
+    }
+
+    private static String effectiveMacPanelSpec(Context c, java.util.List<String> extra) {
+        return BootStats.resolvePanelSpec(MacDesktop.panelSpec(Device.macPanelGeometry(c)), extra);
     }
 
     /** Returns the active macOS panel spec if this process booted macOS and it is still alive. */
