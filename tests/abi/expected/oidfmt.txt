@@ -1,0 +1,7 @@
+hw.ncpu: type 2 readable 1 format I, name the same
+hw.memsize: type 4 readable 1 format Q, name the same
+hw.pagesize: type 4 readable 1 format Q, name the same
+kern.ostype: type 3 readable 1 format A, name the same
+kern.osrelease: type 3 readable 1 format A, name the same
+kern.boottime: type 5 readable 1 format S,timeval, name the same
+end: reached

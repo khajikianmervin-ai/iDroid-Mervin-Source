@@ -647,6 +647,52 @@ Sys sysctl(Ctx& c, const uint64_t* a) {
     else oid[0] = kSyntheticBase + static_cast<int>(e - kEntries);
     return reply_oid(oid, on * sizeof(int));
   }
+  if (n >= 3 && name[0] == 0 && name[1] == 1) {
+    // sysctl.name: the variable's dotted name, which sysctl(8) prints (tests/abi/oidfmt.c).
+    const Entry* e = by_oid(name + 2, n - 2);
+    if (!e) return Sys::fail(d::ENOENT_);
+    const size_t len = strlen(e->name) + 1;
+    uint64_t room = 0;
+    if (a[3] && !copy_in(&room, a[3], sizeof room)) return Sys::fail(d::EFAULT_);
+    if (a[2]) {
+      if (room < len) return Sys::fail(d::ENOMEM_);
+      if (!copy_out(a[2], e->name, len)) return Sys::fail(d::EFAULT_);
+    }
+    uint64_t written = len;
+    if (a[3] && !copy_out(a[3], &written, sizeof written)) return Sys::fail(d::EFAULT_);
+    return Sys::ok();
+  }
+  if (n >= 3 && name[0] == 0 && name[1] == 4) {
+    // sysctl.oidfmt: the variable's kind (CTLFLAG_RD | its CTLTYPE) and format, which
+    // sysctl(8) reads before the value (tests/abi/oidfmt.c).
+    const Entry* e = by_oid(name + 2, n - 2);
+    if (!e) return Sys::fail(d::ENOENT_);
+    const Value v = e->get();
+    uint32_t type = 5;  // CTLTYPE_OPAQUE
+    const char* format = "";
+    switch (v.type) {
+      case T::kStr: type = 3; format = "A"; break;  // CTLTYPE_STRING
+      case T::kI32: type = 2; format = "I"; break;  // CTLTYPE_INT
+      case T::kI64: type = 4; format = "Q"; break;  // CTLTYPE_QUAD
+      case T::kOpaque:
+        if (!strcmp(e->name, "kern.boottime")) format = "S,timeval";
+        break;
+    }
+    uint8_t out[64] = {};
+    const uint32_t kind = 0x80000000u | type;  // CTLFLAG_RD
+    memcpy(out, &kind, 4);
+    const size_t len = 4 + strlen(format) + 1;
+    memcpy(out + 4, format, len - 4);
+    uint64_t room = 0;
+    if (a[3] && !copy_in(&room, a[3], sizeof room)) return Sys::fail(d::EFAULT_);
+    if (a[2]) {
+      if (room < len) return Sys::fail(d::ENOMEM_);
+      if (!copy_out(a[2], out, len)) return Sys::fail(d::EFAULT_);
+    }
+    uint64_t written = len;
+    if (a[3] && !copy_out(a[3], &written, sizeof written)) return Sys::fail(d::EFAULT_);
+    return Sys::ok();
+  }
   if (n == 1 && name[0] == kResolve4Oid) return resolve4(a);
   if (n == 1 && name[0] == kDns4Oid) return dns4(a);
   if ((n == 1 || n == 2) && name[0] == kProcCpuType)
