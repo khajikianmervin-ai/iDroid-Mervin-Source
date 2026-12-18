@@ -15,6 +15,7 @@
 #include <poll.h>
 #include <sys/eventfd.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -34,6 +35,7 @@
 #include "../../kernel/gen/trap_names.inc"
 #include "../../kernel/commpage.h"
 #include "../../kernel/darwin.h"
+#include "../../kernel/fileport.h"
 #include "../../kernel/identity.h"
 #include "../../kernel/path.h"
 #include "../../kernel/network_route.h"
@@ -79,9 +81,9 @@ namespace memobj {
 bool prepare_write(uint64_t, uint64_t) { return false; }
 }  // namespace memobj
 namespace kevent {
-bool watch_network(int fd) {
+int watch_network(int fd) {
   route_source = fd;
-  return true;
+  return 0;
 }
 void wake_timers() {}
 void socket_waiting(int) {}
@@ -334,6 +336,17 @@ static bool publish_route(bool up, uint32_t addr = 0x0a000001, uint32_t flags = 
 }
 
 static void necp_monitor() {
+  struct rlimit rl{};
+  if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur <= static_cast<rlim_t>(fileport::kPrivate)) {
+    rlim_t want = 4096;
+    if (rl.rlim_max != RLIM_INFINITY && want > rl.rlim_max) want = rl.rlim_max;
+    rl.rlim_cur = want;
+    setrlimit(RLIMIT_NOFILE, &rl);
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur <= static_cast<rlim_t>(fileport::kPrivate)) {
+      printf("skip NECP monitor: host RLIMIT_NOFILE leaves no private descriptor range\n");
+      return;
+    }
+  }
   const char* tmp = getenv("TMPDIR");
   if (!tmp || !*tmp) tmp = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
   char dir[4096];
@@ -394,6 +407,7 @@ static void necp_monitor() {
   auto a = call(B_necp_open, {}), b = call(B_necp_open, {});
   int first = int(a.v0), second = int(b.v0);
   check("NECP clients on two descriptors", !a.err && !b.err && add(first) && add(first) && add(second));
+  check("NECP route watcher uses a private descriptor", route_source >= fileport::kPrivate);
   check("NECP initial results drained", consume(first, false) && readable(first) &&
         consume(first, false) && consume(second, false) && !readable(first) && !readable(second));
   check("NECP offline en0 has no routed or DNS flags", details(first, 0, 0));

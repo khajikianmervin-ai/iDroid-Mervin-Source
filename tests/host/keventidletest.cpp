@@ -4,9 +4,13 @@
 // wakeups when no EVFILT_TIMER, active workloop, or NECP route watch is armed,
 // while still firing timers, workloop watchdog recovery, and NECP route ticks.
 #include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -161,6 +165,23 @@ struct DarwinTimespec {
 
 int main() {
   using namespace idroid;
+  // 0. A host with a 1024 hard descriptor limit must still initialize kqueue: epoll
+  // relocation falls back to the attainable protected range.
+  pid_t child = fork();
+  if (child == 0) {
+    struct rlimit rl{1024, 1024};
+    if (setrlimit(RLIMIT_NOFILE, &rl) != 0) _exit(2);
+    auto res = kevent::kqueue_create();
+    if (res.err != 0 || res.v0 == 0) _exit(1);
+    // A guest SETEXEC action targeting the fallback epoll fd must move epoll aside.
+    if (!kevent::is_internal_fd(900) || kevent::evacuate_epoll(900) != 0) _exit(3);
+    if (fcntl(900, F_GETFD) != -1 || errno != EBADF) _exit(4);
+    _exit(0);
+  }
+  int child_status = 0;
+  check(child > 0 && waitpid(child, &child_status, 0) == child &&
+            WIFEXITED(child_status) && WEXITSTATUS(child_status) == 0,
+        "kqueue_create and epoll collision evacuation work with a 1024 hard RLIMIT_NOFILE");
   // 1. Start kevent threads with no timers, workloops, or NECP watch.
   auto kq_res = kevent::kqueue_create();
   check(kq_res.err == 0 && kq_res.v0 > 0, "kqueue_create succeeds");
