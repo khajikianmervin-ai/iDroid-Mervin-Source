@@ -87,9 +87,18 @@ final class Kernel {
             if (Device.current(c).wifiBridge()) WifiLink.start(c);
             return State.RUNNING;
         }
+        State state = bootInner(c, safe);
+        if (state != State.RUNNING) {
+            WifiLink.stop();
+            NetworkLink.stop();
+        }
+        return state;
+    }
+
+    private static State bootInner(Context c, boolean safe) {
         gpuRequired = false;
         ExitReport.finish();
-        NetworkLink.start(c, home(c));
+        NetworkLink.start(c, home(c), Device.current(c).ios());
         AndroidFolder.start(c, Device.current(c));
         // A surviving guest child can still answer the panel after launchd was killed.
         // Only trust the socket when we have no launchd handle (an earlier app process).
@@ -443,6 +452,7 @@ final class Kernel {
     static synchronized void switchTo(Context c, Device d) {
         BackgroundService.stop();
         WifiLink.stop();
+        NetworkLink.stop();
         ExitReport.finish();
         killAll();
         stats = null;
@@ -497,6 +507,7 @@ final class Kernel {
         AndroidFolder.stop(d);
         if (d == Device.current(c)) {
             WifiLink.stop();
+            NetworkLink.stop();
             switchTo(c, d);
         }
         File home = d.home(c), trash = trash(c);
@@ -690,11 +701,11 @@ final class Kernel {
                     stillCurrentProcess = (process == p);
                     if (stillCurrentProcess) process = null;
                 }
-                if (stillCurrentProcess) WifiLink.stop();
+                if (stillCurrentProcess) { WifiLink.stop(); NetworkLink.stop(); }
                 return;
             }
             if (unexpectedExit) {
-                report(boot, WifiLink::stop);
+                report(boot, () -> { WifiLink.stop(); NetworkLink.stop(); });
                 return;  // killed, crashed, or stopped by the app: the boot watcher's to report
             }
             shutdown();
@@ -769,6 +780,7 @@ final class Kernel {
                         ++generation;
                     }
                     WifiLink.stop();
+                    NetworkLink.stop();
                     return;
                 }
             }
@@ -781,6 +793,7 @@ final class Kernel {
     static synchronized void shutdown() {
         BackgroundService.stop();
         WifiLink.stop();
+        NetworkLink.stop();
         ExitReport.finish();
         TorchLink.turnOff();
         killAll();
