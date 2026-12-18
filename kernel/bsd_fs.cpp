@@ -918,7 +918,7 @@ int hold_file(int fd) {
 bool guest_may_write(const struct stat& st, const proc::Cred& cr) {
   if (cr.euid == 0) return true;
   if (st.st_uid == cr.euid) return (st.st_mode & 0200) != 0;
-  if (d::guest_in_group(cr.euid, cr.egid, st.st_gid)) return (st.st_mode & 0020) != 0;
+  if (proc::in_group(cr, st.st_gid)) return (st.st_mode & 0020) != 0;
   return (st.st_mode & 0002) != 0;
 }
 
@@ -3037,13 +3037,42 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = e ? Sys::fail(e) : Sys::ok();
       return true;
     }
-    case B_setgroups: case B_initgroups: case B_setlogin:
+    case B_setgroups: case B_initgroups: {
+      // (ngroups, gidset[, gmuid]): root sets the supplementary groups, which fork and exec
+      // keep. The effective group stays as it is (getgroups lists it first).
+      proc::Cred& cr = proc::cred();
+      if (cr.euid != 0) { *out = Sys::fail(d::EPERM_); return true; }
+      const uint32_t count = static_cast<uint32_t>(a[0]);
+      if (count > proc::Cred::kMaxGroups) { *out = Sys::fail(d::EINVAL_); return true; }
+      if (count && !a[1]) { *out = Sys::fail(d::EFAULT_); return true; }
+      if (count) memcpy(cr.groups, gp<uint8_t>(a[1]), count * 4);
+      cr.ngroups = count;
       *out = Sys::ok();
       return true;
-    case B_getgroups:
-      if (a[0] && a[1]) { uint32_t g0 = proc::cred().egid; memcpy(gp<uint8_t>(a[1]), &g0, 4); }
-      *out = Sys::ok(1);
+    }
+    case B_setlogin:
+      *out = Sys::ok();
       return true;
+    case B_getgroups: {
+      // (size, gidset): the effective group, then the supplementary ones not already listed.
+      const proc::Cred& cr = proc::cred();
+      uint32_t list[proc::Cred::kMaxGroups + 1];
+      uint32_t count = 0;
+      list[count++] = cr.egid;
+      for (uint32_t i = 0; i < cr.ngroups && i < proc::Cred::kMaxGroups; ++i) {
+        bool seen = false;
+        for (uint32_t j = 0; j < count; ++j) seen |= list[j] == cr.groups[i];
+        if (!seen) list[count++] = cr.groups[i];
+      }
+      const uint32_t size = static_cast<uint32_t>(a[0]);
+      if (size) {
+        if (size < count) { *out = Sys::fail(d::EINVAL_); return true; }
+        if (!a[1]) { *out = Sys::fail(d::EFAULT_); return true; }
+        memcpy(gp<uint8_t>(a[1]), list, count * 4);
+      }
+      *out = Sys::ok(count);
+      return true;
+    }
     case B_getlogin:
       if (a[0] && a[1] >= 5) memcpy(gp<char>(a[0]), "root", 5);
       *out = Sys::ok();

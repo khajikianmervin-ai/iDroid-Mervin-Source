@@ -224,6 +224,30 @@ int main() {
   check(afd >= 0 && darwin::get_guest_crtime(nullptr, afd, true, &sec, &nsec) && sec == 1600000000,
         "creation time by descriptor alone under /Applications on macOS");
   if (afd >= 0) close(afd);
+  // /Applications on macOS: root:admin while nothing is recorded; an explicit root:wheel is
+  // kept, by path and by descriptor; root:admin again is the default, so nothing is recorded.
+  auto owner_of = [](const char* p, int fd, uint32_t* uid, uint32_t* gid) {
+    struct stat ost;
+    if ((fd >= 0 ? fstat(fd, &ost) : stat(p, &ost)) != 0) return false;
+    darwin::apply_guest_mode(ost, fd >= 0 ? nullptr : p, fd);
+    *uid = ost.st_uid;
+    *gid = ost.st_gid;
+    return true;
+  };
+  uint32_t ouid = 9, ogid = 9;
+  check(owner_of(apps, -1, &ouid, &ogid) && ouid == 0 && ogid == 80, "/Applications defaults to root:admin on macOS");
+  check(owner_of(app, -1, &ouid, &ogid) && ouid == 0 && ogid == 0, "a file in /Applications keeps the root:wheel default");
+  check(darwin::set_owner(apps, -1, 0, 0) == 0 && owner_of(apps, -1, &ouid, &ogid) && ogid == 0,
+        "an explicit root:wheel on /Applications is kept");
+  check(darwin::set_owner(apps, -1, 0, 80) == 0 && owner_of(apps, -1, &ouid, &ogid) && ogid == 80 &&
+            getxattr(apps, "user.idroid.owner", nullptr, 0) < 0 && errno == ENODATA,
+        "root:admin on /Applications is its default, not recorded");
+  int adfd = open(apps, O_RDONLY | O_DIRECTORY);
+  check(adfd >= 0 && darwin::set_owner(nullptr, adfd, 0, 0) == 0 && owner_of(nullptr, adfd, &ouid, &ogid) && ogid == 0,
+        "an explicit root:wheel on /Applications is kept by descriptor");
+  check(adfd >= 0 && darwin::set_owner(nullptr, adfd, 0, 80) == 0 && owner_of(nullptr, adfd, &ouid, &ogid) && ogid == 80,
+        "root:admin by descriptor goes back to the default");
+  if (adfd >= 0) close(adfd);
   darwin::g_macos_ssv = false;
   check(!darwin::get_guest_crtime(app, -1, true, &sec, &nsec), "no creation time lookup under /Applications on iOS");
 

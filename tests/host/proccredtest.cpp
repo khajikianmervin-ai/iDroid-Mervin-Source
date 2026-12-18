@@ -211,6 +211,23 @@ int main() {
   check(proc::assume_identity(proc::kAuthIdNone, proc::kAuthIdNone) == 0 && same(proc::cred(), root),
         "return from the assumed identity to the process credential");
 
+  // Supplementary groups: what setgroups/initgroups record. A member acts with the group,
+  // anyone else does not, and a process snapshot (what fork and spawn copy) keeps them.
+  proc::Cred user{501, 501, 501, 20, 20, 20, false};
+  check(proc::in_group(user, 20) && !proc::in_group(user, 80), "without groups only the effective group counts");
+  user.ngroups = 3;
+  user.groups[0] = 20;
+  user.groups[1] = 12;
+  user.groups[2] = 80;
+  check(proc::in_group(user, 80) && proc::in_group(user, 12) && !proc::in_group(user, 0),
+        "supplementary groups count, others do not");
+  user.ngroups = 2;
+  check(!proc::in_group(user, 80), "a group taken out of the list no longer counts");
+  proc::cred() = user;
+  check(proc::cred_of_pid(proc::self_pid(), &snapshot) && snapshot.ngroups == 2 && snapshot.groups[1] == 12,
+        "a process snapshot keeps the supplementary groups");
+  proc::cred() = root;
+
   printf("proccredtest: %s\n", failures ? "FAILED" : "all ok");
   return failures ? 1 : 0;
 }

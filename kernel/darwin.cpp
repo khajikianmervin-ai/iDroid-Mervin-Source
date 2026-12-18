@@ -586,7 +586,7 @@ int app_bundle_denies(const char* host_path, uint32_t euid, uint32_t egid, bool 
   parent[length] = 0;
   if (stat(parent, &st) != 0) return 0;
   apply_guest_mode(st, parent, -1);
-  const int shift = st.st_uid == euid ? 6 : guest_in_group(euid, egid, st.st_gid) ? 3 : 0;
+  const int shift = st.st_uid == euid ? 6 : st.st_gid == egid ? 3 : 0;
   return ((st.st_mode >> shift) & 3) == 3 ? 0 : EACCES_;  // write and search
 }
 
@@ -599,12 +599,21 @@ int app_bundle_denies_rename(const char* from, const char* to, uint32_t euid, ui
   return app_bundle_denies(to, euid, egid, false);
 }
 
+static bool is_macos_admin_dir(const char* host_path, int fd);
+
 int set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool follow, bool is_new) {
   if (host_path ? is_read_only_host_path(host_path) : is_read_only_fd(fd)) return EROFS_;
   uint32_t v[2] = {uid, gid};
   uint32_t def = default_owner(host_path, fd);
+  // /Applications and /Applications/Utilities default to root:admin (apply_guest_mode), so
+  // that is what goes unrecorded there; root:wheel is kept as any other owner is.
+  struct ::stat lst;
+  uint32_t def_gid = def;
+  if (def == 0 && (fd >= 0 ? fstat(fd, &lst) : (follow ? stat(host_path, &lst) : lstat(host_path, &lst))) == 0 &&
+      S_ISDIR(lst.st_mode) && is_macos_admin_dir(host_path, fd))
+    def_gid = 80;
   int r;
-  if (uid == def && gid == def) {
+  if (uid == def && gid == def_gid) {
     if (is_new) return 0;
     r = fd >= 0 ? fremovexattr(fd, kOwnerAttr)
                 : (follow ? removexattr(host_path, kOwnerAttr) : lremovexattr(host_path, kOwnerAttr));
@@ -648,12 +657,6 @@ static bool is_macos_admin_dir(const char* host_path, int fd) {
   while (n > 1 && rel[n - 1] == '/') --n;
   auto is = [&](const char* name) { return n == strlen(name) && strncmp(rel, name, n) == 0; };
   return is("/Applications") || is("/Applications/Utilities");
-}
-
-bool guest_in_group(uint32_t uid, uint32_t egid, uint32_t gid) {
-  if (gid == egid) return true;
-  if (!g_macos_ssv || uid != 501) return false;
-  return gid == 20 || gid == 12 || gid == 61 || gid == 80;  // staff, everyone, localaccounts, admin
 }
 
 void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool follow,

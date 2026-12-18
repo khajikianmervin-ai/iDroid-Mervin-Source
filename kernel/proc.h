@@ -247,7 +247,19 @@ uint64_t start_abstime_of(int32_t pid);
 struct Cred {
   uint32_t ruid, euid, svuid, rgid, egid, svgid;
   bool sugid = false;  // issetugid(): a set-ID exec or inherited tainted process
+  // Supplementary groups, as setgroups/initgroups last set them (launchd does, from the
+  // user's directory record, before it runs a user's programs). XNU's NGROUPS is 16.
+  static constexpr uint32_t kMaxGroups = 16;
+  uint32_t ngroups = 0;
+  uint32_t groups[kMaxGroups] = {};
 };
+// Whether cr acts with group gid: its effective group or one of its supplementary groups.
+inline bool in_group(const Cred& cr, uint32_t gid) {
+  if (gid == cr.egid) return true;
+  for (uint32_t i = 0; i < cr.ngroups && i < Cred::kMaxGroups; ++i)
+    if (cr.groups[i] == gid) return true;
+  return false;
+}
 // The calling thread's: the process's, unless the thread has assumed another identity
 // (settid, pthread_setugid_np), which then is what it acts as.
 Cred& cred();
