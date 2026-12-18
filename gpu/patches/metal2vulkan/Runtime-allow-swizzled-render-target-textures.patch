@@ -491,10 +491,10 @@ index c808ad78e1a586b9376396e8e894668983f03603..1d051d896e932e05c15d5b1de2631551
 +    assert_eq!(check_c(&native), (true, 0));
 +}
 diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
-index 0dbbbad9d4ed21100d159848355ed1a5c21b2fa7..66047db89a0aa6c91cf34a89f5a13a3075d1548a 100644
+index 326b5755564ab8896096628d3e337a7f73f5c441..87f744127681b9f5d70b2ecfdbc42d535a37b320 100644
 --- a/crates/metal2vulkan-runtime/src/tests/labels.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
-@@ -1026,6 +1026,11 @@ labels! {
+@@ -1028,6 +1028,11 @@ labels! {
      SurfaceTogether = "surface_together",
      SurfaceViews = "surface_views",
      SwizzledKernels = "swizzled_kernels",
@@ -962,7 +962,7 @@ index 740199c44615c96627b96c54ac0f49c6eb033948..ff78ea5604cece5faf538acc73413677
          });
      }
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..f350c9c95c0dcf954d8ba0e68be9c88494799f5b 100644
+index c0cb9bc927ede464a6868241c81f30c443a6995e..86574f508dab264acd1c143670785f43fac13362 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
 @@ -439,6 +439,7 @@ struct ShadowView {
@@ -1191,7 +1191,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..f350c9c95c0dcf954d8ba0e68be9c884
              read,
              storage,
              alias,
-@@ -3996,13 +4076,11 @@ fn usage_taken(d: &TextureDescriptor) -> TextureUsage {
+@@ -4030,13 +4110,11 @@ fn usage_taken(d: &TextureDescriptor) -> TextureUsage {
      }
  }
  
@@ -1208,7 +1208,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..f350c9c95c0dcf954d8ba0e68be9c884
          return Err(Error::Refused(Refusal::TextureSwizzleWithWrites));
      }
      Ok((shape, usage))
-@@ -4742,13 +4820,14 @@ fn form(
+@@ -4776,13 +4854,14 @@ fn form(
          vk::ImageAspectFlags::COLOR
      };
      let unit = copy_unit(pf, format, metal_aspects, block.size, d.sample_count);
@@ -1225,7 +1225,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..f350c9c95c0dcf954d8ba0e68be9c884
              view_aspect,
          )),
          false => None,
-@@ -4758,6 +4837,8 @@ fn form(
+@@ -4792,6 +4871,8 @@ fn form(
          usage: image_usage,
          samples,
          sampled,
@@ -1234,7 +1234,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..f350c9c95c0dcf954d8ba0e68be9c884
          read,
          storage,
          alias: None,
-@@ -4856,6 +4937,38 @@ fn storage_view_type(view_type: vk::ImageViewType) -> vk::ImageViewType {
+@@ -4890,6 +4971,38 @@ fn storage_view_type(view_type: vk::ImageViewType) -> vk::ImageViewType {
      }
  }
  
@@ -1273,7 +1273,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..f350c9c95c0dcf954d8ba0e68be9c884
  /// An image view of `range` of `image`, of `view_type` and `format`, with `components`, and with
  /// `usage` where its format is another than the image's (`VkImageViewUsageCreateInfo`: the image's
  /// usage that the format's features hold), else the image's. Timed in
-@@ -4914,12 +5027,12 @@ fn whole(aspects: vk::ImageAspectFlags) -> vk::ImageSubresourceRange {
+@@ -4948,12 +5061,12 @@ fn whole(aspects: vk::ImageAspectFlags) -> vk::ImageSubresourceRange {
      }
  }
  
@@ -1288,7 +1288,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..f350c9c95c0dcf954d8ba0e68be9c884
      Option<vk::ImageView>,
      Option<vk::ImageView>,
  );
-@@ -5028,7 +5141,7 @@ fn second_plane(
+@@ -5062,7 +5175,7 @@ fn second_plane(
      size_within(shape.extent, shape.layers, &properties)?;
      // SAFETY: the device is live, and its image format query makes the plan's image over the
      // shape.
@@ -1297,7 +1297,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..f350c9c95c0dcf954d8ba0e68be9c884
          unsafe { make(core, d, shape, plan, bind) }.map_err(|unmade| unmade.error(d))?;
      core.counters.rise(Gauge::Textures);
      let plane = Arc::new(Image {
-@@ -5047,7 +5160,7 @@ fn second_plane(
+@@ -5081,7 +5194,7 @@ fn second_plane(
          format,
          usage: plan.usage,
          view_formats: Vec::new(),
@@ -1306,7 +1306,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..f350c9c95c0dcf954d8ba0e68be9c884
          cube: false,
          stand_ins: None,
          first: vk::ImageLayout::UNDEFINED,
-@@ -6064,7 +6177,7 @@ impl Made {
+@@ -6221,7 +6334,7 @@ impl Made {
          // SAFETY: the image is bound, of the plan's format, and has `info`'s usage.
          let usage = info.usage;
          let (sampled, storage) = unsafe { self.views(core, image, shape, plan, usage) }?;
@@ -1315,7 +1315,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..f350c9c95c0dcf954d8ba0e68be9c884
      }
  
      /// Makes `image`'s views of `plan`: its sampled view, where it has one and the image's
-@@ -6094,9 +6207,12 @@ impl Made {
+@@ -6251,9 +6364,12 @@ impl Made {
              Ok::<_, Error>(view)
          };
          let sampled = match plan.sampled {
@@ -1331,7 +1331,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..f350c9c95c0dcf954d8ba0e68be9c884
              _ => None,
          };
          // A texture written through its storage alias has no storage view here: its alias's views
-@@ -6970,8 +7086,8 @@ impl Texture {
+@@ -7127,8 +7243,8 @@ impl Texture {
      /// view's descriptor holds `swizzle` as given, which is what Metal's `swizzle` answers of the
      /// view, and its resource ID the `TextureWord` of the combined one; a view made without a
      /// swizzle ([`Texture::new_texture_view`]) holds this texture's, and reads as it does. Metal
@@ -1342,7 +1342,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..f350c9c95c0dcf954d8ba0e68be9c884
      ///
      /// Apple defines the swizzle for sampling and reading. The view's sampled element (`sample`,
      /// and `read` of an `access::read` texture) takes the combined swizzle. Its storage element
-@@ -7316,14 +7432,18 @@ impl Texture {
+@@ -7473,14 +7589,18 @@ impl Texture {
              base_array_layer: base[1],
              layer_count: shape.layers,
          };
@@ -1363,7 +1363,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..f350c9c95c0dcf954d8ba0e68be9c884
              // SAFETY: the image is bound, lists the view's format, has the view's usage, and holds
              // the range: the texture's levels and layers hold the view's.
              unsafe {
-@@ -7340,7 +7460,9 @@ impl Texture {
+@@ -7497,7 +7617,9 @@ impl Texture {
          };
          let sampled_role =
              vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT;
@@ -1374,7 +1374,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..f350c9c95c0dcf954d8ba0e68be9c884
          let storage = plan.storage.then_some((
              vk::ComponentMapping::default(),
              vk::ImageAspectFlags::COLOR,
-@@ -7355,6 +7477,7 @@ impl Texture {
+@@ -7512,6 +7634,7 @@ impl Texture {
              .filter(|_| own_plane && plan.read);
          let plane = planes.zip(plan.second_of(&d).and_then(|second| second.sampled));
          let plane_view = |(plane, (components, aspect)): (&Arc<Image>, _)| {
@@ -1382,7 +1382,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..f350c9c95c0dcf954d8ba0e68be9c884
              // SAFETY: the plane is bound, of its format, with the sampled usage where shaders read
              // the texture, and holds the texture's levels and layers, the view's among them.
              let view = unsafe {
-@@ -7365,7 +7488,7 @@ impl Texture {
+@@ -7522,7 +7645,7 @@ impl Texture {
                      plane.format,
                      components,
                      range(aspect),
@@ -1391,7 +1391,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..f350c9c95c0dcf954d8ba0e68be9c884
                  )
              };
              view.map(|view| (view, plane.home))
-@@ -8066,6 +8189,22 @@ pub(crate) trait TextureObject {
+@@ -8223,6 +8346,22 @@ pub(crate) trait TextureObject {
          }
      }
  
@@ -1414,7 +1414,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..f350c9c95c0dcf954d8ba0e68be9c884
      /// Its image's shadow, and its own view of it at its second element, each made where it has
      /// none yet (`crate::shadow`): what a draw reads an attachment through on a device without
      /// the attachment feedback loop. The element is written where the texture still owns its
-@@ -8076,12 +8215,13 @@ pub(crate) trait TextureObject {
+@@ -8233,12 +8372,13 @@ pub(crate) trait TextureObject {
          let (Some(at), Some(index)) = (&self.object().shadow, self.object().index) else {
              return Ok(None);
          };
@@ -1429,7 +1429,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..f350c9c95c0dcf954d8ba0e68be9c884
              // SAFETY: the shadow is bound, of the image's format, levels and layers, which hold
              // the sampled view's range, and of the sampled usage.
              let made = unsafe {
-@@ -8092,7 +8232,7 @@ pub(crate) trait TextureObject {
+@@ -8249,7 +8389,7 @@ pub(crate) trait TextureObject {
                      self.object().format,
                      at.components,
                      at.range,
@@ -1438,7 +1438,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..f350c9c95c0dcf954d8ba0e68be9c884
                  )
              }?;
              *view = Some(made);
-@@ -8319,7 +8459,7 @@ pub(crate) trait TextureObject {
+@@ -8476,7 +8616,7 @@ pub(crate) trait TextureObject {
              None => {
                  // SAFETY: the device is live, and the texture's plan checked the image's usage
                  // against its image format query for the shape (`Plan::resolves`).
@@ -1447,7 +1447,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..f350c9c95c0dcf954d8ba0e68be9c884
                      unsafe { make(core, d, shape, plan, Bind::Pooled) }
                          .map_err(|unmade| unmade.error(d))?;
                  core.counters.rise(Gauge::ResolveImages);
-@@ -8417,7 +8557,7 @@ pub(crate) trait TextureObject {
+@@ -8574,7 +8714,7 @@ pub(crate) trait TextureObject {
              }));
          }
          // SAFETY: the device is live, and the plan was checked against its image format query.
@@ -1456,7 +1456,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..f350c9c95c0dcf954d8ba0e68be9c884
              .map_err(|unmade| unmade.error(&d))?;
          core.counters.rise(Gauge::PlaneStandIns);
          core.counters.rise_by(Gauge::PlaneStandInBytes, bytes);
-@@ -9865,6 +10005,7 @@ impl Buffer {
+@@ -10039,6 +10179,7 @@ impl Buffer {
          let mapped = (plan.second_of(d).and_then(|second| second.sampled)).filter(|_| read);
          let element = match (mapped, image.sampled) {
              (Some((components, aspect)), Some(_)) => {
@@ -1464,7 +1464,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..f350c9c95c0dcf954d8ba0e68be9c884
                  // SAFETY: the alpha plane's image is bound, of its format, of one level and
                  // layer, with the sampled usage.
                  let view = unsafe {
-@@ -9875,7 +10016,7 @@ impl Buffer {
+@@ -10049,7 +10190,7 @@ impl Buffer {
                          image.format,
                          components,
                          whole(aspect),
