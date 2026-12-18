@@ -273,6 +273,9 @@ bool set_ids(bool gid, idroid::cred::Which which, uint32_t a, uint32_t b, Cred* 
 int set_groups(const uint32_t* list, uint32_t n);
 // getgroups: the group list (effective group first) into out[Cred::kNgroups]; its length.
 uint32_t group_list(uint32_t* out);
+// Whether gid is a supplementary group of the calling thread's credential, read under the
+// lock set_groups commits under, so a permission check never sees half a list.
+bool has_supplementary(uint32_t gid);
 inline constexpr uint32_t kAuthIdNone = UINT32_MAX - 100;  // Darwin KAUTH_UID_NONE / KAUTH_GID_NONE
 // settid: the calling thread takes uid/gid as its identity, or goes back to the
 // process's when uid is kAuthIdNone. Returns 0 or a Darwin errno.

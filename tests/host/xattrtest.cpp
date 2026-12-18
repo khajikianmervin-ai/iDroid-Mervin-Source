@@ -236,7 +236,11 @@ int main() {
   };
   uint32_t ouid = 9, ogid = 9;
   check(owner_of(apps, -1, &ouid, &ogid) && ouid == 0 && ogid == 80, "/Applications defaults to root:admin on macOS");
-  check(owner_of(app, -1, &ouid, &ogid) && ouid == 0 && ogid == 0, "a file in /Applications keeps the root:wheel default");
+  char fresh[512];
+  snprintf(fresh, sizeof fresh, "%s/Applications/fresh", dir);
+  close(open(fresh, O_CREAT | O_RDWR, 0644));
+  check(owner_of(fresh, -1, &ouid, &ogid) && ouid == 0 && ogid == 0, "a file in /Applications keeps the root:wheel default");
+  unlink(fresh);
   check(darwin::set_owner(apps, -1, 0, 0) == 0 && owner_of(apps, -1, &ouid, &ogid) && ogid == 0,
         "an explicit root:wheel on /Applications is kept");
   check(darwin::set_owner(apps, -1, 0, 80) == 0 && owner_of(apps, -1, &ouid, &ogid) && ogid == 80 &&

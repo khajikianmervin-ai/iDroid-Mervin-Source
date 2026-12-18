@@ -2519,10 +2519,16 @@ int set_groups(const uint32_t* list, uint32_t n) {
   shm::Hold h(g->lock);
   Cred& cr = cred();
   if (cr.euid != 0) return d::EPERM_;
+  const uint32_t count = n ? n - 1 : 0;
+  for (uint32_t i = 0; i < Cred::kNgroups - 1; ++i) cr.groups[i] = i < count ? list[i + 1] : 0;
+  cr.ngroups = count;
   cr.egid = n ? list[0] : 0;
-  cr.ngroups = n ? n - 1 : 0;
-  for (uint32_t i = 0; i < cr.ngroups; ++i) cr.groups[i] = list[i + 1];
   return 0;
+}
+
+bool has_supplementary(uint32_t gid) {
+  shm::Hold h(g->lock);
+  return in_supplementary(cred(), gid);
 }
 
 uint32_t group_list(uint32_t* out) {

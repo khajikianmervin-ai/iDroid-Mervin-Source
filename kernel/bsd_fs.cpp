@@ -918,7 +918,7 @@ int hold_file(int fd) {
 bool guest_may_write(const struct stat& st, const proc::Cred& cr) {
   if (cr.euid == 0) return true;
   if (st.st_uid == cr.euid) return (st.st_mode & 0200) != 0;
-  if (proc::in_group(cr, st.st_gid)) return (st.st_mode & 0020) != 0;
+  if (st.st_gid == cr.egid || proc::has_supplementary(st.st_gid)) return (st.st_mode & 0020) != 0;
   return (st.st_mode & 0002) != 0;
 }
 

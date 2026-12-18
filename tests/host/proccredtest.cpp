@@ -256,6 +256,23 @@ int main() {
   stop = true;
   writer.join();
   check(!torn, "a credential snapshot never mixes two group lists");
+
+  // A permission check never sees a group neither list has: [20, 12, 80] shortened to
+  // [20, 12], then swapped with [20, 12, 61], must never answer 80 (a stale entry past the
+  // count, or a count published before its entries).
+  proc::cred() = root;
+  check(proc::set_groups(a3, 3) == 0 && proc::has_supplementary(80), "80 is in [20, 12, 80]");
+  const uint32_t two[] = {20, 12}, three[] = {20, 12, 61};
+  check(proc::set_groups(two, 2) == 0 && !proc::has_supplementary(80), "80 is gone from [20, 12]");
+  stop = false;
+  std::thread swapper([&] {
+    for (int k = 0; k < 20000 && !stop; ++k) proc::set_groups(k & 1 ? two : three, k & 1 ? 2 : 3);
+  });
+  bool stale = false;
+  for (int k = 0; k < 20000; ++k) stale |= proc::has_supplementary(80);
+  stop = true;
+  swapper.join();
+  check(!stale, "a permission check never sees a group neither list has");
   proc::cred() = root;
 
   printf("proccredtest: %s\n", failures ? "FAILED" : "all ok");
