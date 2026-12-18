@@ -3448,6 +3448,11 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // inert control sockets, fileports) at high numbers (>= 900, 2000+), and lowering
       // the hard limit in an unprivileged process would permanently break them.
       static std::atomic<uint64_t> g_nofile_cur{~0ull}, g_nofile_max{~0ull};
+      // RLIMIT_FSIZE is kept apart too: ikernel writes its own files from every process (its
+      // log, memory entries' backing files), and a host limit would end the process with
+      // SIGXFSZ there. sshd's pre-auth child sets it to 0 and died at its first log line.
+      // The guest's own writes are not held to it here.
+      static std::atomic<uint64_t> g_fsize_cur{~0ull}, g_fsize_max{~0ull};
       // No limit is RLIM_INFINITY on both sides, which Darwin spells INT64_MAX and Linux
       // ~0: as Linux's, a guest reads a limit of -1 (V8 CHECKs RLIMIT_DATA's is not).
       constexpr uint64_t kDarwinInfinity = 0x7fffffffffffffffull;
@@ -3458,10 +3463,25 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           g_nofile_max.store(rl.rlim_max, std::memory_order_relaxed);
           return Sys::ok();
         }
+        if (r == RLIMIT_FSIZE) {
+          if (rl.rlim_cur > rl.rlim_max) return Sys::fail(d::EINVAL_);
+          g_fsize_cur.store(rl.rlim_cur, std::memory_order_relaxed);
+          g_fsize_max.store(rl.rlim_max, std::memory_order_relaxed);
+          return Sys::ok();
+        }
         if (rl.rlim_cur >= kDarwinInfinity) rl.rlim_cur = RLIM_INFINITY;
         if (rl.rlim_max >= kDarwinInfinity) rl.rlim_max = RLIM_INFINITY;
         setrlimit(r, &rl);  // best effort
         return Sys::ok();
+      }
+      if (r == RLIMIT_FSIZE) {
+        uint64_t cur = g_fsize_cur.load(std::memory_order_relaxed);
+        if (cur != ~0ull) {
+          rl.rlim_cur = cur;
+          rl.rlim_max = g_fsize_max.load(std::memory_order_relaxed);
+          memcpy(gp<uint8_t>(a[1]), &rl, 16);
+          return Sys::ok();
+        }
       }
       if (r == RLIMIT_NOFILE) {
         uint64_t cur = g_nofile_cur.load(std::memory_order_relaxed);
