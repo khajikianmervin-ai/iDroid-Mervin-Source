@@ -17,6 +17,8 @@
 #include "aks.h"
 #include "avc.h"
 #include "battery.h"
+#include "bluetooth.h"
+#include "bluetooth_audio.h"
 #include "cpu_topo.h"
 #include "darwin.h"
 #include "diskimage.h"
@@ -56,6 +58,7 @@ void usage() {
   fprintf(stderr,
           "usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
           "[--phone-display WxH@SCALE] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--glass-lead US] [--adaptive-phase] [--no-frame-pace] [--serial SERIAL] [--sileo] [--tweaks] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
+          "[--bluetooth-socket PATH] "
           "[--scratch DIR] [--pacga-trap] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] "
           "[--gamepad SLOT VID PID FLAGS UUID NAME]... [--keyboard SLOT VID PID FLAGS UUID NAME]... [--mouse SLOT VID PID FLAGS UUID NAME]... "
           "[--avc-decoder] [--hevc-decoder] [--vp9-decoder] [--av1-decoder] "
@@ -162,6 +165,7 @@ int main(int argc, char** argv) {
         if (n == 3 && ppi >= 120 && ppi <= 1000) iokit::g_panel_ppi = ppi;
       }
     }
+    else if (!strcmp(argv[i], "--bluetooth-socket") && i + 1 < argc) bluetooth::socket_path = argv[++i];
     else if (!strcmp(argv[i], "--battery-socket") && i + 1 < argc) battery_socket = argv[++i];
     else if (!strcmp(argv[i], "--touch-rotate") && i + 1 < argc) {
       const int deg = atoi(argv[++i]);
@@ -237,6 +241,15 @@ int main(int argc, char** argv) {
   threads::qos_nice_init();
   if (scratch) path::set_shm_parent(scratch);
   path::set_root(root);
+  if (bluetooth::socket_path) {
+    // Keep the idle VM fallback for other roots or a developer's own transport.
+    const auto& model = identity::get();
+    if (!bluetooth::supported(model.machine, model.os_build, bluetooth::socket_path))
+      bluetooth::socket_path = nullptr;
+    for (int j = 0; j < proc::g_nguest_env; ++j)
+      if (!strncmp(proc::g_guest_env[j], "BT_HCI_TRANSPORT=", sizeof("BT_HCI_TRANSPORT=") - 1))
+        bluetooth::socket_path = nullptr;
+  }
   if (display) {
     if (!identity::configure_display(display)) usage();
     // 和 --panel 共用显示时序更新，避免缩放后仍上报固件的原始尺寸。
@@ -312,6 +325,7 @@ int main(int argc, char** argv) {
   cpu_topo::init();
   shm::init();
   sandbox::init();
+  if (bluetooth::socket_path) bluetooth::audio::init();
   trap::init_status_lock();  // serialize file status flag updates across guest processes
   hostlink::init_brightness();  // before fork: guest backlight publishes into shm for the panel
   trap::init_ino_cache();  // before the first fork: shared fsgetpath/openbyid inode cache

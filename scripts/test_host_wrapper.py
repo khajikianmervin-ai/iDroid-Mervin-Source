@@ -31,6 +31,8 @@ EXPECTED_HOST_ORDER = [
     "xattrtest",
     "pkgspawntest",
     "bundletest",
+    "bluetoothtest",
+    "bluetoothaudiotest",
     "audiolinktest",
     "torchtest",
     "wifitest",
